@@ -6,7 +6,7 @@ Two workloads run today. The first is a complete MLP training step with a stable
 
 ## The idea
 
-1. Write a model in ordinary Python using Lemma's tensor operations. The reference interpreter executes it and the tracer records one equation per tensor.
+1. Write a model in ordinary Python using Lemma's tensor operations. The compiler can retain loops and recursive calls. The flat tracer records one equation per tensor for straight-line code.
 2. An optimizer supplies a candidate computation. The MLP ships with optimized CUDA. The row-energy example can generate its fusion for each new shape.
 3. Lemma lifts the candidate to tensor equations. Bend checks that each changed equation agrees with the traced specification under the stated real-algebra axioms. The GPU backend lowers the checked equations to CUDA.
 
@@ -42,7 +42,7 @@ model = LinearNet()                      # no .to(device): there are no devices
 opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
-# No Python branching on tensor values inside it (`if loss > 1:`).
+# This stateful training step uses the flat tracer.
 @lm.compile
 def step(x, y):
     opt.zero_grad()
@@ -147,7 +147,75 @@ PYTHONPATH=. .venv/bin/python -m pytest tests -q
 
 `cupy` is optional (it compiles the kernels through NVRTC); without it, or with `LEMMA_DEVICE=cpu`, everything runs on the reference interpreter. Changed equations require [Bend](https://github.com/bendlang/bend). Identical equations pass by structural comparison.
 
-The pipeline, for a function marked `@lm.compile`:
+### Keeping loops and recursion in the IR
+
+```python
+import lemma as lm
+
+@lm.compile
+def filter_rows(x, state):
+    rows = []
+    for row in x:
+        state = 0.5 * state + row
+        rows.append(state)
+    return tuple(rows)
+
+rows = filter_rows(lm.ones(8, 3), lm.zeros(3))
+print(filter_rows.spec.text())
+```
+
+The IR contains one fold. Its body reads a row, updates the state, and appends the output. A `while` loop retains its guard, which can read a scalar tensor with `.item()`. Calls refer to function definitions by number, so a recursive function keeps its base case and recursive call. The interpreter saves pending work on an explicit stack for branching recursion and reuses the frame for tail calls. On a GPU the host runs the control flow and CuPy evaluates the tensor equations.
+
+The backend keeps each loop in the executable graph and writes the structured specification to `control.lm`. When the verifier compares a loop with a transformed graph, Bend can check that they take equivalent steps along every finite path. A single certificate then covers every iteration count and every input value. A change to a guard, a live value, or a return edge can invalidate it.
+
+Two independently compiled specifications can also be compared by importing `prove` from `lemma` and calling `prove.check(a.spec, b.spec)`. The checker pairs the entry arguments by position. For example, the verifier proves that repeated addition in a `while` loop returns the same tensor as a tail-recursive function that passes the accumulator and remaining count as arguments. It follows which values a step reads and carries into the next step. Algorithms that need a new algebraic invariant still need a proof of that invariant. [Executable examples and negative tests](tests/test_control.py)
+
+Structural capture supports source-defined pure functions and module methods, local assignments and lists, nested loops, single-clause comprehensions, conditionals, `break`, and `continue`. Code with external mutation or other unsupported Python constructs goes through the flat tracer. Use `loops=False` to request that trace explicitly.
+
+### Compiling a transformer inference loop
+
+The one-layer transformer takes `x[batch, sequence, channel]`. Its Python spec recomputes the layer on every growing prefix.
+
+```python
+import lemma as lm
+from examples.transformer import TransformerLayer
+
+@lm.compile
+def replay(x, layer):
+    outputs = []
+    for end in range(1, x.shape[1] + 1):
+        outputs.append(layer(x[:, :end])[-1])
+    return tuple(outputs)
+
+layer = TransformerLayer(features=16, head=8, hidden=32)
+outputs = replay(lm.rand(2, 8, 16), layer)
+```
+
+The compiler keeps the loop over `end`, the loop over query positions inside the layer, and the reductions over visible keys and values. The layer's weights remain tensor inputs to its projections. Replay runs the same 247-instruction graph at 3 and 8 tokens. A verifier test groups two iterations in the backend graph and checks one Bend certificate across both lengths. [Layer, replay and cached implementation](examples/transformer.py)
+
+With a fresh cache, the structured optimizer can ask the configured Codex CLI for a replacement loop, an alignment between the two loops, and an invariant for each carried list. It sends the structured IR and proposal instructions. The reply is parsed as restricted syntax that can call existing IR helpers. Set `LEMMA_LLM=0` to run offline. A saved `candidate.loop.json` can still be checked in that mode.
+
+In one live proposal, the model computed Q, K, and V for each new token and appended K and V to their respective lists. It proposed that every cached key and value equals the corresponding projection of its input row. At eight tokens this reduces the projected rows per sequence from 36 to 8 for each of K and V. [Actual optimizer reply](examples/proposals/transformer_replay_loop.json)
+
+Lemma symbolically evaluates each loop with the proposed histories. It checks the initially empty lists, the row each loop appends at an arbitrary step, and the final output under the invariant. Bend checks the resulting equalities and an induction over the length of the accumulated histories. The Python translation from the IR to these obligations, including the rowwise tensor and sequence identities, is trusted. The supported domain is pure, shape-compatible real tensors with a single sequence input shaped `[batch, length, channels]` and append-only list state. The proof concerns values on defined executions. Kernel generation and floating-point rounding remain separate concerns. Tests exercise both a corrupted cache on an all-zero input and a different rowwise algorithm. [Integration tests](tests/test_relational.py) · [Induction theorem](lemma/bend/Relational.bend)
+
+For a small GPU specialization, Lemma traces the **verified cached loop** at the concrete shape into tensor equations. A second optimizer request can send the dependency table and element counts and ask for a CUDA schedule. The model chooses the thread count and the stages between barriers. Lemma emits the element functions, packs their intermediate values into shared memory, and checks the expanded CUDA source before passing that exact source to NVRTC. The checker recovers each scalar equation, bounds every access, checks unique output ownership, and verifies that scratch reuse and dependencies respect the barriers. Bend checks the dependency-order certificate. The CUDA compiler, driver, hardware, and Python verifier are trusted. Each specialization records its `kernel.cu`, `spec.lm`, and `Schedule.bend`. [Actual model schedule](examples/proposals/transformer_replay_8.schedule) · [CUDA source checker](lemma/native_match.py)
+
+At `[2, 8, 16]` with head width 8 and MLP width 32 on an RTX 5090, the model scheduled all 528 equations in a **single launch** with 32 threads and 50 barrier phases.
+
+| Warm median per call | Time |
+|---|---:|
+| Lemma, verified model schedule | **0.2024 ms** |
+| Lemma, verified compiler schedule | 0.1984 ms |
+| PyTorch, `torch.compile(replay, fullgraph=True)` | 0.3913 ms |
+| PyTorch, `torch.compile` on explicit KV caching | 0.4108 ms |
+| PyTorch eager replay | 0.4871 ms |
+
+The benchmark uses ten warmups and 51 distinct timed inputs. Lemma timing includes the public `lm.compile` call, packing and transferring the current float64 inputs and weights, the GPU launch, and returning the output tensors to the host. PyTorch uses float32, GPU-resident tensors, and synchronized timing. Model generation, proof checking, and compilation are outside the timed interval. Run `python -m examples.benchmark_transformer` to reproduce the comparison using the saved proposals offline. [Benchmark](examples/benchmark_transformer.py)
+
+### Flat compilation
+
+The flat pipeline for a function marked `@lm.compile` has six stages.
 
 1. **Trace.** The first call runs the function as written and records it as a program in the core calculus: one equation per tensor, "element `[i, j]` equals ...". `opt.step()` is desugared on the way: every tensor read but not created becomes an input, every handle re-assigned becomes an output. Gradients come from one transformation rule on that calculus ([grad.py](lemma/grad.py)); no operation has a hand-written backward.
 2. **Lower, naively.** [cuda.py](lemma/cuda.py) prints one `__global__` kernel per tensor. This is deliberately dumb: it is what the spec means as CUDA, and the thing a faster version has to beat.
@@ -168,9 +236,9 @@ For two normalized IR programs, `from lemma import prove` and `result = prove.ch
 
 - **Traced Python.** Shape, aliasing and supported Python settings specialize a trace. Scalar settings in closures, nested containers, and supported helpers take part in the cache key. Opaque dependencies use uncached execution. Pass external state such as file contents, clock readings or random choices as arguments. Tensor values must stay inside tensor operations while tracing.
 - **Autodiff.** For indexed selection (`pick`), a Bend theorem establishes that the generated gradient sends each upstream value to the selected column. Its regression test checks the actual forward and reverse equations. For a general loss, `loss.backward(check=True)` compares new reverse gradients with two forward-mode directional derivatives at the current inputs before accumulating them. Inside a compiled function this numerical audit runs on the tracing call. [Indexed adjoint proof](lemma/bend/PickAdjoint.bend) · [Forward-mode audit](lemma/gradcheck.py)
-- **Algebra and arithmetic.** The proofs use real-algebra laws and float32-rounded constants. The GPU uses float32, and admission requires finite outputs within tolerance on the first input. A proof gives no uniform floating-point error bound on future inputs.
-- **Checkers and code generation.** The MLP obligations use Bend's main checker. The separate reduction schedule certificate uses `bend --verdict`. The interpreter, normalizer, translator to Bend, CUDA emitter, launch geometry, CUDA toolchain and hardware remain part of the trust assumptions.
-- **Supported GPU programs.** Candidate CUDA accepts one guarded store per thread and restricted accumulator loops. The backend additionally supports its fixed cooperative row-reduction template. General tiling, user-defined shared-memory programs and arbitrary barriers require further work.
+- **Algebra and arithmetic.** The proofs use real-algebra laws and float32-rounded constants. Flat CUDA uses float32. Native structured-loop CUDA uses float64. Admission checks finite outputs within tolerance on the compilation input. A proof gives no uniform floating-point error bound on future inputs.
+- **Checkers and code generation.** The MLP obligations use Bend's main checker. The reduction schedule, structured control-flow, and native dependency-order certificates use `bend --verdict`. The interpreter, normalizer, translator to Bend, CUDA emitter, launch geometry, CUDA toolchain and hardware remain part of the trust assumptions.
+- **Supported GPU programs.** Candidate CUDA accepts one guarded store per thread and restricted accumulator loops. The backend also generates cooperative row reductions from checked schedules. General tiling, user-defined shared-memory programs and arbitrary barriers require further work.
 
 ## Design
 

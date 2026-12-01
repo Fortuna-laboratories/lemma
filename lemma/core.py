@@ -502,27 +502,29 @@ def print_program(p: Program) -> str:
 _M64 = np.uint64(0xFFFFFFFFFFFFFFFF)
 
 
-def rand_uniform(stream: int, idx) -> np.ndarray:
+def rand_uniform(stream: int, idx, *, xp=np) -> np.ndarray:
     """splitmix64 of (stream, index), mapped to [0, 1)."""
     with np.errstate(over="ignore"):
-        x = np.asarray(idx).astype(np.uint64) + np.uint64(stream + 1) * np.uint64(0x9E3779B97F4A7C15)
-        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        x = x ^ (x >> np.uint64(31))
-    return (x >> np.uint64(11)).astype(np.float64) * (1.0 / (1 << 53))
+        x = xp.asarray(idx).astype(xp.uint64) + xp.uint64(stream + 1) * xp.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> xp.uint64(30))) * xp.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> xp.uint64(27))) * xp.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> xp.uint64(31))
+    return (x >> xp.uint64(11)).astype(xp.float64) * (1.0 / (1 << 53))
 
 
-_NP_FN = {
-    "exp": np.exp,
-    "log": np.log,
-    "recip": lambda x: np.divide(1.0, np.asarray(x, dtype=np.float64)),
-    "sqrt": np.sqrt,
-    "relu": lambda x: np.maximum(x, 0.0),
-    "step": lambda x: (np.asarray(x) > 0).astype(np.float64),
-}
+def _elementary(name, x, xp):
+    if name == "recip":
+        return xp.divide(1.0, xp.asarray(x, dtype=xp.float64))
+    if name == "relu":
+        return xp.maximum(x, 0.0)
+    if name == "step":
+        return (xp.asarray(x) > 0).astype(xp.float64)
+    if name in ("exp", "log", "sqrt"):
+        return getattr(xp, name)(x)
+    raise KeyError(name)
 
 
-def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
+def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
     """Evaluate one definition, all elements at once.
 
     Index variable number `k` (in binding depth) lives on axis `-(k+1)`, so
@@ -534,7 +536,7 @@ def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
             raise ValueError(f"{name} has {arr.ndim} axes, read with {len(idx)} indices")
         vals = tuple(gi(x, depth) for x in idx)
         for v, n in zip(vals, arr.shape):
-            if np.any(np.asarray(v) < 0) or np.any(np.asarray(v) >= n):
+            if xp.any(xp.asarray(v) < 0) or xp.any(xp.asarray(v) >= n):
                 raise IndexError(f"out-of-bounds read of {name}")
         return arr[vals] if vals else arr[()]
 
@@ -571,18 +573,18 @@ def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
             return -g(x.a, depth)
         if isinstance(x, Fn):
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                return _NP_FN[x.name](g(x.a, depth))
+                return _elementary(x.name, g(x.a, depth), xp)
         if isinstance(x, Reduction):
             init = g(x.init, depth)
             saved = ienv.get(x.var)
-            ienv[x.var] = np.arange(x.size, dtype=np.intp).reshape((x.size,) + (1,) * depth)
-            r = np.asarray(g(x.body, depth + 1), dtype=np.float64)
+            ienv[x.var] = xp.arange(x.size, dtype=xp.intp).reshape((x.size,) + (1,) * depth)
+            r = xp.asarray(g(x.body, depth + 1), dtype=xp.float64)
             if saved is None:
                 del ienv[x.var]
             else:
                 ienv[x.var] = saved
             if isinstance(x, Max):
-                return np.fmax(init, np.fmax.reduce(r, axis=0) if r.ndim == depth + 1 else r)
+                return xp.fmax(init, xp.fmax.reduce(r, axis=0) if r.ndim == depth + 1 else r)
             if r.ndim == depth + 1 and r.shape[0] == x.size:
                 total = r.sum(axis=0)
             elif r.ndim == depth + 1:        # that axis is another variable's, of size 1 here
@@ -591,19 +593,19 @@ def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
                 total = r * x.size
             return init + total
         if isinstance(x, Select):
-            return np.where(np.equal(gi(x.i, depth), gi(x.j, depth)), g(x.a, depth), g(x.b, depth))
+            return xp.where(xp.equal(gi(x.i, depth), gi(x.j, depth)), g(x.a, depth), g(x.b, depth))
         if isinstance(x, Rand):
-            return rand_uniform(x.stream, gi(x.idx, depth))
+            return rand_uniform(x.stream, gi(x.idx, depth), xp=xp)
         raise TypeError(x)
 
     rank = len(d.vars)
     ienv: dict[str, np.ndarray] = {
-        v: np.arange(n, dtype=np.intp).reshape((n,) + (1,) * k)
+        v: xp.arange(n, dtype=xp.intp).reshape((n,) + (1,) * k)
         for k, (v, n) in enumerate(zip(d.vars, d.shape))
     }
-    r = np.asarray(g(d.body, rank), dtype=np.float64)
-    r = np.broadcast_to(r, tuple(reversed(d.shape)))
-    return np.array(r.transpose(tuple(reversed(range(rank)))), dtype=np.float64, order="C")
+    r = xp.asarray(g(d.body, rank), dtype=xp.float64)
+    r = xp.broadcast_to(r, tuple(reversed(d.shape)))
+    return xp.array(r.transpose(tuple(reversed(range(rank)))), dtype=xp.float64, order="C")
 
 
 def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -719,6 +721,14 @@ def normalize(p: Program) -> Program:
     return Program(list(p.inputs), [normalize_def(d, shapes) for d in p.defs], list(p.outputs))
 
 
+def float32_literal(value):
+    """The real constant represented by a CUDA float literal."""
+    rounded = float(np.float32(value))
+    if not np.isfinite(rounded) or (rounded == 0.0) != (value == 0.0):
+        raise ValueError(f"constant {value!r} is outside the float32 range")
+    return rounded
+
+
 def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
     def gi(x: IExpr, m) -> IExpr:
         if isinstance(x, IVar):
@@ -747,10 +757,7 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
 
     def g(x: Expr, m) -> Expr:
         if isinstance(x, Const):
-            v = float(np.float32(x.value))
-            if not np.isfinite(v) or (v == 0.0) != (x.value == 0.0):
-                raise ValueError(f"constant {x.value!r} is outside the float32 range")
-            return Const(v)
+            return Const(float32_literal(x.value))
         if isinstance(x, Read):
             return Read(x.tensor, idx(x.tensor, x.idx, m))
         if isinstance(x, Add):

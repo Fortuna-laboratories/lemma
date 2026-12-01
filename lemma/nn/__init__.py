@@ -5,6 +5,7 @@ import weakref
 from .. import types
 from ..tensor import PARAMS, Tensor, rand, zeros
 from ..types import einsum
+from . import functional
 
 
 # Python lists can be mutated through aliases without going through __setattr__.
@@ -88,8 +89,7 @@ class Linear[I, O](Module):
             self.bias: Tensor[O] = zeros(o)
 
     def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]:
-        output = einsum[*Bs, O](self.weight, x)
-        return output + self.bias if hasattr(self, "bias") else output
-
-
-from . import functional  # noqa: E402,F401
+        # Keep the original affine equation (and its existing CUDA cache key).
+        if hasattr(self, "bias"):
+            return functional._affine(x, self.weight, self.bias)
+        return functional._linear(x, self.weight)

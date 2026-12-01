@@ -1,0 +1,9 @@
+{
+  "body": "keys = []\nvalues = []\noutputs = []\nfor i in range(x.shape[1]):\n    row = x[:, i]\n    query, key, value = project_qkv(row)\n    keys.append(key)\n    values.append(value)\n    attention = causal_attention_row(query, keys, values)\n    outputs.append(finish_layer(row, attention))\nreturn tuple(outputs)",
+  "align": ["end", "i"],
+  "invariant": {
+    "keys": {"map": "project_qkv(row)[1]"},
+    "values": {"map": "project_qkv(row)[2]"},
+    "outputs": {"history": "outputs"}
+  }
+}

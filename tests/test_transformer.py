@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, gpu, llm, prove
+from lemma import control, core, gpu, prove
+from lemma.compiler import Compiled
 from examples import transformer as block
 from conftest import HAVE_BEND, close
-from proposal import compile_proposal
+from proposal import compile_proposal, group_iterations
 
 
 def _inputs(n, rng, batch=1):
@@ -40,6 +41,26 @@ def _oracle(x, layer):
     h = x + ((exp / exp.sum(axis=-1, keepdims=True)) @ v) @ w["out"]
     y = h + np.maximum(norm(h) @ w["up"], 0) @ w["down"]
     return tuple(row for tensor in (y, k, v) for row in tensor.swapaxes(0, 1))
+
+
+class SequenceCentered(block.TransformerLayer):
+    def __call__(self, x):
+        return super().__call__(x - x.mean(1, keepdim=True))
+
+
+@pytest.mark.parametrize("layer_type", [block.TransformerLayer, SequenceCentered])
+def test_default_replay_uses_each_visible_prefix_and_live_weights(layer_type, rng):
+    x = lm.tensor(rng.normal(size=(2, 4, 4)))
+    layer = layer_type(4, 3, 6)
+    f = lm.compile(block.replay)
+    f(x, layer)
+    layer.k.weight.assign(lm.tensor(rng.normal(size=layer.k.weight.shape)))
+    fresh = lm.tensor(rng.normal(size=x.shape))
+    for end, row in enumerate(f(fresh, layer), 1):
+        visible = fresh[:, :end]
+        if layer_type is SequenceCentered:
+            visible = visible - visible.mean(1, keepdim=True)
+        close(row, _oracle(visible, layer)[end - 1])
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
@@ -113,7 +134,7 @@ def test_cache_saves_prefix_projections(rng):
     n = 8
     x, layer = _inputs(n, rng)
     columns = x.numpy().swapaxes(0, 1)
-    prefill, decode = lm.compile(block.parallel), lm.compile(block.decode)
+    prefill, decode = lm.compile(block.parallel, loops=False), lm.compile(block.decode, loops=False)
     replayed, streamed = {"k": 0, "v": 0}, {"k": 0, "v": 0}
     keys, values = [], []
     for t, token in enumerate(columns, 1):
@@ -139,6 +160,50 @@ def _cached_outputs(x, layer):
     return block.cached(x, layer)[:x.shape[1]]
 
 
+@pytest.mark.parametrize("fn", [block.replay, _cached_outputs])
+def test_transformer_loops_are_independent_of_sequence_length(fn, rng, monkeypatch):
+    def fail_trace(*args):
+        pytest.fail("transformer fell back to the flat tracer")
+    monkeypatch.setattr(Compiled, "_trace", fail_trace)
+    compiled = lm.compile(fn)
+    _, layer = _inputs(1, rng)
+    kernels = []
+    for length in (0, 3, 8):
+        x = lm.tensor(rng.normal(size=(2, length, 4)))
+        outputs = compiled(x, layer)
+        expected = _oracle(x, layer)[:length] if length else ()
+        for row, want in zip(outputs, expected, strict=True):
+            close(row, want)
+        kernels.append(compiled.last)
+    assert kernels[0] is kernels[1] is kernels[2]
+    loops = {f.name: [s.target for s in f.body if isinstance(s, control.Fold)]
+             for f in compiled.spec.functions}
+    if fn is block.replay:
+        assert loops["replay"] == ["end"] and loops["prefill"] == ["t"]
+    else:
+        assert loops["cached"] == ["t"]
+    assert loops["causal_attention_row"] == ["score"]
+    assert any(i.op == "map" for i in compiled.last.executor.code)
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
+def test_transformer_partial_unroll_has_one_certificate_across_lengths(rng, monkeypatch):
+    group_iterations(monkeypatch, 2)
+    replay = lm.compile(block.replay)
+    _, layer = _inputs(1, rng)
+    kernels = []
+    for length in (3, 8):
+        x = lm.tensor(rng.normal(size=(2, length, 4)))
+        outputs = replay(x, layer)
+        for row, want in zip(outputs, _oracle(x, layer)[:length], strict=True):
+            close(row, want)
+        kernels.append(replay.last)
+    assert kernels[0] is kernels[1]
+    assert replay.status == "verified", replay.last.detail
+    certificate = (Path(replay.last.dir) / "Equivalence.bend").read_text()
+    assert prove.check(replay.spec, replay.last.executor, certificate).ok
+
+
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
 @pytest.mark.parametrize("length", [3, 8])
 def test_compile_entire_prefix_replay(length, rng, monkeypatch):
@@ -160,6 +225,27 @@ def test_compile_entire_prefix_replay(length, rng, monkeypatch):
         close(actual, expected, rtol=2e-5, atol=2e-6)
 
 
+def test_flat_candidate_for_another_length_skips_tracing(monkeypatch, rng):
+    x, layer = _inputs(3, rng)
+    flat = lm.compile(block.replay, loops=False)
+    flat(x, layer)
+    (Path(flat.last.dir) / "candidate.cu").write_text("candidate for three tokens")
+    monkeypatch.setattr(Compiled, "_trace", lambda *args: pytest.fail("traced an incompatible shape"))
+    replay = lm.compile(block.replay)
+    larger = lm.tensor(rng.normal(size=(1, 8, 4)))
+    for row, expected in zip(replay(larger, layer), _oracle(larger, layer)[:8], strict=True):
+        close(row, expected)
+
+
+def _compile_saved_replay(source, x, layer):
+    flat = lm.compile(block.replay, loops=False)
+    flat(x, layer)
+    (Path(flat.last.dir) / "candidate.cu").write_text(source)
+    compiled = lm.compile(block.replay)
+    compiled(x, layer)
+    return compiled
+
+
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
 @pytest.mark.parametrize(("renamed", "device"), [
     (False, "cpu"), (True, "cpu"),
@@ -173,11 +259,8 @@ def test_saved_cuda_proves_only_observable_results(renamed, device, monkeypatch,
     if renamed:
         private = set(re.findall(r"__global__ void (\w+)\(", source)) - {"ret0", "ret1", "ret2"}
         source = re.sub(r"\b\w+\b", lambda m: "local_" + m[0] if m[0] in private else m[0], source)
-    monkeypatch.setattr(llm, "propose", lambda *args: source)
-    monkeypatch.setenv("LEMMA_LLM", "1")
     x, layer = _inputs(3, rng)
-    compiled = lm.compile(block.replay)
-    compiled(x, layer)
+    compiled = _compile_saved_replay(source, x, layer)
     assert compiled.status == "verified", compiled.last.detail
     kernel = compiled.last
     if device == "gpu":
@@ -201,16 +284,13 @@ def test_saved_cuda_proves_only_observable_results(renamed, device, monkeypatch,
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
-def test_saved_cuda_with_wrong_attention_value_is_rejected(monkeypatch, rng):
+def test_saved_cuda_with_wrong_attention_value_is_rejected(rng):
     source = (Path(__file__).parents[1] / "examples/proposals/transformer_replay_3.cu").read_text()
     source = _module_parameter_names(source)
     read_value = "(q / d) * t87[((i * 3) + 1)]"
     assert read_value in source
     wrong = source.replace(read_value, "(q / d) * t87[(i * 3)]", 1)
-    monkeypatch.setattr(llm, "propose", lambda *args: wrong)
-    monkeypatch.setenv("LEMMA_LLM", "1")
     x, layer = _inputs(3, rng)
-    f = lm.compile(block.replay)
-    f(lm.zeros(*x.shape), layer)
+    f = _compile_saved_replay(wrong, lm.zeros(*x.shape), layer)
     assert f.status == "reference" and "candidate not proven" in f.last.detail
     assert f.last.candidate is None

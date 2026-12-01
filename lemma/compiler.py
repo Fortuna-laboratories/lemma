@@ -1,7 +1,8 @@
 """`@lm.compile`: the unit that is lowered, optimized and proven.
 
-The first call with a given set of shapes runs the function as written and
-records it.  Torch-style mutation is desugared on the way: every tensor the
+Pure Python loops and calls can be lowered to structured control flow.
+The flat path runs the function and records its tensor equations on the first
+call for a set of shapes. Torch-style mutation is desugared on the way: every tensor the
 function read but did not create becomes an input, and every handle it
 re-assigned (`opt.step()`) becomes an output.  The result is a pure `Program`
 in the core calculus: the spec.
@@ -25,7 +26,8 @@ from types import CodeType
 
 import numpy as np
 
-from . import core, types
+from . import control, control_frontend, core, types
+from .control_compile import ControlKernel
 from .core import Def, IRead, Input, Program, Read
 from .tensor import Tensor, Trace, Value
 
@@ -225,13 +227,14 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn, *, fuse=False):
+    def __init__(self, fn, *, fuse=False, loops=True):
         self.fn = fn
         self.fuse = fuse
+        self.loops = loops
         self.checked = types.checked(fn)
         self.sig = inspect.signature(fn)
-        self.kernels: dict[tuple, Kernel] = {}
-        self.last: Kernel | None = None
+        self.kernels: dict[tuple, Kernel | ControlKernel] = {}
+        self.last: Kernel | ControlKernel | None = None
         self.__name__ = fn.__name__
         self.__doc__ = fn.__doc__
 
@@ -255,14 +258,15 @@ class Compiled:
                     f"{self.fn.__name__}: a parameter enters with a gradient; gradients are local to a "
                     "compiled call, so clear them first (opt.zero_grad())")
         k = self.kernels.get(key) if opaque is None else None
+        if isinstance(k, ControlKernel) and not k.valid(bound):
+            k = None
         if k is None:
             before = {t: (t._v, t.grad) for _, t in tensors + cells}
             try:
-                out, k = self._trace(args, kwargs, bound, cells)
                 if opaque is None:
-                    from . import verify
-                    verify.attach(k, self.fn, fuse=self.fuse)
+                    out, k = self._compile(args, kwargs, bound, cells)
                 else:
+                    out, k = self._trace(args, kwargs, bound, cells)
                     k.detail = f"trace depends on opaque Python value {opaque}; rerun on each call"
                     k.dir = k.first = None
             except Exception:
@@ -276,8 +280,41 @@ class Compiled:
         self.last = k
         return k.run(bound)
 
+    def _compile(self, args, kwargs, bound, cells):
+        from . import control_compile, verify
+        general = control_frontend.capture(self.fn, bound, cells) if self.loops and not self.fuse else None
+        if general is not None:
+            previous = self.last
+            kernel = (previous if isinstance(previous, ControlKernel) and previous.matches(general, bound)
+                      else ControlKernel(self.fn, general))
+            # Previously supplied CUDA still goes through the flat CUDA lifter
+            # and proof gate, including candidates stored under the old hash.
+            supplied = os.path.join(verify.kernel_dir(self.fn, kernel), "candidate.cu")
+            explicit = os.path.isfile(supplied)
+            inputs = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)] + cells
+            if explicit or verify.has_flat_candidate(self.fn, [(_ident(n), v) for n, v in inputs]):
+                try:
+                    traced = self._trace(args, kwargs, bound, cells)
+                except (NotImplementedError, RecursionError):
+                    if explicit:
+                        if kernel is previous:
+                            kernel = ControlKernel(self.fn, general)
+                        kernel.detail += " (supplied CUDA requires a flat trace)"
+                        return kernel.run(bound), kernel
+                else:
+                    old = os.path.join(verify.kernel_dir(self.fn, traced[1]), "candidate.cu")
+                    if explicit or os.path.isfile(old):
+                        verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old)
+                        return traced
+            if kernel is previous:
+                return kernel.run(bound), kernel
+            return control_compile.install(self.fn, bound, kernel)
+        out, k = self._trace(args, kwargs, bound, cells)
+        verify.attach(k, self.fn, fuse=self.fuse)
+        return out, k
+
     @property
-    def spec(self) -> Program | None:
+    def spec(self) -> Program | control.Program | None:
         return self.last.spec if self.last else None
 
     @property
@@ -458,8 +495,8 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, fuse=False):
-    """Trace a function and request optimized CUDA on cache miss. fuse=True tries local fusion first."""
+def compile(fn=None, *, fuse=False, loops=True):
+    """Compile a function, preserving supported control flow. loops=False requests a flat trace."""
     if fn is None:
-        return lambda function: Compiled(function, fuse=fuse)
-    return Compiled(fn, fuse=fuse)
+        return lambda function: Compiled(function, fuse=fuse, loops=loops)
+    return Compiled(fn, fuse=fuse, loops=loops)

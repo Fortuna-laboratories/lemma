@@ -92,12 +92,12 @@ def _ci(e: IExpr, names: dict[str, str], shapes) -> str:
     raise TypeError(e)
 
 
-def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str]) -> str:
+def element(d: Def, shapes: dict[str, tuple[int, ...]], *, fp64=False) -> tuple[list[str], str]:
+    """Emit the calculation of one flat element with index i."""
     d = core.canon(d)
-    for name in [d.name, *core.reads_of(d.body)]:
-        if name in RESERVED or _LOCAL.match(name):
-            raise Reject(f"buffer name {name!r} clashes with a name the lowering uses")
-    n = core._size(d.shape)
+    scalar = 'double' if fp64 else 'float'
+    suffix = '' if fp64 else 'f'
+    maximum = 'lemma_max' if fp64 else 'fmaxf'
     body: list[str] = []
     counter = [0]
     names: dict[str, str] = {}
@@ -115,7 +115,8 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
 
     def g(e: Expr, ind: str, out: list[str]) -> str:
         if isinstance(e, Const):
-            return _cfloat(e.value) if e.value >= 0 else f"({_cfloat(e.value)})"
+            value = repr(float(e.value)) if fp64 else _cfloat(e.value)
+            return f"({value})" if value.startswith("-") else value
         if isinstance(e, Read):
             return f"{e.tensor}[{_ci(core.flat_index(e.idx, shapes[e.tensor]), names, shapes)}]"
         if isinstance(e, Add):
@@ -123,7 +124,7 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
                 return f"({g(e.a, ind, out)} - {g(e.b.a, ind, out)})"
             return f"({g(e.a, ind, out)} + {g(e.b, ind, out)})"
         if isinstance(e, Mul):
-            if isinstance(e.b, Fn) and e.b.name == "recip":
+            if not fp64 and isinstance(e.b, Fn) and e.b.name == "recip":
                 return f"({g(e.a, ind, out)} / {g(e.b.a, ind, out)})"
             return f"({g(e.a, ind, out)} * {g(e.b, ind, out)})"
         if isinstance(e, Neg):
@@ -131,23 +132,23 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
         if isinstance(e, Fn):
             a = g(e.a, ind, out)
             if e.name == "relu":
-                return f"fmaxf({a}, 0.0f)"
+                return f"{maximum}({a}, 0.0{suffix})"
             if e.name == "step":
-                return f"({a} > 0.0f ? 1.0f : 0.0f)"
+                return f"({a} > 0.0{suffix} ? 1.0{suffix} : 0.0{suffix})"
             if e.name == "recip":
-                return f"(1.0f / {a})"
-            return f"{e.name}f({a})"
+                return f"(1.0{suffix} / {a})"
+            return f"{e.name}{suffix}({a})"
         if isinstance(e, core.Reduction):
             k = counter[0]
             counter[0] += 1
             names[e.var] = f"k{k}"
-            out.append(f"{ind}float s{k} = {g(e.init, ind, out)};")
+            out.append(f"{ind}{scalar} s{k} = {g(e.init, ind, out)};")
             out.append(f"{ind}for (int k{k} = 0; k{k} < {e.size}; k{k}++) {{")
             inner: list[str] = []
             term = g(e.body, ind + "    ", inner)
             out.extend(inner)
             if isinstance(e, core.Max):
-                out.append(f"{ind}    s{k} = fmaxf(s{k}, {term});")
+                out.append(f"{ind}    s{k} = {maximum}(s{k}, {term});")
             else:
                 out.append(f"{ind}    s{k} += {term};")
             out.append(f"{ind}}}")
@@ -157,6 +158,15 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
         raise Reject(f"{d.name}: {type(e).__name__} has no CUDA lowering")
 
     result = g(d.body, "    ", body)
+    return body, result
+
+
+def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str]) -> str:
+    for name in [d.name, *core.reads_of(d.body)]:
+        if name in RESERVED or _LOCAL.match(name):
+            raise Reject(f"buffer name {name!r} clashes with a name the lowering uses")
+    body, result = element(d, shapes)
+    n = core._size(d.shape)
     params = ["float* out"]
     for name in dict.fromkeys(core.reads_of(d.body)):
         params.append(f"const {'int' if kinds[name] == 'index' else 'float'}* {name}")

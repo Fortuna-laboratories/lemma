@@ -1,13 +1,14 @@
 """The Bend side: state the laws, check the proof.
 
-Both programs (the spec, and the one lifted from the LLM's CUDA) are in the
-core calculus.  `laws` turns the claim "they compute the same tensors" into a
+For flat programs, both the spec and lifted CUDA are in the core calculus.
+`laws` turns the claim "they compute the same tensors" into a
 `LAWS.bend` file. `check` runs Bend on it together with the certificate.
 
 The observable contract is equality of every declared output for the same
 inputs. The symbolic tactic can optionally prove extra intermediate equalities
 to split a large proof. A failed intermediate correspondence is discarded.
 Fixed-shape output proofs can also enumerate positions with symbolic inputs.
+Structured programs use control-flow induction.
 
 Equality is over the reals, stated abstractly.  Scalars are an opaque type R
 with opaque operations, and a law may use only the hypotheses in `AXIOMS`:
@@ -25,8 +26,10 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 
-from . import core
+from . import control, core
 from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Mul, Neg, Program,
                    Read, Select, Sum)
 
@@ -327,6 +330,25 @@ def bend_binary() -> str | None:
         os.path.expanduser("~/.bend/bin/bend") if os.path.exists(os.path.expanduser("~/.bend/bin/bend")) else None)
 
 
+@lru_cache(maxsize=64)
+def check_generated(filename, source, dependencies, bend, timeout):
+    """Check a regenerated structural certificate with its exact library sources."""
+    if not bend:
+        return False, "Bend is not installed"
+    try:
+        with tempfile.TemporaryDirectory(prefix="lemma-proof-") as directory:
+            path = Path(directory)
+            (path / filename).write_text(source)
+            for name, contents in dependencies:
+                (path / name).write_text(contents)
+            result = subprocess.run([bend, filename, "--verdict"], cwd=path, capture_output=True,
+                                    text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    log = (result.stdout + result.stderr).strip()
+    return result.returncode == 0 and "ALL PROOFS CHECK" in log and "SOME PROOFS FAIL" not in log, log
+
+
 _ALLOWED_IMPORTS = {"import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L"}
 
 
@@ -374,10 +396,26 @@ def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
     return result
 
 
-def check(spec: Program, cand: Program, proof: str | None = None, lemmas: str | None = None,
-          timeout: float = 600) -> Result:
+def check(spec: Program | control.Program | control.Graph,
+          cand: Program | control.Program | control.Graph,
+          proof: str | None = None, lemmas: str | None = None,
+          timeout: float = 600, *, invariant=None) -> Result:
     """Prove output equivalence, or replay a certificate against regenerated laws."""
-    from . import pointwise
+    from . import control_proof, pointwise
+
+    if invariant is not None:
+        from . import relational
+        if lemmas is not None:
+            return Result(False, "custom scalar lemmas require flat IR")
+        return relational.check(spec, cand, invariant, proof=proof, timeout=timeout)
+
+    structured = (control.Program, control.Graph)
+    if isinstance(spec, structured) or isinstance(cand, structured):
+        if not isinstance(spec, structured) or not isinstance(cand, structured):
+            return Result(False, "control flow requires two structured programs")
+        if lemmas is not None:
+            return Result(False, "custom scalar lemmas require flat IR")
+        return control_proof.check(spec, cand, proof, timeout)
 
     try:
         spec, cand = _proof_programs(spec, cand)

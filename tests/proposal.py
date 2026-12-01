@@ -1,12 +1,12 @@
-"""Submit a deterministic, independently traced CUDA proposal through lm.compile."""
+"""Supply deterministic backend proposals and exercise the real compiler proof gates."""
 from dataclasses import replace
 
 import lemma as lm
-from lemma import core, cuda, llm
+from lemma import control, control_compile, core, cuda, llm
 
 
 def trace_program(fn, args):
-    compiled = lm.compile(fn)
+    compiled = lm.compile(fn, loops=False)
     compiled(*args)
     return compiled
 
@@ -36,3 +36,14 @@ def compile_proposal(reference, streaming, args, monkeypatch):
         patch.setenv("LEMMA_LLM", "1")
         patch.setattr(llm, "propose", lambda fn, ir, baseline: source)
         return trace_program(reference, args)
+
+
+def group_iterations(monkeypatch, factor):
+    """Submit a partially unrolled graph at the structured backend's proof gate."""
+    install = control_compile.install
+
+    def install_grouped(fn, bound, kernel):
+        kernel.executor = control.lower(kernel.spec, unroll=factor)
+        return install(fn, bound, kernel)
+
+    monkeypatch.setattr(control_compile, "install", install_grouped)

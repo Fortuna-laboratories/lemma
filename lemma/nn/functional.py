@@ -2,6 +2,17 @@
 
 from .. import core
 from ..tensor import Tensor, build, fresh
+from ..types import checked, einsum
+
+
+@checked
+def _linear[*Bs, I, O](x: Tensor[*Bs, I], weight: Tensor[O, I]) -> Tensor[*Bs, O]:
+    return einsum[*Bs, O](weight, x)
+
+
+@checked
+def _affine[*Bs, I, O](x: Tensor[*Bs, I], weight: Tensor[O, I], bias: Tensor[O]) -> Tensor[*Bs, O]:
+    return einsum[*Bs, O](x, weight) + bias
 
 
 def relu(x: Tensor) -> Tensor:

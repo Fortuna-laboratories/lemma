@@ -225,17 +225,18 @@ def attr_labels(obj, name: str, value):
 # -- functions ----------------------------------------------------------------
 
 
-def checked(fn, self_sizes=None):
+def checked(fn, self_sizes=None, *, implementation=None):
     """Wrap `fn` so that its annotations are checked and its tensor arguments
     arrive tagged with their axis names.  Unannotated functions are untouched."""
+    call = fn if implementation is None else implementation
     try:
         sig = inspect.signature(fn, eval_str=True)
     except Exception:
-        return fn
+        return call
     anns = {n: p.annotation for n, p in sig.parameters.items() if p.annotation is not inspect.Parameter.empty}
     ret = sig.return_annotation
     if not anns and ret is inspect.Signature.empty:
-        return fn
+        return call
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -246,7 +247,7 @@ def checked(fn, self_sizes=None):
             if n in bound.arguments:
                 bound.arguments[n] = scope.bind(ann, bound.arguments[n], f"{where}({n})")
         scope.finish()
-        out = fn(*bound.args, **bound.kwargs)
+        out = call(*bound.args, **bound.kwargs)
         if ret is not inspect.Signature.empty and isinstance(out, Tensor):
             scope.bind(ret, out, f"{where} -> return")
             scope.finish()

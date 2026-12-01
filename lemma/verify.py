@@ -15,6 +15,7 @@ proof.  Anything else leaves the function running as written.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import os
 import shutil
 import sys
@@ -26,10 +27,47 @@ import numpy as np
 from . import core, cuda, gpu, prove
 
 
+def _cache_base(fn):
+    return Path(os.environ.get("LEMMA_CACHE") or Path(fn.__code__.co_filename).resolve().parent / ".lemma")
+
+
+def has_flat_candidate(fn, tensors):
+    """The full flat spec hash decides compatibility. Input headers let a
+    structured specialization skip tracing when no flat candidate can apply."""
+    shapes = {}
+    for name, arg in tensors:
+        shape = f"{arg.kind}[{','.join(map(str, arg.shape))}]"
+        shapes.setdefault(name, set()).add(shape)
+
+    def compatible(line):
+        name, _, desc = line.removeprefix("input ").partition(": ")
+        shape = desc.split(" < ", 1)[0].strip()
+        # The tracer appends underscores to resolve name collisions. Any
+        # of those possible sources is sufficient for the full hash check.
+        possible = set(shapes.get(name, ()))
+        while name.endswith("_"):
+            name = name[:-1]
+            possible.update(shapes.get(name, ()))
+        return not possible or shape in possible
+
+    for src in _cache_base(fn).glob(f"{fn.__name__}-*/candidate.cu"):
+        try:
+            with (src.parent / "spec.lm").open() as f:
+                for line in f:
+                    if not line.startswith("input "):
+                        return True
+                    if not compatible(line):
+                        break
+                else:
+                    return True
+        except OSError:
+            if not (src.parent / "control.lm").is_file():
+                return True
+    return False
+
+
 def kernel_dir(fn, kernel) -> str:
-    base = os.environ.get("LEMMA_CACHE") or os.path.join(
-        os.path.dirname(os.path.abspath(fn.__code__.co_filename)), ".lemma")
-    return os.path.join(base, f"{fn.__name__}-{kernel.key}")
+    return str(_cache_base(fn) / f"{fn.__name__}-{kernel.key}")
 
 
 def _write(path: str, text: str) -> None:
@@ -61,7 +99,7 @@ def _close(a: dict, b: dict, names) -> str | None:
     return None
 
 
-def attach(kernel, fn, *, fuse=False) -> None:
+def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     """Find, verify and install a candidate for a freshly traced kernel."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
@@ -82,7 +120,7 @@ def attach(kernel, fn, *, fuse=False) -> None:
         d = None
     kernel.dir = d
 
-    src = _read(os.path.join(d, "candidate.cu")) if d else None
+    src = _read(candidate_path or os.path.join(d, "candidate.cu")) if d else None
     if src is None and d and fuse:
         from . import fusion
         proposal = fusion.propose(spec)
