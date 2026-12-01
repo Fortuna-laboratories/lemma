@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# regenerated on every run
+**/.lemma/*/report.txt
+**/.lemma/*/LAWS.bend
+**/.lemma/*/Prelude.bend
+**/.lemma/*/Lemmas.bend
+**/.lemma/*/PROOF.skeleton.bend
+**/.lemma/*/candidate.lm

@@ -2,7 +2,7 @@
 
 **A tiny PyTorch-style ML library whose programs are the spec. An LLM writes the fast GPU code; a proof checks that it computes the same thing.**
 
-> Status: design stage. Nothing here runs yet: this README records the design.
+> Status: first slice. The three examples below run, and their training step has an LLM-written CUDA version that Bend proves equal to the spec. See [What runs today](#what-runs-today) for what that does and does not cover.
 
 ## The idea
 
@@ -137,6 +137,47 @@ x, y = lm.rand(4, 1, 28, 28), lm.tensor([2, 4, 3, 7])
 for i in range(10):
     print(i, step(x, y).item())
 ```
+
+## What runs today
+
+```bash
+uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python numpy pytest "cupy-cuda13x[ctk]"
+PYTHONPATH=. .venv/bin/python examples/untyped.py     # also typed.py, mixed.py
+PYTHONPATH=. .venv/bin/python -m pytest tests -q
+```
+
+`cupy` is optional (it compiles the kernels through NVRTC); without it, or with `LEMMA_DEVICE=cpu`, everything runs on the reference interpreter. Proof checking needs [`bend`](https://github.com/bendlang/bend); without it no candidate is ever accepted.
+
+The pipeline, for a function marked `@lm.compile`:
+
+1. **Trace.** The first call runs the function as written and records it as a program in the core calculus: one equation per tensor, "element `[i, j]` equals ...". `opt.step()` is desugared on the way: every tensor read but not created becomes an input, every handle re-assigned becomes an output. Gradients come from one transformation rule on that calculus ([grad.py](lemma/grad.py)); no operation has a hand-written backward.
+2. **Lower, naively.** [cuda.py](lemma/cuda.py) prints one `__global__` kernel per tensor. This is deliberately dumb: it is what the spec means as CUDA, and the thing a faster version has to beat.
+3. **An LLM writes faster CUDA** (`candidate.cu`) and a Bend proof (`PROOF.bend`).
+4. **Lift.** A small strict front-end reads that CUDA back into the same calculus. It accepts a narrow subset (one guarded store per thread, accumulator loops, loads proven in bounds by interval arithmetic) and rejects everything else.
+5. **Prove.** [prove.py](lemma/prove.py) states, in Bend, that the two programs compute the same tensors, pointwise, over an abstract commutative ring. Bend checks the LLM's proof. A kernel that is the spec's equation verbatim needs no proof, and plain fusion closes by computation (`{==}`).
+6. **Run** the CUDA that was proven, or fall back to the spec.
+
+Everything about one function lives next to its source, in `.lemma/<function>-<hash of the spec>/`. For the training step of the examples ([examples/.lemma/](examples/.lemma)):
+
+| | kernels | scalar ops per step | time per step |
+|---|---|---|---|
+| spec, reference interpreter | 98 | 7.25M | 7.6 ms |
+| spec, naive kernels on an RTX 5090 | 98 | 7.25M | 0.79 ms |
+| proven candidate, reference interpreter | 27 | 5.72M | 4.5 ms |
+| proven candidate, RTX 5090 | 27 | 5.72M | 0.54 ms |
+
+The model is tiny (batch 4) and every step copies all buffers to the GPU and back, so the GPU rows mostly measure launch and transfer overhead; the op count is the more honest measure of what the candidate saved.
+
+The candidate was written by Claude. 11 of its 19 laws close by computation; the other 8 are written proofs from the axioms in [prove.py](lemma/prove.py) (ring laws, plus positivity, log and 1/x facts for the softmax), including the closed form of the softmax cross-entropy gradient and a regrouped Adam update. Their helper lemmas live in that proof file; the shared lemma library ([Lemmas.bend](lemma/bend/Lemmas.bend)) is still empty.
+
+What this does **not** establish yet:
+
+- **The trusted base is larger than a page.** It is the interpreter and normalizer ([core.py](lemma/core.py)), the autodiff rule, the tracer, the CUDA front-end, the law generator and its axioms. A review pass found and fixed several real holes in the front-end (it read `--s`, `010` and some comments differently from a C compiler); there are surely more.
+- **Bend's proven kernel does not check these proofs.** `bend --verdict` reports them out of scope (template arguments that capture run-time values), so they rest on Bend's main checker.
+- **Constants are compared as float32**, and a proof holds where the spec is defined: `1/x` is read as total.
+- **No machine model.** The front-end only accepts kernels where each thread computes one element with no shared state, so there is nothing to model yet. Shared memory, tiling across threads and warp tricks are outside the subset.
+- **Sizes are opaque in proofs**, so a loop cannot be split, tiled or unrolled yet.
+- Missing from the surface: `max`/`min` reductions, bounded folds, `rand` inside a compiled function, dtypes.
 
 ## Design
 

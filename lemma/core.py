@@ -1,0 +1,768 @@
+"""The core calculus: the only thing lemma's proofs are about.
+
+A tensor is a function from indices to scalars.  A `Def` says what element
+`[v0, v1, ...]` of a tensor equals, as a scalar expression over other tensors.
+A `Program` is a list of such definitions between named inputs and outputs.
+
+There is no evaluation order in here: `Sum` is a reduction over a commutative
+monoid, and a `Def` is one equation per element.  The same data structure is
+used at two levels:
+
+* the traced program, which is what the surface lowers to;
+* the program lifted from CUDA (`lemma.cuda`), where each `__global__` kernel
+  becomes one `Def`.  The naive lowering of your code and the LLM's CUDA are
+  compared as two programs in this one IR.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Iterable
+
+import numpy as np
+
+# --------------------------------------------------------------------------
+# Index expressions (natural numbers)
+# --------------------------------------------------------------------------
+
+
+class IExpr:
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class IVar(IExpr):
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class IConst(IExpr):
+    value: int
+
+
+@dataclass(frozen=True, slots=True)
+class IBin(IExpr):
+    op: str  # '+', '*', '//', '%'
+    a: IExpr
+    b: IExpr
+
+
+@dataclass(frozen=True, slots=True)
+class IRead(IExpr):
+    """An element of an index-valued tensor (class labels and the like)."""
+    tensor: str
+    idx: tuple[IExpr, ...]
+
+
+# --------------------------------------------------------------------------
+# Scalar expressions (reals)
+# --------------------------------------------------------------------------
+
+
+class Expr:
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Const(Expr):
+    value: float
+
+
+@dataclass(frozen=True, slots=True)
+class Read(Expr):
+    tensor: str
+    idx: tuple[IExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Add(Expr):
+    a: Expr
+    b: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Mul(Expr):
+    a: Expr
+    b: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Neg(Expr):
+    a: Expr
+
+
+# The unary functions.  Over the reals: recip(x) = 1/x, relu(x) = max(x, 0),
+# step(x) = 1 if x > 0 else 0 (so relu'(0) = 0 is pinned here).
+FNS = ("exp", "log", "recip", "sqrt", "relu", "step")
+
+
+@dataclass(frozen=True, slots=True)
+class Fn(Expr):
+    name: str
+    a: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Sum(Expr):
+    """init + the sum of `body` for var in [0, size).  Unordered."""
+    var: str
+    size: int
+    body: Expr
+    init: Expr = Const(0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class Select(Expr):
+    """`a` where the two indices are equal, `b` elsewhere."""
+    i: IExpr
+    j: IExpr
+    a: Expr
+    b: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Rand(Expr):
+    """Counter-based PRNG: a pure function of (stream, index), uniform in [0, 1)."""
+    stream: int
+    idx: IExpr
+
+
+ZERO, ONE = Const(0.0), Const(1.0)
+
+
+# Smart constructors.  They only drop additions of 0 and multiplications by
+# 0 or 1, so what the surface builds is still exactly what you wrote.
+def add(a: Expr, b: Expr) -> Expr:
+    if a == ZERO:
+        return b
+    if b == ZERO:
+        return a
+    return Add(a, b)
+
+
+def mul(a: Expr, b: Expr) -> Expr:
+    if a == ZERO or b == ZERO:
+        return ZERO
+    if a == ONE:
+        return b
+    if b == ONE:
+        return a
+    return Mul(a, b)
+
+
+def neg(a: Expr) -> Expr:
+    if a == ZERO:
+        return ZERO
+    if isinstance(a, Neg):
+        return a.a
+    return Neg(a)
+
+
+def delta(i: IExpr, j: IExpr) -> Expr:
+    return Select(i, j, ONE, ZERO)
+
+
+def iadd(a: IExpr, b: IExpr) -> IExpr:
+    if a == IConst(0):
+        return b
+    if b == IConst(0):
+        return a
+    return IBin("+", a, b)
+
+
+def imul(a: IExpr, b: IExpr) -> IExpr:
+    if a == IConst(0) or b == IConst(0):
+        return IConst(0)
+    if a == IConst(1):
+        return b
+    if b == IConst(1):
+        return a
+    return IBin("*", a, b)
+
+
+# --------------------------------------------------------------------------
+# Definitions and programs
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Def:
+    name: str
+    vars: tuple[str, ...]
+    shape: tuple[int, ...]
+    body: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Input:
+    name: str
+    shape: tuple[int, ...]
+    kind: str = "real"          # 'real' or 'index'
+    bound: int | None = None    # index tensors: every value is in [0, bound)
+
+
+@dataclass
+class Program:
+    inputs: list[Input]
+    defs: list[Def]
+    outputs: list[str]
+
+    def shape_of(self, name: str) -> tuple[int, ...]:
+        for i in self.inputs:
+            if i.name == name:
+                return i.shape
+        for d in self.defs:
+            if d.name == name:
+                return d.shape
+        raise KeyError(name)
+
+    def input(self, name: str) -> Input | None:
+        for i in self.inputs:
+            if i.name == name:
+                return i
+        return None
+
+    def get(self, name: str) -> Def | None:
+        for d in self.defs:
+            if d.name == name:
+                return d
+        return None
+
+    def text(self) -> str:
+        return print_program(self)
+
+
+# --------------------------------------------------------------------------
+# Traversal helpers
+# --------------------------------------------------------------------------
+
+
+def subst_i(e: IExpr, m: dict[str, IExpr]) -> IExpr:
+    if isinstance(e, IVar):
+        return m.get(e.name, e)
+    if isinstance(e, IConst):
+        return e
+    if isinstance(e, IBin):
+        return IBin(e.op, subst_i(e.a, m), subst_i(e.b, m))
+    if isinstance(e, IRead):
+        return IRead(e.tensor, tuple(subst_i(x, m) for x in e.idx))
+    raise TypeError(e)
+
+
+def subst(e: Expr, m: dict[str, IExpr]) -> Expr:
+    """Substitute index variables.  Bound variables are assumed distinct from
+    the keys of `m` and from the variables of its values (names are fresh)."""
+    if isinstance(e, Const):
+        return e
+    if isinstance(e, Read):
+        return Read(e.tensor, tuple(subst_i(x, m) for x in e.idx))
+    if isinstance(e, Add):
+        return Add(subst(e.a, m), subst(e.b, m))
+    if isinstance(e, Mul):
+        return Mul(subst(e.a, m), subst(e.b, m))
+    if isinstance(e, Neg):
+        return Neg(subst(e.a, m))
+    if isinstance(e, Fn):
+        return Fn(e.name, subst(e.a, m))
+    if isinstance(e, Sum):
+        inner = {k: v for k, v in m.items() if k != e.var} if e.var in m else m
+        return Sum(e.var, e.size, subst(e.body, inner), subst(e.init, m))
+    if isinstance(e, Select):
+        return Select(subst_i(e.i, m), subst_i(e.j, m), subst(e.a, m), subst(e.b, m))
+    if isinstance(e, Rand):
+        return Rand(e.stream, subst_i(e.idx, m))
+    raise TypeError(e)
+
+
+def map_reads(e, fr, fi):
+    """Rebuild `e`, replacing every Read by fr(read) and every IRead by fi(iread)."""
+    def gi(x: IExpr) -> IExpr:
+        if isinstance(x, (IVar, IConst)):
+            return x
+        if isinstance(x, IBin):
+            return IBin(x.op, gi(x.a), gi(x.b))
+        if isinstance(x, IRead):
+            return fi(IRead(x.tensor, tuple(gi(y) for y in x.idx)))
+        raise TypeError(x)
+
+    def g(x: Expr) -> Expr:
+        if isinstance(x, Const):
+            return x
+        if isinstance(x, Read):
+            return fr(Read(x.tensor, tuple(gi(y) for y in x.idx)))
+        if isinstance(x, Add):
+            return Add(g(x.a), g(x.b))
+        if isinstance(x, Mul):
+            return Mul(g(x.a), g(x.b))
+        if isinstance(x, Neg):
+            return Neg(g(x.a))
+        if isinstance(x, Fn):
+            return Fn(x.name, g(x.a))
+        if isinstance(x, Sum):
+            return Sum(x.var, x.size, g(x.body), g(x.init))
+        if isinstance(x, Select):
+            return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
+        if isinstance(x, Rand):
+            return Rand(x.stream, gi(x.idx))
+        raise TypeError(x)
+
+    return g(e)
+
+
+def reads_of(e: Expr) -> list[str]:
+    """Names of every tensor read in `e` (real and index), in order, with repeats."""
+    out: list[str] = []
+
+    def fr(r):
+        out.append(r.tensor)
+        return r
+
+    def fi(r):
+        out.append(r.tensor)
+        return r
+
+    map_reads(e, fr, fi)
+    return out
+
+
+def consts_of(e: Expr) -> set[float]:
+    out: set[float] = set()
+
+    def g(x):
+        if isinstance(x, Const):
+            out.add(x.value)
+        elif isinstance(x, (Add, Mul)):
+            g(x.a); g(x.b)
+        elif isinstance(x, (Neg, Fn)):
+            g(x.a)
+        elif isinstance(x, Sum):
+            g(x.body); g(x.init)
+        elif isinstance(x, Select):
+            g(x.a); g(x.b)
+
+    g(e)
+    return out
+
+
+def ints_of(e: Expr) -> set[int]:
+    """Every integer literal in `e`: sum sizes and index constants."""
+    out: set[int] = set()
+
+    def gi(x):
+        if isinstance(x, IConst):
+            out.add(x.value)
+        elif isinstance(x, IBin):
+            gi(x.a); gi(x.b)
+        elif isinstance(x, IRead):
+            for y in x.idx:
+                gi(y)
+
+    def g(x):
+        if isinstance(x, Read):
+            for y in x.idx:
+                gi(y)
+        elif isinstance(x, (Add, Mul)):
+            g(x.a); g(x.b)
+        elif isinstance(x, (Neg, Fn)):
+            g(x.a)
+        elif isinstance(x, Sum):
+            out.add(x.size); g(x.body); g(x.init)
+        elif isinstance(x, Select):
+            gi(x.i); gi(x.j); g(x.a); g(x.b)
+        elif isinstance(x, Rand):
+            gi(x.idx)
+
+    g(e)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Canonical form and printing
+# --------------------------------------------------------------------------
+
+
+def canon(d: Def) -> Def:
+    """Rename variables to v0, v1, ... in binding order.  Two definitions are
+    the same equation exactly when their canonical forms are equal."""
+    counter = [0]
+
+    def fresh() -> str:
+        counter[0] += 1
+        return f"v{counter[0] - 1}"
+
+    def g(x: Expr, m: dict[str, IExpr]) -> Expr:
+        if isinstance(x, Sum):
+            init = g(x.init, m)
+            v = fresh()
+            return Sum(v, x.size, g(x.body, {**m, x.var: IVar(v)}), init)
+        if isinstance(x, Const):
+            return x
+        if isinstance(x, Read):
+            return Read(x.tensor, tuple(subst_i(y, m) for y in x.idx))
+        if isinstance(x, Add):
+            return Add(g(x.a, m), g(x.b, m))
+        if isinstance(x, Mul):
+            return Mul(g(x.a, m), g(x.b, m))
+        if isinstance(x, Neg):
+            return Neg(g(x.a, m))
+        if isinstance(x, Fn):
+            return Fn(x.name, g(x.a, m))
+        if isinstance(x, Select):
+            return Select(subst_i(x.i, m), subst_i(x.j, m), g(x.a, m), g(x.b, m))
+        if isinstance(x, Rand):
+            return Rand(x.stream, subst_i(x.idx, m))
+        raise TypeError(x)
+
+    new_vars = tuple(fresh() for _ in d.vars)
+    m = {old: IVar(new) for old, new in zip(d.vars, new_vars)}
+    return Def(d.name, new_vars, d.shape, g(d.body, m))
+
+
+def pi(e: IExpr, prec: int = 0) -> str:
+    if isinstance(e, IVar):
+        return e.name
+    if isinstance(e, IConst):
+        return str(e.value)
+    if isinstance(e, IRead):
+        return f"{e.tensor}[{', '.join(pi(x) for x in e.idx)}]"
+    if isinstance(e, IBin):
+        p = 1 if e.op == "+" else 2
+        s = f"{pi(e.a, p)} {e.op} {pi(e.b, p + 1)}"
+        return f"({s})" if p < prec else s
+    raise TypeError(e)
+
+
+def pe(e: Expr, prec: int = 0) -> str:
+    if isinstance(e, Const):
+        return repr(e.value) if e.value >= 0 else f"({e.value!r})"
+    if isinstance(e, Read):
+        return f"{e.tensor}[{', '.join(pi(x) for x in e.idx)}]"
+    if isinstance(e, Add):
+        if isinstance(e.b, Neg):
+            s = f"{pe(e.a, 1)} - {pe(e.b.a, 2)}"
+        else:
+            s = f"{pe(e.a, 1)} + {pe(e.b, 2)}"
+        return f"({s})" if prec > 1 else s
+    if isinstance(e, Mul):
+        if isinstance(e.b, Fn) and e.b.name == "recip":
+            s = f"{pe(e.a, 2)} / {pe(e.b.a, 3)}"
+        else:
+            s = f"{pe(e.a, 2)} * {pe(e.b, 3)}"
+        return f"({s})" if prec > 2 else s
+    if isinstance(e, Neg):
+        return f"-{pe(e.a, 3)}"
+    if isinstance(e, Fn):
+        return f"{e.name}({pe(e.a)})"
+    if isinstance(e, Sum):
+        head = f"sum[{e.var}:{e.size}]({pe(e.body)})"
+        if e.init != ZERO:
+            return f"({pe(e.init, 1)} + {head})" if prec > 0 else f"{pe(e.init, 1)} + {head}"
+        return head
+    if isinstance(e, Select):
+        if e.a == ONE and e.b == ZERO:
+            return f"delta({pi(e.i)}, {pi(e.j)})"
+        return f"select({pi(e.i)} == {pi(e.j)}, {pe(e.a)}, {pe(e.b)})"
+    if isinstance(e, Rand):
+        return f"rand[{e.stream}]({pi(e.idx)})"
+    raise TypeError(e)
+
+
+def print_def(d: Def) -> str:
+    c = canon(d)
+    args = ", ".join(f"{v}:{n}" for v, n in zip(c.vars, c.shape))
+    return f"def {c.name}[{args}] = {pe(c.body)}"
+
+
+def print_program(p: Program) -> str:
+    lines = []
+    for i in p.inputs:
+        dims = ",".join(map(str, i.shape))
+        b = f" < {i.bound}" if i.bound is not None else ""
+        lines.append(f"input {i.name}: {i.kind}[{dims}]{b}")
+    lines += [print_def(d) for d in p.defs]
+    lines.append("output " + ", ".join(p.outputs))
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# The reference interpreter
+# --------------------------------------------------------------------------
+
+_M64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+
+
+def rand_uniform(stream: int, idx) -> np.ndarray:
+    """splitmix64 of (stream, index), mapped to [0, 1)."""
+    with np.errstate(over="ignore"):
+        x = np.asarray(idx).astype(np.uint64) + np.uint64(stream + 1) * np.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> np.uint64(31))
+    return (x >> np.uint64(11)).astype(np.float64) * (1.0 / (1 << 53))
+
+
+_NP_FN = {
+    "exp": np.exp,
+    "log": np.log,
+    "recip": lambda x: np.divide(1.0, np.asarray(x, dtype=np.float64)),
+    "sqrt": np.sqrt,
+    "relu": lambda x: np.maximum(x, 0.0),
+    "step": lambda x: (np.asarray(x) > 0).astype(np.float64),
+}
+
+
+def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
+    """Evaluate one definition, all elements at once.
+
+    Index variable number `k` (in binding depth) lives on axis `-(k+1)`, so
+    values broadcast against each other however many variables they mention.
+    """
+    def read(name: str, idx, depth: int):
+        arr = env[name]
+        if len(idx) != arr.ndim:
+            raise ValueError(f"{name} has {arr.ndim} axes, read with {len(idx)} indices")
+        vals = tuple(gi(x, depth) for x in idx)
+        for v, n in zip(vals, arr.shape):
+            if np.any(np.asarray(v) < 0) or np.any(np.asarray(v) >= n):
+                raise IndexError(f"out-of-bounds read of {name}")
+        return arr[vals] if vals else arr[()]
+
+    def gi(x: IExpr, depth: int):
+        if isinstance(x, IVar):
+            return ienv[x.name]
+        if isinstance(x, IConst):
+            return x.value
+        if isinstance(x, IBin):
+            a, b = gi(x.a, depth), gi(x.b, depth)
+            if x.op == "+":
+                return a + b
+            if x.op == "*":
+                return a * b
+            if x.op == "//":
+                return a // b
+            if x.op == "%":
+                return a % b
+            raise ValueError(x.op)
+        if isinstance(x, IRead):
+            return read(x.tensor, x.idx, depth)
+        raise TypeError(x)
+
+    def g(x: Expr, depth: int):
+        if isinstance(x, Const):
+            return x.value
+        if isinstance(x, Read):
+            return read(x.tensor, x.idx, depth)
+        if isinstance(x, Add):
+            return g(x.a, depth) + g(x.b, depth)
+        if isinstance(x, Mul):
+            return g(x.a, depth) * g(x.b, depth)
+        if isinstance(x, Neg):
+            return -g(x.a, depth)
+        if isinstance(x, Fn):
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                return _NP_FN[x.name](g(x.a, depth))
+        if isinstance(x, Sum):
+            init = g(x.init, depth)
+            saved = ienv.get(x.var)
+            ienv[x.var] = np.arange(x.size, dtype=np.intp).reshape((x.size,) + (1,) * depth)
+            r = np.asarray(g(x.body, depth + 1), dtype=np.float64)
+            if saved is None:
+                del ienv[x.var]
+            else:
+                ienv[x.var] = saved
+            if r.ndim == depth + 1 and r.shape[0] == x.size:
+                total = r.sum(axis=0)
+            elif r.ndim == depth + 1:        # that axis is another variable's, of size 1 here
+                total = r[0] * x.size
+            else:                            # the body does not mention the variable
+                total = r * x.size
+            return init + total
+        if isinstance(x, Select):
+            return np.where(np.equal(gi(x.i, depth), gi(x.j, depth)), g(x.a, depth), g(x.b, depth))
+        if isinstance(x, Rand):
+            return rand_uniform(x.stream, gi(x.idx, depth))
+        raise TypeError(x)
+
+    rank = len(d.vars)
+    ienv: dict[str, np.ndarray] = {
+        v: np.arange(n, dtype=np.intp).reshape((n,) + (1,) * k)
+        for k, (v, n) in enumerate(zip(d.vars, d.shape))
+    }
+    r = np.asarray(g(d.body, rank), dtype=np.float64)
+    r = np.broadcast_to(r, tuple(reversed(d.shape)))
+    return np.array(r.transpose(tuple(reversed(range(rank)))), dtype=np.float64, order="C")
+
+
+def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Run a program on the reference interpreter; returns every tensor."""
+    env: dict[str, np.ndarray] = {}
+    for i in p.inputs:
+        a = np.asarray(inputs[i.name])
+        a = a.astype(np.intp) if i.kind == "index" else a.astype(np.float64)
+        if a.shape != i.shape:
+            raise ValueError(f"input {i.name}: expected shape {i.shape}, got {a.shape}")
+        if i.bound is not None and a.size and (a.min() < 0 or a.max() >= i.bound):
+            raise IndexError(f"input {i.name}: values must be in [0, {i.bound})")
+        env[i.name] = a
+    for d in p.defs:
+        env[d.name] = evaluate(d, env)
+    return env
+
+
+# --------------------------------------------------------------------------
+# Cost: scalar operations, counted statically
+# --------------------------------------------------------------------------
+
+
+def cost_expr(e: Expr) -> int:
+    if isinstance(e, (Const,)):
+        return 0
+    if isinstance(e, (Read, Rand)):
+        return 1
+    if isinstance(e, (Add, Mul)):
+        return 1 + cost_expr(e.a) + cost_expr(e.b)
+    if isinstance(e, (Neg, Fn)):
+        return 1 + cost_expr(e.a)
+    if isinstance(e, Sum):
+        return cost_expr(e.init) + e.size * (1 + cost_expr(e.body))
+    if isinstance(e, Select):
+        return 1 + cost_expr(e.a) + cost_expr(e.b)
+    raise TypeError(e)
+
+
+def cost(p: Program) -> int:
+    return sum(int(np.prod(d.shape, dtype=np.int64)) * max(1, cost_expr(d.body)) for d in p.defs)
+
+
+# --------------------------------------------------------------------------
+# Program surgery
+# --------------------------------------------------------------------------
+
+
+def live(p: Program) -> Program:
+    """Drop definitions no output depends on."""
+    defs = {d.name: d for d in p.defs}
+    keep: set[str] = set()
+    stack = list(p.outputs)
+    while stack:
+        n = stack.pop()
+        if n in keep or n not in defs:
+            continue
+        keep.add(n)
+        stack.extend(reads_of(defs[n].body))
+    used = set(keep)
+    for n in keep:
+        used.update(reads_of(defs[n].body))
+    used.update(p.outputs)
+    return Program(
+        [i for i in p.inputs if i.name in used],
+        [d for d in p.defs if d.name in keep],
+        list(p.outputs),
+    )
+
+
+def _size(shape: Iterable[int]) -> int:
+    n = 1
+    for s in shape:
+        n *= s
+    return n
+
+
+def flat_index(idx: tuple[IExpr, ...], shape: tuple[int, ...]) -> IExpr:
+    """Row-major: ((i0 * n1 + i1) * n2 + i2) ...; a scalar lives at index 0."""
+    if not idx:
+        return IConst(0)
+    e = idx[0]
+    for x, n in zip(idx[1:], shape[1:]):
+        e = iadd(imul(e, IConst(n)), x)
+    return e
+
+
+def unflat_index(i: IExpr, shape: tuple[int, ...]) -> tuple[IExpr, ...]:
+    """The inverse of flat_index: axis d of flat index i is
+    (i // prod(shape[d+1:])) % shape[d].  An axis of size 1 is always 0, the
+    `// 1` is dropped, and so is the `%` on the first axis larger than 1."""
+    out: list[IExpr] = []
+    first = True
+    for d, n in enumerate(shape):
+        if n == 1:
+            out.append(IConst(0))
+            continue
+        stride = _size(shape[d + 1:])
+        e = i if stride == 1 else IBin("//", i, IConst(stride))
+        if not first:
+            e = IBin("%", e, IConst(n))
+        first = False
+        out.append(e)
+    return tuple(out)
+
+
+def normalize(p: Program) -> Program:
+    """Unit-axis clean-up, applied to every program before it is compared:
+    an index into an axis of size 1 is 0, a variable ranging over one value
+    is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
+    Constants are rounded to float32, the precision CUDA literals have."""
+    shapes = {i.name: i.shape for i in p.inputs} | {d.name: d.shape for d in p.defs}
+    return Program(list(p.inputs), [normalize_def(d, shapes) for d in p.defs], list(p.outputs))
+
+
+def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
+    def gi(x: IExpr, m) -> IExpr:
+        if isinstance(x, IVar):
+            return m.get(x.name, x)
+        if isinstance(x, IConst):
+            return x
+        if isinstance(x, IBin):
+            a, b = gi(x.a, m), gi(x.b, m)
+            if x.op == "+":
+                return iadd(a, b)
+            if x.op == "*":
+                return imul(a, b)
+            if x.op == "//" and b == IConst(1):
+                return a
+            if x.op == "%" and b == IConst(1):
+                return IConst(0)
+            if a == IConst(0) and x.op in ("//", "%"):
+                return IConst(0)
+            return IBin(x.op, a, b)
+        if isinstance(x, IRead):
+            return IRead(x.tensor, idx(x.tensor, x.idx, m))
+        raise TypeError(x)
+
+    def idx(name, es, m):
+        return tuple(IConst(0) if n == 1 else gi(e, m) for e, n in zip(es, shapes[name], strict=True))
+
+    def g(x: Expr, m) -> Expr:
+        if isinstance(x, Const):
+            v = float(np.float32(x.value))
+            if not np.isfinite(v) or (v == 0.0) != (x.value == 0.0):
+                raise ValueError(f"constant {x.value!r} is outside the float32 range")
+            return Const(v)
+        if isinstance(x, Read):
+            return Read(x.tensor, idx(x.tensor, x.idx, m))
+        if isinstance(x, Add):
+            return add(g(x.a, m), g(x.b, m))
+        if isinstance(x, Mul):
+            return mul(g(x.a, m), g(x.b, m))
+        if isinstance(x, Neg):
+            a = g(x.a, m)
+            return Const(-a.value) if isinstance(a, Const) else Neg(a)
+        if isinstance(x, Fn):
+            return Fn(x.name, g(x.a, m))
+        if isinstance(x, Sum):
+            if x.size == 1:
+                return add(g(x.init, m), g(x.body, {**m, x.var: IConst(0)}))
+            inner = {k: v for k, v in m.items() if k != x.var}
+            return Sum(x.var, x.size, g(x.body, inner), g(x.init, m))
+        if isinstance(x, Select):
+            i, j = gi(x.i, m), gi(x.j, m)
+            if i == j:
+                return g(x.a, m)
+            if isinstance(i, IConst) and isinstance(j, IConst):
+                return g(x.b, m)
+            return Select(i, j, g(x.a, m), g(x.b, m))
+        if isinstance(x, Rand):
+            return Rand(x.stream, gi(x.idx, m))
+        raise TypeError(x)
+
+    m0 = {v: IConst(0) for v, n in zip(d.vars, d.shape) if n == 1}
+    return canon(Def(d.name, d.vars, d.shape, g(d.body, m0)))

@@ -1,0 +1,359 @@
+"""Tensors: the surface over the core calculus.
+
+Every operation here builds one core `Def` ("element [i, j] of the result
+equals ...") and evaluates it on the reference interpreter.  There is no
+per-operation gradient and no per-operation kernel: `nn`, `F` and `optim` are
+written on top of this file in the same style as user code.
+"""
+from __future__ import annotations
+
+import itertools
+import weakref
+from typing import Any
+
+import numpy as np
+
+from . import core
+from .core import (IConst, IExpr, IRead, IVar, Read, Const, Fn, Sum, Def, add, mul, neg)
+
+_ids = itertools.count()
+_TRACE: list["Trace"] = []
+PARAMS: "weakref.WeakSet[Tensor]" = weakref.WeakSet()
+
+
+def fresh(prefix: str = "a") -> str:
+    return f"{prefix}{next(_ids)}"
+
+
+class Value:
+    """An immutable tensor value: a definition plus its evaluated elements."""
+    __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "data", "__weakref__")
+
+    def __init__(self, shape, kind, data, vars=None, body=None, parents=None):
+        self.name = fresh("t")
+        self.shape = tuple(shape)
+        self.kind = kind
+        self.data = data
+        self.vars = vars
+        self.body = body
+        self.parents = parents or {}
+        if _TRACE:
+            (_TRACE[-1].values if body is not None else _TRACE[-1].literals).append(self)
+
+    def as_def(self) -> Def:
+        return Def(self.name, self.vars, self.shape, self.body)
+
+    def detach(self) -> None:
+        self.vars = self.body = None
+        self.parents = {}
+
+
+class Trace:
+    """Records every value defined while it is active."""
+    def __init__(self):
+        self.values: list[Value] = []      # defined during the trace
+        self.literals: list[Value] = []    # created from data during the trace
+
+    def __enter__(self):
+        _TRACE.append(self)
+        return self
+
+    def __exit__(self, *exc):
+        _TRACE.pop()
+
+
+def build(shape, fn, parents: list[Value]) -> Value:
+    """Define a real tensor by its element function: fn(*index_vars) -> Expr."""
+    shape = tuple(int(s) for s in shape)
+    vars = tuple(fresh("a") for _ in shape)
+    body = fn(*[IVar(v) for v in vars])
+    ps = {p.name: p for p in parents}
+    d = Def("_", vars, shape, body)
+    data = core.evaluate(d, {n: p.data for n, p in ps.items()})
+    return Value(shape, "real", data, vars, body, ps)
+
+
+class Tensor[*Axes]:
+    """A handle on a value.  Tensors are immutable values; the handle is the
+    one mutable thing (`assign`), which is how `opt.step()` updates a model.
+
+    `Tensor[B, T, D]` in an annotation names the axes; it does nothing at
+    run time beyond what `lemma.types` checks.
+    """
+    __slots__ = ("_v", "axes", "grad", "is_param", "__weakref__")
+
+    def __init__(self, value: Value, axes=None):
+        self._v = value
+        self.axes = axes
+        self.grad: Tensor | None = None
+        self.is_param = False
+
+    # -- basics -----------------------------------------------------------
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._v.shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self._v.shape)
+
+    @property
+    def kind(self) -> str:
+        return self._v.kind
+
+    def numpy(self) -> np.ndarray:
+        return self._v.data.copy()
+
+    def item(self):
+        if self._v.shape != ():
+            raise ValueError("item() needs a scalar")
+        return self._v.data.item()
+
+    def __repr__(self):
+        return f"tensor({np.array2string(self._v.data, precision=4, threshold=20)})"
+
+    def assign(self, other: "Tensor") -> None:
+        """Rebind this handle to another value (the desugared form of in-place update)."""
+        if other.shape != self.shape or other.kind != self.kind:
+            raise ValueError(f"assign: {other.kind}{list(other.shape)} into {self.kind}{list(self.shape)}")
+        if _TRACE:
+            self._v = other._v           # the tracer needs to see where the value came from
+        else:
+            self._v = Value(other.shape, other.kind, other._v.data)   # a value of its own, no history
+
+    def _with_axes(self, axes) -> "Tensor":
+        return Tensor(self._v, axes)
+
+    def _dim(self, dim) -> int:
+        """An axis given as an int or as an axis name from the type annotations."""
+        if isinstance(dim, int):
+            if not -self.ndim <= dim < self.ndim:
+                raise IndexError(f"dim {dim} out of range for {self.ndim} axes")
+            return dim % self.ndim
+        if self.axes is None or dim not in self.axes:
+            raise ValueError(f"axis {dim!r} is not a named axis of this tensor")
+        return self.axes.index(dim)
+
+    def _real(self, what: str) -> None:
+        if self.kind != "real":
+            raise TypeError(f"{what} needs a real tensor, got an index tensor")
+
+    # -- elementwise ------------------------------------------------------
+    def _unary(self, f) -> "Tensor":
+        self._real("arithmetic")
+        v = self._v
+        return Tensor(build(v.shape, lambda *i: f(Read(v.name, i)), [v]), self.axes)
+
+    def _binary(self, other, f, swap=False) -> "Tensor":
+        self._real("arithmetic")
+        if isinstance(other, (int, float)):
+            c = Const(float(other))
+            v = self._v
+            g = (lambda *i: f(c, Read(v.name, i))) if swap else (lambda *i: f(Read(v.name, i), c))
+            return Tensor(build(v.shape, g, [v]), self.axes)
+        if not isinstance(other, Tensor):
+            return NotImplemented
+        other._real("arithmetic")
+        a, b = (other, self) if swap else (self, other)
+        shape = _broadcast(a.shape, b.shape)
+        va, vb = a._v, b._v
+
+        def g(*i):
+            return f(Read(va.name, _bidx(i, va.shape)), Read(vb.name, _bidx(i, vb.shape)))
+
+        return Tensor(build(shape, g, [va, vb]), _baxes(a, b, len(shape)))
+
+    def __add__(self, o): return self._binary(o, add)
+    def __radd__(self, o): return self._binary(o, add, swap=True)
+    def __sub__(self, o): return self._binary(o, lambda x, y: add(x, neg(y)))
+    def __rsub__(self, o): return self._binary(o, lambda x, y: add(x, neg(y)), swap=True)
+    def __mul__(self, o): return self._binary(o, mul)
+    def __rmul__(self, o): return self._binary(o, mul, swap=True)
+    def __truediv__(self, o):
+        if isinstance(o, (int, float)):
+            return self._binary(1.0 / o, mul)
+        return self._binary(o, lambda x, y: mul(x, Fn("recip", y)))
+    def __rtruediv__(self, o): return self._binary(o, lambda x, y: mul(x, Fn("recip", y)), swap=True)
+    def __neg__(self): return self._unary(neg)
+
+    def exp(self): return self._unary(lambda x: Fn("exp", x))
+    def log(self): return self._unary(lambda x: Fn("log", x))
+    def sqrt(self): return self._unary(lambda x: Fn("sqrt", x))
+    def relu(self): return self._unary(lambda x: Fn("relu", x))
+
+    # -- reductions -------------------------------------------------------
+    def sum(self, dim=None, keepdim: bool = False) -> "Tensor":
+        self._real("sum")
+        v = self._v
+        dims = list(range(self.ndim)) if dim is None else [self._dim(dim)]
+        out_axes = [d for d in range(self.ndim) if d not in dims]
+        shape = [1 if d in dims else n for d, n in enumerate(v.shape)] if keepdim else [v.shape[d] for d in out_axes]
+
+        def g(*i):
+            ks = {d: fresh("k") for d in dims}
+            if keepdim:
+                idx = tuple(IVar(ks[d]) if d in dims else i[d] for d in range(self.ndim))
+            else:
+                it = iter(i)
+                idx = tuple(IVar(ks[d]) if d in dims else next(it) for d in range(self.ndim))
+            e = Read(v.name, idx)
+            for d in reversed(dims):
+                e = Sum(ks[d], v.shape[d], e)
+            return e
+
+        axes = None
+        if self.axes is not None:
+            axes = tuple(None if d in dims else a for d, a in enumerate(self.axes)) if keepdim \
+                else tuple(self.axes[d] for d in out_axes)
+        return Tensor(build(shape, g, [v]), axes)
+
+    def mean(self, dim=None, keepdim: bool = False) -> "Tensor":
+        n = core._size(self.shape) if dim is None else self.shape[self._dim(dim)]
+        return self.sum(dim, keepdim) * (1.0 / n)
+
+    # -- shape ------------------------------------------------------------
+    def flatten(self, start_dim: int = 0, end_dim: int = -1) -> "Tensor":
+        s, e = self._dim(start_dim), self._dim(end_dim)
+        groups = [[d] for d in range(s)] + [list(range(s, e + 1))] + [[d] for d in range(e + 1, self.ndim)]
+        return regroup(self, groups)
+
+    def pick(self, index: "Tensor") -> "Tensor":
+        """out[*bs] = self[*bs, index[*bs]]: an in-bounds lookup along the last axis."""
+        self._real("pick")
+        if index.kind != "index":
+            raise TypeError("pick needs an index tensor")
+        if index.shape != self.shape[:-1]:
+            raise ValueError(f"pick: index shape {index.shape} must be {self.shape[:-1]}")
+        v, y = self._v, index._v
+        return Tensor(build(y.shape, lambda *i: Read(v.name, i + (IRead(y.name, i),)), [v, y]))
+
+
+def _broadcast(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    out = []
+    for x, y in itertools.zip_longest(reversed(a), reversed(b), fillvalue=1):
+        if x != y and x != 1 and y != 1:
+            raise ValueError(f"shapes {a} and {b} do not broadcast")
+        out.append(max(x, y))
+    return tuple(reversed(out))
+
+
+def _bidx(i: tuple[IExpr, ...], shape: tuple[int, ...]) -> tuple[IExpr, ...]:
+    """Indices of a broadcast operand: right-aligned, size-1 axes read at 0."""
+    off = len(i) - len(shape)
+    return tuple(IConst(0) if n == 1 else i[off + d] for d, n in enumerate(shape))
+
+
+def _baxes(a: Tensor, b: Tensor, rank: int):
+    if a.axes is None and b.axes is None:
+        return None
+    out = [None] * rank
+    for t in (a, b):
+        if t.axes is not None:
+            off = rank - t.ndim
+            for d, ax in enumerate(t.axes):
+                if out[off + d] is None and t.shape[d] != 1:
+                    out[off + d] = ax
+    return tuple(out)
+
+
+def regroup(x: Tensor, groups: list[list[int]], axes=None) -> Tensor:
+    """Permute and merge axes.  Output axis g is the row-major merge of the
+    source axes in groups[g].  Every source axis is used exactly once, so no
+    axis is ever lost.  `flatten` and `rearrange` are both this."""
+    used = sorted(d for g in groups for d in g)
+    if used != list(range(x.ndim)):
+        raise ValueError("rearrange must use every axis exactly once")
+    v = x._v
+    shape = [core._size(v.shape[d] for d in g) for g in groups]
+
+    def f(*i):
+        idx: list[IExpr | None] = [None] * x.ndim
+        for var, g in zip(i, groups):
+            for d, e in zip(g, core.unflat_index(var, tuple(v.shape[d] for d in g))):
+                idx[d] = e
+        return Read(v.name, tuple(idx))
+
+    return Tensor(build(shape, f, [v]), axes)
+
+
+def contract(inputs: list[Tensor], in_labels: list[list], out_labels: list, axes=None) -> Tensor:
+    """einsum.  An axis absent from the output is summed only if it appears in
+    at least two inputs; an axis repeated within one input is rejected."""
+    sizes: dict[Any, int] = {}
+    count: dict[Any, int] = {}
+    for t, labs in zip(inputs, in_labels):
+        t._real("einsum")
+        if len(labs) != t.ndim:
+            raise ValueError(f"einsum: {len(labs)} axis names for a tensor with {t.ndim} axes")
+        if len(set(labs)) != len(labs):
+            raise ValueError("einsum: an axis is repeated within one input; use an explicit diagonal")
+        for lab, n in zip(labs, t.shape):
+            if sizes.setdefault(lab, n) != n:
+                raise ValueError(f"einsum: axis {lab!r} has sizes {sizes[lab]} and {n}")
+            count[lab] = count.get(lab, 0) + 1
+    if len(set(out_labels)) != len(out_labels):
+        raise ValueError("einsum: an axis is repeated in the output")
+    for lab in out_labels:
+        if lab not in sizes:
+            raise ValueError(f"einsum: output axis {lab!r} is not an input axis")
+    summed = [lab for lab in sizes if lab not in out_labels]
+    for lab in summed:
+        if count[lab] < 2:
+            raise ValueError(
+                f"einsum: axis {lab!r} appears in one input only and is not in the output; "
+                "reduce it explicitly (x.sum(...), x.max(...), x.mean(...))")
+    vals = [t._v for t in inputs]
+
+    def f(*i):
+        var: dict[Any, IExpr] = dict(zip(out_labels, i))
+        ks = {lab: fresh("k") for lab in summed}
+        var.update({lab: IVar(k) for lab, k in ks.items()})
+        e: core.Expr = core.ONE
+        for v, labs in zip(vals, in_labels):
+            e = mul(e, Read(v.name, tuple(var[lab] for lab in labs)))
+        for lab in reversed(summed):
+            e = Sum(ks[lab], sizes[lab], e)
+        return e
+
+    return Tensor(build([sizes[lab] for lab in out_labels], f, vals), axes)
+
+
+# -- creation ---------------------------------------------------------------
+
+_stream = itertools.count()
+
+
+def manual_seed(seed: int) -> None:
+    global _stream
+    _stream = itertools.count(seed)
+
+
+def _shape(shape) -> tuple[int, ...]:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = tuple(shape[0])
+    return tuple(int(s) for s in shape)
+
+
+def rand(*shape) -> Tensor:
+    """Uniform in [0, 1).  Element i is a pure function of (stream, i)."""
+    shape = _shape(shape)
+    stream = next(_stream)
+    return Tensor(build(shape, lambda *i: core.Rand(stream, core.flat_index(i, shape)), []))
+
+
+def zeros(*shape) -> Tensor:
+    return Tensor(build(_shape(shape), lambda *i: core.ZERO, []))
+
+
+def ones(*shape) -> Tensor:
+    return Tensor(build(_shape(shape), lambda *i: core.ONE, []))
+
+
+def tensor(data) -> Tensor:
+    """Integers make an index tensor, anything else a real one."""
+    a = np.asarray(data)
+    if a.dtype.kind in "iu":
+        if a.size and a.min() < 0:
+            raise ValueError("index tensors hold natural numbers")
+        return Tensor(Value(a.shape, "index", a.astype(np.intp)))
+    return Tensor(Value(a.shape, "real", a.astype(np.float64)))

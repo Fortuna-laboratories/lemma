@@ -1,0 +1,115 @@
+input model_l2_bias: real[10]
+input model_l2_weight: real[10,128]
+input model_l1_bias: real[128]
+input model_l1_weight: real[128,784]
+input x: real[4,1,28,28]
+input y: index[4] < 10
+input opt_b2t: real[]
+input opt_v_0: real[128,784]
+input opt_b1t: real[]
+input opt_m_0: real[128,784]
+input opt_v_1: real[128]
+input opt_m_1: real[128]
+input opt_v_2: real[10,128]
+input opt_m_2: real[10,128]
+input opt_v_3: real[10]
+input opt_m_3: real[10]
+def t0[v0:4, v1:784] = x[v0, 0, v1 // 28, v1 % 28]
+def t1[v0:4, v1:128] = sum[v2:784](t0[v0, v2] * model_l1_weight[v1, v2])
+def t2[v0:4, v1:128] = t1[v0, v1] + model_l1_bias[v1]
+def t3[v0:4, v1:128] = relu(t2[v0, v1])
+def t4[v0:4, v1:10] = sum[v2:128](t3[v0, v2] * model_l2_weight[v1, v2])
+def t5[v0:4, v1:10] = t4[v0, v1] + model_l2_bias[v1]
+def t6[v0:4, v1:10] = exp(t5[v0, v1])
+def t7[v0:4, v1:1] = sum[v2:10](t6[v0, v2])
+def t8[v0:4, v1:10] = t6[v0, v1] / t7[v0, 0]
+def t9[v0:4, v1:10] = log(t8[v0, v1])
+def t10[v0:4] = t9[v0, y[v0]]
+def t11[] = sum[v0:4](t10[v0])
+def t12[] = t11[] * 0.25
+def ret[] = -t12[]
+def opt_b2t_new[] = opt_b2t[] * 0.9990000128746033
+def t13[] = 1.0 - opt_b2t_new[]
+def t14[] = (-1.0)
+def t15[] = t14[] * 0.25
+def t16[v0:4] = t15[]
+def t17[v0:4, v1:10] = select(y[v0] == v1, t16[v0], 0.0)
+def t18[v0:4, v1:10] = t17[v0, v1] / t8[v0, v1]
+def t19[v0:4, v1:1] = sum[v2:10](t18[v0, v2] * (t6[v0, v2] * -(recip(t7[v0, 0]) / t7[v0, 0])))
+def t20[v0:4, v1:10] = t19[v0, 0]
+def t21[v0:4, v1:10] = t18[v0, v1] / t7[v0, 0]
+def t22[v0:4, v1:10] = t21[v0, v1] + t20[v0, v1]
+def t23[v0:4, v1:10] = t22[v0, v1] * exp(t5[v0, v1])
+def t24[v0:4, v1:10] = t23[v0, v1]
+def t25[v0:4, v1:128] = sum[v2:10](t24[v0, v2] * model_l2_weight[v2, v1])
+def t26[v0:4, v1:128] = t25[v0, v1] * step(t2[v0, v1])
+def t27[v0:4, v1:128] = t26[v0, v1]
+def t28[v0:128, v1:784] = sum[v2:4](t27[v2, v0] * t0[v2, v1])
+def t29[v0:128, v1:784] = t28[v0, v1] * t28[v0, v1]
+def t30[v0:128, v1:784] = t29[v0, v1] * 0.0010000000474974513
+def t31[v0:128, v1:784] = opt_v_0[v0, v1] * 0.9990000128746033
+def opt_v_0_new[v0:128, v1:784] = t31[v0, v1] + t30[v0, v1]
+def t32[v0:128, v1:784] = opt_v_0_new[v0, v1] / t13[]
+def t33[v0:128, v1:784] = sqrt(t32[v0, v1])
+def t34[v0:128, v1:784] = t33[v0, v1] + 9.99999993922529e-09
+def opt_b1t_new[] = opt_b1t[] * 0.8999999761581421
+def t35[] = 1.0 - opt_b1t_new[]
+def t36[v0:128, v1:784] = t28[v0, v1] * 0.10000000149011612
+def t37[v0:128, v1:784] = opt_m_0[v0, v1] * 0.8999999761581421
+def opt_m_0_new[v0:128, v1:784] = t37[v0, v1] + t36[v0, v1]
+def t38[v0:128, v1:784] = opt_m_0_new[v0, v1] / t35[]
+def t39[v0:128, v1:784] = t38[v0, v1] / t34[v0, v1]
+def t40[v0:128, v1:784] = t39[v0, v1] * 0.0010000000474974513
+def model_l1_weight_new[v0:128, v1:784] = model_l1_weight[v0, v1] - t40[v0, v1]
+def t41[] = 1.0 - opt_b2t_new[]
+def t42[v0:128] = sum[v1:4](t26[v1, v0])
+def t43[v0:128] = t42[v0] * t42[v0]
+def t44[v0:128] = t43[v0] * 0.0010000000474974513
+def t45[v0:128] = opt_v_1[v0] * 0.9990000128746033
+def opt_v_1_new[v0:128] = t45[v0] + t44[v0]
+def t46[v0:128] = opt_v_1_new[v0] / t41[]
+def t47[v0:128] = sqrt(t46[v0])
+def t48[v0:128] = t47[v0] + 9.99999993922529e-09
+def t49[] = 1.0 - opt_b1t_new[]
+def t50[v0:128] = t42[v0] * 0.10000000149011612
+def t51[v0:128] = opt_m_1[v0] * 0.8999999761581421
+def opt_m_1_new[v0:128] = t51[v0] + t50[v0]
+def t52[v0:128] = opt_m_1_new[v0] / t49[]
+def t53[v0:128] = t52[v0] / t48[v0]
+def t54[v0:128] = t53[v0] * 0.0010000000474974513
+def model_l1_bias_new[v0:128] = model_l1_bias[v0] - t54[v0]
+def t55[] = 1.0 - opt_b2t_new[]
+def t56[v0:10, v1:128] = sum[v2:4](t24[v2, v0] * t3[v2, v1])
+def t57[v0:10, v1:128] = t56[v0, v1] * t56[v0, v1]
+def t58[v0:10, v1:128] = t57[v0, v1] * 0.0010000000474974513
+def t59[v0:10, v1:128] = opt_v_2[v0, v1] * 0.9990000128746033
+def opt_v_2_new[v0:10, v1:128] = t59[v0, v1] + t58[v0, v1]
+def t60[v0:10, v1:128] = opt_v_2_new[v0, v1] / t55[]
+def t61[v0:10, v1:128] = sqrt(t60[v0, v1])
+def t62[v0:10, v1:128] = t61[v0, v1] + 9.99999993922529e-09
+def t63[] = 1.0 - opt_b1t_new[]
+def t64[v0:10, v1:128] = t56[v0, v1] * 0.10000000149011612
+def t65[v0:10, v1:128] = opt_m_2[v0, v1] * 0.8999999761581421
+def opt_m_2_new[v0:10, v1:128] = t65[v0, v1] + t64[v0, v1]
+def t66[v0:10, v1:128] = opt_m_2_new[v0, v1] / t63[]
+def t67[v0:10, v1:128] = t66[v0, v1] / t62[v0, v1]
+def t68[v0:10, v1:128] = t67[v0, v1] * 0.0010000000474974513
+def model_l2_weight_new[v0:10, v1:128] = model_l2_weight[v0, v1] - t68[v0, v1]
+def t69[] = 1.0 - opt_b2t_new[]
+def t70[v0:10] = sum[v1:4](t23[v1, v0])
+def t71[v0:10] = t70[v0] * t70[v0]
+def t72[v0:10] = t71[v0] * 0.0010000000474974513
+def t73[v0:10] = opt_v_3[v0] * 0.9990000128746033
+def opt_v_3_new[v0:10] = t73[v0] + t72[v0]
+def t74[v0:10] = opt_v_3_new[v0] / t69[]
+def t75[v0:10] = sqrt(t74[v0])
+def t76[v0:10] = t75[v0] + 9.99999993922529e-09
+def t77[] = 1.0 - opt_b1t_new[]
+def t78[v0:10] = t70[v0] * 0.10000000149011612
+def t79[v0:10] = opt_m_3[v0] * 0.8999999761581421
+def opt_m_3_new[v0:10] = t79[v0] + t78[v0]
+def t80[v0:10] = opt_m_3_new[v0] / t77[]
+def t81[v0:10] = t80[v0] / t76[v0]
+def t82[v0:10] = t81[v0] * 0.0010000000474974513
+def model_l2_bias_new[v0:10] = model_l2_bias[v0] - t82[v0]
+output ret, model_l1_weight_new, model_l1_bias_new, model_l2_weight_new, model_l2_bias_new, opt_m_0_new, opt_m_1_new, opt_m_2_new, opt_m_3_new, opt_v_0_new, opt_v_1_new, opt_v_2_new, opt_v_3_new, opt_b1t_new, opt_b2t_new

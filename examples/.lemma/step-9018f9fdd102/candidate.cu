@@ -1,0 +1,223 @@
+__global__ void t2(float* out, const float* x, const float* model_l1_weight, const float* model_l1_bias) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 512) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    float s0 = model_l1_bias[a1];
+    for (int k0 = 0; k0 < 784; k0++) {
+        s0 += (x[((((a0 * 28) + (k0 / 28)) * 28) + (k0 % 28))] * model_l1_weight[((a1 * 784) + k0)]);
+    }
+    out[i] = s0;
+}
+
+__global__ void t3(float* out, const float* t2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 512) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    out[i] = fmaxf(t2[((a0 * 128) + a1)], 0.0f);
+}
+
+__global__ void t5(float* out, const float* t3, const float* model_l2_weight, const float* model_l2_bias) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 40) return;
+    int a0 = (i / 10);
+    int a1 = (i % 10);
+    float s0 = model_l2_bias[a1];
+    for (int k0 = 0; k0 < 128; k0++) {
+        s0 += (t3[((a0 * 128) + k0)] * model_l2_weight[((a1 * 128) + k0)]);
+    }
+    out[i] = s0;
+}
+
+__global__ void r7(float* out, const float* t5) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 4) return;
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 10; k0++) {
+        s0 += expf(t5[((i * 10) + k0)]);
+    }
+    out[i] = (1.0f / s0);
+}
+
+__global__ void ret(float* out, const int* y, const float* t5, const float* r7) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1) return;
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 4; k0++) {
+        s0 += (t5[((k0 * 10) + y[k0])] + logf(r7[k0]));
+    }
+    out[i] = (-(s0 * 0.25f));
+}
+
+__global__ void t23(float* out, const int* y, const float* t5, const float* r7) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 40) return;
+    int a0 = (i / 10);
+    int a1 = (i % 10);
+    out[i] = (((-1.0f) * 0.25f) * ((y[a0] == a1 ? 1.0f : 0.0f) - (expf(t5[((a0 * 10) + a1)]) * r7[a0])));
+}
+
+__global__ void t26(float* out, const float* t23, const float* model_l2_weight, const float* t2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 512) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 10; k0++) {
+        s0 += (t23[((a0 * 10) + k0)] * model_l2_weight[((k0 * 128) + a1)]);
+    }
+    out[i] = (s0 * (t2[((a0 * 128) + a1)] > 0.0f ? 1.0f : 0.0f));
+}
+
+__global__ void t28(float* out, const float* t26, const float* x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 100352) return;
+    int a0 = (i / 784);
+    int a1 = (i % 784);
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 4; k0++) {
+        s0 += (t26[((k0 * 128) + a0)] * x[((((k0 * 28) + (a1 / 28)) * 28) + (a1 % 28))]);
+    }
+    out[i] = s0;
+}
+
+__global__ void t42(float* out, const float* t26) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 128) return;
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 4; k0++) {
+        s0 += t26[((k0 * 128) + i)];
+    }
+    out[i] = s0;
+}
+
+__global__ void t56(float* out, const float* t23, const float* t3) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1280) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 4; k0++) {
+        s0 += (t23[((k0 * 10) + a0)] * t3[((k0 * 128) + a1)]);
+    }
+    out[i] = s0;
+}
+
+__global__ void t70(float* out, const float* t23) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 10) return;
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 4; k0++) {
+        s0 += t23[((k0 * 10) + i)];
+    }
+    out[i] = s0;
+}
+
+__global__ void opt_b2t_new(float* out, const float* opt_b2t) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1) return;
+    out[i] = (opt_b2t[0] * 0.999000013f);
+}
+
+__global__ void opt_b1t_new(float* out, const float* opt_b1t) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1) return;
+    out[i] = (opt_b1t[0] * 0.899999976f);
+}
+
+__global__ void r2(float* out, const float* opt_b2t_new) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1) return;
+    out[i] = (1.0f / (1.0f - opt_b2t_new[0]));
+}
+
+__global__ void r1(float* out, const float* opt_b1t_new) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1) return;
+    out[i] = (-((1.0f / (1.0f - opt_b1t_new[0])) * 0.00100000005f));
+}
+
+__global__ void opt_v_0_new(float* out, const float* opt_v_0, const float* t28) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 100352) return;
+    int a0 = (i / 784);
+    int a1 = (i % 784);
+    out[i] = ((opt_v_0[((a0 * 784) + a1)] * 0.999000013f) + ((t28[((a0 * 784) + a1)] * t28[((a0 * 784) + a1)]) * 0.00100000005f));
+}
+
+__global__ void opt_m_0_new(float* out, const float* opt_m_0, const float* t28) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 100352) return;
+    int a0 = (i / 784);
+    int a1 = (i % 784);
+    out[i] = ((opt_m_0[((a0 * 784) + a1)] * 0.899999976f) + (t28[((a0 * 784) + a1)] * 0.100000001f));
+}
+
+__global__ void model_l1_weight_new(float* out, const float* model_l1_weight, const float* opt_m_0_new, const float* opt_v_0_new, const float* r1, const float* r2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 100352) return;
+    int a0 = (i / 784);
+    int a1 = (i % 784);
+    out[i] = (model_l1_weight[((a0 * 784) + a1)] + ((opt_m_0_new[((a0 * 784) + a1)] * r1[0]) / (sqrtf((opt_v_0_new[((a0 * 784) + a1)] * r2[0])) + 9.99999994e-09f)));
+}
+
+__global__ void opt_v_1_new(float* out, const float* opt_v_1, const float* t42) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 128) return;
+    out[i] = ((opt_v_1[i] * 0.999000013f) + ((t42[i] * t42[i]) * 0.00100000005f));
+}
+
+__global__ void opt_m_1_new(float* out, const float* opt_m_1, const float* t42) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 128) return;
+    out[i] = ((opt_m_1[i] * 0.899999976f) + (t42[i] * 0.100000001f));
+}
+
+__global__ void model_l1_bias_new(float* out, const float* model_l1_bias, const float* opt_m_1_new, const float* opt_v_1_new, const float* r1, const float* r2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 128) return;
+    out[i] = (model_l1_bias[i] + ((opt_m_1_new[i] * r1[0]) / (sqrtf((opt_v_1_new[i] * r2[0])) + 9.99999994e-09f)));
+}
+
+__global__ void opt_v_2_new(float* out, const float* opt_v_2, const float* t56) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1280) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    out[i] = ((opt_v_2[((a0 * 128) + a1)] * 0.999000013f) + ((t56[((a0 * 128) + a1)] * t56[((a0 * 128) + a1)]) * 0.00100000005f));
+}
+
+__global__ void opt_m_2_new(float* out, const float* opt_m_2, const float* t56) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1280) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    out[i] = ((opt_m_2[((a0 * 128) + a1)] * 0.899999976f) + (t56[((a0 * 128) + a1)] * 0.100000001f));
+}
+
+__global__ void model_l2_weight_new(float* out, const float* model_l2_weight, const float* opt_m_2_new, const float* opt_v_2_new, const float* r1, const float* r2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1280) return;
+    int a0 = (i / 128);
+    int a1 = (i % 128);
+    out[i] = (model_l2_weight[((a0 * 128) + a1)] + ((opt_m_2_new[((a0 * 128) + a1)] * r1[0]) / (sqrtf((opt_v_2_new[((a0 * 128) + a1)] * r2[0])) + 9.99999994e-09f)));
+}
+
+__global__ void opt_v_3_new(float* out, const float* opt_v_3, const float* t70) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 10) return;
+    out[i] = ((opt_v_3[i] * 0.999000013f) + ((t70[i] * t70[i]) * 0.00100000005f));
+}
+
+__global__ void opt_m_3_new(float* out, const float* opt_m_3, const float* t70) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 10) return;
+    out[i] = ((opt_m_3[i] * 0.899999976f) + (t70[i] * 0.100000001f));
+}
+
+__global__ void model_l2_bias_new(float* out, const float* model_l2_bias, const float* opt_m_3_new, const float* opt_v_3_new, const float* r1, const float* r2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 10) return;
+    out[i] = (model_l2_bias[i] + ((opt_m_3_new[i] * r1[0]) / (sqrtf((opt_v_3_new[i] * r2[0])) + 9.99999994e-09f)));
+}

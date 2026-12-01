@@ -1,0 +1,335 @@
+"""The Bend side: state the laws, check the proof.
+
+Both programs (the spec, and the one lifted from the LLM's CUDA) are in the
+core calculus.  `laws` turns the claim "they compute the same tensors" into a
+`LAWS.bend` file; `check` runs Bend on it together with the LLM's `PROOF.bend`.
+
+What the laws say.  A kernel named like a tensor of the spec claims to compute
+that tensor.  For each such tensor X there is one law, pointwise:
+
+    for every index:  S_X(index) == C_X(index)
+
+where S_X is the spec's definition and C_X the candidate's.  Tensors both
+sides have (the inputs, and every claimed tensor) are opaque in the law, so a
+proof about X never has to look inside the kernels before it; tensors only
+the spec has are unfolded, and so are the candidate's temporaries.  The laws
+compose: by induction along the candidate's kernel order, every claimed
+tensor holds the spec's values.
+
+Equality is over the reals, stated abstractly.  Scalars are an opaque type R
+with opaque operations, and a law may use only the hypotheses in `AXIOMS`:
+the commutative ring laws, and a few facts about exp, log and 1/x that hold
+in the reals (with 1/0 read as 0).  Float constants are opaque, sizes are
+opaque natural numbers, sqrt has no laws at all.  Nothing here is about
+floating point: a proof says nothing on rounding, overflow or NaN.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+
+from . import core
+from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Mul, Neg, Program,
+                   Read, Select, Sum)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FN_CODE = {name: k for k, name in enumerate(core.FNS)}   # exp log recip sqrt relu step
+
+PRE = [
+    ("R", "Data"),
+    ("add", "R -> R -> R"),
+    ("mul", "R -> R -> R"),
+    ("neg", "R -> R"),
+    ("fn", "Nat -> R -> R"),                       # fn(0n..5n) = exp log recip sqrt relu step
+    ("c", "Nat -> R"),                             # c(0n) = 0, c(1n) = 1, the rest: float constants
+    ("t", "Nat -> Nat -> Nat -> Nat -> Nat -> R"),  # t(id, i0, i1, i2, i3): a real tensor's element
+    ("ix", "Nat -> Nat -> Nat -> Nat"),            # ix(id, i0, i1): an index tensor's element
+    ("io", "Nat -> Nat -> Nat -> Nat"),            # io(0n, a, b) = a / b, io(1n, a, b) = a % b
+    ("n", "Nat -> Nat"),                           # n(id): a size
+]
+PRE_DECL = ", ".join(f"~{a}: {ty}" for a, ty in PRE)
+PRE_ARGS = ", ".join(f"~{a}" for a, _ in PRE)
+
+# The whole trusted theory.  Each line holds in the real numbers, reading
+# recip(0) as 0, step(x) as [x > 0], relu(x) as max(x, 0) and Pos(x) as x > 0.
+AXIOMS = [
+    ("add_assoc", "@x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}"),
+    ("add_comm", "@x: R -> @y: R -> {add(x, y) == add(y, x) : R}"),
+    ("add_zero", "@x: R -> {add(x, c(0n)) == x : R}"),
+    ("add_neg", "@x: R -> {add(x, neg(x)) == c(0n) : R}"),
+    ("mul_assoc", "@x: R -> @y: R -> @z: R -> {mul(mul(x, y), z) == mul(x, mul(y, z)) : R}"),
+    ("mul_comm", "@x: R -> @y: R -> {mul(x, y) == mul(y, x) : R}"),
+    ("mul_one", "@x: R -> {mul(x, c(1n)) == x : R}"),
+    ("distrib", "@x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}"),
+    ("exp_add", "@x: R -> @y: R -> {fn(0n, add(x, y)) == mul(fn(0n, x), fn(0n, y)) : R}"),
+    ("log_exp", "@x: R -> {fn(1n, fn(0n, x)) == x : R}"),
+    ("recip_mul", "@x: R -> @y: R -> {fn(2n, mul(x, y)) == mul(fn(2n, x), fn(2n, y)) : R}"),
+    ("recip_recip", "@x: R -> {fn(2n, fn(2n, x)) == x : R}"),
+    ("relu_step", "@x: R -> {fn(4n, x) == mul(x, fn(5n, x)) : R}"),
+    ("Pos", "R -> Type"),
+    ("pos_exp", "@x: R -> Pos(fn(0n, x))"),
+    ("pos_add", "@x: R -> @y: R -> Pos(x) -> Pos(y) -> Pos(add(x, y))"),
+    ("pos_mul", "@x: R -> @y: R -> Pos(x) -> Pos(y) -> Pos(mul(x, y))"),
+    ("pos_recip", "@x: R -> Pos(x) -> Pos(fn(2n, x))"),
+    ("recip_cancel", "@x: R -> Pos(x) -> {mul(x, fn(2n, x)) == c(1n) : R}"),
+    ("log_mul", "@x: R -> @y: R -> Pos(x) -> Pos(y) -> {fn(1n, mul(x, y)) == add(fn(1n, x), fn(1n, y)) : R}"),
+    # every size is at least 1
+    ("np", "Nat -> Nat"),
+    ("n_succ", "@i: Nat -> {n(i) == 1n+np(i) : Nat}"),
+]
+
+
+class Unsupported(Exception):
+    pass
+
+
+@dataclass
+class Laws:
+    text: str                       # LAWS.bend
+    names: list[str]                # laws a proof must fill, as eq_<tensor>
+    identical: list[str]            # claimed tensors whose kernel is the spec's equation verbatim
+    params: list[str]               # the parameter list every proof def takes (before the index variables)
+    vars: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _nat(k: int) -> str:
+    return f"{k}n"
+
+
+class _Emitter:
+    def __init__(self, spec: Program, cand: Program):
+        self.spec, self.cand = spec, cand
+        spec_defs = {d.name for d in spec.defs}
+        self.claimed = [d.name for d in cand.defs if d.name in spec_defs]
+        self.temps = {d.name for d in cand.defs if d.name not in spec_defs}
+        reals = [i.name for i in spec.inputs if i.kind == "real"] + self.claimed
+        self.tid = {name: k for k, name in enumerate(reals)}
+        self.xid = {i.name: k for k, i in enumerate(i for i in spec.inputs if i.kind == "index")}
+        consts: set[float] = set()
+        ints: set[int] = set()
+        for d in spec.defs + cand.defs:
+            consts |= core.consts_of(d.body)
+            ints |= core.ints_of(d.body)
+        for i in spec.inputs:
+            if i.bound is not None:
+                ints.add(i.bound)
+        self.cid = {0.0: 0, 1.0: 1}
+        for v in sorted(consts - {0.0, 1.0}):
+            self.cid[v] = len(self.cid)
+        self.sid = {v: k for k, v in enumerate(sorted(ints - {0}))}
+        shapes = {i.name: i.shape for i in spec.inputs} | {d.name: d.shape for d in spec.defs + cand.defs}
+        for name, shape in shapes.items():
+            limit = 2 if name in self.xid else 4
+            if len(shape) > limit:
+                raise Unsupported(f"{name} has {len(shape)} axes; laws support up to {limit}")
+
+    def i(self, e: IExpr) -> str:
+        if isinstance(e, IVar):
+            return e.name
+        if isinstance(e, IConst):
+            return "0n" if e.value == 0 else f"n({_nat(self.sid[e.value])})"
+        if isinstance(e, IBin):
+            a, b = self.i(e.a), self.i(e.b)
+            if e.op == "+":
+                return f"Nat.add({a}, {b})"
+            if e.op == "*":
+                return f"Nat.mul({a}, {b})"
+            return f"io({'0n' if e.op == '//' else '1n'}, {a}, {b})"
+        if isinstance(e, IRead):
+            idx = [self.i(x) for x in e.idx] + ["0n"] * (2 - len(e.idx))
+            return f"ix({_nat(self.xid[e.tensor])}, {', '.join(idx)})"
+        raise TypeError(e)
+
+    def e(self, x: Expr, side: str) -> str:
+        if isinstance(x, Const):
+            return f"c({_nat(self.cid[x.value])})"
+        if isinstance(x, Read):
+            idx = [self.i(y) for y in x.idx]
+            if x.tensor in self.tid:
+                return f"t({_nat(self.tid[x.tensor])}, {', '.join(idx + ['0n'] * (4 - len(idx)))})"
+            return f"{side}_{x.tensor}({', '.join([PRE_ARGS] + idx)})"
+        if isinstance(x, Add):
+            return f"add({self.e(x.a, side)}, {self.e(x.b, side)})"
+        if isinstance(x, Mul):
+            return f"mul({self.e(x.a, side)}, {self.e(x.b, side)})"
+        if isinstance(x, Neg):
+            return f"neg({self.e(x.a, side)})"
+        if isinstance(x, Fn):
+            return f"fn({_nat(FN_CODE[x.name])}, {self.e(x.a, side)})"
+        if isinstance(x, Sum):
+            return (f"P.sum(~R, ~add, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
+                    f"n({_nat(self.sid[x.size])}))")
+        if isinstance(x, Select):
+            return f"P.sel(~R, Nat.is_eq({self.i(x.i)}, {self.i(x.j)}), {self.e(x.a, side)}, {self.e(x.b, side)})"
+        raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
+
+    def define(self, d: Def, side: str) -> str:
+        d = core.canon(d)
+        args = "".join(f", +{v}: Nat" for v in d.vars)
+        return f"def {side}_{d.name}({PRE_DECL}{args}) -> R:\n  {self.e(d.body, side)}\n"
+
+
+def laws(spec: Program, cand: Program) -> Laws:
+    """State, in Bend, that `cand` computes every output of `spec`."""
+    em = _Emitter(spec, cand)
+    sdefs = {d.name: d for d in spec.defs}
+    cdefs = {d.name: d for d in cand.defs}
+    for name in spec.outputs:
+        if name not in cdefs:
+            raise Unsupported(f"the candidate does not compute {name}")
+    for name in em.claimed:
+        if cdefs[name].shape != sdefs[name].shape:
+            raise Unsupported(f"{name} has shape {cdefs[name].shape}, the spec says {sdefs[name].shape}")
+
+    identical = [n for n in em.claimed if core.canon(sdefs[n]) == core.canon(cdefs[n])]
+    todo = [n for n in em.claimed if n not in identical]
+
+    out = ["# Generated by lemma.  The claim: the candidate computes what the spec computes.",
+           "# Do not edit; the proof goes in PROOF.bend.",
+           "import Base", "import ./Prelude.bend as P", ""]
+    out.append("# real tensors, as t(id, i0, i1, i2, i3):")
+    out += [f"#   {k}n  {name}{list(spec.shape_of(name))}" for name, k in em.tid.items()]
+    if em.xid:
+        out.append("# index tensors, as ix(id, i0, i1):")
+        out += [f"#   {k}n  {name}{list(spec.shape_of(name))}" for name, k in em.xid.items()]
+    out.append("# constants, as c(id):   " + ",  ".join(f"{k}n = {v!r}" for v, k in em.cid.items()))
+    out.append("# sizes, as n(id):       " + ",  ".join(f"{k}n = {v}" for v, k in em.sid.items()))
+    out.append("# functions, as fn(id, x): " + ",  ".join(f"{k}n = {name}" for name, k in FN_CODE.items()))
+    out.append("# io(0n, a, b) = a / b,  io(1n, a, b) = a % b")
+    out.append("")
+    out.append("# The spec's tensors that the candidate does not have (S_) and the laws' left sides.")
+    for d in spec.defs:
+        if d.name not in em.claimed or d.name in todo:
+            out.append(em.define(d, "S"))
+    out.append("# The candidate's temporaries (C_) and the laws' right sides.")
+    for d in cand.defs:
+        if d.name in em.temps or d.name in todo:
+            out.append(em.define(d, "C"))
+
+    hyps = list(AXIOMS)
+    for i in spec.inputs:
+        if i.kind == "index" and i.bound is not None:
+            hyps.append((f"lt_{i.name}",
+                         f"@i0: Nat -> @i1: Nat -> {{Nat.is_lt(ix({_nat(em.xid[i.name])}, i0, i1), "
+                         f"n({_nat(em.sid[i.bound])})) == True{{}} : Bool}}"))
+    sizes = sorted(em.sid)
+    for a in sizes:
+        for b in sizes:
+            for c2 in sizes:
+                if 1 < b <= c2 and a == b * c2:
+                    hyps.append((f"sz_{a}_{b}_{c2}",
+                                 f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
+    params = [a for a, _ in PRE] + [a for a, _ in hyps]
+
+    vars: dict[str, list[str]] = {}
+    for name in todo:
+        d = core.canon(sdefs[name])
+        vars[name] = list(d.vars)
+        out.append(f"law eq_{name}:")
+        out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
+        out += [f"  for +{v}: Nat" for v in d.vars]
+        args = ", ".join([PRE_ARGS] + list(d.vars))
+        out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
+        out.append("")
+    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars)
+
+
+def skeleton(l: Laws) -> str:
+    """A PROOF.bend with every law left open."""
+    out = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L", ""]
+    for name in l.names:
+        vs = l.vars[name[3:]]
+        out.append(f"def L.{name}({', '.join(l.params + vs)}):")
+        out.append("  ?TODO")
+        out.append("")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+# The gate
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Result:
+    ok: bool
+    reason: str
+    laws: list[str] = field(default_factory=list)
+    identical: list[str] = field(default_factory=list)
+    output: str = ""
+
+
+def bend_binary() -> str | None:
+    return os.environ.get("LEMMA_BEND") or shutil.which("bend") or (
+        os.path.expanduser("~/.bend/bin/bend") if os.path.exists(os.path.expanduser("~/.bend/bin/bend")) else None)
+
+
+_ALLOWED_IMPORTS = {"import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L"}
+
+
+def screen(proof: str) -> str | None:
+    """Refuse a proof file that could pass without proving: open goals,
+    unchecked recursion, foreign code, or imports of anything but the laws."""
+    code = "\n".join(line.split("#", 1)[0] for line in proof.splitlines())
+    if "?" in code:
+        return "the proof has open goals or unchecked defs (`?`)"
+    if "@unsafe" in code:
+        return "the proof uses @unsafe"
+    if '"' in code or "'" in code:
+        return "the proof contains string or foreign-import syntax"
+    if re.search(r"\bdef\s+[Mm]ain\b", code) or re.search(r"\bdo\s", code) or re.search(r"\bIO\b", code):
+        return "the proof defines a main or uses IO; a proof only proves"
+    for line in code.splitlines():
+        s = " ".join(line.split())
+        if s.startswith("import") and s not in _ALLOWED_IMPORTS:
+            return f"the proof may not `{s}`"
+        if re.match(r"\s*(law|type)\b", line):
+            pass   # helper laws and types are fine: they are checked like everything else
+    if "import ./LAWS.bend as L" not in {" ".join(l.split()) for l in code.splitlines()}:
+        return "the proof does not import ./LAWS.bend as L"
+    return None
+
+
+def check(spec: Program, cand: Program, proof: str, lemmas: str | None = None, timeout: float = 600) -> Result:
+    """Is `cand` proven equal to `spec`?  The laws are regenerated here from
+    the two programs; only the proof text comes from outside."""
+    try:
+        l = laws(spec, cand)
+    except Unsupported as e:
+        return Result(False, f"unsupported: {e}")
+    if not l.names:
+        return Result(True, "every kernel is the spec's equation verbatim", [], l.identical)
+    if not proof.strip():
+        return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
+    bad = screen(proof)
+    if bad:
+        return Result(False, bad, l.names, l.identical)
+    missing = [n for n in l.names if not re.search(rf"^def L\.{re.escape(n)}\(", proof, re.M)]
+    if missing:
+        return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical)
+    bend = bend_binary()
+    if bend is None:
+        return Result(False, "bend is not installed", l.names, l.identical)
+    with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
+        shutil.copy(os.path.join(HERE, "bend", "Prelude.bend"), tmp)
+        if lemmas is None:
+            shutil.copy(os.path.join(HERE, "bend", "Lemmas.bend"), tmp)
+        else:
+            with open(os.path.join(tmp, "Lemmas.bend"), "w") as f:
+                f.write(lemmas)
+        with open(os.path.join(tmp, "LAWS.bend"), "w") as f:
+            f.write(l.text)
+        with open(os.path.join(tmp, "PROOF.bend"), "w") as f:
+            f.write(proof)
+        try:
+            # --check-only: check the file and its imports, run nothing
+            r = subprocess.run([bend, "PROOF.bend", "--check-only"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return Result(False, "bend timed out", l.names, l.identical)
+    text = (r.stdout + r.stderr).strip()
+    ok = r.returncode == 0 and "ALL PROOFS CHECK" in r.stdout and "SOME PROOFS FAIL" not in text
+    return Result(ok, "ALL PROOFS CHECK" if ok else "bend rejected the proof", l.names, l.identical, text)
