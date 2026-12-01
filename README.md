@@ -177,28 +177,38 @@ What a type checker can and can't catch: it sees *which* axes a tensor has, but 
 
 ### Core calculus: what gets formalized
 
-The surface desugars into a core small enough to formalize in Bend2 on one page. A tensor is a function from indices to scalars:
+Nobody writes the core. `@lm.compile` lowers the surface into it, and it is what the Bend2 proofs are about, so it has to be small enough to formalize on one page. In the core a tensor is a function from indices to scalars, and there are only a handful of constructs:
 
-- **scalar ops**: arithmetic, `exp`, `log`, comparisons, `select`
-- **`build`**: define a tensor by giving its element at each index
-- **indexing** with `Index[N]` types, so every lookup is in bounds
-- **`reduce`** over a commutative monoid (sum, prod, max, min). The order is unspecified by construction, which is exactly what makes parallel reduction legal.
-- **`fold`**: bounded sequential iteration, for RNNs and multi-step loops
-- **`grad`**: defined by transformation rules on the core, with conventions pinned (e.g. `relu'(0) = 0`)
-- **`rand(key, index)`**: a counter-based PRNG, pure per element, so the GPU reproduces it exactly
+| core construct | what lowers to it |
+|---|---|
+| scalar ops: arithmetic, exp, log, comparisons, select | `x + y`, `x.exp()`, `F.relu(x)`, ... applied elementwise |
+| tensor from an index function: "element `(i, j)` equals ..." | elementwise ops, `einsum`, `rearrange`, `x.flatten(1)` |
+| in-bounds indexing | `Index[N]` values, so every lookup is total |
+| reduction over a commutative monoid (sum, prod, max, min) | `x.sum(dim)`, `x.max(dim)`, `x.mean(dim)`, the sum inside `einsum` |
+| bounded sequential fold | `for t in range(n):` inside `@lm.compile` (RNNs, multi-step loops) |
+| grad, by transformation rules (conventions pinned, e.g. relu'(0) = 0) | `loss.backward()` |
+| counter-based PRNG, pure per element | `lm.rand(...)`, dropout |
 
-Everything else is a prelude written in `lemma` itself, and that prelude is the spec people read:
+Reductions have no order by construction, which is exactly what makes a parallel reduction a legal compilation of `x.sum(dim)`.
+
+Everything else (`nn`, `F`, `optim`) is a prelude written in `lemma` itself, in the same style as user code. That prelude is the spec people read:
 
 ```python
-def matmul[N, K, M](a: Tensor[N, K], b: Tensor[K, M]) -> Tensor[N, M]:
-    return build(lambda i, j: sum(a[i, k] * b[k, j] for k in range(K)))
+class Linear[I, O](nn.Module):
+    def __init__(self, i: int, o: int):
+        super().__init__()
+        self.weight: Tensor[O, I] = (lm.rand(o, i) * 2 - 1) / i ** 0.5
+        self.bias: Tensor[O] = lm.zeros(o)
 
-def softmax[N](x: Tensor[N]) -> Tensor[N]:
-    z = sum(exp(x[j]) for j in range(N))
-    return build(lambda i: exp(x[i]) / z)
+    def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]:
+        return einsum[*Bs, O](x, self.weight) + self.bias
+
+def softmax[*Bs, N](x: Tensor[*Bs, N], dim: int = -1) -> Tensor[*Bs, N]:
+    e = x.exp()                              # no max subtraction, see below
+    return e / e.sum(dim, keepdim=True)
 ```
 
-The softmax is the naive textbook one. Over the reals it equals the log-sum-exp version, so stability tricks are the compiler's job and never appear in the spec.
+The softmax is the naive textbook one. Over the reals it equals the numerically stable version, so stability tricks are the compiler's job and never appear in the spec.
 
 ### What a proof guarantees
 
