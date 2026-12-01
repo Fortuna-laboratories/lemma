@@ -162,14 +162,24 @@ When you do write them, they are ordinary Python types that a static checker (ty
 - **Axes are inline type parameters** (PEP 695): `def f[B, T, D](x: Tensor[B, T, D])`. No global axis declarations, no shape strings. Inside the body, axes are distinct opaque types, so a mismatched add or a wrong return shape is a type error.
 - **Same axis twice is free.** A square weight is `Linear[I, O]` with `I` and `O` bound to the same axis; self-attention is `attention` called with `T == S`.
 - **Variadic batch dims** use `*Bs`: `def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]`. This replaces einops' `...`.
-- **Einops with types.** Tensors already carry their axes, so you only state the output:
+- **Einops with types.** Typed tensors already carry their axes, so you only state the output. Untyped tensors use the ordinary einops string, which spells out every axis:
 
-  | einops string | lemma |
+  | untyped (einops string) | typed |
   |---|---|
   | `einsum('b t d, b s d -> b t s', q, k)` | `einsum[B, T, S](q, k)` |
   | `rearrange(x, 'b t d -> b d t')` | `rearrange[B, D, T](x)` |
   | `rearrange(x, 'b h w c -> b (h w) c')` | `rearrange[B, Mul[H, W], C](x)` |
   | `reduce(x, 'b t d -> b d', 'mean')` | `x.mean(T)` |
+
+  The typed form needs annotated inputs. In mixed code, annotate the function signature and the typed form works inside it.
+
+- **Where vanished axes go.** Every axis disappearance has exactly one meaning:
+  - `einsum` sums over an axis only if it appears in **at least two inputs** (a real contraction, as in matmul or attention). `einsum[B, T](q, k)` above is an error, because `S` only appears in `k`, and the compiler asks you to reduce it explicitly.
+  - Reducing an axis that only one tensor has is always written out, with its op: `x.sum(T)`, `x.max(T)`, `x.mean(T)`.
+  - `rearrange` never loses an axis; it only reorders or merges them with `Mul[...]`.
+  - An axis repeated within one input (`'i i -> i'`, a diagonal) is rejected; use an explicit `.diagonal(...)`.
+
+  One mistake stays uncaught: leaving a *shared* axis out of the output (dropping `B` from attention sums over the batch). The einops string has the same weakness.
 
 - Helper types: `Mul[H, W]` (a merged axis), `Index[Cls, B]` (shape `[B]`, values in `[0, Cls)`), `Scalar` (no axes), `Any` (one axis, don't care which).
 
