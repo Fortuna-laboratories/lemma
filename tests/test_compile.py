@@ -1126,3 +1126,47 @@ def test_small_constants_inside_the_float32_range_are_fine():
     close(f(T(x)), x * 1e-30 + 1e30)
     close(f(T(x * 2)), x * 2e-30 + 1e30)
     assert f.status == "reference" and f.last.detail == "no candidate"
+
+
+def test_llm_on_cache_miss(tmp_path, monkeypatch):
+    from pathlib import Path
+    from lemma import llm
+
+    def square(x):
+        return x * x
+
+    prompts = []
+
+    def codex(args, *, input, **kwargs):
+        prompts.append(input)
+        baseline = input.split("\nspec.cu:\n")[-1]
+        Path(args[args.index("--output-last-message") + 1]).write_text(baseline)
+
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(llm.subprocess, "run", codex)
+    for _ in range(2):
+        compiled = lm.compile(square)
+        close(compiled(T([2.])), [4.])
+        assert compiled.status == "verified"
+        close(compiled(T([3.])), [9.])
+    assert len(prompts) == 1
+    assert "def square(x):" in prompts[0]
+    assert Path(compiled.last.dir, "spec.lm").read_text() in prompts[0]
+
+
+@pytest.mark.parametrize("reply", ["invalid CUDA", None])
+def test_llm_fallback(monkeypatch, reply):
+    from pathlib import Path
+    from lemma import llm
+
+    def propose(*args):
+        if reply is None:
+            raise FileNotFoundError("codex")
+        return reply
+
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(llm, "propose", propose)
+    compiled = lm.compile(lambda x: x * x)
+    close(compiled(T([2.])), [4.])
+    assert compiled.status == "reference"
+    assert not Path(compiled.last.dir, "candidate.cu").exists()

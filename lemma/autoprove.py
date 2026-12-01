@@ -155,13 +155,13 @@ class _Prover:
         return term
 
 
-def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws) -> str:
+def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts=False) -> str:
     """Construct a certificate for every outstanding IR equation, or report the open goal.
 
     The caller must pass the result to prove.check(), which independently
     regenerates the claims from spec and cand and asks Bend to check the proof.
     """
-    em = prove._Emitter(spec, cand)
+    em = prove._Emitter(spec, cand, cuts)
     s, c = _Expander(spec, em), _Expander(cand, em)
     prover = _Prover(em, laws)
     definitions = []

@@ -180,6 +180,16 @@ class Tensor[*Axes]:
     def __rsub__(self, o): return self._binary(o, lambda x, y: add(x, neg(y)), swap=True)
     def __mul__(self, o): return self._binary(o, mul)
     def __rmul__(self, o): return self._binary(o, mul, swap=True)
+    def __matmul__(self, other):
+        """Dot products and matrix products of vectors and matrices."""
+        if not isinstance(other, Tensor):
+            return NotImplemented
+        if self.ndim not in (1, 2) or other.ndim not in (1, 2):
+            raise ValueError("@ supports vectors and matrices")
+        left = ["row", "inner"] if self.ndim == 2 else ["inner"]
+        right = ["inner", "col"] if other.ndim == 2 else ["inner"]
+        return contract([self, other], [left, right], left[:-1] + right[1:])
+
     def __truediv__(self, o):
         if isinstance(o, (int, float)):
             return self._binary(1.0 / o, mul)
@@ -223,6 +233,60 @@ class Tensor[*Axes]:
         return self.sum(dim, keepdim) * (1.0 / n)
 
     # -- shape ------------------------------------------------------------
+    def __getitem__(self, key):
+        """Index axes with integers and contiguous slices."""
+        keys = key if isinstance(key, tuple) else (key,)
+        if len(keys) > self.ndim:
+            raise IndexError("too many indices for tensor")
+        result = self
+        axis = 0
+        for item in keys:
+            if isinstance(item, slice):
+                start, stop, step = item.indices(result.shape[axis])
+                if step != 1:
+                    raise ValueError("tensor slices require step 1")
+                if item != slice(None):
+                    result = result.narrow(axis, start, max(0, stop - start))
+                axis += 1
+            elif type(item) is int:
+                result = result.select(axis, item)
+            else:
+                raise TypeError("tensor indices must be integers or slices")
+        return result
+
+    def select(self, dim, index: int) -> "Tensor":
+        """Select one position along an axis, removing that axis."""
+        self._real("select")
+        axis = self._dim(dim)
+        size = self.shape[axis]
+        if not isinstance(index, int) or not -size <= index < size:
+            raise IndexError("select index out of range")
+        position = IConst(index % size)
+        v = self._v
+        axes = None if self.axes is None else self.axes[:axis] + self.axes[axis + 1:]
+        shape = self.shape[:axis] + self.shape[axis + 1:]
+        return Tensor(build(shape, lambda *i: Read(v.name, i[:axis] + (position,) + i[axis:]), [v]), axes)
+
+    def narrow(self, dim, start: int, length: int) -> "Tensor":
+        """Take a contiguous range along an axis."""
+        self._real("narrow")
+        axis = self._dim(dim)
+        size = self.shape[axis]
+        if not isinstance(start, int) or not isinstance(length, int):
+            raise TypeError("start and length must be integers")
+        if start < 0:
+            start += size
+        if start < 0 or length < 0 or start + length > size:
+            raise IndexError("narrow range out of bounds")
+        shape = self.shape[:axis] + (length,) + self.shape[axis + 1:]
+        v = self._v
+
+        def element(*i):
+            index = core.iadd(i[axis], IConst(start))
+            return Read(v.name, i[:axis] + (index,) + i[axis + 1:])
+
+        return Tensor(build(shape, element, [v]), self.axes)
+
     def flatten(self, start_dim: int = 0, end_dim: int = -1) -> "Tensor":
         s, e = self._dim(start_dim), self._dim(end_dim)
         groups = [[d] for d in range(s)] + [list(range(s, e + 1))] + [[d] for d in range(e + 1, self.ndim)]

@@ -459,7 +459,7 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
 
 
 def compile(fn=None, *, fuse=False):
-    """Trace a function. With fuse=True, propose elementwise-to-sum fusion on cache miss."""
+    """Trace a function and request optimized CUDA on cache miss. fuse=True tries local fusion first."""
     if fn is None:
         return lambda function: Compiled(function, fuse=fuse)
     return Compiled(fn, fuse=fuse)

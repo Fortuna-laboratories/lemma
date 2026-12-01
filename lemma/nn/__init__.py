@@ -81,13 +81,15 @@ class Module:
 
 
 class Linear[I, O](Module):
-    def __init__(self, i: int, o: int):
+    def __init__(self, i: int, o: int, bias: bool = True):
         super().__init__()
         self.weight: Tensor[O, I] = (rand(o, i) * 2 - 1) / i ** 0.5
-        self.bias: Tensor[O] = zeros(o)
+        if bias:
+            self.bias: Tensor[O] = zeros(o)
 
     def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]:
-        return einsum[*Bs, O](x, self.weight) + self.bias
+        output = einsum[*Bs, O](self.weight, x)
+        return output + self.bias if hasattr(self, "bias") else output
 
 
 from . import functional  # noqa: E402,F401

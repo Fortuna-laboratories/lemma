@@ -133,7 +133,7 @@ def proof(left: Expr, right: Expr, render: Callable[[Expr], str]) -> str | None:
                     size += len(line)
                     # Distribution may expand exponentially. Failure leaves
                     # the original equation for another tactic or the caller.
-                    if len(lines) >= 256 or size > 1_000_000:
+                    if size > 2_000_000:
                         return None
                     lines.append(line)
                     sides[side] = _context(current, step.path, step.result, None)

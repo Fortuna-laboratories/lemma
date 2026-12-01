@@ -44,3 +44,22 @@ def log_softmax[*Bs, N](x: Tensor[*Bs, N], dim: int = -1) -> Tensor[*Bs, N]:
 def cross_entropy(logits: Tensor, target: Tensor) -> Tensor:
     """Mean over the batch of -log softmax(logits)[target]."""
     return -log_softmax(logits).pick(target).mean()
+
+
+def _maximum(a, b):
+    # A one-element max reduction with a as its initial value is max(a, b).
+    left, right = a._v, b._v
+    return Tensor(build(a.shape, lambda *i: core.Max("k", 1, core.Read(right.name, i), core.Read(left.name, i)),
+                        [left, right], stop_gradient=True))
+
+
+def causal_attention_row(query, keys, values):
+    """Scaled dot-product attention with max-shifted softmax over the visible prefix."""
+    scale = query.shape[-1] ** -0.5
+    logits = [(query * key).sum(-1, keepdim=True) * scale for key in keys]
+    peak = logits[0]
+    for score in logits[1:]:
+        peak = _maximum(peak, score)
+    exps = [(score - peak).exp() for score in logits]
+    total = sum(exps)
+    return sum((e / total) * value for e, value in zip(exps, values, strict=True))

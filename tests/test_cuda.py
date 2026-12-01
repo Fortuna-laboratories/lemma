@@ -438,6 +438,15 @@ def test_shape_directive_must_agree():
         lifted(SOFTMAX.replace("shape 4 1", "shape 4 0"), {"o": (4, 128)})
 
 
+@pytest.mark.parametrize(("directive", "layout"), [("", (4,)), ("// lemma: shape 2 2\n", (2, 2))])
+def test_private_buffer_may_reuse_a_name_with_a_different_layout(data, directive, layout):
+    src = directive + kernel("scratch", [B], 4, "    out[i] = b[i];")
+    src += kernel("o", ["const float* scratch"], 4, "    out[i] = scratch[i];")
+    p = lifted(src, {"scratch": (3,), "o": (4,)})
+    assert p.shape_of("scratch") == layout
+    np.testing.assert_array_equal(core.run(p, data)["o"], data["b"][:4])
+
+
 def test_the_spec_decides_the_shape_of_a_claimed_tensor(data):
     """o is [4, 128] in the spec.  A kernel that treats it as 512 flat elements is still
     read as the spec's two-axis tensor: thread i computes element [i // 128, i % 128],

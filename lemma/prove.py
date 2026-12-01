@@ -4,17 +4,10 @@ Both programs (the spec, and the one lifted from the LLM's CUDA) are in the
 core calculus.  `laws` turns the claim "they compute the same tensors" into a
 `LAWS.bend` file. `check` runs Bend on it together with the certificate.
 
-What the laws say.  A kernel named like a tensor of the spec claims to compute
-that tensor.  For each such tensor X there is one law, pointwise:
-
-    for every index:  S_X(index) == C_X(index)
-
-where S_X is the spec's definition and C_X the candidate's.  Tensors both
-sides have (the inputs, and every claimed tensor) are opaque in the law, so a
-proof about X never has to look inside the kernels before it; tensors only
-the spec has are unfolded, and so are the candidate's temporaries.  The laws
-compose: by induction along the candidate's kernel order, every claimed
-tensor holds the spec's values.
+The observable contract is equality of every declared output for the same
+inputs. The symbolic tactic can optionally prove extra intermediate equalities
+to split a large proof. A failed intermediate correspondence is discarded.
+Fixed-shape output proofs can also enumerate positions with symbolic inputs.
 
 Equality is over the reals, stated abstractly.  Scalars are an opaque type R
 with opaque operations, and a law may use only the hypotheses in `AXIOMS`:
@@ -30,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 from . import core
@@ -95,6 +89,7 @@ class Laws:
     params: list[str]               # the parameter list every proof def takes (before the index variables)
     vars: dict[str, list[str]] = field(default_factory=dict)
     declarations: list[tuple[str, str]] = field(default_factory=list)
+    proof_header: str = ""
 
 
 def _nat(k: int) -> str:
@@ -102,11 +97,12 @@ def _nat(k: int) -> str:
 
 
 class _Emitter:
-    def __init__(self, spec: Program, cand: Program):
+    def __init__(self, spec: Program, cand: Program, cuts=False):
         self.spec, self.cand = spec, cand
-        spec_defs = {d.name for d in spec.defs}
-        self.claimed = [d.name for d in cand.defs if d.name in spec_defs]
-        self.temps = {d.name for d in cand.defs if d.name not in spec_defs}
+        spec_shapes = {d.name: d.shape for d in spec.defs}
+        self.claimed = [d.name for d in cand.defs if d.name in spec.outputs or
+                        (cuts and len(d.shape) <= 4 and spec_shapes.get(d.name) == d.shape)]
+        self.temps = {d.name for d in cand.defs} - set(self.claimed)
         reals = [i.name for i in spec.inputs if i.kind == "real"] + self.claimed
         self.tid = {name: k for k, name in enumerate(reals)}
         self.xid = {i.name: k for k, i in enumerate(i for i in spec.inputs if i.kind == "index")}
@@ -122,11 +118,10 @@ class _Emitter:
         for v in sorted(consts - {0.0, 1.0}):
             self.cid[v] = len(self.cid)
         self.sid = {v: k for k, v in enumerate(sorted(ints - {0}))}
-        shapes = {i.name: i.shape for i in spec.inputs} | {d.name: d.shape for d in spec.defs + cand.defs}
-        for name, shape in shapes.items():
-            limit = 2 if name in self.xid else 4
-            if len(shape) > limit:
-                raise Unsupported(f"{name} has {len(shape)} axes; laws support up to {limit}")
+        for value in [*spec.inputs, *spec.defs, *cand.defs]:
+            limit = 2 if value.name in self.xid else 4
+            if (value.name in self.tid or value.name in self.xid) and len(value.shape) > limit:
+                raise Unsupported(f"{value.name} has {len(value.shape)} axes; laws support up to {limit}")
 
     def i(self, e: IExpr) -> str:
         if isinstance(e, IVar):
@@ -206,27 +201,44 @@ def _validate_names(p: Program, side: str) -> None:
             raise Unsupported(f"the {side} does not compute {name}")
 
 
-def laws(spec: Program, cand: Program) -> Laws:
+def laws(spec: Program, cand: Program, *, cuts=False) -> Laws:
     """State pointwise equivalence of normalized, well-typed tensor IR.
 
     The tracer and CUDA lifter establish expression typing and index bounds.
     Direct IR callers must supply that same invariant. Here we also check
     the interfaces and definition order used to compose the tensor laws.
     """
+    return _laws(*_proof_programs(spec, cand), cuts=cuts)
+
+
+def _proof_programs(spec, cand):
     _validate_names(spec, "spec")
     _validate_names(cand, "candidate")
     if set(spec.inputs) != set(cand.inputs):
         raise Unsupported("the candidate input declarations differ from the spec")
     if spec.outputs != cand.outputs:
         raise Unsupported("the candidate outputs differ from the spec")
-    em = _Emitter(spec, cand)
+    # Keep the declared input interface, including unused inputs. Unreachable
+    # intermediates have no bearing on the returned tensors.
+    return tuple(Program(p.inputs, core.live(p).defs, p.outputs) for p in (spec, cand))
+
+
+def _laws(spec, cand, *, cuts=False):
+    em = _Emitter(spec, cand, cuts)
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
     for name in em.claimed:
         if cdefs[name].shape != sdefs[name].shape:
             raise Unsupported(f"{name} has shape {cdefs[name].shape}, the spec says {sdefs[name].shape}")
 
-    identical = [n for n in em.claimed if core.canon(sdefs[n]) == core.canon(cdefs[n])]
+    # A same-spelled private read alone says nothing about its producer.
+    shared = set(em.tid) | set(em.xid)
+    verbatim = set()
+    for d in cand.defs:
+        if (d.name in sdefs and core.canon(d) == core.canon(sdefs[d.name])
+                and all(n in shared or n in verbatim for n in core.reads_of(d.body))):
+            verbatim.add(d.name)
+    identical = [n for n in em.claimed if n in verbatim]
     todo = [n for n in em.claimed if n not in identical]
 
     out = ["# Generated by lemma.  The claim: the candidate computes what the spec computes.",
@@ -279,7 +291,8 @@ def laws(spec: Program, cand: Program) -> Laws:
         args = ", ".join([PRE_ARGS] + list(d.vars))
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
-    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps)
+    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
+                proof_header=_CUTS_MARK if cuts else "")
 
 
 def skeleton(l: Laws) -> str:
@@ -290,7 +303,7 @@ def skeleton(l: Laws) -> str:
         out.append(f"def L.{name}({', '.join(l.params + vs)}):")
         out.append("  ?TODO")
         out.append("")
-    return "\n".join(out)
+    return l.proof_header + "\n".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -306,6 +319,7 @@ class Result:
     identical: list[str] = field(default_factory=list)
     output: str = ""
     certificate: str | None = None  # accepted, automatically generated proof
+    obligations: Laws | None = field(default=None, repr=False)  # actual claims checked
 
 
 def bend_binary() -> str | None:
@@ -339,37 +353,90 @@ def screen(proof: str) -> str | None:
     return None
 
 
+_CUTS_MARK = "# lemma: intermediate proof steps\n"
+
+
+def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
+    from . import autoprove
+
+    try:
+        generated = autoprove.synthesize(spec, cand, obligations, cuts=cuts)
+    except (Unsupported, RecursionError) as e:
+        return Result(False, str(e), obligations.names, obligations.identical, obligations=obligations)
+    generated = obligations.proof_header + generated
+    result = _checked(obligations, generated, lemmas, timeout)
+    if result.ok:
+        result.certificate = generated
+    elif result.reason == "bend rejected the proof":
+        location = re.search(r"^Location: L\.(\w+)\s*$", result.output, re.M)
+        if location and location[1] in result.laws:
+            result.reason += f" of {location[1]}"
+    return result
+
+
 def check(spec: Program, cand: Program, proof: str | None = None, lemmas: str | None = None,
           timeout: float = 600) -> Result:
-    """Prove that the two IR programs agree, or check an explicitly supplied certificate."""
+    """Prove output equivalence, or replay a certificate against regenerated laws."""
+    from . import pointwise
+
     try:
-        l = laws(spec, cand)
-    except Unsupported as e:
-        return Result(False, f"unsupported: {e}")
-    if not l.names:
-        return Result(True, "every kernel is the spec's equation verbatim", [], l.identical)
-    if proof is None:
-        from . import autoprove
+        spec, cand = _proof_programs(spec, cand)
+        public = _laws(spec, cand)
+        private = {d.name for d in spec.defs} - set(spec.outputs)
+        has_cuts = any(d.name in private for d in cand.defs)
+        if proof is not None:
+            if proof.startswith(pointwise.MARK):
+                return _checked(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
+            if proof.startswith(_CUTS_MARK):
+                return _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout)
+            replay = _checked(public, proof, lemmas, timeout)
+            if not replay.ok and has_cuts and replay.reason == "bend rejected the proof":
+                # Older modular certificates predate the proof-method header.
+                legacy = _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout)
+                if legacy.ok:
+                    return legacy
+            return replay
+        if not public.names:
+            return _checked(public, "", lemmas, timeout)
+
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            return max(0.0, deadline - time.monotonic())
+
+        result = _symbolic(spec, cand, public, False, lemmas, remaining())
+        if result.ok or result.reason in ("bend is not installed", "bend timed out"):
+            return result
+        if has_cuts:
+            # Optional helper claims can split a large proof. A failed
+            # correspondence never becomes a reason to reject the candidate.
+            modular = _symbolic(spec, cand, _laws(spec, cand, cuts=True), True, lemmas, remaining())
+            if modular.ok:
+                return modular
         try:
-            generated = autoprove.synthesize(spec, cand, l)
-        except Unsupported as e:
-            return Result(False, str(e), l.names, l.identical)
-        # Use the same independent checker as an explicit certificate: it
-        # regenerates the claims from the IR supplied to check().
-        result = check(spec, cand, generated, lemmas, timeout)
-        if result.ok:
-            result.certificate = generated
-        elif result.reason == "bend rejected the proof":
-            location = re.search(r"^Location: L\.(\w+)\s*$", result.output, re.M)
-            if location and location[1] in result.laws:
-                result.reason += f" of {location[1]}"
-        return result
+            finite = pointwise.Problem(spec, cand)
+            generated = finite.certificate()
+        except (Unsupported, RecursionError) as e:
+            result.output = (result.output + "\n" + str(e)).strip()
+            return result
+        checked = _checked(finite.laws, generated, lemmas, remaining())
+        if checked.ok:
+            checked.certificate = generated
+        return checked
+    except (Unsupported, RecursionError) as e:
+        return Result(False, f"unsupported: {e}")
+
+
+def _checked(l: Laws, proof: str, lemmas, timeout) -> Result:
+    if not l.names:
+        return Result(True, "every output is the spec's equation verbatim", [], l.identical, obligations=l)
     if not proof.strip():
         return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
     bad = screen(proof)
     if bad:
         return Result(False, bad, l.names, l.identical)
-    missing = [n for n in l.names if not re.search(rf"^def L\.{re.escape(n)}\(", proof, re.M)]
+    defined = set(re.findall(r"^def L\.(\w+)\(", proof, re.M))
+    missing = [n for n in l.names if n not in defined]
     if missing:
         return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical)
     bend = bend_binary()
@@ -395,4 +462,4 @@ def check(spec: Program, cand: Program, proof: str | None = None, lemmas: str | 
             return Result(False, f"could not run Bend: {e}", l.names, l.identical)
     text = (r.stdout + r.stderr).strip()
     ok = r.returncode == 0 and "ALL PROOFS CHECK" in r.stdout and "SOME PROOFS FAIL" not in text
-    return Result(ok, "ALL PROOFS CHECK" if ok else "bend rejected the proof", l.names, l.identical, text)
+    return Result(ok, "ALL PROOFS CHECK" if ok else "bend rejected the proof", l.names, l.identical, text, obligations=l)

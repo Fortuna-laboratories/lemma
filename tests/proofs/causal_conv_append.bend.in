@@ -1,0 +1,34 @@
+import Base
+import ./Prelude.bend as P
+import ./Lemmas.bend as Lem
+import ./LAWS.bend as L
+
+# Pull a common scale out of a sum of any length.
+def scale_sum(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~zero: R,
+              ~scale: R, ~f: @+i: Nat -> R,
+              ~base: {zero == mul(scale, zero) : R},
+              ~dist: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R},
+              +n: Nat) -> {P.sum(~R, ~add, ~zero, ~(+j => mul(scale, f(j))), n) == mul(scale, P.sum(~R, ~add, ~zero, ~f, n)) : R}:
+  match n:
+    case 0n:
+      base
+    case 1n+p:
+      +s = P.sum(~R, ~add, ~zero, ~f, p)
+      +scaled = P.sum(~R, ~add, ~zero, ~(+j => mul(scale, f(j))), p)
+      +term = mul(scale, f(p))
+      ih = scale_sum(~R, ~add, ~mul, ~zero, ~scale, ~f, ~base, ~dist, p)
+      lifted = Equal.cong(R, R, x => add(x, term), scaled, mul(scale, s), ih)
+      factored = Equal.sym(R, mul(scale, add(s, f(p))), add(mul(scale, s), term), dist(scale, s, f(p)))
+      Equal.trans(R, add(scaled, term), add(mul(scale, s), term), mul(scale, add(s, f(p))), lifted, factored)
+
+# The test fills in the tensor indices and symbolic dimension from LAWS.bend.
+# Both programs then add the new token to the two sides of scale_sum.
+def L.eq_ret1($params):
+  +scale = $decay
+  +length = $length
+  +unscaled = P.sum(~R, ~add, ~(c(0n)), ~(+j => $term), length)
+  +scaled = P.sum(~R, ~add, ~(c(0n)), ~(+j => mul(scale, $term)), length)
+  base = Equal.sym(R, mul(scale, c(0n)), c(0n),
+                   Lem.mul_zero(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, scale))
+  factored = scale_sum(~R, ~add, ~mul, ~(c(0n)), ~(scale), ~(+j => $term), ~(base), ~distrib, length)
+  Equal.cong(R, R, x => add($token, x), scaled, mul(scale, unscaled), factored)

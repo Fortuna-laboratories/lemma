@@ -78,7 +78,7 @@ def test_laws_for_a_verbatim_candidate():
     k = trace()
     cand = cuda.lift(cuda.emit(k.ir), k.ir)
     l = prove.laws(k.ir, cand)
-    assert l.names == [] and l.identical == ["t0", "ret"]
+    assert l.names == [] and l.identical == ["ret"]
     assert "law " not in l.text
 
 
@@ -292,7 +292,7 @@ def test_verbatim_candidate_needs_no_proof(monkeypatch):
     monkeypatch.setenv("LEMMA_BEND", "/bin/false")
     k = trace()
     r = prove.check(k.ir, cuda.lift(cuda.emit(k.ir), k.ir), "")
-    assert r.ok and r.laws == [] and r.identical == ["t0", "ret"]
+    assert r.ok and r.laws == [] and r.identical == ["ret"]
 
 
 # -- Bend ---------------------------------------------------------------------------------------------

@@ -61,3 +61,39 @@ def test_empty_sum_equals_its_initial_value():
     cand = core.Program(inputs, [core.Def("out", (), (), initial)], ["out"])
     result = prove.check(spec, cand)
     assert result.ok, result
+
+
+@needs_bend
+def test_same_private_name_can_have_a_different_shape_and_value():
+    x = core.Read("x", ())
+    args = [core.Input("x", ())]
+    spec = core.Program(args, [
+        core.Def("tmp", (), (), core.Add(x, x)),
+        core.Def("out", (), (), core.Read("tmp", ())),
+    ], ["out"])
+    cand = core.Program(args, [
+        core.Def("tmp", ("i",), (2,), x),
+        core.Def("out", (), (), core.Add(core.Read("tmp", (core.IConst(0),)), core.Read("tmp", (core.IConst(1),)))),
+    ], ["out"])
+    assert prove.laws(spec, cand).names == ["eq_out"]
+    assert prove.check(spec, cand).ok
+
+
+@needs_bend
+def test_identical_output_instruction_cannot_hide_a_changed_dependency():
+    x, tmp = core.Read("x", ()), core.Read("tmp", ())
+    args = [core.Input("x", ())]
+    out = core.Def("out", (), (), tmp)
+    spec = core.Program(args, [core.Def("tmp", (), (), x), out], ["out"])
+    cand = core.Program(args, [core.Def("tmp", (), (), core.Neg(x)), out], ["out"])
+    assert prove.laws(spec, cand).names == ["eq_out"]
+    assert not prove.check(spec, cand).ok
+
+
+@needs_bend
+def test_division_cancellation_requires_nonzero_evidence():
+    x = core.Read("x", ())
+    args = [core.Input("x", ())]
+    spec = core.Program(args, [core.Def("out", (), (), core.Mul(x, core.Fn("recip", x)))], ["out"])
+    cand = core.Program(args, [core.Def("out", (), (), core.ONE)], ["out"])
+    assert not prove.check(spec, cand).ok

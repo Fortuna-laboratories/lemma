@@ -430,3 +430,22 @@ def test_normalize_rounds_constants_to_float32(c):
         assert body == core.Const(0.0)                       # a * 0 is 0: nothing left to round
     else:
         assert body.b == core.Const(float(np.float32(c))) and body.b.value != 0.0 and np.isfinite(body.b.value)
+
+
+def test_select_and_narrow_match_numpy():
+    data = np.arange(24, dtype=float).reshape(2, 3, 4)
+    x = T(data)
+    np.testing.assert_array_equal(x.select(1, -1).numpy(), data[:, -1])
+    np.testing.assert_array_equal(x.narrow(-1, -3, 2).numpy(), data[..., 1:3])
+    assert x.narrow(1, 3, 0).shape == (2, 0, 4)
+    with pytest.raises(IndexError):
+        x.select(1, 3)
+    with pytest.raises(IndexError):
+        x.narrow(1, 2, 2)
+
+
+def test_tensor_slices_match_numpy():
+    data = np.arange(24, dtype=float).reshape(2, 3, 4)
+    x = T(data)
+    for key in ((slice(None), slice(2)), (1, slice(-2, 20), -1), (slice(2, 1),)):
+        np.testing.assert_array_equal(x[key].numpy(), data[key])

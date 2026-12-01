@@ -13,7 +13,7 @@
 
 The accepted subset:
 
-    // lemma: shape 4 128          (only for a buffer the spec doesn't have)
+    // lemma: shape 4 128          (optional layout for a private buffer)
     __global__ void NAME(float* out, const float* a, const int* y, ...) {
         int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= N) return;
@@ -793,8 +793,7 @@ def signatures(src: str) -> list[tuple[str, list[str], int]]:
 def lift(src: str, spec: Program) -> Program:
     """Lift CUDA source into a program with the spec's inputs and outputs.
 
-    A kernel named like a tensor of the spec claims to compute that tensor;
-    any other kernel computes a temporary.  Raises `Reject` if any kernel is
+    Outputs have the declared interface shape. Private buffers may choose their layout.  Raises `Reject` if any kernel is
     outside the subset.
     """
     directives = {}
@@ -824,9 +823,15 @@ def lift(src: str, spec: Program) -> Program:
             if kinds[pname] != ("index" if ty == "int" else "real"):
                 raise Reject(f"{name}: {pname} is a {kinds[pname]} buffer")
             mine_shapes[pname], mine_kinds[pname] = shapes[pname], kinds[pname]
-        shape = spec_shapes.get(name, directives.get(name, (n,)))
-        if name in spec_shapes and name in directives and directives[name] != shape:
-            raise Reject(f"{name}: the spec says shape {list(shape)}")
+        if name in spec.outputs:
+            shape = spec_shapes[name]
+            if name in directives and directives[name] != shape:
+                raise Reject(f"{name}: the spec says shape {list(shape)}")
+        else:
+            # Older CUDA omits layout directives for same-named buffers. Use
+            # that compatible layout as a hint only; the memory is flat.
+            hint = spec_shapes.get(name, (n,))
+            shape = directives.get(name, hint if core._size(hint) == n else (n,))
         if core._size(shape) != n or any(s < 1 for s in shape):
             raise Reject(f"{name}: guard is i >= {n}, but shape {list(shape)} has {core._size(shape)} elements")
         if not stmts or stmts[-1][0] != "store" or stmts[-1][1] != "out" or stmts[-1][2] != ("var", "i"):

@@ -15,6 +15,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LEMMA_CACHE", str(tmp_path / "lemma-cache"))
     monkeypatch.setenv("LEMMA_QUIET", "1")
     monkeypatch.setenv("LEMMA_DEVICE", "cpu")
+    monkeypatch.setenv("LEMMA_LLM", "0")
     lm.manual_seed(0)
     yield
 

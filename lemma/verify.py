@@ -18,6 +18,8 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import subprocess
+import tempfile
 
 import numpy as np
 
@@ -73,7 +75,8 @@ def attach(kernel, fn, *, fuse=False) -> None:
     try:
         os.makedirs(d, exist_ok=True)
         _write(os.path.join(d, "spec.lm"), spec.text())
-        _write(os.path.join(d, "spec.cu"), cuda.emit(spec))
+        baseline = cuda.emit(spec)
+        _write(os.path.join(d, "spec.cu"), baseline)
     except (OSError, cuda.Reject) as e:
         lines.append(f"cache unavailable ({e})")
         d = None
@@ -89,13 +92,38 @@ def attach(kernel, fn, *, fuse=False) -> None:
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
+    generated = False
+    generation_error = None
+    if src is None and d and os.environ.get("LEMMA_LLM", "1") != "0":
+        from . import llm
+        try:
+            src = llm.propose(fn, spec.text(), baseline)
+            if not src:
+                raise ValueError("empty model response")
+            generated = True
+            lines.append("proposed by Codex")
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            src = None
+            generation_error = f"LLM generation failed: {e}"
+            lines.append(generation_error)
     certificate = None
     if src is None:
-        kernel.status, kernel.detail = "reference", "no candidate"
+        kernel.status, kernel.detail = "reference", generation_error or "no candidate"
         if device == "gpu" and gpu.available():
             _install(kernel, spec, "gpu", lines, "naive kernels")
     else:
         certificate = _candidate(kernel, d, src, device, lines)
+        if generated and kernel.status == "verified":
+            # Publish only a complete, verified file. Preserve concurrent proposals.
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=d) as draft:
+                    draft.write(src)
+                    draft.flush()
+                    os.link(draft.name, os.path.join(d, "candidate.cu"))
+            except FileExistsError:
+                pass
+            except OSError as e:
+                lines.append(f"could not cache generated candidate: {e}")
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -123,16 +151,17 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
     lines.append(f"candidate: {len(cand.defs)} kernels, cost {core.cost(cand):,} scalar ops")
     try:
         l = prove.laws(spec, cand)
-        for f in ("Prelude.bend", "Lemmas.bend"):
-            shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))
-        _write(os.path.join(d, "LAWS.bend"), l.text)
-        _write(os.path.join(d, "candidate.lm"), cand.text())
-        _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
-        lines.append(f"  {len(l.identical)} kernels are the spec's equation verbatim, {len(l.names)} need a proof")
     except prove.Unsupported as e:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
         return
     r = prove.check(spec, cand)
+    l = r.obligations or l
+    for f in ("Prelude.bend", "Lemmas.bend"):
+        shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))
+    _write(os.path.join(d, "LAWS.bend"), l.text)
+    _write(os.path.join(d, "candidate.lm"), cand.text())
+    _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
+    lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         lines.append(r.output)
