@@ -1,8 +1,28 @@
 """Modules.  `Linear` below is the spec people read: it is ordinary lemma code."""
 
+import weakref
+
 from .. import types
 from ..tensor import PARAMS, Tensor, rand, zeros
 from ..types import einsum
+
+
+# Python lists can be mutated through aliases without going through __setattr__.
+_list_owners = weakref.WeakValueDictionary()
+
+
+def _register(parameter):
+    parameter.is_param = True
+    PARAMS.add(parameter)
+
+
+def _refresh_list_parameters():
+    for module in list(_list_owners.values()):
+        for value in vars(module).values():
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, Tensor) and not item.is_param:
+                        _register(item)
 
 
 class Module:
@@ -23,14 +43,14 @@ class Module:
 
     def __setattr__(self, name, value):
         if isinstance(value, Tensor):
-            value.is_param = True
             value.axes = types.attr_labels(self, name, value)
-            PARAMS.add(value)
+            _register(value)
         elif isinstance(value, (list, tuple)):
+            if isinstance(value, list):
+                _list_owners[id(self)] = self
             for item in value:
                 if isinstance(item, Tensor):
-                    item.is_param = True
-                    PARAMS.add(item)
+                    _register(item)
         object.__setattr__(self, name, value)
 
     def _axis_sizes(self):
@@ -47,6 +67,8 @@ class Module:
                     if isinstance(item, Module):
                         yield from item.named_parameters(f"{prefix}{name}.{k}.")
                     elif isinstance(item, Tensor):
+                        if not item.is_param:
+                            _register(item)
                         yield f"{prefix}{name}.{k}", item
 
     def parameters(self) -> list[Tensor]:

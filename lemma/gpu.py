@@ -1,11 +1,9 @@
 """Run CUDA kernels.  Optional: needs cupy (which compiles through NVRTC)."""
 from __future__ import annotations
 
-import re
-
 import numpy as np
 
-from . import cuda
+from . import core, cuda, prove, reduction
 from .core import Program
 
 BLOCK = 256
@@ -20,16 +18,30 @@ def available() -> bool:
 
 
 class GpuProgram:
-    """A program's kernels, compiled once, launched in order on every call.
-    The text compiled here is the text the front-end lifted and Bend checked."""
+    """Compile once, then launch in dependency order on every call."""
 
-    def __init__(self, src: str, prog: Program):
+    def __init__(self, src: str, prog: Program, *, cooperative: bool = False):
         import cupy as cp
         self.cp = cp
         self.prog = prog
         self.sigs = cuda.signatures(src)
         self.module = cp.RawModule(code='extern "C" {\n' + src + "\n}\n", options=("--std=c++14",))
-        self.kernels = [self.module.get_function(name) for name, _, _ in self.sigs]
+        self.launches = []
+        scheduled = []
+        for name, reads, n in self.sigs:
+            d = prog.get(name)
+            plan = reduction.row_reduction(d, prog) if cooperative and d is not None else None
+            if plan is not None and reduction.certified(plan[0], prove.bend_binary()):
+                width, square = plan
+                kernel = cp.RawKernel(reduction.source(width, square), "lemma_row_sum")
+                reads = list(dict.fromkeys(core.reads_of(d.body)))
+                grid, block = n, width   # a whole block owns each output row
+                scheduled.append(name)
+            else:
+                kernel = self.module.get_function(name)
+                grid, block = (n + BLOCK - 1) // BLOCK, BLOCK
+            self.launches.append((name, reads, n, kernel, grid, block))
+        self.cooperative_names = tuple(scheduled)
 
     def __call__(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         cp = self.cp
@@ -42,8 +54,8 @@ class GpuProgram:
                 bufs[i.name] = cp.asarray(a.reshape(-1), dtype=cp.int32)
             else:
                 bufs[i.name] = cp.asarray(a.reshape(-1), dtype=cp.float32)
-        for (name, reads, n), k in zip(self.sigs, self.kernels):
+        for name, reads, n, kernel, grid, block in self.launches:
             out = cp.empty(n, dtype=cp.float32)
-            k(((n + BLOCK - 1) // BLOCK,), (BLOCK,), (out, *[bufs[r] for r in reads]))
+            kernel((grid,), (block,), (out, *[bufs[r] for r in reads]))
             bufs[name] = out
         return {name: cp.asnumpy(bufs[name]) for name in self.prog.outputs}

@@ -102,12 +102,22 @@ class Fn(Expr):
 
 
 @dataclass(frozen=True, slots=True)
-class Sum(Expr):
-    """init + the sum of `body` for var in [0, size).  Unordered."""
+class Reduction(Expr):
+    """Fold a bounded index range from an initial value."""
     var: str
     size: int
     body: Expr
+    init: Expr
+
+
+@dataclass(frozen=True, slots=True)
+class Sum(Reduction):
     init: Expr = Const(0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class Max(Reduction):
+    """Maximum of init and every body element."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,9 +273,9 @@ def subst(e: Expr, m: dict[str, IExpr]) -> Expr:
         return Neg(subst(e.a, m))
     if isinstance(e, Fn):
         return Fn(e.name, subst(e.a, m))
-    if isinstance(e, Sum):
+    if isinstance(e, Reduction):
         inner = {k: v for k, v in m.items() if k != e.var} if e.var in m else m
-        return Sum(e.var, e.size, subst(e.body, inner), subst(e.init, m))
+        return type(e)(e.var, e.size, subst(e.body, inner), subst(e.init, m))
     if isinstance(e, Select):
         return Select(subst_i(e.i, m), subst_i(e.j, m), subst(e.a, m), subst(e.b, m))
     if isinstance(e, Rand):
@@ -297,8 +307,8 @@ def map_reads(e, fr, fi):
             return Neg(g(x.a))
         if isinstance(x, Fn):
             return Fn(x.name, g(x.a))
-        if isinstance(x, Sum):
-            return Sum(x.var, x.size, g(x.body), g(x.init))
+        if isinstance(x, Reduction):
+            return type(x)(x.var, x.size, g(x.body), g(x.init))
         if isinstance(x, Select):
             return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
         if isinstance(x, Rand):
@@ -334,7 +344,7 @@ def consts_of(e: Expr) -> set[float]:
             g(x.a); g(x.b)
         elif isinstance(x, (Neg, Fn)):
             g(x.a)
-        elif isinstance(x, Sum):
+        elif isinstance(x, Reduction):
             g(x.body); g(x.init)
         elif isinstance(x, Select):
             g(x.a); g(x.b)
@@ -364,7 +374,7 @@ def ints_of(e: Expr) -> set[int]:
             g(x.a); g(x.b)
         elif isinstance(x, (Neg, Fn)):
             g(x.a)
-        elif isinstance(x, Sum):
+        elif isinstance(x, Reduction):
             out.add(x.size); g(x.body); g(x.init)
         elif isinstance(x, Select):
             gi(x.i); gi(x.j); g(x.a); g(x.b)
@@ -390,10 +400,10 @@ def canon(d: Def) -> Def:
         return f"v{counter[0] - 1}"
 
     def g(x: Expr, m: dict[str, IExpr]) -> Expr:
-        if isinstance(x, Sum):
+        if isinstance(x, Reduction):
             init = g(x.init, m)
             v = fresh()
-            return Sum(v, x.size, g(x.body, {**m, x.var: IVar(v)}), init)
+            return type(x)(v, x.size, g(x.body, {**m, x.var: IVar(v)}), init)
         if isinstance(x, Const):
             return x
         if isinstance(x, Read):
@@ -452,6 +462,8 @@ def pe(e: Expr, prec: int = 0) -> str:
         return f"-{pe(e.a, 3)}"
     if isinstance(e, Fn):
         return f"{e.name}({pe(e.a)})"
+    if isinstance(e, Max):
+        return f"max[{e.var}:{e.size}](init={pe(e.init)}, {pe(e.body)})"
     if isinstance(e, Sum):
         head = f"sum[{e.var}:{e.size}]({pe(e.body)})"
         if e.init != ZERO:
@@ -560,7 +572,7 @@ def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
         if isinstance(x, Fn):
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 return _NP_FN[x.name](g(x.a, depth))
-        if isinstance(x, Sum):
+        if isinstance(x, Reduction):
             init = g(x.init, depth)
             saved = ienv.get(x.var)
             ienv[x.var] = np.arange(x.size, dtype=np.intp).reshape((x.size,) + (1,) * depth)
@@ -569,6 +581,8 @@ def evaluate(d: Def, env: dict[str, np.ndarray]) -> np.ndarray:
                 del ienv[x.var]
             else:
                 ienv[x.var] = saved
+            if isinstance(x, Max):
+                return np.fmax(init, np.fmax.reduce(r, axis=0) if r.ndim == depth + 1 else r)
             if r.ndim == depth + 1 and r.shape[0] == x.size:
                 total = r.sum(axis=0)
             elif r.ndim == depth + 1:        # that axis is another variable's, of size 1 here
@@ -622,7 +636,7 @@ def cost_expr(e: Expr) -> int:
         return 1 + cost_expr(e.a) + cost_expr(e.b)
     if isinstance(e, (Neg, Fn)):
         return 1 + cost_expr(e.a)
-    if isinstance(e, Sum):
+    if isinstance(e, Reduction):
         return cost_expr(e.init) + e.size * (1 + cost_expr(e.body))
     if isinstance(e, Select):
         return 1 + cost_expr(e.a) + cost_expr(e.b)
@@ -748,11 +762,11 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
             return Const(-a.value) if isinstance(a, Const) else Neg(a)
         if isinstance(x, Fn):
             return Fn(x.name, g(x.a, m))
-        if isinstance(x, Sum):
-            if x.size == 1:
+        if isinstance(x, Reduction):
+            if isinstance(x, Sum) and x.size == 1:
                 return add(g(x.init, m), g(x.body, {**m, x.var: IConst(0)}))
             inner = {k: v for k, v in m.items() if k != x.var}
-            return Sum(x.var, x.size, g(x.body, inner), g(x.init, m))
+            return type(x)(x.var, x.size, g(x.body, inner), g(x.init, m))
         if isinstance(x, Select):
             i, j = gi(x.i, m), gi(x.j, m)
             if i == j:

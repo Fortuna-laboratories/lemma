@@ -37,10 +37,11 @@ buffers it reads.  What makes the lift sound:
 * Text is cut into tokens the way C cuts it; comments are removed the way C
   removes them; backslashes, trigraphs, the preprocessor, non-ASCII bytes and
   float literals without an `f` suffix are refused.
-* A loop may only accumulate (`s += e`) into variables declared outside it,
+* A sum loop may only accumulate (`s += e`) into variables declared outside it,
   and `e` may not read an accumulator of that loop.  Such a loop is a sum; no
   other loop-carried state is accepted.  (Nested accumulation is read as a
-  nested sum, which uses associativity of real addition.)
+  nested sum, which uses associativity of real addition.) A max loop has the
+  single update `s = fmaxf(s, e)`, with the same restriction on e.
 """
 from __future__ import annotations
 
@@ -136,7 +137,7 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
             if e.name == "recip":
                 return f"(1.0f / {a})"
             return f"{e.name}f({a})"
-        if isinstance(e, Sum):
+        if isinstance(e, core.Reduction):
             k = counter[0]
             counter[0] += 1
             names[e.var] = f"k{k}"
@@ -145,7 +146,10 @@ def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str
             inner: list[str] = []
             term = g(e.body, ind + "    ", inner)
             out.extend(inner)
-            out.append(f"{ind}    s{k} += {term};")
+            if isinstance(e, core.Max):
+                out.append(f"{ind}    s{k} = fmaxf(s{k}, {term});")
+            else:
+                out.append(f"{ind}    s{k} += {term};")
             out.append(f"{ind}}}")
             return f"s{k}"
         if isinstance(e, Select):
@@ -550,13 +554,25 @@ class _Lifter:
                 self.declare(v, "int", IVar(k))
                 self.ranges[k] = n
                 inner = _Loop(targets, {})
-                self.run(body, inner, {v})
+                # A max fold has exactly one update. Its operand is checked with
+                # every accumulator poisoned, just like a sum term.
+                match body:
+                    case [("assign", acc, "=", ("call", "fmaxf", [("var", acc_read), term]))] if acc == acc_read:
+                        if acc not in local:
+                            self.fail("a max accumulator must be initialized in the enclosing scope")
+                        maximum = core.Max(k, n, self.fx(term), saved[acc][1])
+                    case _:
+                        maximum = None
+                        self.run(body, inner, {v})
                 del self.ranges[k]
                 for name in _declared(body) | {v}:
                     self.env.pop(name, None)     # out of scope
                     self.declared.discard(name)
                 for t in targets:
                     self.env[t] = saved[t]
+                    if maximum is not None:
+                        self.env[t] = ("float", maximum)
+                        continue
                     terms = inner.deltas.get(t, [])
                     total: Expr = terms[0]
                     for x in terms[1:]:
@@ -701,12 +717,12 @@ def _layout(d: Def, shapes, bounds) -> Def:
             return Neg(g(x.a))
         if isinstance(x, Fn):
             return Fn(x.name, g(x.a))
-        if isinstance(x, Sum):
+        if isinstance(x, core.Reduction):
             init = g(x.init)
             ranges[x.var] = x.size
             body = g(x.body)
             del ranges[x.var]
-            return Sum(x.var, x.size, body, init)
+            return type(x)(x.var, x.size, body, init)
         if isinstance(x, Select):
             hi(x.i), hi(x.j)
             return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
@@ -728,8 +744,8 @@ def _map_index(e: Expr, f) -> Expr:
         return Neg(_map_index(e.a, f))
     if isinstance(e, Fn):
         return Fn(e.name, _map_index(e.a, f))
-    if isinstance(e, Sum):
-        return Sum(e.var, e.size, _map_index(e.body, f), _map_index(e.init, f))
+    if isinstance(e, core.Reduction):
+        return type(e)(e.var, e.size, _map_index(e.body, f), _map_index(e.init, f))
     if isinstance(e, Select):
         return Select(f(e.i), f(e.j), _map_index(e.a, f), _map_index(e.b, f))
     raise TypeError(e)

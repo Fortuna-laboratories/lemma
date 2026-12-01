@@ -6,8 +6,8 @@ Each traced function gets a directory next to the file that defines it:
         spec.lm          the spec, in the core calculus
         spec.cu          its naive lowering to CUDA (what a candidate must beat)
         candidate.cu     CUDA written by an LLM            (optional)
-        PROOF.bend       its proof of equality, in Bend    (optional)
-        LAWS.bend        the claim that proof must fill    (generated)
+        LAWS.bend        the required equalities           (generated)
+        PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
 
 A candidate runs only if the front-end can lift it and Bend accepts the
@@ -52,12 +52,14 @@ def _read(path: str) -> str | None:
 def _close(a: dict, b: dict, names) -> str | None:
     for n in names:
         x, y = np.asarray(a[n], dtype=np.float64).reshape(-1), np.asarray(b[n], dtype=np.float64).reshape(-1)
-        if not np.allclose(x, y, rtol=2e-3, atol=1e-5, equal_nan=True):
-            return f"{n} differs by up to {np.nanmax(np.abs(x - y)):.3g}"
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            return f"{n} has a nonfinite candidate or reference value"
+        if not np.allclose(x, y, rtol=2e-3, atol=1e-5):
+            return f"{n} differs by up to {np.max(np.abs(x - y)):.3g}"
     return None
 
 
-def attach(kernel, fn) -> None:
+def attach(kernel, fn, *, fuse=False) -> None:
     """Find, verify and install a candidate for a freshly traced kernel."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
@@ -78,27 +80,47 @@ def attach(kernel, fn) -> None:
     kernel.dir = d
 
     src = _read(os.path.join(d, "candidate.cu")) if d else None
+    if src is None and d and fuse:
+        from . import fusion
+        proposal = fusion.propose(spec)
+        if proposal is not None:
+            try:
+                src = cuda.emit(proposal)
+                lines.append("proposed elementwise-to-sum fusion")
+            except cuda.Reject as e:
+                lines.append(f"could not lower fusion: {e}")
+    certificate = None
     if src is None:
         kernel.status, kernel.detail = "reference", "no candidate"
         if device == "gpu" and gpu.available():
-            _install(kernel, cuda.emit(spec), spec, "gpu", lines, "naive kernels")
+            _install(kernel, spec, "gpu", lines, "naive kernels")
     else:
-        _candidate(kernel, d, src, device, lines)
+        certificate = _candidate(kernel, d, src, device, lines)
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
+        proof_path = os.path.join(d, "PROOF.auto.bend")
+        if certificate:
+            _write(proof_path, certificate)
+        else:
+            # A previous proposal for this specialization may have been proved.
+            try:
+                os.unlink(proof_path)
+            except FileNotFoundError:
+                pass
         _write(os.path.join(d, "report.txt"), "\n".join(lines) + "\n")
     if not os.environ.get("LEMMA_QUIET"):
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
 
 
-def _candidate(kernel, d, src, device, lines) -> None:
+def _candidate(kernel, d, src, device, lines) -> str | None:
     spec = kernel.ir
     try:
         cand = cuda.lift(src, spec)
     except cuda.Reject as e:
         kernel.status, kernel.detail = "reference", f"candidate rejected by the front-end: {e}"
         return
+    lines.append(f"candidate: {len(cand.defs)} kernels, cost {core.cost(cand):,} scalar ops")
     try:
         l = prove.laws(spec, cand)
         for f in ("Prelude.bend", "Lemmas.bend"):
@@ -106,12 +128,11 @@ def _candidate(kernel, d, src, device, lines) -> None:
         _write(os.path.join(d, "LAWS.bend"), l.text)
         _write(os.path.join(d, "candidate.lm"), cand.text())
         _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
-    except prove.Unsupported:
-        pass
-    proof = _read(os.path.join(d, "PROOF.bend")) or ""
-    r = prove.check(spec, cand, proof)
-    lines.append(f"candidate: {len(cand.defs)} kernels, cost {core.cost(cand):,} scalar ops")
-    lines.append(f"  {len(r.identical)} kernels are the spec's equation verbatim, {len(r.laws)} need a proof")
+        lines.append(f"  {len(l.identical)} kernels are the spec's equation verbatim, {len(l.names)} need a proof")
+    except prove.Unsupported as e:
+        kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
+        return
+    r = prove.check(spec, cand)
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         lines.append(r.output)
@@ -119,16 +140,24 @@ def _candidate(kernel, d, src, device, lines) -> None:
     lines.append(f"  bend: {r.reason}")
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, src, cand, where, lines, f"proven candidate, {len(cand.defs)} kernels")
+    _install(kernel, cand, where, lines, f"proven candidate, {len(cand.defs)} kernels")
+    return r.certificate
 
 
-def _install(kernel, src, prog, where, lines, what) -> None:
+def _install(kernel, prog, where, lines, what) -> None:
     try:
-        run = gpu.GpuProgram(src, prog) if where == "gpu" else (lambda inputs: core.run(prog, inputs))
+        # Both backends consume the IR whose equations were checked. A difference
+        # between the candidate parser and the C++ compiler cannot change the run.
+        if where == "gpu":
+            run = gpu.GpuProgram(cuda.emit(prog), prog, cooperative=prog is not kernel.ir)
+            if run.cooperative_names:
+                lines.append("  cooperative reduction: " + ", ".join(run.cooperative_names))
+        else:
+            run = lambda inputs: core.run(prog, inputs)
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
         lines.append(f"  could not build: {e}")
         if where == "gpu" and prog is not kernel.ir:
-            return _install(kernel, src, prog, "cpu", lines, what)
+            return _install(kernel, prog, "cpu", lines, what)
         return
     # Defence in depth: the proof is about the reals, but a bug in the lifter
     # or the law generator would show up as different numbers.

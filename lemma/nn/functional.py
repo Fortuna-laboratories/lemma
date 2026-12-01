@@ -1,20 +1,44 @@
-"""Functions.  All of them are plain lemma code over the tensor operations."""
+"""Neural-network functions over lemma tensors and their element equations."""
 
-from ..tensor import Tensor
-from ..types import Index, Scalar
+from .. import core
+from ..tensor import Tensor, build, fresh
 
 
 def relu(x: Tensor) -> Tensor:
     return x.relu()
 
 
+def _center_logits(x: Tensor, dim: int) -> Tensor:
+    x._real("softmax")
+    axis = x._dim(dim)
+    v = x._v
+    width = x.shape[axis]
+    if width == 0:
+        raise ValueError("softmax needs a nonempty reduction axis")
+    shape = x.shape[:axis] + (1,) + x.shape[axis + 1:]
+
+    def row_max(*i):
+        k = fresh("k")
+        before, after = i[:axis], i[axis + 1:]
+        first = core.Read(v.name, before + (core.IConst(0),) + after)
+        term = core.Read(v.name, before + (core.IVar(k),) + after)
+        return core.Max(k, width, term, first)
+
+    # Softmax and log-softmax are invariant to any common row shift, so
+    # their derivative with respect to the shift is zero, including at ties.
+    # Hold it fixed in AD while retaining the data dependency in the trace.
+    shift = build(shape, row_max, [v], stop_gradient=True)
+    return x - Tensor(shift)
+
+
 def softmax[*Bs, N](x: Tensor[*Bs, N], dim: int = -1) -> Tensor[*Bs, N]:
-    e = x.exp()                              # no max subtraction: stability is the compiler's job
+    e = _center_logits(x, dim).exp()
     return e / e.sum(dim, keepdim=True)
 
 
 def log_softmax[*Bs, N](x: Tensor[*Bs, N], dim: int = -1) -> Tensor[*Bs, N]:
-    return softmax(x, dim).log()
+    centered = _center_logits(x, dim)
+    return centered - centered.exp().sum(dim, keepdim=True).log()
 
 
 def cross_entropy(logits: Tensor, target: Tensor) -> Tensor:

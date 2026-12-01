@@ -175,7 +175,7 @@ def test_cpu_device_keeps_the_interpreter(rng):
 @pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
 def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
     monkeypatch.setenv("LEMMA_DEVICE", "auto")
-    f, results = tp.run_with(tp.SWAPPED, tp.BY_ADD_COMM, rng)
+    f, results = tp.run_with(tp.SWAPPED, rng)
     assert f.status == "verified" and f.last.detail == "proven candidate, 1 kernels on the GPU"
     assert isinstance(f.last.executor, gpu.GpuProgram)
     for got, want in results:

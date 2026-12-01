@@ -109,6 +109,23 @@ def test_softmax_and_log_softmax(rng):
     fd_check(arrays, lambda h: (F.softmax(h.a, dim=0) * T(w)).sum())
 
 
+@pytest.mark.parametrize("shift", [0.0, 1000.0, -1000.0])
+def test_extreme_logits_have_finite_losses_and_shift_invariant_gradients(shift):
+    # The target in row 0 is 2000 below the maximum. Computing its
+    # log-probability by taking log(softmax) would lose it to underflow.
+    logits = np.array([[-1000., 1000., 1000.], [1., 2., 3.]])
+    target = np.array([0, 1])
+    h = Holder(a=logits + shift)
+    logp = logits - np.logaddexp.reduce(logits, axis=1, keepdims=True)
+    close(F.log_softmax(h.a), logp)
+    close(F.softmax(h.a), np.exp(logp))
+    loss = F.cross_entropy(h.a, lm.tensor(target))
+    close(loss, -logp[np.arange(2), target].mean())
+    loss.backward()
+    expected = (np.exp(logp) - np.eye(3)[target]) / 2
+    close(h.a.grad, expected)
+
+
 def test_log(rng):
     arrays = dict(a=rng.uniform(0.5, 3.0, (6,)))
     g = fd_check(arrays, lambda h: h.a.log().sum())
@@ -400,12 +417,8 @@ def test_sharing_a_value_inside_a_compiled_function_is_refused_by_backward():
         loss.backward()
         return loss
 
-    try:
-        with pytest.raises(RuntimeError, match="two parameters hold the same value"):
-            f(T(np.ones(3)))
-    finally:
-        m2.w.assign(T(np.zeros(3)))             # the aborted trace left the two handles sharing
-        m1.w.grad = m2.w.grad = None
+    with pytest.raises(RuntimeError, match="two parameters hold the same value"):
+        f(T(np.ones(3)))
     assert m1.w._v is not m2.w._v
     (m1.w * m1.w).sum().backward()
     close(m1.w.grad, 2 * w)
@@ -517,10 +530,6 @@ def test_training_parameters_in_a_list_compiled_equals_uncompiled(rng):
     assert all(not np.array_equal(p.numpy(), s) for p, s in zip(m1.parameters(), start))   # every one of them learned
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="a tensor becomes a parameter when the list holding it is assigned to the module; one "
-                   "appended to that list afterwards is listed by parameters() but is not in PARAMS, so "
-                   "backward() silently gives it no gradient")
 def test_tensor_appended_to_a_list_attribute_receives_gradients():
     class M(nn.Module):
         def __init__(self):
@@ -534,3 +543,19 @@ def test_tensor_appended_to_a_list_attribute_receives_gradients():
     close(m.ws[0].grad, [3.0, 4.0])
     assert m.ws[1].grad is not None
     close(m.ws[1].grad, [1.0, 2.0])
+
+
+def test_mutation_through_an_external_parameter_list_alias():
+    weights = []
+    m = nn.Module()
+    m.ws = weights
+    p = T([2.0, 3.0])
+    weights.append(p)
+    assert m.ws is weights
+    (p * p).sum().backward()  # no call to parameters() or access to the list via the module
+    close(p.grad, [4.0, 6.0])
+    q = T([4.0, 5.0])
+    weights[0] = q
+    (q * q).sum().backward()
+    close(q.grad, [8.0, 10.0])
+    assert m.parameters() == [q]

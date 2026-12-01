@@ -7,18 +7,21 @@ re-assigned (`opt.step()`) becomes an output.  The result is a pure `Program`
 in the core calculus: the spec.
 
 The spec is lowered naively to the flat IR and written next to your code
-(`.lemma/<name>-<hash>/`).  If a `candidate.cu` and a `PROOF.bend` are there,
-the CUDA is lifted to the same IR, Bend checks the proof that the two programs
-are equal, and only then does the candidate run.  Otherwise, or if anything
-fails, the spec itself runs.
+(`.lemma/<name>-<hash>/`). If `candidate.cu` is present, the compiler lifts it
+to the same IR and derives a certificate for any changed equations. Bend
+checks the certificate before admission. An unproved candidate falls back to
+the reference implementation.
 """
 from __future__ import annotations
 
+import dis
+import functools
 import hashlib
 import inspect
 import os
 import re
 import sys
+from types import CodeType
 
 import numpy as np
 
@@ -39,67 +42,139 @@ def _ident(path: str) -> str:
 
 
 _SCALARS = (int, float, bool, str, type(None))
+# These primitives can observe ambient Python state or the identity of a particular call.
+_DYNAMIC_BUILTINS = {"globals", "locals", "eval", "exec", "__import__", "vars", "getattr", "hasattr",
+                     "open", "input", "id", "hash"}
 
 
-def _settings(obj, path: str, out: list, seen: set, depth: int = 0) -> None:
-    """Plain Python values a trace bakes in (lr, betas, ...): part of the cache key."""
+@functools.lru_cache(maxsize=512)
+def _loads(code):
+    """Referenced globals and the literal attribute paths that follow a name load."""
+    globals_used, paths = {}, {}
+    instructions = list(dis.get_instructions(code))
+    for k, ins in enumerate(instructions):
+        if ins.opname == "LOAD_GLOBAL":
+            globals_used[ins.argval] = None
+        if ins.opname not in ("LOAD_GLOBAL", "LOAD_DEREF", "LOAD_FAST", "LOAD_FAST_BORROW"):
+            continue
+        attrs = []
+        k += 1
+        while k < len(instructions) and instructions[k].opname == "LOAD_ATTR":
+            attrs.append(instructions[k].argval)
+            k += 1
+        paths.setdefault(ins.argval, set()).add(tuple(attrs))
+    for const in code.co_consts:
+        if isinstance(const, CodeType):
+            nested_globals, nested_paths = _loads(const)
+            globals_used.update(dict.fromkeys(nested_globals))
+            for name, attrs in nested_paths.items():
+                paths.setdefault(name, set()).update(attrs)
+    return tuple(globals_used), paths
+
+
+def _captures(fn):
+    globals_used, paths = _loads(fn.__code__)
+    roots = [(n, c.cell_contents) for n, c in zip(fn.__code__.co_freevars, fn.__closure__ or ())]
+    roots.extend((n, fn.__globals__[n]) for n in globals_used if n in fn.__globals__)
+    # Reflective lookups can reach mutable state absent from the lexical names.
+    roots.extend((n, fn.__builtins__[n]) for n in globals_used
+                 if n in _DYNAMIC_BUILTINS and n not in fn.__globals__ and n in fn.__builtins__)
+    result = []
+    for name, obj in roots:
+        if not inspect.ismodule(obj):
+            result.append((name, obj))
+            continue
+        for attrs in sorted(paths.get(name, {()})):
+            path, value = name, obj
+            for attr in attrs:
+                if not inspect.ismodule(value) or attr not in vars(value):
+                    break
+                path, value = f"{path}_{attr}", vars(value)[attr]
+            result.append((path, value))
+    return result
+
+
+def _method_dependencies(obj):
+    """Class attributes and helper methods read by a module or optimizer."""
+    from .nn import Module
+    entrypoints = ("__call__",) if isinstance(obj, Module) else ("zero_grad", "step")
+    cls = type(obj)
+    pending = [n for n in entrypoints if inspect.isfunction(inspect.getattr_static(cls, n, None))]
+    visited = set()
+    missing = object()
+    while pending:
+        name = pending.pop()
+        if name in visited or name in vars(obj):
+            continue
+        visited.add(name)
+        member = inspect.getattr_static(cls, name, missing)
+        if member is missing:
+            continue
+        yield name, member
+        if inspect.isfunction(member):
+            body = inspect.unwrap(member)
+            package = body.__globals__.get("__package__") or ""
+            if package != "lemma" and not package.startswith("lemma."):
+                pending.extend(body.__code__.co_names)
+
+
+def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], tuple, str | None]:
+    """Collect tensor handles and snapshot the Python settings the trace specializes on."""
     from .nn import Module
     from .optim import Optimizer
-    if depth > 8 or id(obj) in seen:
-        return
-    if isinstance(obj, (Module, Optimizer)):
-        seen.add(id(obj))
-        for k, x in vars(obj).items():
-            if isinstance(x, _SCALARS) or (isinstance(x, tuple) and all(isinstance(y, _SCALARS) for y in x)):
-                out.append((f"{path}.{k}", x))
-            else:
-                _settings(x, f"{path}.{k}", out, seen, depth + 1)
-    elif isinstance(obj, (list, tuple)):
-        for k, x in enumerate(obj):
-            _settings(x, f"{path}.{k}", out, seen, depth + 1)
 
+    cells: list[tuple[str, Tensor]] = []
+    seen: dict[int, int] = {}
+    opaque = None
 
-def _walk(obj, path: str, out: list, seen: set, depth: int = 0) -> None:
-    from .nn import Module
-    from .optim import Optimizer
-    if depth > 8 or id(obj) in seen:
-        return
-    seen.add(id(obj))
-    if isinstance(obj, Tensor):
-        out.append((path, obj))
-    elif isinstance(obj, (list, tuple)):
-        for k, x in enumerate(obj):
-            _walk(x, f"{path}_{k}", out, seen, depth + 1)
-    elif isinstance(obj, dict):
-        for k, x in obj.items():
-            _walk(x, f"{path}_{k}", out, seen, depth + 1)
-    elif isinstance(obj, (Module, Optimizer)):
-        for k, x in vars(obj).items():
-            _walk(x, f"{path}_{k}", out, seen, depth + 1)
+    def walk(obj, path):
+        nonlocal opaque
+        # Include type: Python branches can distinguish True, 1 and 1.0.
+        if type(obj) in _SCALARS:
+            value = obj.hex() if isinstance(obj, float) else obj
+            return type(obj), value
+        if id(obj) in seen:
+            return "ref", seen[id(obj)]
+        seen[id(obj)] = len(seen)
+        if isinstance(obj, Tensor):
+            cells.append((path, obj))
+            return Tensor, obj
+        if type(obj) in (tuple, list):
+            return type(obj), tuple(walk(x, f"{path}_{k}") for k, x in enumerate(obj))
+        if type(obj) is dict or isinstance(obj, (Module, Optimizer)):
+            items = obj.items() if isinstance(obj, dict) else vars(obj).items()
+            # Preserve insertion order: Python code may iterate through the entries.
+            fields = tuple((walk(k, f"{path}_key"), walk(x, f"{path}_{k}")) for k, x in items)
+            members = _method_dependencies(obj) if isinstance(obj, (Module, Optimizer)) else ()
+            return type(obj), fields, tuple((n, walk(v, f"{path}_{n}")) for n, v in members)
+        if isinstance(obj, Compiled):
+            return walk(obj.fn, path)  # nested compiled calls are traced inline
+        if inspect.isfunction(obj):
+            # Lemma primitives implement the language. Only user Python functions
+            # specialize on their environment, including ones wrapped by types.checked.
+            package = obj.__globals__.get("__package__") or ""
+            if package == "lemma" or package.startswith("lemma."):
+                if hasattr(obj, "__wrapped__"):
+                    return walk(obj.__wrapped__, path)
+                return obj
+            env = _captures(obj)
+            env.extend((("defaults", obj.__defaults__), ("kwdefaults", obj.__kwdefaults__)))
+            return obj, obj.__code__, tuple((n, walk(v, f"{path}_{n}")) for n, v in env)
+        # Axis types and lemma's typed rearrange/einsum objects are language primitives.
+        if obj is types.rearrange or obj is types.einsum or isinstance(obj, (types.TypeVar, types.TypeVarTuple)):
+            return obj
+        if isinstance(obj, type) and (obj.__module__ == "builtins" or obj.__module__.startswith("lemma.")):
+            return obj
+        if inspect.ismethod(obj):
+            return walk(obj.__self__, path), walk(obj.__func__, path)
+        opaque = opaque or path
+        return None
 
-
-def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], list]:
-    """Every tensor handle the function can reach through modules and
-    optimizers: its arguments, its closure and the globals it names."""
-    from .nn import Module
-    from .optim import Optimizer
-    roots: list[tuple[str, object]] = [(n, v) for n, v in bound.items() if not isinstance(v, Tensor)]
-    code = fn.__code__
-    if fn.__closure__:
-        roots += [(n, c.cell_contents) for n, c in zip(code.co_freevars, fn.__closure__)]
-    roots += [(n, fn.__globals__[n]) for n in code.co_names if n in fn.__globals__]
-    out: list[tuple[str, Tensor]] = []
-    seen: set[int] = set()
-    roots = [(n, v) for n, v in roots if isinstance(v, (Module, Optimizer, Tensor, list, tuple, dict))]
-    for first in (True, False):                  # modules first: their names are the nicest
-        for name, value in roots:
-            if isinstance(value, Module) == first:
-                _walk(value, name, out, seen)
-    settings: list = []
-    seen2: set[int] = set()
-    for name, value in roots:
-        _settings(value, name, settings, seen2)
-    return out, settings
+    roots = [(n, v) for n, v in bound.items() if not isinstance(v, Tensor)]
+    roots.extend(_captures(fn))
+    roots.sort(key=lambda root: not isinstance(root[1], Module))  # prefer module paths for shared weights
+    settings = tuple((name, walk(value, name)) for name, value in roots)
+    return cells, settings, opaque
 
 
 class Kernel:
@@ -150,8 +225,9 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn):
+    def __init__(self, fn, *, fuse=False):
         self.fn = fn
+        self.fuse = fuse
         self.checked = types.checked(fn)
         self.sig = inspect.signature(fn)
         self.kernels: dict[tuple, Kernel] = {}
@@ -166,29 +242,36 @@ class Compiled:
         ba = self.sig.bind(*args, **kwargs)
         ba.apply_defaults()
         bound = dict(ba.arguments)
-        cells, settings = discover(self.fn, bound)
+        from .nn import _refresh_list_parameters
+        _refresh_list_parameters()
+        cells, settings, opaque = discover(self.fn, bound)
         tensors = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)]
-        plain = []
-        for n, v in bound.items():
-            if isinstance(v, _SCALARS) or (isinstance(v, tuple) and all(isinstance(y, _SCALARS) for y in v)):
-                plain.append((n, v))
         # which handles hold the very same value: a trace would merge them into one input
         held = [id(v._v) for _, v in tensors] + [id(c._v) for _, c in cells]
-        key = (tuple(id(c) for _, c in cells),
-               tuple((n, v.shape, v.kind) for n, v in tensors),
-               tuple(plain), tuple(settings), tuple(held.index(h) for h in held))
+        key = (tuple((n, v.shape, v.kind) for n, v in tensors), settings, tuple(held.index(h) for h in held))
         for _, c in cells:
             if c.is_param and c.grad is not None:
                 raise RuntimeError(
                     f"{self.fn.__name__}: a parameter enters with a gradient; gradients are local to a "
                     "compiled call, so clear them first (opt.zero_grad())")
-        k = self.kernels.get(key)
+        k = self.kernels.get(key) if opaque is None else None
         if k is None:
-            out, k = self._trace(args, kwargs, bound, cells)
-            self.kernels[key] = k
+            before = {t: (t._v, t.grad) for _, t in tensors + cells}
+            try:
+                out, k = self._trace(args, kwargs, bound, cells)
+                if opaque is None:
+                    from . import verify
+                    verify.attach(k, self.fn, fuse=self.fuse)
+                else:
+                    k.detail = f"trace depends on opaque Python value {opaque}; rerun on each call"
+                    k.dir = k.first = None
+            except Exception:
+                for t, (value, grad) in before.items():
+                    t._v, t.grad = value, grad
+                raise
+            if opaque is None:
+                self.kernels[key] = k
             self.last = k
-            from . import verify
-            verify.attach(k, self.fn)
             return out
         self.last = k
         return k.run(bound)
@@ -229,7 +312,16 @@ class Compiled:
 
         values_by_output: dict[str, Value] = {}
 
+        used_names = set()
+
+        def unique(name):
+            while name in used_names:
+                name += "_"
+            used_names.add(name)
+            return name
+
         def output(name: str, v: Value, sink):
+            name = unique(name)
             values_by_output[name] = v
             if v.kind != "real":
                 raise TypeError(f"output {name} is an index tensor; only real outputs are supported")
@@ -281,10 +373,10 @@ class Compiled:
         nconst = 0
         for vname, v in leaves.items():
             if vname in arg_of:
-                names[vname] = _ident(arg_of[vname])
+                names[vname] = unique(_ident(arg_of[vname]))
                 sources.append(("arg", arg_of[vname]))
             elif vname in cell_of:
-                names[vname] = _ident(cell_of[vname][0])
+                names[vname] = unique(_ident(cell_of[vname][0]))
                 sources.append(("cell", cell_of[vname][1]))
             elif vname in literal:
                 names[vname] = f"const{nconst}"
@@ -366,6 +458,8 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn):
-    """Mark the unit that gets compiled to GPU code and proven equal to what is written."""
-    return Compiled(fn)
+def compile(fn=None, *, fuse=False):
+    """Trace a function. With fuse=True, propose elementwise-to-sum fusion on cache miss."""
+    if fn is None:
+        return lambda function: Compiled(function, fuse=fuse)
+    return Compiled(fn, fuse=fuse)

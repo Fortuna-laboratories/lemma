@@ -9,3 +9,4 @@ __pycache__/
 **/.lemma/*/Lemmas.bend
 **/.lemma/*/PROOF.skeleton.bend
 **/.lemma/*/candidate.lm
+**/.lemma/*/PROOF.auto.bend

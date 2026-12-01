@@ -27,15 +27,16 @@ def fresh(prefix: str = "a") -> str:
 
 class Value:
     """An immutable tensor value: a definition plus its evaluated elements."""
-    __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "data", "__weakref__")
+    __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "data", "stop_gradient", "__weakref__")
 
-    def __init__(self, shape, kind, data, vars=None, body=None, parents=None):
+    def __init__(self, shape, kind, data, vars=None, body=None, parents=None, *, stop_gradient=False):
         self.name = fresh("t")
         self.shape = tuple(shape)
         self.kind = kind
         self.data = data
         self.vars = vars
         self.body = body
+        self.stop_gradient = stop_gradient
         self.parents = parents or {}
         if _TRACE:
             (_TRACE[-1].values if body is not None else _TRACE[-1].literals).append(self)
@@ -62,7 +63,7 @@ class Trace:
         _TRACE.pop()
 
 
-def build(shape, fn, parents: list[Value]) -> Value:
+def build(shape, fn, parents: list[Value], *, stop_gradient: bool = False) -> Value:
     """Define a real tensor by its element function: fn(*index_vars) -> Expr."""
     shape = tuple(int(s) for s in shape)
     vars = tuple(fresh("a") for _ in shape)
@@ -70,7 +71,7 @@ def build(shape, fn, parents: list[Value]) -> Value:
     ps = {p.name: p for p in parents}
     d = Def("_", vars, shape, body)
     data = core.evaluate(d, {n: p.data for n, p in ps.items()})
-    return Value(shape, "real", data, vars, body, ps)
+    return Value(shape, "real", data, vars, body, ps, stop_gradient=stop_gradient)
 
 
 class Tensor[*Axes]:
@@ -101,15 +102,25 @@ class Tensor[*Axes]:
     def kind(self) -> str:
         return self._v.kind
 
+    def _require_eager_data(self):
+        if _TRACE:
+            raise NotImplementedError("reading tensor values in Python inside @lm.compile is unsupported")
+
+    def __bool__(self):
+        return bool(self.item())
+
     def numpy(self) -> np.ndarray:
+        self._require_eager_data()
         return self._v.data.copy()
 
     def item(self):
+        self._require_eager_data()
         if self._v.shape != ():
             raise ValueError("item() needs a scalar")
         return self._v.data.item()
 
     def __repr__(self):
+        self._require_eager_data()
         return f"tensor({np.array2string(self._v.data, precision=4, threshold=20)})"
 
     def assign(self, other: "Tensor") -> None:

@@ -1,0 +1,4 @@
+input x: real[2048,256]
+def t0[v0:2048, v1:256] = x[v0, v1] * x[v0, v1]
+def ret[v0:2048] = sum[v1:256](t0[v0, v1])
+output ret

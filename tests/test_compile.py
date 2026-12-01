@@ -3,6 +3,7 @@
 Ground truth is the same function run uncompiled on an identically seeded
 model, and, for the MLP step, a numpy implementation written by hand."""
 import os
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -469,9 +470,6 @@ def test_python_scalar_arguments_of_every_plain_type():
         assert len(f.kernels) == min(k + 1, len(calls))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="only tuples of plain values are part of the cache key: numbers passed in a list "
-                   "are baked into the first trace, and f(x, [3.0, 1.0]) after f(x, [2.0, 1.0]) reuses it")
 def test_python_scalars_in_a_list_argument_are_not_frozen():
     @lm.compile
     def f(x, cs):
@@ -482,10 +480,6 @@ def test_python_scalars_in_a_list_argument_are_not_frozen():
     close(f(T(x), [3.0, 1.0]), x * 3 + 1)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="a plain Python number the function reads from its closure (or a global, or a dict) is "
-                   "baked into the trace and is not part of the cache key; only arguments and the settings of "
-                   "Modules/Optimizers are")
 @pytest.mark.parametrize("how", ["closure", "dict"])
 def test_python_scalars_in_the_closure_are_not_frozen(how):
     c = 2.0
@@ -500,6 +494,141 @@ def test_python_scalars_in_the_closure_are_not_frozen(how):
     c = 3.0
     cfg["c"] = 3.0
     close(f(T(x)), x * 3)
+
+
+def test_nested_global_setting_and_cache_reuse():
+    ns = {"config": {"layers": [{"gain": 2.0}]}}
+    exec("def scale(x): return x * config['layers'][0]['gain']", ns)
+    scale = lm.compile(ns["scale"])
+    x = T([2.0])
+    for gain in (2.0, 3.0, 2.0):
+        ns["config"]["layers"][0]["gain"] = gain
+        close(scale(x), [2 * gain])
+    assert len(scale.kernels) == 2
+
+
+def test_cache_key_distinguishes_python_types_and_container_structure():
+    @lm.compile
+    def f(x, options):
+        return x * len(options) if type(options[0]) is int else x + len(options)
+
+    x = T([3.0])
+    options = [1]
+    options.append(options)  # cyclic, but its scalar settings still matter
+    close(f(x, options), [6.0])
+    options[0] = True
+    close(f(x, options), [5.0])
+    options.pop()
+    close(f(x, options), [4.0])
+    assert len(f.kernels) == 3
+
+
+def test_nested_function_and_inlined_compile_specialize_on_settings():
+    scales = [2.0]
+
+    def helper(x):
+        return x * scales[0]
+
+    @lm.compile
+    def inner(x):
+        return helper(x)
+
+    @lm.compile
+    def outer(x):
+        return inner(x) + 1
+
+    for scale in (2.0, 3.0, 2.0):
+        scales[0] = scale
+        close(outer(T([2.0])), [2 * scale + 1])
+    assert len(outer.kernels) == 2 and not inner.kernels
+
+
+def test_module_qualified_helper_and_setting():
+    helpers = ModuleType("test_helpers")
+    exec("gain = 2.0\ndef scale(x): return x * gain", helpers.__dict__)
+    helpers.offset = 1.0
+
+    @lm.compile
+    def f(x):
+        return helpers.scale(x) + helpers.offset
+
+    for gain, offset in ((2.0, 1.0), (3.0, 1.0), (3.0, 0.0), (2.0, 1.0)):
+        helpers.gain, helpers.offset = gain, offset
+        close(f(T(4.0)), 4 * gain + offset)
+    assert len(f.kernels) == 3
+
+
+def test_opaque_python_object_retraces_without_retaining_variants():
+    config = SimpleNamespace(gain=2.0)
+
+    @lm.compile
+    def scale(x):
+        return x * config.gain
+
+    for gain in (2.0, 3.0, 2.0):
+        config.gain = gain
+        close(scale(T(4.0)), 4 * gain)
+    assert scale.kernels == {}
+    assert scale.status == "reference" and "config" in scale.last.detail
+
+
+def test_module_helper_reads_closure_and_class_scalar():
+    offset = 1.0
+
+    class Model(nn.Module):
+        gain = 2.0
+
+        def __call__(self, x):
+            return self.scale(x)
+
+        def scale(self, x):
+            return x * self.gain + offset
+
+    model = Model()
+    step = lm.compile(lambda x: model(x))
+    for gain, off in ((2.0, 1.0), (3.0, 1.0), (3.0, 0.0)):
+        Model.gain, offset = gain, off
+        close(step(T(4.0)), 4 * gain + off)
+    assert len(step.kernels) == 3
+
+
+def test_module_call_specializes_on_globals_and_closure(monkeypatch):
+    gain = 2.0
+    monkeypatch.setitem(globals(), "_offset", 1.0)
+
+    class Scaled(nn.Module):
+        def __call__(self, x: lm.Tensor):
+            return x * gain + _offset
+
+    model = Scaled()
+    f = lm.compile(lambda x: model(x))
+    x = T([2.0])
+    close(f(x), [5.0])
+    gain = 3.0
+    close(f(x), [7.0])
+    monkeypatch.setitem(globals(), "_offset", 5.0)
+    close(f(x), [11.0])
+
+
+@pytest.mark.parametrize("extract", [lambda x: x.item(), lambda x: x.numpy(), bool, repr])
+def test_tensor_data_cannot_escape_nested_trace(extract):
+    model = OneWeight()
+
+    @lm.compile
+    def inner(x):
+        if extract(x):
+            return x + 1
+        return x
+
+    @lm.compile
+    def step(x):
+        model.w.assign(model.w * 2)
+        return inner(x)
+
+    with pytest.raises(NotImplementedError, match="reading tensor values"):
+        step(T(2.0))
+    close(model.w, [1.0, 2.0, 3.0])
+    assert not inner.kernels and not step.kernels
 
 
 def test_trace_with_aliased_arguments_then_distinct_ones():
@@ -677,14 +806,24 @@ def test_state_named_like_a_generated_tensor(rng):
     assert step.spec.outputs == ["ret", "t0_w_new"]
 
 
-@pytest.mark.xfail(strict=True, raises=RuntimeError,
-                   reason="the trailing underscore is not checked against the other arguments: f(t0, t0_) renames "
-                   "t0 to t0_, which is taken, and the trace dies with 'two tensors got the same name'")
 def test_renamed_argument_next_to_one_with_that_name():
     ns = {}
     exec("def f(t0, t0_):\n    return t0 * t0_\n", ns)
     f = lm.compile(ns["f"])
     close(f(T([1.0, 2.0]), T([3.0, 4.0])), [3.0, 8.0])
+
+
+def test_input_name_colliding_with_updated_state_output():
+    m = OneWeight()
+
+    @lm.compile
+    def step(m_w_new):
+        m.w.assign(m.w + m_w_new)
+        return m.w
+
+    for k in (1, 2):
+        close(step(T([1.0, 0.0, -1.0])), [1 + k, 2, 3 - k])
+    assert len(step.kernels) == 1
 
 
 # -- what the tracer can and cannot reach ------------------------------------------------------------

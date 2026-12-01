@@ -1,23 +1,21 @@
 # lemma
 
-**A tiny PyTorch-style ML library whose programs are the spec. An LLM writes the fast GPU code; a proof checks that it computes the same thing.**
+**A tiny PyTorch-style ML library with an executable tensor specification. An optimizer proposes a faster program, and Lemma checks its equations before running it.**
 
-> Status: first slice. The three examples below run, and their training step has an LLM-written CUDA version that Bend proves equal to the spec. See [What runs today](#what-runs-today) for what that does and does not cover.
+Two workloads run today. The first is a complete MLP training step with a stable cross-entropy loss and Adam updates. The second computes row norms squared with a cooperative GPU reduction. [Examples](examples/)
 
 ## The idea
 
-LLMs are good at writing fast CUDA, but you can't trust what they write. Proofs fix that:
+1. Write a model in ordinary Python using Lemma's tensor operations. The reference interpreter executes it and the tracer records one equation per tensor.
+2. An optimizer supplies a candidate computation. The MLP ships with optimized CUDA. The row-energy example can generate its fusion for each new shape.
+3. Lemma lifts the candidate to tensor equations. Bend checks that each changed equation agrees with the traced specification under the stated real-algebra axioms. The GPU backend lowers the checked equations to CUDA.
 
-1. You write a model in `lemma`. It reads like PyTorch, but has no devices, no dtypes unless you want them, and nothing distributed. It is as close to pseudocode as we can make it, and it runs (slowly) as a reference interpreter.
-2. An LLM compiles the `@lm.compile` parts into the fastest CUDA it can find for your machine.
-3. [Bend2](https://github.com/HigherOrderCO/Bend2) checks a proof that the CUDA computes the same function as your code. If the proof fails, the kernel is thrown away and we fall back to a slower one.
-
-That turns a stochastic compiler (the LLM) into an exact one. The LLM can be as unreliable as it likes, because a wrong kernel never passes the check. Its only job is speed.
+This makes it possible to review the mathematical claim independently of the optimizer. The tracer, gradient construction, law generation and GPU lowering each have their own correctness requirements.
 
 The literature calls this *translation validation*. Projects like Volta, LARK and ProofWright already verify single kernels against PyTorch references. `lemma` differs in two ways:
 
-- **The root of trust is small.** You trust a tiny library you can read in an afternoon, not PyTorch re-modelled by hand inside a prover.
-- **It is a library, not a kernel checker.** You write a whole model and get a verified fast version of it.
+- **The specification is executable.** The same tensor equations drive the reference interpreter and the proof obligations.
+- **The compilation unit can be a whole training step.** Its outputs include the updated weights and optimizer state.
 
 ## What it looks like
 
@@ -143,41 +141,36 @@ for i in range(10):
 ```bash
 uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python numpy pytest "cupy-cuda13x[ctk]"
 PYTHONPATH=. .venv/bin/python examples/untyped.py     # also typed.py, mixed.py
+PYTHONPATH=. .venv/bin/python examples/row_energy.py --benchmark  # needs CUDA and Bend
 PYTHONPATH=. .venv/bin/python -m pytest tests -q
 ```
 
-`cupy` is optional (it compiles the kernels through NVRTC); without it, or with `LEMMA_DEVICE=cpu`, everything runs on the reference interpreter. Proof checking needs [`bend`](https://github.com/bendlang/bend); without it no candidate is ever accepted.
+`cupy` is optional (it compiles the kernels through NVRTC); without it, or with `LEMMA_DEVICE=cpu`, everything runs on the reference interpreter. Changed equations require [Bend](https://github.com/bendlang/bend). Identical equations pass by structural comparison.
 
 The pipeline, for a function marked `@lm.compile`:
 
 1. **Trace.** The first call runs the function as written and records it as a program in the core calculus: one equation per tensor, "element `[i, j]` equals ...". `opt.step()` is desugared on the way: every tensor read but not created becomes an input, every handle re-assigned becomes an output. Gradients come from one transformation rule on that calculus ([grad.py](lemma/grad.py)); no operation has a hand-written backward.
 2. **Lower, naively.** [cuda.py](lemma/cuda.py) prints one `__global__` kernel per tensor. This is deliberately dumb: it is what the spec means as CUDA, and the thing a faster version has to beat.
-3. **An LLM writes faster CUDA** (`candidate.cu`) and a Bend proof (`PROOF.bend`).
+3. **Propose.** Supply optimized CUDA in `candidate.cu`. With `@lm.compile(fuse=True)`, a missing candidate also permits a built-in optimization for a single elementwise result consumed by a sum.
 4. **Lift.** A small strict front-end reads that CUDA back into the same calculus. It accepts a narrow subset (one guarded store per thread, accumulator loops, loads proven in bounds by interval arithmetic) and rejects everything else.
-5. **Prove.** [prove.py](lemma/prove.py) states, in Bend, that the two programs compute the same tensors, pointwise, over an abstract commutative ring. Bend checks the LLM's proof. A kernel that is the spec's equation verbatim needs no proof, and plain fusion closes by computation (`{==}`).
-6. **Run** the CUDA that was proven, or fall back to the spec.
+5. **Prove.** Lemma compares the two IR programs pointwise. It unfolds private temporaries, rewrites scalar arithmetic and applies checked reduction identities. Bend independently checks the resulting certificate against the equations generated from both programs. Identical equations pass by structural comparison. You can inspect the accepted certificate in `PROOF.auto.bend` and the admission decision in `report.txt`. [Automatic prover](lemma/autoprove.py) · [Bend checker](lemma/prove.py)
+6. **Execute.** The GPU backend emits fresh CUDA from the checked IR and compares every output against the eager result on the tracing batch. A failed proof or numerical mismatch sends subsequent calls to the reference interpreter. The tracing call itself returns the eager result.
 
-Everything about one function lives next to its source, in `.lemma/<function>-<hash of the spec>/`. For the training step of the examples ([examples/.lemma/](examples/.lemma)):
+Each specialization has a directory next to its source under `.lemma/<function>-<spec hash>/`. The shipped batch-4 MLP has 101 equations and an estimated 7,252,493 scalar operations per step. The candidate uses 29 kernels and 5,720,244 operations. On an RTX 5090 the two versions took 0.646 ms and 0.432 ms respectively on identical inputs, measured host to host with five warmups and 50 interleaved calls. Bend checks 20 equality obligations, including the sparse cross-entropy gradient and regrouped Adam updates. [MLP artifacts](examples/.lemma/step-98e8175e988e/)
 
-| | kernels | scalar ops per step | time per step |
-|---|---|---|---|
-| spec, reference interpreter | 98 | 7.25M | 7.6 ms |
-| spec, naive kernels on an RTX 5090 | 98 | 7.25M | 0.79 ms |
-| proven candidate, reference interpreter | 27 | 5.72M | 4.5 ms |
-| proven candidate, RTX 5090 | 27 | 5.72M | 0.54 ms |
+The second workload computes the sum of squares in each of 2,048 rows of width 256. Fusion removes the intermediate array of squares. A further GPU optimization gives each row one block and uses a shared-memory tree to sum its elements. Bend checks the lane order and reassociation for widths 32, 64, 128 and 256. The CUDA template and barrier implementation are trusted. The benchmark compares both schedules on the same fused equation, alternates their timing order, and includes host transfers. Starting with an empty candidate cache on an RTX 5090, median time fell from 0.157 ms to 0.135 ms over 50 calls per schedule. [Row-energy example](examples/row_energy.py) · [Reduction theorem](lemma/bend/Reduction.bend)
 
-The model is tiny (batch 4) and every step copies all buffers to the GPU and back, so the GPU rows mostly measure launch and transfer overhead; the op count is the more honest measure of what the candidate saved.
+For this specific tree there is also a floating-point error estimate. Starting from the float32 inputs on the device, each square rounds once and passes through `log2(width)` rounded additions. With round-to-nearest and every intermediate normal or exactly zero, each rounding contributes a relative factor within `1 ± 2^-24`. All terms are nonnegative, so for a nonzero row the relative error is at most `(1 + 2^-24)^(1 + log2(width)) - 1`, below `5.37e-7` at width 256. This estimate follows from the schedule and those arithmetic assumptions. The Bend theorem establishes its algebraic equality.
 
-The candidate was written by Claude. 11 of its 19 laws close by computation; the other 8 are written proofs from the axioms in [prove.py](lemma/prove.py) (ring laws, plus positivity, log and 1/x facts for the softmax), including the closed form of the softmax cross-entropy gradient and a regrouped Adam update. Their helper lemmas live in that proof file; the shared lemma library ([Lemmas.bend](lemma/bend/Lemmas.bend)) is still empty.
+### Verification boundaries
 
-What this does **not** establish yet:
+For two normalized IR programs, `from lemma import prove` and `result = prove.check(spec_ir, candidate_ir)` run the same verification directly. Read `result.ok` for the verdict and `result.reason` for the explanation. Proof search is bounded. An open goal can also mean that an equivalent rewrite is outside the prover's rules.
 
-- **The trusted base is larger than a page.** It is the interpreter and normalizer ([core.py](lemma/core.py)), the autodiff rule, the tracer, the CUDA front-end, the law generator and its axioms. A review pass found and fixed several real holes in the front-end (it read `--s`, `010` and some comments differently from a C compiler); there are surely more.
-- **Bend's proven kernel does not check these proofs.** `bend --verdict` reports them out of scope (template arguments that capture run-time values), so they rest on Bend's main checker.
-- **Constants are compared as float32**, and a proof holds where the spec is defined: `1/x` is read as total.
-- **No machine model.** The front-end only accepts kernels where each thread computes one element with no shared state, so there is nothing to model yet. Shared memory, tiling across threads and warp tricks are outside the subset.
-- **Sizes are opaque in proofs**, so a loop cannot be split, tiled or unrolled yet.
-- Missing from the surface: `max`/`min` reductions, bounded folds, `rand` inside a compiled function, dtypes.
+- **Traced Python.** Shape, aliasing and supported Python settings specialize a trace. Scalar settings in closures, nested containers, and supported helpers take part in the cache key. Opaque dependencies use uncached execution. Pass external state such as file contents, clock readings or random choices as arguments. Tensor values must stay inside tensor operations while tracing.
+- **Autodiff.** For indexed selection (`pick`), a Bend theorem establishes that the generated gradient sends each upstream value to the selected column. Its regression test checks the actual forward and reverse equations. For a general loss, `loss.backward(check=True)` compares new reverse gradients with two forward-mode directional derivatives at the current inputs before accumulating them. Inside a compiled function this numerical audit runs on the tracing call. [Indexed adjoint proof](lemma/bend/PickAdjoint.bend) · [Forward-mode audit](lemma/gradcheck.py)
+- **Algebra and arithmetic.** The proofs use real-algebra laws and float32-rounded constants. The GPU uses float32, and admission requires finite outputs within tolerance on the first input. A proof gives no uniform floating-point error bound on future inputs.
+- **Checkers and code generation.** The MLP obligations use Bend's main checker. The separate reduction schedule certificate uses `bend --verdict`. The interpreter, normalizer, translator to Bend, CUDA emitter, launch geometry, CUDA toolchain and hardware remain part of the trust assumptions.
+- **Supported GPU programs.** Candidate CUDA accepts one guarded store per thread and restricted accumulator loops. The backend additionally supports its fixed cooperative row-reduction template. General tiling, user-defined shared-memory programs and arbitrary barriers require further work.
 
 ## Design
 
@@ -242,7 +235,7 @@ Nobody writes the core. `@lm.compile` lowers the surface into it, and it is what
 
 Reductions have no order by construction, which is exactly what makes a parallel reduction a legal compilation of `x.sum(dim)`.
 
-Everything else (`nn`, `F`, `optim`) is a prelude written in `lemma` itself, in the same style as user code. That prelude is the spec people read:
+Layers and optimizers compose tensor operations. For example, the linear layer uses a contraction and a bias:
 
 ```python
 class Linear[I, O](nn.Module):
@@ -253,30 +246,19 @@ class Linear[I, O](nn.Module):
 
     def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]:
         return einsum[*Bs, O](x, self.weight) + self.bias
-
-def softmax[*Bs, N](x: Tensor[*Bs, N], dim: int = -1) -> Tensor[*Bs, N]:
-    e = x.exp()                              # no max subtraction, see below
-    return e / e.sum(dim, keepdim=True)
 ```
 
-The softmax is the naive textbook one. Over the reals it equals the numerically stable version, so stability tricks are the compiler's job and never appear in the spec.
-
-### What a proof guarantees
-
-- **Equality over the reals** (v1). Fast GPU code reorders sums and float addition isn't associative, so bitwise equality is off the table. The theorem says nothing about rounding, overflow or NaN. Error bounds are a possible later contract.
-- **Per kernel, then by composition.** Each optimized op is proven equal to its spec once; a network built from those ops is correct by composition.
-- **Up to the machine model.** The proof is about the CUDA under a formal model of threads, blocks, shared memory and barriers. nvcc, the driver and the hardware stay trusted.
-- **Partial.** If the LLM can't find a proof, you get the slow verified version, never a wrong fast one.
+Softmax and log-softmax subtract the maximum along the reduction axis before exponentiation. Log-softmax uses the centered logits directly, so a low-probability class can have a finite log probability even when its float32 probability underflows. The row shift stays in the forward graph and is held fixed for differentiation because any common shift leaves the result invariant. [Loss implementation](lemma/nn/functional.py)
 
 ## Open problems
 
 - A formal semantics of the CUDA subset in Bend2. This is the real trusted base and most of the engineering.
-- Proof ergonomics: Bend2 has no tactics, so proof terms are long and written by the LLM. Bend2's checker speed may make up for it in an agent loop; finding out is part of the point.
+- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities.
 - Verified autodiff: proving an optimized backward pass equals the gradient of the spec.
 - Above the kernel: fusion across ops and memory planning.
 - Floating-point error bounds for reordered reductions.
 - Static typing gaps: no checker accepts `...` as a type (use `*Etc`), and ty does not yet report axis conflicts across arguments (it unions them instead). We expect checker support to catch up.
 
-## A good first experiment
+## Next experiment
 
-A parallel tree reduction or tiled matmul, proven equal to the naive fold over an abstract commutative semiring. It makes the associativity/commutativity assumption explicit, which is exactly the one floats violate.
+A tiled matrix multiplication would exercise shared input tiles, synchronization and reuse across output elements. The existing row-sum theorem covers independent blocks with a single reduction output each.

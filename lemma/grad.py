@@ -112,13 +112,16 @@ def _rename(e: Expr, vars: tuple[str, ...]) -> tuple[Expr, tuple[str, ...], dict
     return body, tuple(m[v].name for v in vars), m
 
 
-def backward(loss: Tensor) -> None:
+def backward(loss: Tensor, *, check: bool = False) -> None:
     """Accumulate d loss / d p into p.grad for every parameter p the loss depends on.
 
-    A parameter is a tensor held by an `nn.Module`.
+    A parameter is a tensor held by an `nn.Module`. With check=True, compare
+    two forward directional derivatives before committing the new gradients.
     """
     if loss.shape != () or loss.kind != "real":
         raise ValueError("backward() needs a real scalar")
+    from .nn import _refresh_list_parameters
+    _refresh_list_parameters()
     cells: dict[str, Tensor] = {}
     for p in PARAMS:
         if cells.setdefault(p._v.name, p) is not p:
@@ -136,7 +139,7 @@ def backward(loss: Tensor) -> None:
             needs[v.name] = True
             return True
         needs[v.name] = False
-        if v.body is None:
+        if v.body is None or v.stop_gradient:
             return False
         r = False
         for p in v.parents.values():
@@ -147,12 +150,18 @@ def backward(loss: Tensor) -> None:
         return r
 
     root = loss._v
+    if check:
+        from .gradcheck import check_backward
     if root.name in cells:                       # d p / d p = 1
         p = cells[root.name]
         one = Tensor(build((), lambda: core.ONE, []))
+        if check:
+            check_backward(root, cells, {root.name: one._v})
         p.grad = one if p.grad is None else p.grad + one
         return
     if not visit(root):
+        if check:
+            check_backward(root, cells, {})
         return
     want = {n for n, b in needs.items() if b}
     values = {v.name: v for v in order}
@@ -193,10 +202,11 @@ def backward(loss: Tensor) -> None:
             grads.setdefault(read.tensor, []).append(
                 _contribution(shadow, gout, read, adj, binders, target))
 
-    for name, p in cells.items():
-        g = total(name)
-        if g is None:
-            continue
+    updates = {name: total(name) for name in grads if name in cells}
+    if check:
+        check_backward(root, cells, updates)
+    for name, g in updates.items():
+        p = cells[name]
         t = Tensor(g)
         p.grad = t if p.grad is None else p.grad + t
 

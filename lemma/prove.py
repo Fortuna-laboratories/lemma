@@ -2,7 +2,7 @@
 
 Both programs (the spec, and the one lifted from the LLM's CUDA) are in the
 core calculus.  `laws` turns the claim "they compute the same tensors" into a
-`LAWS.bend` file; `check` runs Bend on it together with the LLM's `PROOF.bend`.
+`LAWS.bend` file. `check` runs Bend on it together with the certificate.
 
 What the laws say.  A kernel named like a tensor of the spec claims to compute
 that tensor.  For each such tensor X there is one law, pointwise:
@@ -94,6 +94,7 @@ class Laws:
     identical: list[str]            # claimed tensors whose kernel is the spec's equation verbatim
     params: list[str]               # the parameter list every proof def takes (before the index variables)
     vars: dict[str, list[str]] = field(default_factory=dict)
+    declarations: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _nat(k: int) -> str:
@@ -152,19 +153,31 @@ class _Emitter:
             if x.tensor in self.tid:
                 return f"t({_nat(self.tid[x.tensor])}, {', '.join(idx + ['0n'] * (4 - len(idx)))})"
             return f"{side}_{x.tensor}({', '.join([PRE_ARGS] + idx)})"
+        if isinstance(x, (Add, Mul, Select)):
+            return self.operation(x, self.e(x.a, side), self.e(x.b, side))
+        if isinstance(x, (Neg, Fn)):
+            return self.operation(x, self.e(x.a, side))
+        if isinstance(x, core.Reduction):
+            return (f"P.sum(~R, ~{self.combine(x)}, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
+                    f"{self.i(IConst(x.size))})")
+        raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
+
+    @staticmethod
+    def combine(x: core.Reduction) -> str:
+        # Over the reals max(a,b) = b + relu(a-b). CUDA uses fmaxf directly.
+        return "(+a => +b => add(b, fn(4n, add(a, neg(b)))))" if isinstance(x, core.Max) else "add"
+
+    def operation(self, x: Expr, a: str, b: str | None = None) -> str:
         if isinstance(x, Add):
-            return f"add({self.e(x.a, side)}, {self.e(x.b, side)})"
+            return f"add({a}, {b})"
         if isinstance(x, Mul):
-            return f"mul({self.e(x.a, side)}, {self.e(x.b, side)})"
+            return f"mul({a}, {b})"
         if isinstance(x, Neg):
-            return f"neg({self.e(x.a, side)})"
+            return f"neg({a})"
         if isinstance(x, Fn):
-            return f"fn({_nat(FN_CODE[x.name])}, {self.e(x.a, side)})"
-        if isinstance(x, Sum):
-            return (f"P.sum(~R, ~add, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
-                    f"n({_nat(self.sid[x.size])}))")
+            return f"fn({_nat(FN_CODE[x.name])}, {a})"
         if isinstance(x, Select):
-            return f"P.sel(~R, Nat.is_eq({self.i(x.i)}, {self.i(x.j)}), {self.e(x.a, side)}, {self.e(x.b, side)})"
+            return f"P.sel(~R, Nat.is_eq({self.i(x.i)}, {self.i(x.j)}), {a}, {b})"
         raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
 
     def define(self, d: Def, side: str) -> str:
@@ -173,14 +186,42 @@ class _Emitter:
         return f"def {side}_{d.name}({PRE_DECL}{args}) -> R:\n  {self.e(d.body, side)}\n"
 
 
+def _validate_names(p: Program, side: str) -> None:
+    available = {i.name for i in p.inputs}
+    if len(available) != len(p.inputs):
+        raise Unsupported(f"the {side} declares duplicate inputs")
+    defined = set()
+    for d in p.defs:
+        if d.name in available:
+            raise Unsupported(f"the {side} redefines {d.name}")
+        for name in core.reads_of(d.body):
+            if name not in available:
+                raise Unsupported(f"the {side} reads {name} before it is defined in {d.name}")
+        available.add(d.name)
+        defined.add(d.name)
+    if len(set(p.outputs)) != len(p.outputs):
+        raise Unsupported(f"the {side} declares duplicate outputs")
+    for name in p.outputs:
+        if name not in defined:
+            raise Unsupported(f"the {side} does not compute {name}")
+
+
 def laws(spec: Program, cand: Program) -> Laws:
-    """State, in Bend, that `cand` computes every output of `spec`."""
+    """State pointwise equivalence of normalized, well-typed tensor IR.
+
+    The tracer and CUDA lifter establish expression typing and index bounds.
+    Direct IR callers must supply that same invariant. Here we also check
+    the interfaces and definition order used to compose the tensor laws.
+    """
+    _validate_names(spec, "spec")
+    _validate_names(cand, "candidate")
+    if set(spec.inputs) != set(cand.inputs):
+        raise Unsupported("the candidate input declarations differ from the spec")
+    if spec.outputs != cand.outputs:
+        raise Unsupported("the candidate outputs differ from the spec")
     em = _Emitter(spec, cand)
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
-    for name in spec.outputs:
-        if name not in cdefs:
-            raise Unsupported(f"the candidate does not compute {name}")
     for name in em.claimed:
         if cdefs[name].shape != sdefs[name].shape:
             raise Unsupported(f"{name} has shape {cdefs[name].shape}, the spec says {sdefs[name].shape}")
@@ -189,7 +230,6 @@ def laws(spec: Program, cand: Program) -> Laws:
     todo = [n for n in em.claimed if n not in identical]
 
     out = ["# Generated by lemma.  The claim: the candidate computes what the spec computes.",
-           "# Do not edit; the proof goes in PROOF.bend.",
            "import Base", "import ./Prelude.bend as P", ""]
     out.append("# real tensors, as t(id, i0, i1, i2, i3):")
     out += [f"#   {k}n  {name}{list(spec.shape_of(name))}" for name, k in em.tid.items()]
@@ -213,6 +253,10 @@ def laws(spec: Program, cand: Program) -> Laws:
     hyps = list(AXIOMS)
     for i in spec.inputs:
         if i.kind == "index" and i.bound is not None:
+            if i.bound <= 0:
+                # ix is a total function in Bend. A global bound ix(...) < 0
+                # cannot describe an empty index tensor.
+                raise Unsupported(f"cannot state a nonpositive index bound for {i.name}")
             hyps.append((f"lt_{i.name}",
                          f"@i0: Nat -> @i1: Nat -> {{Nat.is_lt(ix({_nat(em.xid[i.name])}, i0, i1), "
                          f"n({_nat(em.sid[i.bound])})) == True{{}} : Bool}}"))
@@ -235,7 +279,7 @@ def laws(spec: Program, cand: Program) -> Laws:
         args = ", ".join([PRE_ARGS] + list(d.vars))
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
-    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars)
+    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps)
 
 
 def skeleton(l: Laws) -> str:
@@ -261,6 +305,7 @@ class Result:
     laws: list[str] = field(default_factory=list)
     identical: list[str] = field(default_factory=list)
     output: str = ""
+    certificate: str | None = None  # accepted, automatically generated proof
 
 
 def bend_binary() -> str | None:
@@ -294,15 +339,31 @@ def screen(proof: str) -> str | None:
     return None
 
 
-def check(spec: Program, cand: Program, proof: str, lemmas: str | None = None, timeout: float = 600) -> Result:
-    """Is `cand` proven equal to `spec`?  The laws are regenerated here from
-    the two programs; only the proof text comes from outside."""
+def check(spec: Program, cand: Program, proof: str | None = None, lemmas: str | None = None,
+          timeout: float = 600) -> Result:
+    """Prove that the two IR programs agree, or check an explicitly supplied certificate."""
     try:
         l = laws(spec, cand)
     except Unsupported as e:
         return Result(False, f"unsupported: {e}")
     if not l.names:
         return Result(True, "every kernel is the spec's equation verbatim", [], l.identical)
+    if proof is None:
+        from . import autoprove
+        try:
+            generated = autoprove.synthesize(spec, cand, l)
+        except Unsupported as e:
+            return Result(False, str(e), l.names, l.identical)
+        # Use the same independent checker as an explicit certificate: it
+        # regenerates the claims from the IR supplied to check().
+        result = check(spec, cand, generated, lemmas, timeout)
+        if result.ok:
+            result.certificate = generated
+        elif result.reason == "bend rejected the proof":
+            location = re.search(r"^Location: L\.(\w+)\s*$", result.output, re.M)
+            if location and location[1] in result.laws:
+                result.reason += f" of {location[1]}"
+        return result
     if not proof.strip():
         return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
     bad = screen(proof)
@@ -330,6 +391,8 @@ def check(spec: Program, cand: Program, proof: str, lemmas: str | None = None, t
             r = subprocess.run([bend, "PROOF.bend", "--check-only"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return Result(False, "bend timed out", l.names, l.identical)
+        except OSError as e:
+            return Result(False, f"could not run Bend: {e}", l.names, l.identical)
     text = (r.stdout + r.stderr).strip()
     ok = r.returncode == 0 and "ALL PROOFS CHECK" in r.stdout and "SOME PROOFS FAIL" not in text
     return Result(ok, "ALL PROOFS CHECK" if ok else "bend rejected the proof", l.names, l.identical, text)

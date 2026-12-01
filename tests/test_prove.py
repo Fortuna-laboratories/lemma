@@ -1,5 +1,6 @@
 """7. The gate: a candidate runs only if Bend accepts a proof that it equals the spec."""
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -304,6 +305,18 @@ def test_fused_candidate_passes_by_computation():
 
 
 @needs_bend
+def test_automatic_ir_check_returns_a_replayable_certificate():
+    k = trace()
+    candidate = cuda.lift(SWAPPED, k.ir)
+    result = prove.check(k.ir, candidate)
+    assert result.ok and result.certificate, result.reason
+    replay = prove.check(k.ir, candidate, result.certificate)
+    assert replay.ok and replay.certificate is None
+    wrong = prove.check(k.ir, cuda.lift(DROPPED, k.ir))
+    assert not wrong.ok and wrong.certificate is None and "eq_ret" in wrong.reason
+
+
+@needs_bend
 @pytest.mark.parametrize("src", [DROPPED, WRONG_OPERAND, SWAPPED, DISTRIBUTED],
                          ids=["dropped term", "wrong operand", "swapped operands", "distributed"])
 def test_different_equation_fails_by_computation(src):
@@ -385,19 +398,24 @@ def test_the_laws_come_from_the_programs_not_from_the_proof_directory():
 
 
 SOFTMAX_FUSED = ("// lemma: shape 2 1\n"
-                 "__global__ void denom(float* out, const float* a) {\n" + PROLOGUE.format(n=2)
-                 + "    float s = 0.0f;\n    for (int k = 0; k < 5; k++) {\n        s += expf(a[i * 5 + k]);\n    }\n"
-                 "    out[i] = s;\n}\n"
-                 "__global__ void ret(float* out, const float* a, const float* denom) {\n" + PROLOGUE.format(n=10)
-                 + "    out[i] = expf(a[(i / 5) * 5 + i % 5]) / denom[i / 5];\n}\n")
+                 "__global__ void shift(float* out, const float* a) {\n" + PROLOGUE.format(n=2)
+                 + "    float m = a[i * 5];\n    for (int j = 0; j < 5; j++) {\n"
+                 "        m = fmaxf(m, a[i * 5 + j]);\n    }\n    out[i] = m;\n}\n"
+                 "// lemma: shape 2 1\n"
+                 "__global__ void denom(float* out, const float* a, const float* shift) {\n" + PROLOGUE.format(n=2)
+                 + "    float s = 0.0f;\n    for (int k = 0; k < 5; k++) {\n"
+                 "        s += expf(a[i * 5 + k] - shift[i]);\n    }\n    out[i] = s;\n}\n"
+                 "__global__ void ret(float* out, const float* a, const float* denom, const float* shift) {\n"
+                 + PROLOGUE.format(n=10)
+                 + "    out[i] = expf(a[(i / 5) * 5 + i % 5] - shift[i / 5]) / denom[i / 5];\n}\n")
 
 
 @needs_bend
 def test_fused_softmax_with_a_temporary_and_a_sum():
     k = trace(lambda a: F.softmax(a), lm.rand(2, 5))
-    assert len(k.ir.defs) == 3
+    assert len(k.ir.defs) == 5
     cand = cuda.lift(SOFTMAX_FUSED, k.ir)
-    assert len(cand.defs) == 2
+    assert len(cand.defs) == 3
     l = prove.laws(k.ir, cand)
     assert l.names == ["eq_ret"] and "P.sum(" in l.text and "def C_denom(" in l.text
     r = prove.check(k.ir, cand, proof_of(l, BY_REFL))
@@ -412,22 +430,14 @@ def test_fused_softmax_with_a_temporary_and_a_sum():
 
 # -- end to end: the cache directory ------------------------------------------------------------------
 
-def install(k, candidate=None, proof=None):
-    if candidate is not None:
-        with open(os.path.join(k.dir, "candidate.cu"), "w") as f:
-            f.write(candidate)
-    if proof is not None:
-        with open(os.path.join(k.dir, "PROOF.bend"), "w") as f:
-            f.write(proof)
+def install(k, candidate):
+    (Path(k.dir) / "candidate.cu").write_text(candidate)
 
 
-def run_with(candidate, body, rng):
-    """Trace once to learn the directory, drop the files in, and compile the same function again."""
+def run_with(candidate, rng):
+    """Trace to find the cache directory, supply just CUDA, then compile again."""
     k0 = trace()
-    cand_proof = None
-    if body is not None:
-        cand_proof = proof_of(prove.laws(k0.ir, cuda.lift(candidate, k0.ir)), body)
-    install(k0, candidate, cand_proof)
+    install(k0, candidate)
     f = lm.compile(spec_fn)
     results = []
     for _ in range(3):
@@ -438,127 +448,84 @@ def run_with(candidate, body, rng):
 
 
 @needs_bend
-def test_proven_candidate_is_installed(rng):
-    f, results = run_with(SWAPPED, BY_ADD_COMM, rng)
+@pytest.mark.parametrize("src", [FUSED, SWAPPED, DISTRIBUTED], ids=["fusion", "commute", "distribute"])
+def test_candidate_is_automatically_proved_and_installed(src, rng):
+    f, results = run_with(src, rng)
     assert f.status == "verified", f.last.detail
-    assert f.last.executor is not None and f.last.candidate is not None
-    assert len(f.last.candidate.defs) == 1
+    assert f.last.executor is not None and len(f.last.candidate.defs) == 1
     for got, want in results:
         np.testing.assert_allclose(got, want, rtol=1e-12)
-    files = set(os.listdir(f.last.dir))
-    assert {"spec.lm", "spec.cu", "candidate.cu", "candidate.lm", "PROOF.bend", "LAWS.bend", "report.txt"} <= files
-    with open(os.path.join(f.last.dir, "report.txt")) as fh:
-        report = fh.read()
+    directory = Path(f.last.dir)
+    assert not (directory / "PROOF.bend").exists()
+    certificate = (directory / "PROOF.auto.bend").read_text()
+    assert prove.check(f.last.ir, f.last.candidate, certificate).ok
+    report = (directory / "report.txt").read_text()
     assert "ALL PROOFS CHECK" in report and "status: verified" in report
 
 
+@pytest.mark.parametrize("src", [DROPPED, WRONG_OPERAND], ids=["dropped term", "wrong operand"])
+def test_unproven_candidate_falls_back(src, rng):
+    f, results = run_with(src, rng)
+    assert f.status == "reference" and "candidate not proven" in f.last.detail
+    assert f.last.executor is None and f.last.candidate is None
+    for got, want in results:
+        np.testing.assert_allclose(got, want, rtol=1e-12)
+    directory = Path(f.last.dir)
+    assert not (directory / "PROOF.auto.bend").exists()
+    assert {"LAWS.bend", "PROOF.skeleton.bend", "candidate.lm"} <= set(os.listdir(directory))
+    assert f.last.detail in (directory / "report.txt").read_text()
+
+
 @needs_bend
-def test_fused_candidate_is_installed(rng):
-    f, results = run_with(FUSED, BY_REFL, rng)
+def test_changed_candidate_regenerates_its_own_certificate(rng):
+    f, _ = run_with(FUSED, rng)
     assert f.status == "verified"
-    for got, want in results:
-        np.testing.assert_allclose(got, want, rtol=1e-12)
+    directory = Path(f.last.dir)
+    certificate = directory / "PROOF.auto.bend"
+    user_proof = directory / "PROOF.bend"
+    # Neither a stale supplied certificate nor a stale generated file is evidence.
+    old = certificate.read_text()
+    user_proof.write_text(old)
+    certificate.write_text("stale")
+    install(f.last, SWAPPED)
+    fresh = trace()
+    assert fresh.status == "verified", fresh.detail
+    assert prove.check(fresh.ir, fresh.candidate, certificate.read_text()).ok
+    assert certificate.read_text() != old
+    assert user_proof.read_text() == old
+    install(fresh, WRONG_OPERAND)
+    rejected = trace()
+    assert rejected.status == "reference" and rejected.executor is None
+    assert not certificate.exists() and user_proof.read_text() == old
 
 
-@needs_bend
-@pytest.mark.parametrize("src,body", [(DROPPED, BY_REFL), (DROPPED, BY_ADD_COMM), (WRONG_OPERAND, BY_REFL),
-                                      (SWAPPED, BY_REFL), (SWAPPED, "?TODO")],
-                         ids=["dropped", "dropped+add_comm", "wrong operand", "swapped unproven", "swapped todo"])
-def test_unproven_candidate_never_runs(rng, src, body):
-    f, results = run_with(src, body, rng)
-    assert f.status == "reference" and "candidate not proven" in f.last.detail
-    assert f.last.executor is None and f.last.candidate is None
-    for got, want in results:                    # the function still computes what is written
-        np.testing.assert_allclose(got, want, rtol=1e-12)
+def test_all_outputs_must_be_proved_even_if_the_trace_sample_agrees():
+    def pair(a, b):
+        return (a + b) * a, (a + b) * a
+
+    a, b = lm.zeros(3, 4), lm.zeros(4)
+    first = trace(pair, a, b)
+    install(first, FUSED.replace("void ret(", "void ret0(") + DROPPED.replace("void ret(", "void ret1("))
+    f = lm.compile(pair)
+    f(a, b)
+    assert f.status == "reference" and f.last.executor is None
+    assert "candidate not proven" in f.last.detail
+    for value in f(lm.ones(3, 4), lm.ones(4)):
+        close(value, np.full((3, 4), 2.0))
 
 
-def test_candidate_without_a_proof_never_runs(rng):
-    f, results = run_with(DROPPED, None, rng)
-    assert f.status == "reference" and "candidate not proven" in f.last.detail
-    assert f.last.executor is None
-    for got, want in results:
-        np.testing.assert_allclose(got, want, rtol=1e-12)
-    assert f.last.detail == "candidate not proven: no PROOF.bend (1 laws to prove)"
-    files = set(os.listdir(f.last.dir))
-    assert {"LAWS.bend", "PROOF.skeleton.bend", "candidate.lm"} <= files and "PROOF.bend" not in files
-    with open(os.path.join(f.last.dir, "report.txt")) as fh:
-        assert "status: reference (candidate not proven: no PROOF.bend (1 laws to prove))" in fh.read()
-
-
-def test_empty_proof_file_is_reported_like_a_missing_one(rng):
-    k0 = trace()
-    install(k0, DROPPED, "\n")
-    f = lm.compile(spec_fn)
-    a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    close(f(T(a), T(b)), (a + b) * a)
-    assert f.status == "reference" and f.last.detail == "candidate not proven: no PROOF.bend (1 laws to prove)"
-
-
-def test_skeleton_is_written_on_every_run(rng):
-    """PROOF.skeleton.bend always states the current laws: it is rewritten whenever a candidate is
-    looked at, whether or not a PROOF.bend is there, and whatever happened to the old skeleton."""
-    k0 = trace()
-    path = os.path.join(k0.dir, "PROOF.skeleton.bend")
-    assert not os.path.exists(path)                       # no candidate, no laws, no skeleton
-    install(k0, SWAPPED)
-    want = prove.skeleton(prove.laws(k0.ir, cuda.lift(SWAPPED, k0.ir)))
-    assert "def L.eq_ret(" in want and "?TODO" in want
-
-    def run():
-        f = lm.compile(spec_fn)
-        a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-        close(f(T(a), T(b)), (a + b) * a)
-        assert f.last.dir == k0.dir
-        with open(path) as fh:
-            return f, fh.read()
-
-    f, got = run()                                        # no proof yet
-    assert got == want and "no PROOF.bend" in f.last.detail
-    with open(path, "w") as fh:
-        fh.write("stale\n")
-    install(k0, proof=want)                               # a proof file exists now (the skeleton itself: refused)
-    f, got = run()
-    assert got == want and "open goals" in f.last.detail and f.status == "reference"
-    os.remove(path)
-    f, got = run()
-    assert got == want
-    # a different candidate has different laws, and the skeleton follows
-    install(k0, FUSED + "// lemma: shape 12\n__global__ void extra(float* out, const float* b) {\n" + PROLOGUE.format(n=12)
-            + "    out[i] = b[i % 4];\n}\n")
-    f, got = run()
-    assert got == want                                    # same claimed tensor, same law to fill
-
-
-@needs_bend
-def test_skeleton_is_written_next_to_an_accepted_proof(rng):
-    k0 = trace()
-    l = prove.laws(k0.ir, cuda.lift(SWAPPED, k0.ir))
-    install(k0, SWAPPED, proof_of(l, BY_ADD_COMM))
-    f = lm.compile(spec_fn)
-    a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    close(f(T(a), T(b)), (a + b) * a)
-    assert f.status == "verified", f.last.detail
-    with open(os.path.join(k0.dir, "PROOF.skeleton.bend")) as fh:
-        assert fh.read() == prove.skeleton(l)
-
-
-@needs_bend
-@pytest.mark.parametrize("extra", MAIN_OR_IO[:2])
-def test_a_correct_proof_with_a_main_never_installs_the_candidate(rng, extra):
-    k0 = trace()
-    l = prove.laws(k0.ir, cuda.lift(SWAPPED, k0.ir))
-    install(k0, SWAPPED, proof_of(l, BY_ADD_COMM) + "\n" + extra)
-    f = lm.compile(spec_fn)
-    a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    close(f(T(a), T(b)), (a + b) * a)
-    assert f.status == "reference" and "defines a main or uses IO" in f.last.detail
-    assert f.last.executor is None and f.last.candidate is None
+def test_generated_certificate_requires_an_independent_verdict(monkeypatch, rng):
+    monkeypatch.setenv("LEMMA_BEND", "/bin/true")
+    f, _ = run_with(FUSED, rng)
+    assert f.status == "reference" and f.last.executor is None
+    assert "bend rejected the proof" in f.last.detail
+    assert not (Path(f.last.dir) / "PROOF.auto.bend").exists()
 
 
 def test_candidate_outside_the_subset_never_runs(rng):
     bad = FUSED.replace("    out[i] =", "    out[0] = 0.0f;\n    out[i] =")
     k0 = trace()
-    install(k0, bad, "")
+    install(k0, bad)
     f = lm.compile(spec_fn)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
     for _ in range(2):
@@ -571,9 +538,9 @@ def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, 
     """Defence in depth: even with a verdict from the gate (here a forged one, for a candidate
     that drops a term), the candidate is run on the first call's inputs and compared with what
     the function returned before it may be installed."""
-    monkeypatch.setattr(prove, "check", lambda spec, cand, proof, **kw: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
+    monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
     k0 = trace()
-    install(k0, DROPPED, "")
+    install(k0, DROPPED)
     f = lm.compile(spec_fn)
     for _ in range(3):
         a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
@@ -585,7 +552,7 @@ def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, 
         assert "NUMERIC MISMATCH against the reference: ret differs" in fh.read()
     # the same forged verdict for a candidate that does compute the function installs it
     k1 = trace(spec_fn, lm.rand(2, 4), lm.rand(4))
-    install(k1, FUSED.replace("i >= 12", "i >= 8"), "")
+    install(k1, FUSED.replace("i >= 12", "i >= 8"))
     g = lm.compile(spec_fn)
     a, b = rng.normal(size=(2, 4)), rng.normal(size=(4,))
     close(g(T(a), T(b)), (a + b) * a)
@@ -607,7 +574,7 @@ def test_verbatim_candidate_is_installed_without_a_proof(rng, monkeypatch):
 @needs_bend
 def test_a_proof_for_other_shapes_is_not_reused(rng):
     """Each shape specialization has its own directory, claim and proof."""
-    f, _ = run_with(SWAPPED, BY_ADD_COMM, rng)
+    f, _ = run_with(SWAPPED, rng)
     assert f.status == "verified"
     a, b = rng.normal(size=(2, 4)), rng.normal(size=(4,))
     close(f(T(a), T(b)), (a + b) * a)
