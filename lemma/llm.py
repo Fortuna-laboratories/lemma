@@ -87,7 +87,10 @@ thread that loops over hundreds of terms costs tens of microseconds. So:
   still keep its own `__shared__` memory and barriers.
 - Spread a long sum over several threads: let c * b + r run over the terms, give each
   (element, c) pair a thread that sums over r < b, and add the a partial sums afterwards
-  (a at most b). Write the position exactly as `c * b + r`. Under such a sum a tensor is
+  (a at most b). Or give each (element, r) pair a thread that sums over c < a and add the
+  b partial sums afterwards: neighbouring threads then read neighbouring memory, which is
+  the faster of the two when the sum reads a large buffer, and a matrix product wants a
+  hundred or more such threads per output. Write the position exactly as `c * b + r`. Under such a sum a tensor is
   read at that position, in a flat buffer or along one axis. The one other form the proof
   follows is a tensor that spec.lm reads at `[k / n, k % n]`, summed in blocks of exactly
   n terms; a tensor flattened from three or more axes is summed whole.

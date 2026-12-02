@@ -62,8 +62,8 @@ Two things to know when writing such CUDA. A buffer should hold the specificatio
 
 `examples/torch_qwen.py --reference` runs Hugging Face's own implementation in FP32 on a fixed 24-token prompt and checks the PyTorch twin against it. Lemma is checked against the same numbers:
 
-- next-token logits of the prompt pass within 4e-5 of Hugging Face's, at a largest logit of 20;
-- the hidden state after every block within 3e-5 of its largest element;
+- next-token logits of the prompt pass within 6e-5 of Hugging Face's, at a largest logit of 20;
+- the hidden state after every block within 3e-6 of its largest element;
 - 24 greedily generated tokens identical: after "The Eiffel Tower is in Paris. The Colosseum is in Rome. The Brandenburg Gate is in" all three continue " Berlin. The Eiffel Tower, the Colosseum, and the Brandenburg Gate are all located in which".
 
 ```bash
@@ -72,7 +72,7 @@ PYTHONPATH=. .venv/bin/python -m examples.qwen       # generate with the proved 
 PYTHONPATH=. .venv-torch/bin/python -m examples.torch_qwen --reference /tmp/qwen.npz   # needs transformers
 ```
 
-The first call of a process traces each layer on the reference interpreter, proves each unit once and compiles the CUDA. Loading the weights, all of that and 47 decode steps take about 8 seconds.
+The first call of a process traces each layer on the reference interpreter, proves each unit once and compiles the CUDA. Loading the weights, all of that and 47 decode steps take about 5 seconds. No layer raises the numeric cross-check's warning on either path.
 
 ## Timings
 
