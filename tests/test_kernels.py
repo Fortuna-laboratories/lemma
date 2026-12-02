@@ -259,8 +259,9 @@ def test_refused_single_phase(body, why):
      "must be reached by every thread"),
     ("    __shared__ float h[4];\n" + READ + "    if (t >= 2) return;\n    h[t] = b[t];\n    __syncthreads();\n    o[t] = h[t];",
      "must be reached by every thread"),
+    # memory a loop with barriers rewrites holds only its last iteration afterwards
     ("    __shared__ float h[4];\n" + READ + "    for (int r = 0; r < 2; r++) { h[t] = b[t]; __syncthreads(); }\n    o[t] = h[t];",
-     "inside a loop"),
+     "used only inside that loop"),
     # memory never written
     ("    __shared__ float h[4];\n" + READ + "    o[t] = h[t];", "not one tensor written before"),
     ("    __shared__ float h[4];\n" + READ + "    h[t + 1] = b[t];\n    __syncthreads();\n    o[t] = b[t];",
@@ -468,6 +469,124 @@ def test_private_memory_takes_the_layout_its_value_uses():
     if (t < 3) o[t] = h[t * 5] + h[t * 5 + 4];""", block=16, params="float* o, const float* m")
     assert text(lifted(src, {"o": (3,)})[0]) == ["def h[v0:3, v1:5] = m[v0, v1] * 2.0",
                                                  "def o[v0:3] = h[v0, 0] + h[v0, 4]"]
+
+
+# -- a loop with barriers inside: the tiled matrix product ---------------------------------
+
+# C = A B for an 8 x 12 and a 12 x 8 matrix. A block takes a strip of four output columns and
+# its 32 lanes the elements (row, column) of the strip. Each iteration loads a tile of four
+# columns of A and four rows of B into shared memory, then every lane adds its four products.
+TILED = """// lemma: shape a 2 3 8 4
+// lemma: shape b 2 3 4 4
+// lemma: launch mm grid 2 block 32
+__global__ void mm(float* C, const float* A, const float* B) {
+    __shared__ float a[32];
+    __shared__ float b[16];
+    int J = blockIdx.x;
+    int row = threadIdx.x / 4;
+    int col = threadIdx.x % 4;
+    float acc = 0.0f;
+    for (int tile = 0; tile < 3; tile++) {
+        a[threadIdx.x] = A[row * 12 + tile * 4 + col];
+        if (row < 4) {
+            b[threadIdx.x] = B[(tile * 4 + row) * 8 + J * 4 + col];
+        }
+        __syncthreads();
+        for (int q = 0; q < 4; q++) acc += a[row * 4 + q] * b[q * 4 + col];
+        __syncthreads();
+    }
+    C[row * 8 + J * 4 + col] = acc;
+}
+"""
+
+
+def product_spec():
+    from lemma.core import IVar, Mul, Read, Sum
+    i, j, k = IVar("i"), IVar("j"), IVar("k")
+    body = Sum("k", 12, Mul(Read("A", (i, k)), Read("B", (k, j))))
+    return core.normalize(Program([Input("A", (8, 12)), Input("B", (12, 8))], [Def("C", ("i", "j"), (8, 8), body)],
+                                  ["C"]))
+
+
+def test_a_loop_over_tiles_with_barriers_is_a_sum_over_tiles():
+    """Shared memory stored in the loop has the loop counter as an axis, as it has the block:
+    here (strip, tile, row, q). The accumulator carried across the barriers is a sum over tiles."""
+    cand, plan = kernels.lift(TILED, product_spec())
+    assert text(cand) == [
+        "def a[v0:2, v1:3, v2:8, v3:4] = A[v2, v1 * 4 + v3]",
+        "def b[v0:2, v1:3, v2:4, v3:4] = B[v1 * 4 + v2, v0 * 4 + v3]",
+        "def C[v0:8, v1:8] = sum[v2:3](sum[v3:4](a[v1 // 4, v2, v0, v3] * b[v1 // 4, v2, v3, v1 % 4]))"]
+    assert [(launch.kernel, launch.grid, launch.block) for launch in plan.launches] == [("mm", 2, 32)]
+    rng = np.random.default_rng(3)
+    A, B = rng.normal(size=(8, 12)), rng.normal(size=(12, 8))
+    np.testing.assert_allclose(core.run(cand, {"A": A, "B": B})["C"], A @ B, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+def test_the_tiled_matrix_product_derives_its_claim(monkeypatch):
+    """Unfolding the tiles leaves sum over tiles of sum within a tile, read at tile * 4 + q, and a
+    column index written as its quotient and remainder: one sum (`sum_split`) at one index (`qr_4`)."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = product_spec()
+    cand, _ = kernels.lift(TILED, spec)
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    assert "sum_split" in result.certificate and "qr_4" in result.certificate
+    # a tile that reads the wrong columns of A is the same program text to the reader, and no proof
+    wrong, _ = kernels.lift(TILED.replace("A[row * 12 + tile * 4 + col]", "A[row * 12 + tile * 3 + col]"), spec)
+    assert not prove.check(spec, wrong).ok
+
+
+def test_the_gpu_runs_the_tiled_product_as_it_was_read(monkeypatch):
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    cand, plan = kernels.lift(TILED, product_spec())
+    rng = np.random.default_rng(4)
+    inputs = {"A": rng.normal(size=(8, 12)).astype(np.float32), "B": rng.normal(size=(12, 8)).astype(np.float32)}
+    got = gpu.GpuProgram(TILED, cand, plan=plan)(inputs)["C"].reshape(8, 8)
+    np.testing.assert_allclose(got, inputs["A"] @ inputs["B"], rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(got, core.run(cand, inputs)["C"], rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    # the next iteration would overwrite the tiles while other threads still read them
+    (("        __syncthreads();\n    }\n    C[", "    }\n    C["), "ends its body with one"),
+    # the tiles are read in the phase that writes them
+    (("        __syncthreads();\n        for (int q", "        for (int q"), "read and written between the same two barriers|not one tensor"),
+    # a tile is read before this iteration has written it: that would be the last iteration's
+    (("        a[threadIdx.x] = A[row * 12 + tile * 4 + col];",
+      "        acc += a[threadIdx.x];\n        a[threadIdx.x] = A[row * 12 + tile * 4 + col];"), "not one tensor written"),
+    # after the loop the memory holds the last tile only
+    (("    C[row * 8 + J * 4 + col] = acc;", "    C[row * 8 + J * 4 + col] = acc + a[threadIdx.x];"),
+     "only inside that loop"),
+    # an accumulator that is overwritten is not a sum over the tiles
+    (("acc += a[row * 4 + q] * b[q * 4 + col];", "acc = a[row * 4 + q] * b[q * 4 + col];"), "overwritten|accumulate"),
+    # not every thread runs the loop
+    (("    float acc = 0.0f;", "    float acc = 0.0f;\n    if (threadIdx.x >= 31) return;"), "every thread|same element|row-major"),
+    # the number of iterations depends on the thread
+    (("tile < 3; tile++", "tile < 3 + col; tile++"), "between constants"),
+    # a barrier that only some iterations reach
+    (("        __syncthreads();\n        for (int q", "        if (tile < 2) { __syncthreads(); }\n        for (int q"),
+     "__syncthreads|barriers"),
+])
+def test_refused_loops_with_barriers(change, why):
+    old, new = change
+    assert old in TILED
+    with pytest.raises(cuda.Reject, match=why):
+        kernels.lift(TILED.replace(old, new), product_spec())
+
+
+def test_a_loop_with_barriers_may_not_be_nested_or_write_one_element_twice():
+    nested = TILED.replace("    for (int tile = 0; tile < 3; tile++) {", "    for (int z = 0; z < 2; z++)\n    for (int tile = 0; tile < 3; tile++) {")
+    with pytest.raises(cuda.Reject, match="ends its body with one|top level"):
+        kernels.lift(nested, product_spec())
+    # a store to global memory in the loop must tell the iterations apart
+    twice = TILED.replace("        __syncthreads();\n    }\n", "        C[row * 8 + J * 4 + col] = 1.0f;\n        __syncthreads();\n    }\n")
+    with pytest.raises(cuda.Reject, match="same element|written once|iterations"):
+        kernels.lift(twice, product_spec())
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")

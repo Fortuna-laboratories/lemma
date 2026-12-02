@@ -27,9 +27,10 @@ A launch is read once, for a thread that stands for all of them. Its position
 is a variable g ranging over grid * block, so `threadIdx.x` is g % block and
 `blockIdx.x` is g / block. Where a condition or the index of a store takes the
 lane and the block apart, the position is read as those two variables
-instead. Running the kernel's statements on that thread gives, for every
-store, the element written and its value as functions of g and of the loops
-around the store.
+instead; where the kernel takes one of them apart further with / and % (the
+row and the column of a lane in a tile), as those digits. Running the
+kernel's statements on that thread gives, for every store, the element
+written and its value as functions of g and of the loops around the store.
 
 The language:
 
@@ -48,13 +49,18 @@ The language:
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
-* Loops are `for (int k = start; k < stop; k += step)`, of three kinds. A
+* Loops are `for (int k = start; k < stop; k += step)`, of four kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
   between constant bounds. A loop around stores tells their executions
   apart: it runs between constants, or strides from the thread's own index
-  (`for (int j = threadIdx.x; j < n; j += blockDim.x)`). Any other loop is
-  executed iteration by iteration if it has at most 64 of them.
+  (`for (int j = threadIdx.x; j < n; j += blockDim.x)`). A loop with
+  `__syncthreads()` in its body is a loop over tiles: load a tile into
+  `__shared__` memory, barrier, use it, barrier. It stands at the top level
+  of the kernel, runs between constants, and its body ends with a barrier.
+  The `__shared__` memory it stores has the counter as one more axis, and a
+  float it accumulates is a sum over the counter. Any other loop is executed
+  iteration by iteration if it has at most 64 of them.
 * Branches. `if (index < constant)` splits the threads; the index is the
   thread's position (`blockIdx.x * blockDim.x + threadIdx.x`), or its lane
   `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
@@ -72,9 +78,13 @@ What makes the reading sound:
   that tell the executions apart. Each element then has exactly one writer.
   An output is written once, whole, by one store.
 * `__syncthreads()` splits a kernel into phases, and it must be reached by
-  every thread: at the top level of the kernel, outside loops and branches. A
-  value is read only from a phase before the one that wrote it; a phase that
-  reads and writes the same stretch of a buffer is refused. Between blocks
+  every thread: at the top level of the kernel, outside branches, or at the
+  top level of the body of a loop over tiles. A value is read only from a
+  phase before the one that wrote it; a phase that reads and writes the same
+  stretch of a buffer is refused. In a loop over tiles every iteration has
+  its own copy of the `__shared__` memory the loop stores, as every block
+  has: an iteration reads what the same iteration stored, which the barrier
+  at the end of the body makes true, and nothing reads it after the loop. Between blocks
   nothing orders a launch's stores, so with more than one block a launch
   does not read what it writes, except in `__shared__` memory, which no
   other block can reach.
@@ -117,6 +127,8 @@ class Buffer:
     shared: bool = False
     written: int | None = None     # the last launch that stored into it
     per_block: int = 0             # shared memory: the length of one block's copy
+    iterations: int = 0            # shared memory a loop with barriers rewrites: that loop's trip count
+    loop: str | None = None        # ... and its counter, which is one more axis of the memory
 
 
 @dataclass(frozen=True)
@@ -327,6 +339,7 @@ class _Kernel:
         self.args: tuple[str, ...] = ()
         self.calls = 0
         self.summing = 0            # loops being read as sums around the current statement
+        self.phased: str | None = None      # the counter of the loop with barriers being read
         self.arrays: list[_Array] = []      # every array the thread has declared
 
     def fail(self, why: str):
@@ -430,7 +443,7 @@ class _Kernel:
         elif op == "assign":
             self.assign(st)
         elif op == "for":
-            self.loop(st)
+            self.loop(st, top)
         elif op == "if":
             self.branch(st, top)
         elif op == "sync":
@@ -553,7 +566,7 @@ class _Kernel:
             self.fail("store through a const pointer")
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
-        flat = self.position(base, index, "store to")
+        flat = self.position(base, index, "store to", storing=True)
         while (not self.positional(flat) and not self.calls and not self._calls_in(target)
                and self.take_apart(flat)):
             # The index takes a variable apart: the lane and the block of the position
@@ -562,7 +575,7 @@ class _Kernel:
             # those digits. The target is read again in them; it holds no call, so reading
             # it twice changes nothing, and the stored value has not been read yet.
             base, index = self.value(target.kids[0]), self.value(target.kids[1])
-            flat = self.position(base, index, "store to")
+            flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
 
@@ -637,17 +650,29 @@ class _Kernel:
                 stack.extend(n.kids)
         return False
 
-    def position(self, base: _Pointer, index: dict, what: str) -> dict:
+    def position(self, base: _Pointer, index: dict, what: str, storing: bool = False) -> dict:
         """Where `base[index]` lies in its buffer. In shared memory that is inside the
-        copy of the thread's own block."""
+        copy of the thread's own block; in shared memory that a loop with barriers
+        rewrites, inside the copy of that block's current iteration."""
         flat = self.checked(ipoly.add(base.offset, index))
         buf = self.L.buffers[base.buffer]
         if not buf.shared:
             return flat
+        where = buf.name.split('@')[0]
         if self.upper(flat) >= buf.per_block:
-            self.fail(f"{what} {buf.name.split('@')[0]}: index may reach {self.upper(flat)}, past the end of "
+            self.fail(f"{what} {where}: index may reach {self.upper(flat)}, past the end of "
                       f"a buffer of {buf.per_block}")
         block = self.thread("blockIdx", "x")
+        if storing and self.phased is not None and buf.loop is None:
+            if buf.regions:
+                self.fail(f"{where} is written before a loop with barriers and again inside it")
+            # Every iteration overwrites it: one copy for each, like one copy for each block.
+            buf.loop, buf.iterations = self.phased, self.ranges[self.phased]
+            buf.size = buf.per_block * self.grid * buf.iterations
+        if buf.loop is not None:
+            if buf.loop != self.phased:
+                self.fail(f"{where} is rewritten by a loop with barriers and is used only inside that loop")
+            block = ipoly.add(ipoly.mul(block, ipoly.const(buf.iterations)), {(IVar(buf.loop),): 1})
         return self.checked(self.rejoin(ipoly.add(ipoly.mul(block, ipoly.const(buf.per_block)), flat)))
 
     def element(self, array: _Array, k: int):
@@ -736,7 +761,7 @@ class _Kernel:
 
     # -- loops ---------------------------------------------------------------
 
-    def loop(self, st: Node):
+    def loop(self, st: Node, top: bool = False):
         init, cond, step, body = st.kids
         if init.op != "decl" or init.type not in ("int", "uint") or not init.kids:
             self.fail("a loop declares its counter: for (int k = start; ...")
@@ -769,7 +794,7 @@ class _Kernel:
             self.split()                    # each block strides over its own lanes
             start = self.value(init.kids[0])
         if barrier:
-            self.fail("__syncthreads() inside a loop")
+            return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
         try:
             if stores:
@@ -788,6 +813,77 @@ class _Kernel:
                 self.nested -= 1
             self.env.pop(name, None)
             self.frames[-1].local.discard(name)
+
+    def phased_loop(self, name, start, stride, trip, body: Node, top: bool):
+        """A loop with barriers inside: `for (tile ...) { load a tile; __syncthreads();
+        use it; __syncthreads(); }`.
+
+        The loop is read once, for an iteration that stands for all of them, as a kernel
+        is read for one thread. Its counter is an index variable. `__shared__` memory
+        stored in the body is rewritten by every iteration, so it has the counter as an
+        axis, as shared memory in a launch of several blocks has the block: an iteration
+        reads only what the same iteration stored. A float declared outside and
+        accumulated in the body (`acc += e`) is a sum over the counter.
+
+        What makes that reading sound: every thread runs the same iterations (the loop is
+        at the top level of the kernel, between constants), the barriers are at the top
+        level of the body, and the body ends with one. So a value stored in one phase of
+        iteration t is read in a later phase of iteration t, and iteration t + 1 stores
+        nothing before every thread has finished reading."""
+        if not top or self.nested or not self.uniform:
+            self.fail("a loop with __syncthreads() inside is at the top level of the kernel, where every "
+                      "thread runs it")
+        if self.phased is not None or trip is None:
+            self.fail("a loop with __syncthreads() inside runs between constants")
+        if trip < 1:
+            self.fail("a loop needs at least one iteration")
+        statements = list(body.kids) if body.op == "block" and body.value is None else [body]
+        if not statements or statements[-1].op != "sync":
+            self.fail("a loop with __syncthreads() inside ends its body with one, so that no iteration "
+                      "overwrites memory another thread is still reading")
+        targets = sorted(self._targets(body))
+        frame = self.frames[-1]
+        for t in targets:
+            if not isinstance(self.env.get(t), Expr) or t not in frame.local:
+                self.fail(f"the loop assigns {t.split('#')[0]}, which is not a float declared before it")
+        saved = {t: self.env[t] for t in targets}
+        counter = self.variable(trip)
+        k = next(iter(counter))[0].name if counter else None
+        if k is None:                       # one iteration: nothing is rewritten
+            self.fail("a loop with __syncthreads() inside has more than one iteration")
+        for t in targets:
+            self.env[t] = _POISON
+        self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
+        self.domain.append(k)
+        inner = _Frame("sum", {name})
+        self.frames.append(inner)
+        self.phased = k
+        self.nested += 1
+        declared: list = []
+        try:
+            for st in statements:
+                if st.op == "sync":
+                    self.finish()
+                else:
+                    self.stmt(st, declared)
+        except _Unroll as reason:
+            raise Reject(f"{reason} (in a loop with __syncthreads() inside)") from None
+        finally:
+            self.nested -= 1
+            self.phased = None
+            self.frames.pop()
+        for local in declared + [name]:
+            self.env.pop(local, None)
+        self.domain = [d for d in self.domain if d != k]
+        self.ranges.pop(k, None)
+        for t in targets:
+            terms = inner.deltas.get(t)
+            if not terms:
+                self.fail(f"{t.split('#')[0]} is not accumulated in its loop")
+            total = terms[0]
+            for x in terms[1:]:
+                total = Add(total, x)
+            self.env[t] = Sum(k, trip, total, saved[t])
 
     def snapshot(self):
         # An array may be reachable under several names (a pointer to it, a helper's
