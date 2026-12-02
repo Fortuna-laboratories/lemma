@@ -11,6 +11,7 @@ Reference material behind the top-level [README](../README.md).
 | [verification-boundaries.md](verification-boundaries.md) | What a proof covers and what remains trusted |
 | [qwen.md](qwen.md) | A pretrained 494M-parameter transformer (Qwen2.5-0.5B): what is compiled, the CUDA and its proof, the check against Hugging Face |
 | [pipeline.py](pipeline.py) | Generates `pipeline-{light,dark}.svg` |
+| [speedup.py](speedup.py) | Generates `speedup-{light,dark}.svg`, the animated chart at the top of the README |
 
 ## Running
 
