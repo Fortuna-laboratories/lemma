@@ -99,8 +99,15 @@ What the proof can follow, and what it cannot yet:
 - Any tensor of spec.lm may be folded into the code that uses it, and intermediate
   tensors may be laid out as you like. An accumulator may start from a bias. Terms of a
   sum or product may be written in any order.
+- A sum may also be taken tile by tile: a loop at the top level of the kernel that loads a
+  tile of each operand into `__shared__` memory, `__syncthreads()`, accumulates the tile's
+  terms from that memory into a float declared before the loop, and `__syncthreads()` again
+  as the last statement of its body. Read the tile position exactly as `tile * b + q`. Give
+  each such array a shape of at most four axes: the block, the tile, then its own two.
+- A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
+  `threadIdx.x % 4` as a column) and store at the index those parts give.
 - Keep every other sum a loop over the same range as in spec.lm, with nested loops in
-  the same order. Do not unroll, tile or interchange them.
+  the same order. Do not unroll or interchange them.
 - Keep constants as they are: write `x * 0.125f`, not `x / 8.0f`, and give float
   literals nine significant digits.
 - When a private buffer holds exactly a tensor of spec.lm, give it that tensor's name
