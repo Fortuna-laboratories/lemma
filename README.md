@@ -71,6 +71,19 @@ As you can see, you don't need to specify the device or how the tensors ought to
 
 You can also use types to statically analyze the code, this way your LSP can catch the errors before you even run the code! See [docs/typing.md](docs/typing.md) for the same example written strongly typed and mixed.
 
+### Example: the training step above, against PyTorch
+
+The LLM compiles the whole `step` (forward, backward and the Adam update) into 4 CUDA launches, and Bend proves them equal to the Lemma code. PyTorch runs the same training from the same initial weights and batch.
+
+| | Lemma, verified (4 launches) | PyTorch eager | `torch.compile` |
+|---|---:|---:|---:|
+| Time per step | 0.218 ms | 0.249 ms | **0.190 ms** |
+| Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
+| Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
+| First step, CUDA cached | 3.5 s | 0.1 s | 0.7 s |
+
+FP32 on the RTX 5090, TF32 off. Median time per step over 1000 steps, then the median of five runs, alternating the three. Every step reads the loss back with `.item()`, as the example does. The first step re-runs the Bend proof (about 3 s); with an empty cache it also waits for the LLM, which took 3 to 4 minutes over three attempts. [Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
+
 
 
 ### Example Compiling a toy transformer inference loop

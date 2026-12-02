@@ -6,6 +6,7 @@ Each traced function gets a directory next to the file that defines it:
         spec.lm          the spec, in the core calculus
         spec.cu          its naive lowering to CUDA (what a candidate must beat)
         candidate.cu     CUDA written by an LLM            (optional)
+        rejected-N.cu    a refused attempt, kept to read   (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
@@ -175,6 +176,11 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         reason = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
         rejected.append((src, reason))
         lines.append(f"rejected: {kernel.detail}")
+        if d:                        # kept for diagnosis; never read back as a candidate
+            try:
+                _write(os.path.join(d, f"rejected-{len(rejected)}.cu"), src)
+            except OSError:
+                pass
         src, generated, certificate = None, False, None
     if kernel.status == "verified":
         if generated:

@@ -1,243 +1,208 @@
-__global__ void t2(float* out, const float* x, const float* model_l1_weight, const float* model_l1_bias) {
+// lemma: shape partial 4 128 28
+// lemma: shape t2 4 128
+// lemma: shape t3 4 128
+// lemma: shape t5 4 10
+// lemma: shape t6 4 1
+// lemma: shape t7 4 10
+// lemma: shape t8 4 10
+// lemma: shape t9 4 1
+// lemma: shape t11 4 10
+// lemma: shape t19 4 10
+// lemma: shape t21 4 1
+// lemma: shape t27 4 10
+// lemma: shape t29 4 128
+// lemma: launch hidden_partials grid 112 block 128
+// lemma: launch network_step grid 1 block 512
+// lemma: launch update_moments grid 784 block 128
+// lemma: launch update_parameters grid 784 block 128
+
+__global__ void hidden_partials(float* partial, const float* x,
+                                const float* model_l1_weight) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 512) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    float s0 = model_l1_bias[a1];
-    for (int k0 = 0; k0 < 784; k0++) {
-        s0 += (x[((((a0 * 28) + (k0 / 28)) * 28) + (k0 % 28))] * model_l1_weight[((a1 * 784) + k0)]);
+    int sample = i / (128 * 28);
+    int hidden = (i / 28) % 128;
+    int c = i % 28;
+    float sum = 0.00000000f;
+    for (int r = 0; r < 28; r++) {
+        int k = c * 28 + r;
+        sum += x[(sample * 28 + c) * 28 + r] * model_l1_weight[hidden * 784 + k];
     }
-    out[i] = s0;
+    partial[(sample * 128 + hidden) * 28 + c] = sum;
 }
 
-__global__ void t3(float* out, const float* t2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 512) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    out[i] = fmaxf(t2[((a0 * 128) + a1)], 0.0f);
-}
+__global__ void network_step(
+    float* t3, float* t27, float* t29, float* ret,
+    float* opt_b1t_new, float* opt_b2t_new,
+    const float* partial, const float* model_l1_bias,
+    const float* model_l2_weight, const float* model_l2_bias,
+    const int* y, const float* opt_b1t, const float* opt_b2t) {
+    __shared__ float t2[512];
+    __shared__ float t5[40];
+    __shared__ float t6[4];
+    __shared__ float t7[40];
+    __shared__ float t8[40];
+    __shared__ float t9[4];
+    __shared__ float t11[40];
+    __shared__ float t19[40];
+    __shared__ float t21[4];
 
-__global__ void t5(float* out, const float* t3, const float* model_l2_weight, const float* model_l2_bias) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 40) return;
-    int a0 = (i / 10);
-    int a1 = (i % 10);
-    float s0 = model_l2_bias[a1];
-    for (int k0 = 0; k0 < 128; k0++) {
-        s0 += (t3[((a0 * 128) + k0)] * model_l2_weight[((a1 * 128) + k0)]);
+    int i = threadIdx.x;
+    int sample = i / 128;
+    int hidden = i % 128;
+    float sum = 0.00000000f;
+    for (int c = 0; c < 28; c++) {
+        sum += partial[(sample * 128 + hidden) * 28 + c];
     }
-    out[i] = s0;
-}
+    float activation = sum + model_l1_bias[hidden];
+    t2[i] = activation;
+    t3[i] = fmaxf(activation, 0.00000000f);
+    __syncthreads();
 
-__global__ void t6(float* out, const float* t5) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 4) return;
-    float s0 = t5[(i * 10)];
-    for (int k0 = 0; k0 < 10; k0++) {
-        s0 = fmaxf(s0, t5[((i * 10) + k0)]);
+    if (i < 40) {
+        int s = i / 10;
+        int label = i % 10;
+        float score = 0.00000000f;
+        for (int h = 0; h < 128; h++) {
+            score += t3[s * 128 + h] * model_l2_weight[label * 128 + h];
+        }
+        t5[i] = score + model_l2_bias[label];
+        t19[i] = y[s] == label ? (-1.00000000f * 0.250000000f) : 0.00000000f;
     }
-    out[i] = s0;
-}
+    __syncthreads();
 
-__global__ void t7(float* out, const float* t5, const float* t6) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 40) return;
-    int a0 = (i / 10);
-    int a1 = (i % 10);
-    out[i] = (t5[((a0 * 10) + a1)] - t6[a0]);
-}
-
-__global__ void t9(float* out, const float* t7) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 4) return;
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 10; k0++) {
-        s0 += expf(t7[((i * 10) + k0)]);
+    if (i < 4) {
+        float peak = t5[i * 10];
+        for (int j = 0; j < 10; j++) {
+            peak = fmaxf(peak, t5[i * 10 + j]);
+        }
+        t6[i] = peak;
     }
-    out[i] = s0;
-}
+    __syncthreads();
 
-__global__ void ret(float* out, const int* y, const float* t7, const float* t9) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1) return;
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += (t7[((k0 * 10) + y[k0])] - logf(t9[k0]));
+    if (i < 40) {
+        float shifted = t5[i] - t6[i / 10];
+        t7[i] = shifted;
+        t8[i] = expf(shifted);
     }
-    out[i] = (-(s0 * 0.25f));
-}
+    __syncthreads();
 
-__global__ void t26(float* out, const int* y, const float* t7, const float* t9) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 40) return;
-    int a0 = (i / 10);
-    int a1 = (i % 10);
-    float scale = (-1.0f) * 0.25f;
-    float target = (y[a0] == a1 ? scale : 0.0f);
-    out[i] = target + (((scale * (-1.0f)) / t9[a0]) * expf(t7[a0 * 10 + a1]));
-}
-
-__global__ void t29(float* out, const float* t26, const float* model_l2_weight, const float* t2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 512) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 10; k0++) {
-        s0 += (t26[((a0 * 10) + k0)] * model_l2_weight[((k0 * 128) + a1)]);
+    if (i < 4) {
+        float total = 0.00000000f;
+        for (int j = 0; j < 10; j++) {
+            total += t8[i * 10 + j];
+        }
+        float upstream = 0.00000000f;
+        for (int j = 0; j < 10; j++) {
+            upstream += t19[i * 10 + j] * (-1.00000000f);
+        }
+        t9[i] = total;
+        t21[i] = upstream / total;
     }
-    out[i] = (s0 * (t2[((a0 * 128) + a1)] > 0.0f ? 1.0f : 0.0f));
-}
+    __syncthreads();
 
-__global__ void t31(float* out, const float* t29, const float* x) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 100352) return;
-    int a0 = (i / 784);
-    int a1 = (i % 784);
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += (t29[((k0 * 128) + a0)] * x[((((k0 * 28) + (a1 / 28)) * 28) + (a1 % 28))]);
+    if (i < 40) {
+        t11[i] = t7[i] - logf(t9[i / 10]);
+        t27[i] = t19[i] + t21[i / 10] * expf(t7[i]);
     }
-    out[i] = s0;
-}
+    __syncthreads();
 
-__global__ void t45(float* out, const float* t29) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 128) return;
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += t29[((k0 * 128) + i)];
+    float grad = 0.00000000f;
+    for (int j = 0; j < 10; j++) {
+        grad += t27[sample * 10 + j] * model_l2_weight[j * 128 + hidden];
     }
-    out[i] = s0;
-}
+    t29[i] = grad * (t2[i] > 0.00000000f ? 1.00000000f : 0.00000000f);
 
-__global__ void t59(float* out, const float* t26, const float* t3) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1280) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += (t26[((k0 * 10) + a0)] * t3[((k0 * 128) + a1)]);
+    if (i < 1) {
+        float log_likelihood = 0.00000000f;
+        for (int s = 0; s < 4; s++) {
+            log_likelihood += t11[s * 10 + y[s]];
+        }
+        ret[0] = -(log_likelihood * 0.250000000f);
+        opt_b1t_new[0] = opt_b1t[0] * 0.899999976f;
+        opt_b2t_new[0] = opt_b2t[0] * 0.999000013f;
     }
-    out[i] = s0;
 }
 
-__global__ void t73(float* out, const float* t26) {
+__global__ void update_moments(
+    float* opt_m_0_new, float* opt_m_1_new, float* opt_m_2_new, float* opt_m_3_new,
+    float* opt_v_0_new, float* opt_v_1_new, float* opt_v_2_new, float* opt_v_3_new,
+    const float* opt_m_0, const float* opt_m_1, const float* opt_m_2, const float* opt_m_3,
+    const float* opt_v_0, const float* opt_v_1, const float* opt_v_2, const float* opt_v_3,
+    const float* x, const float* t3, const float* t27, const float* t29) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 10) return;
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += t26[((k0 * 10) + i)];
+    int hidden = i / 784;
+    int pixel = i % 784;
+
+    float g0 = 0.00000000f;
+    for (int s = 0; s < 4; s++) {
+        g0 += t29[s * 128 + hidden] * x[(s * 28 + pixel / 28) * 28 + pixel % 28];
     }
-    out[i] = s0;
+    opt_m_0_new[i] = opt_m_0[i] * 0.899999976f + g0 * 0.100000001f;
+    opt_v_0_new[i] = opt_v_0[i] * 0.999000013f + (g0 * g0) * 0.00100000005f;
+
+    if (i < 128) {
+        float g1 = 0.00000000f;
+        for (int s = 0; s < 4; s++) {
+            g1 += t29[s * 128 + i];
+        }
+        opt_m_1_new[i] = opt_m_1[i] * 0.899999976f + g1 * 0.100000001f;
+        opt_v_1_new[i] = opt_v_1[i] * 0.999000013f + (g1 * g1) * 0.00100000005f;
+    }
+
+    if (i < 1280) {
+        int label = i / 128;
+        int h = i % 128;
+        float g2 = 0.00000000f;
+        for (int s = 0; s < 4; s++) {
+            g2 += t27[s * 10 + label] * t3[s * 128 + h];
+        }
+        opt_m_2_new[i] = opt_m_2[i] * 0.899999976f + g2 * 0.100000001f;
+        opt_v_2_new[i] = opt_v_2[i] * 0.999000013f + (g2 * g2) * 0.00100000005f;
+    }
+
+    if (i < 10) {
+        float g3 = 0.00000000f;
+        for (int s = 0; s < 4; s++) {
+            g3 += t27[s * 10 + i];
+        }
+        opt_m_3_new[i] = opt_m_3[i] * 0.899999976f + g3 * 0.100000001f;
+        opt_v_3_new[i] = opt_v_3[i] * 0.999000013f + (g3 * g3) * 0.00100000005f;
+    }
 }
 
-__global__ void opt_b2t_new(float* out, const float* opt_b2t) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1) return;
-    out[i] = (opt_b2t[0] * 0.999000013f);
+__device__ float adam_parameter(float old_value, float m, float v,
+                                float correction1, float correction2) {
+    float denominator = sqrtf(v / correction2) + 9.99999994e-09f;
+    float direction = (m / correction1) / denominator;
+    return old_value - direction * 0.00100000005f;
 }
 
-__global__ void opt_b1t_new(float* out, const float* opt_b1t) {
+__global__ void update_parameters(
+    float* model_l1_weight_new, float* model_l1_bias_new,
+    float* model_l2_weight_new, float* model_l2_bias_new,
+    const float* model_l1_weight, const float* model_l1_bias,
+    const float* model_l2_weight, const float* model_l2_bias,
+    const float* opt_m_0_new, const float* opt_m_1_new,
+    const float* opt_m_2_new, const float* opt_m_3_new,
+    const float* opt_v_0_new, const float* opt_v_1_new,
+    const float* opt_v_2_new, const float* opt_v_3_new,
+    const float* opt_b1t_new, const float* opt_b2t_new) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1) return;
-    out[i] = (opt_b1t[0] * 0.899999976f);
-}
+    float correction1 = 1.00000000f - opt_b1t_new[0];
+    float correction2 = 1.00000000f - opt_b2t_new[0];
 
-__global__ void r2(float* out, const float* opt_b2t_new) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1) return;
-    out[i] = (1.0f / (1.0f - opt_b2t_new[0]));
-}
-
-__global__ void r1(float* out, const float* opt_b1t_new) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1) return;
-    out[i] = (-((1.0f / (1.0f - opt_b1t_new[0])) * 0.00100000005f));
-}
-
-__global__ void opt_v_0_new(float* out, const float* opt_v_0, const float* t31) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 100352) return;
-    int a0 = (i / 784);
-    int a1 = (i % 784);
-    out[i] = ((opt_v_0[((a0 * 784) + a1)] * 0.999000013f) + ((t31[((a0 * 784) + a1)] * t31[((a0 * 784) + a1)]) * 0.00100000005f));
-}
-
-__global__ void opt_m_0_new(float* out, const float* opt_m_0, const float* t31) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 100352) return;
-    int a0 = (i / 784);
-    int a1 = (i % 784);
-    out[i] = ((opt_m_0[((a0 * 784) + a1)] * 0.899999976f) + (t31[((a0 * 784) + a1)] * 0.100000001f));
-}
-
-__global__ void model_l1_weight_new(float* out, const float* model_l1_weight, const float* opt_m_0_new, const float* opt_v_0_new, const float* r1, const float* r2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 100352) return;
-    int a0 = (i / 784);
-    int a1 = (i % 784);
-    out[i] = (model_l1_weight[((a0 * 784) + a1)] + ((opt_m_0_new[((a0 * 784) + a1)] * r1[0]) / (sqrtf((opt_v_0_new[((a0 * 784) + a1)] * r2[0])) + 9.99999994e-09f)));
-}
-
-__global__ void opt_v_1_new(float* out, const float* opt_v_1, const float* t45) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 128) return;
-    out[i] = ((opt_v_1[i] * 0.999000013f) + ((t45[i] * t45[i]) * 0.00100000005f));
-}
-
-__global__ void opt_m_1_new(float* out, const float* opt_m_1, const float* t45) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 128) return;
-    out[i] = ((opt_m_1[i] * 0.899999976f) + (t45[i] * 0.100000001f));
-}
-
-__global__ void model_l1_bias_new(float* out, const float* model_l1_bias, const float* opt_m_1_new, const float* opt_v_1_new, const float* r1, const float* r2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 128) return;
-    out[i] = (model_l1_bias[i] + ((opt_m_1_new[i] * r1[0]) / (sqrtf((opt_v_1_new[i] * r2[0])) + 9.99999994e-09f)));
-}
-
-__global__ void opt_v_2_new(float* out, const float* opt_v_2, const float* t59) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1280) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    out[i] = ((opt_v_2[((a0 * 128) + a1)] * 0.999000013f) + ((t59[((a0 * 128) + a1)] * t59[((a0 * 128) + a1)]) * 0.00100000005f));
-}
-
-__global__ void opt_m_2_new(float* out, const float* opt_m_2, const float* t59) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1280) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    out[i] = ((opt_m_2[((a0 * 128) + a1)] * 0.899999976f) + (t59[((a0 * 128) + a1)] * 0.100000001f));
-}
-
-__global__ void model_l2_weight_new(float* out, const float* model_l2_weight, const float* opt_m_2_new, const float* opt_v_2_new, const float* r1, const float* r2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 1280) return;
-    int a0 = (i / 128);
-    int a1 = (i % 128);
-    out[i] = (model_l2_weight[((a0 * 128) + a1)] + ((opt_m_2_new[((a0 * 128) + a1)] * r1[0]) / (sqrtf((opt_v_2_new[((a0 * 128) + a1)] * r2[0])) + 9.99999994e-09f)));
-}
-
-__global__ void opt_v_3_new(float* out, const float* opt_v_3, const float* t73) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 10) return;
-    out[i] = ((opt_v_3[i] * 0.999000013f) + ((t73[i] * t73[i]) * 0.00100000005f));
-}
-
-__global__ void opt_m_3_new(float* out, const float* opt_m_3, const float* t73) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 10) return;
-    out[i] = ((opt_m_3[i] * 0.899999976f) + (t73[i] * 0.100000001f));
-}
-
-__global__ void model_l2_bias_new(float* out, const float* model_l2_bias, const float* opt_m_3_new, const float* opt_v_3_new, const float* r1, const float* r2) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 10) return;
-    out[i] = (model_l2_bias[i] + ((opt_m_3_new[i] * r1[0]) / (sqrtf((opt_v_3_new[i] * r2[0])) + 9.99999994e-09f)));
+    model_l1_weight_new[i] = adam_parameter(model_l1_weight[i], opt_m_0_new[i],
+                                             opt_v_0_new[i], correction1, correction2);
+    if (i < 128) {
+        model_l1_bias_new[i] = adam_parameter(model_l1_bias[i], opt_m_1_new[i],
+                                               opt_v_1_new[i], correction1, correction2);
+    }
+    if (i < 1280) {
+        model_l2_weight_new[i] = adam_parameter(model_l2_weight[i], opt_m_2_new[i],
+                                                 opt_v_2_new[i], correction1, correction2);
+    }
+    if (i < 10) {
+        model_l2_bias_new[i] = adam_parameter(model_l2_bias[i], opt_m_3_new[i],
+                                               opt_v_3_new[i], correction1, correction2);
+    }
 }
