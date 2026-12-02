@@ -134,6 +134,19 @@ Median ms per call on the RTX 5090, FP32, with the input and weights already on 
 
 
 
+### Example: a real pretrained transformer
+
+[Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B), 494M parameters, with the weights from Hugging Face. The compiled unit is one transformer block: all 24 layers are the same Lemma code, so the LLM writes CUDA for one block, Bend proves it once, and every layer runs it. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
+
+| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|
+| Generating, per token | 2.54 ms | **1.95 ms** | 5.17 ms | 5.01 ms |
+| Reading a 24-token prompt | 19.6 ms | **3.31 ms** | 5.20 ms | 6.10 ms |
+
+Here `torch.compile` still wins. Generating a token is mostly reading 2 GB of weights, and the proved kernels read them at about 1 TB/s where cuBLAS reads at 1.6. Reading a whole prompt is a matrix product, and Lemma has no proved tiled one yet. Without the LLM's CUDA, Lemma's own naive lowering takes 25 ms per token.
+
+The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
+
 ## Open problems
 
 - A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,400 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
