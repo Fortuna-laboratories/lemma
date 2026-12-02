@@ -10,6 +10,9 @@ bottom-up on its own, and every rewrite carries its Bend proof:
   * a sum taken in blocks, sum over c < a of sum over r < b of f(c * b + r),
     becomes the one sum of f over a * b terms (`sum_split`): this is how a
     kernel that spreads a long sum over several threads is recognized;
+  * the same terms taken the other way, sum over r < b of sum over c < a of
+    f(r + c * b), are first exchanged (`sum_swap`): that is a kernel whose
+    b threads each take every b-th term, so that they read side by side;
   * every sum, product and negation is flattened and sorted, treating whatever
     is not ring arithmetic (reads, sums, functions) as an atom (`algebra`).
 
@@ -132,6 +135,9 @@ class _Normalizer:
         inner = outer.body
         if not (isinstance(inner, core.Sum) and inner.init == core.ZERO and outer.init == core.ZERO):
             return outer, None
+        turned = self.exchange(outer, axes)
+        if turned is not None:
+            return turned
         a, b, c, r = outer.size, inner.size, outer.var, inner.var
         em = self.em
         known = {n for n, _ in self.prover.laws.declarations}
@@ -192,6 +198,42 @@ class _Normalizer:
                      f"~(+{whole.var} => {pb}), {size})")
             p = self.trans(outer, whole, final, p, again)
         return final, self.prover.named(outer, final, axes, p)
+
+    def exchange(self, outer, axes):
+        """`outer` is sum over r < b of (sum over c < a of e), with e read at r + c * b: each
+        of b threads takes every b-th term. Exchanged, it is a sum taken in blocks, which
+        `merge` brings to one sum. Return that sum and the proof, or None when `outer` is
+        not of this form."""
+        inner = outer.body
+        r, b, c, a = outer.var, outer.size, inner.var, inner.size
+        em = self.em
+        stride = IBin("*", IVar(c), IConst(b))
+        lanes, blocks = IBin("+", IVar(r), stride), IBin("+", stride, IVar(r))
+        u = "turned"
+        named = core.map_index(inner.body, lambda i: _replace(i, lanes, IVar(u)))
+        if u not in _free(named):
+            return None
+        # the same term with its position spelled c * b + r, under the two sums exchanged
+        respelled = core.subst(named, {u: blocks})
+        swapped = core.Sum(c, a, core.Sum(r, b, inner.body))
+        mid = core.Sum(c, a, core.Sum(r, b, respelled))
+        checkpoint = len(self.prover.helpers)
+        whole, pw = self.merge(mid, axes)
+        if pw is None:
+            del self.prover.helpers[checkpoint:]
+            return None
+        na, nb = em.i(IConst(a)), em.i(IConst(b))
+        swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+                f"~(+{r} => +{c} => {self.render(inner.body)}), {nb}, {na})")
+        point = (f"Equal.cong(Nat, R, {u} => {self.render(named)}, {em.i(lanes)}, {em.i(blocks)}, "
+                 f"Lem.add_comm({r}, {em.i(stride)}))")
+        row = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{r} => {self.render(inner.body)}), "
+               f"~(+{r} => {self.render(respelled)}), ~(+{r} => {point}), {nb})")
+        rows = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{c} => {self.render(swapped.body)}), "
+                f"~(+{c} => {self.render(mid.body)}), ~(+{c} => {row}), {na})")
+        p = self.trans(outer, swapped, mid, swap, rows)
+        p = self.trans(outer, mid, whole, p, pw)
+        return whole, self.prover.named(outer, whole, axes, p)
 
     def ring(self, x, y, p, axes):
         """Flatten and sort the ring arithmetic at the top of `y`."""

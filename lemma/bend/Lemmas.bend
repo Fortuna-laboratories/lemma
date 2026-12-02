@@ -458,3 +458,97 @@ law sum_cong_bounded:
 def sum_cong_bounded(R, combine, init, f, g, bound, pred, succ, pointwise):
   %Equal.sym(Nat, bound, 1n+pred, succ) : {P.sum(~R, ~combine, ~init, ~f, _) == P.sum(~R, ~combine, ~init, ~g, _) : R}
   sum_cong_upto(~R, ~combine, ~init, ~f, ~g, ~bound, ~pointwise, pred, 0n, last_below(~bound, ~pred, ~succ))
+
+# Four terms regrouped: (a + b) + (c + d) is (a + c) + (b + d).
+law add_swap4:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for +a: R
+  for +b: R
+  for +c: R
+  for +d: R
+  {add(add(a, b), add(c, d)) == add(add(a, c), add(b, d)) : R}
+
+def add_swap4(R, add, assoc, comm, a, b, c, d):
+  Equal.trans(R, add(add(a, b), add(c, d)), add(a, add(b, add(c, d))), add(add(a, c), add(b, d)),
+    assoc(a, b, add(c, d)),
+    Equal.trans(R, add(a, add(b, add(c, d))), add(a, add(c, add(b, d))), add(add(a, c), add(b, d)),
+      Equal.cong(R, R, x => add(a, x), add(b, add(c, d)), add(c, add(b, d)),
+        Equal.trans(R, add(b, add(c, d)), add(add(b, c), d), add(c, add(b, d)),
+          Equal.sym(R, add(add(b, c), d), add(b, add(c, d)), assoc(b, c, d)),
+          Equal.trans(R, add(add(b, c), d), add(add(c, b), d), add(c, add(b, d)),
+            Equal.cong(R, R, x => add(x, d), add(b, c), add(c, b), comm(b, c)),
+            assoc(c, b, d)))),
+      Equal.sym(R, add(add(a, c), add(b, d)), add(a, add(c, add(b, d))), assoc(a, c, add(b, d)))))
+
+# A sum of zeros is zero.
+law sum_zero:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for +n: Nat
+  {P.sum(~R, ~add, ~zero, ~(+i => zero), n) == zero : R}
+
+def sum_zero(R, add, zero, unit, n):
+  match n:
+    case 0n:
+      {==}
+    case 1n+p:
+      Equal.trans(R, add(P.sum(~R, ~add, ~zero, ~(+i => zero), p), zero), P.sum(~R, ~add, ~zero, ~(+i => zero), p), zero,
+        unit(P.sum(~R, ~add, ~zero, ~(+i => zero), p)),
+        sum_zero(~R, ~add, ~zero, ~unit, p))
+
+# The sum of termwise sums is the sum of the two sums.
+law sum_add:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~u: @+i: Nat -> R
+  for ~v: @+i: Nat -> R
+  for +n: Nat
+  {P.sum(~R, ~add, ~zero, ~(+i => add(u(i), v(i))), n) == add(P.sum(~R, ~add, ~zero, ~u, n), P.sum(~R, ~add, ~zero, ~v, n)) : R}
+
+def sum_add(R, add, zero, assoc, comm, unit, u, v, n):
+  match n:
+    case 0n:
+      Equal.sym(R, add(zero, zero), zero, unit(zero))
+    case 1n+p:
+      +su = P.sum(~R, ~add, ~zero, ~u, p)
+      +sv = P.sum(~R, ~add, ~zero, ~v, p)
+      +both = P.sum(~R, ~add, ~zero, ~(+i => add(u(i), v(i))), p)
+      Equal.trans(R, add(both, add(u(p), v(p))), add(add(su, sv), add(u(p), v(p))), add(add(su, u(p)), add(sv, v(p))),
+        Equal.cong(R, R, x => add(x, add(u(p), v(p))), both, add(su, sv), sum_add(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~u, ~v, p)),
+        add_swap4(~R, ~add, ~assoc, ~comm, su, sv, u(p), v(p)))
+
+# Two nested sums, in either order.
+law sum_swap:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~g: @+i: Nat -> @+j: Nat -> R
+  for +a: Nat
+  for +b: Nat
+  {P.sum(~R, ~add, ~zero, ~(+i => P.sum(~R, ~add, ~zero, ~(+j => g(i, j)), b)), a) == P.sum(~R, ~add, ~zero, ~(+j => P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), a)), b) : R}
+
+def sum_swap(R, add, zero, assoc, comm, unit, g, a, b):
+  match a:
+    case 0n:
+      Equal.sym(R, P.sum(~R, ~add, ~zero, ~(+j => zero), b), zero, sum_zero(~R, ~add, ~zero, ~unit, b))
+    case 1n+p:
+      +rows = P.sum(~R, ~add, ~zero, ~(+i => P.sum(~R, ~add, ~zero, ~(+j => g(i, j)), b)), p)
+      +cols = P.sum(~R, ~add, ~zero, ~(+j => P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), p)), b)
+      +last = P.sum(~R, ~add, ~zero, ~(+j => g(p, j)), b)
+      +wide = P.sum(~R, ~add, ~zero, ~(+j => add(P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), p), g(p, j))), b)
+      Equal.trans(R, add(rows, last), add(cols, last), wide,
+        Equal.cong(R, R, x => add(x, last), rows, cols, sum_swap(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~g, p, b)),
+        Equal.sym(R, wide, add(cols, last),
+          sum_add(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~(+j => P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), p)), ~(+j => g(p, j)), b)))

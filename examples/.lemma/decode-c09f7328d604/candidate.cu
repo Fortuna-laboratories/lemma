@@ -20,49 +20,48 @@ __global__ void norm1(float* t6, const float* x, const float* layer_ln1) {
     t6[i] = x[i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln1[i];
 }
 
-// lemma: shape pq 896 28
-// lemma: shape pk 128 28
-// lemma: shape pv 128 28
+// lemma: shape pq 896 32
+// lemma: shape pk 128 32
+// lemma: shape pv 128 32
 // lemma: shape t24 1 2 7 64
 // lemma: shape t14 1 2 64
 // lemma: shape t9 1 2 64
 
-// Queries, keys and values. One block per output row: 28 lanes each take 32 terms of the
-// row dot product, then lane 0 adds the 28 partial sums and the bias.
+// Queries, keys and values. One block per output row. Lane r takes every 32nd term of the
+// row dot product, so the 32 lanes read 32 neighbouring weights at each step; then lane 0
+// adds the 32 partial sums and the bias.
 // lemma: launch project grid 896 block 32
 __global__ void project(float* t24, float* t14, float* t9, const float* t6,
                         const float* layer_q_weight, const float* layer_q_bias,
                         const float* layer_k_weight, const float* layer_k_bias,
                         const float* layer_v_weight, const float* layer_v_bias) {
-    __shared__ float pq[28];
-    __shared__ float pk[28];
-    __shared__ float pv[28];
+    __shared__ float pq[32];
+    __shared__ float pk[32];
+    __shared__ float pv[32];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
-        float s = 0.0f;
-        for (int r = 0; r < 32; r++) s += t6[c * 32 + r] * layer_q_weight[o * 896 + c * 32 + r];
-        pq[c] = s;
-        if (o < 128) {
-            float sk = 0.0f;
-            float sv = 0.0f;
-            for (int r = 0; r < 32; r++) {
-                sk += t6[c * 32 + r] * layer_k_weight[o * 896 + c * 32 + r];
-                sv += t6[c * 32 + r] * layer_v_weight[o * 896 + c * 32 + r];
-            }
-            pk[c] = sk;
-            pv[c] = sv;
+    int r = threadIdx.x;
+    float s = 0.0f;
+    for (int c = 0; c < 28; c++) s += t6[c * 32 + r] * layer_q_weight[o * 896 + c * 32 + r];
+    pq[r] = s;
+    if (o < 128) {
+        float sk = 0.0f;
+        float sv = 0.0f;
+        for (int c = 0; c < 28; c++) {
+            sk += t6[c * 32 + r] * layer_k_weight[o * 896 + c * 32 + r];
+            sv += t6[c * 32 + r] * layer_v_weight[o * 896 + c * 32 + r];
         }
+        pk[r] = sk;
+        pv[r] = sv;
     }
     __syncthreads();
-    if (c < 1) {
-        float s = layer_q_bias[o];
-        for (int p = 0; p < 28; p++) s += pq[p];
-        t24[o] = s;
+    if (r < 1) {
+        float q = layer_q_bias[o];
+        for (int p = 0; p < 32; p++) q += pq[p];
+        t24[o] = q;
         if (o < 128) {
             float sk = layer_k_bias[o];
             float sv = layer_v_bias[o];
-            for (int p = 0; p < 28; p++) {
+            for (int p = 0; p < 32; p++) {
                 sk += pk[p];
                 sv += pv[p];
             }
@@ -170,25 +169,23 @@ __global__ void mix(float* t49, const float* t47, const float* ret3) {
     }
 }
 
-// lemma: shape po 896 28
+// lemma: shape po 896 32
 // lemma: shape t51 1 896
 
-// The attention output and its residual: one block per row, 28 lanes of 32 terms.
+// The attention output and its residual, read the same way.
 // lemma: launch attention_out grid 896 block 32
 __global__ void attention_out(float* t51, const float* t49, const float* layer_o_weight, const float* x) {
-    __shared__ float po[28];
+    __shared__ float po[32];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
-        float s = 0.0f;
-        for (int r = 0; r < 32; r++) s += layer_o_weight[o * 896 + c * 32 + r] * t49[c * 32 + r];
-        po[c] = s;
-    }
+    int r = threadIdx.x;
+    float s = 0.0f;
+    for (int c = 0; c < 28; c++) s += layer_o_weight[o * 896 + c * 32 + r] * t49[c * 32 + r];
+    po[r] = s;
     __syncthreads();
-    if (c < 1) {
-        float s = 0.0f;
-        for (int p = 0; p < 28; p++) s += po[p];
-        t51[o] = x[o] + s;
+    if (r < 1) {
+        float total = 0.0f;
+        for (int p = 0; p < 32; p++) total += po[p];
+        t51[o] = x[o] + total;
     }
 }
 
@@ -211,32 +208,30 @@ __global__ void norm2(float* t58, const float* t51, const float* layer_ln2) {
     t58[i] = t51[i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln2[i];
 }
 
-// lemma: shape pu 4864 28
-// lemma: shape pg 4864 28
+// lemma: shape pu 4864 32
+// lemma: shape pg 4864 32
 // lemma: shape t65 1 4864
 
 // The gated hidden layer: both projections of a row in one block, then SiLU and the product.
 // lemma: launch hidden grid 4864 block 32
 __global__ void hidden(float* t65, const float* t58, const float* layer_up_weight, const float* layer_gate_weight) {
-    __shared__ float pu[28];
-    __shared__ float pg[28];
+    __shared__ float pu[32];
+    __shared__ float pg[32];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
-        float su = 0.0f;
-        float sg = 0.0f;
-        for (int r = 0; r < 32; r++) {
-            su += layer_up_weight[o * 896 + c * 32 + r] * t58[c * 32 + r];
-            sg += layer_gate_weight[o * 896 + c * 32 + r] * t58[c * 32 + r];
-        }
-        pu[c] = su;
-        pg[c] = sg;
+    int r = threadIdx.x;
+    float su = 0.0f;
+    float sg = 0.0f;
+    for (int c = 0; c < 28; c++) {
+        su += layer_up_weight[o * 896 + c * 32 + r] * t58[c * 32 + r];
+        sg += layer_gate_weight[o * 896 + c * 32 + r] * t58[c * 32 + r];
     }
+    pu[r] = su;
+    pg[r] = sg;
     __syncthreads();
-    if (c < 1) {
+    if (r < 1) {
         float u = 0.0f;
         float g = 0.0f;
-        for (int p = 0; p < 28; p++) {
+        for (int p = 0; p < 32; p++) {
             u += pu[p];
             g += pg[p];
         }
@@ -244,21 +239,21 @@ __global__ void hidden(float* t65, const float* t58, const float* layer_up_weigh
     }
 }
 
-// lemma: shape pd 896 64
+// lemma: shape pd 896 76
 
-// Back to the model width, plus the residual: 64 lanes of 76 terms per row.
-// lemma: launch down grid 896 block 64
+// Back to the model width, plus the residual: 76 lanes, each taking every 76th term.
+// lemma: launch down grid 896 block 76
 __global__ void down(float* ret0, const float* t65, const float* layer_down_weight, const float* t51) {
-    __shared__ float pd[64];
+    __shared__ float pd[76];
     int o = blockIdx.x;
-    int c = threadIdx.x;
+    int r = threadIdx.x;
     float s = 0.0f;
-    for (int r = 0; r < 76; r++) s += layer_down_weight[o * 4864 + c * 76 + r] * t65[c * 76 + r];
-    pd[c] = s;
+    for (int c = 0; c < 64; c++) s += layer_down_weight[o * 4864 + c * 76 + r] * t65[c * 76 + r];
+    pd[r] = s;
     __syncthreads();
-    if (c < 1) {
+    if (r < 1) {
         float total = 0.0f;
-        for (int p = 0; p < 64; p++) total += pd[p];
+        for (int p = 0; p < 76; p++) total += pd[p];
         ret0[o] = t51[o] + total;
     }
 }

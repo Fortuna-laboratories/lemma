@@ -157,6 +157,37 @@ class GpuProgram:
             where[name] = (None, off)
         self.arguments = [(kernel, (grid,), (block,), tuple((a, *where[a]) for a in args))
                           for _, args, kernel, grid, block in self.launches]
+        self.direct = self._parameter_blocks()
+
+    def _parameter_blocks(self):
+        """For `resident`: every launch with its parameter block laid out once, the way the
+        driver takes it (an array of pointers to the argument values). A call then fills in
+        only the arguments whose address can change, an input found where an earlier call
+        left it and the results, and hands the block to the driver. None when this CuPy
+        does not expose what that needs; `resident` then launches through CuPy's own call."""
+        import ctypes
+        try:
+            from cupy_backends.cuda.api.driver import launchKernel
+        except ImportError:
+            return None
+        inputs = {i.name for i in self.inputs}
+        blocks = []
+        for kernel, (grid,), (block,), args in self.arguments:
+            function = getattr(getattr(kernel, "kernel", kernel), "ptr", None)   # a RawKernel wraps its Function
+            if not isinstance(function, int):
+                return None
+            values = (ctypes.c_uint64 * len(args))()
+            params = (ctypes.c_void_p * len(args))(*(ctypes.addressof(values) + 8 * k for k in range(len(args))))
+            moving = []              # (slot, an input's name or None for a result, where it is otherwise)
+            for k, (name, pack, off) in enumerate(args):
+                if pack is None:
+                    moving.append((k, None, off * 4))
+                else:
+                    values[k] = pack.device.data.ptr + off * pack.dtype.itemsize
+                    if name in inputs:
+                        moving.append((k, name, values[k]))
+            blocks.append((function, grid, block, values, params, ctypes.addressof(params), tuple(moving)))
+        return launchKernel, getattr(self.cp.cuda.runtime, "_ensure_context", None), blocks
 
     def __call__(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         stream = self.cp.cuda.get_current_stream()
@@ -194,11 +225,21 @@ class GpuProgram:
             raise
         out = cp.empty(max(self.results.total, 1), dtype=np.float32)
         base = out.data.ptr
-        for kernel, grid, block, args in self.arguments:
-            kernel(grid, block, tuple(np.uint64(found[a] if a in found else
-                                                 base + off * 4 if pack is None else
-                                                 pack.device.data.ptr + off * pack.dtype.itemsize)
-                                      for a, pack, off in args))
+        if self.direct is not None:
+            launch, ensure_context, blocks = self.direct
+            if ensure_context is not None:
+                ensure_context()
+            queue = stream.ptr
+            for function, grid, block, values, _, params, moving in blocks:
+                for slot, name, where in moving:
+                    values[slot] = base + where if name is None else found.get(name, where)
+                launch(function, grid, 1, 1, block, 1, 1, 0, queue, params, 0)
+        else:
+            for kernel, grid, block, args in self.arguments:
+                kernel(grid, block, tuple(np.uint64(found[a] if a in found else
+                                                     base + off * 4 if pack is None else
+                                                     pack.device.data.ptr + off * pack.dtype.itemsize)
+                                          for a, pack, off in args))
         self.pending = stream.record()   # nothing waited for the uploads: the next one must
         results = {name: Resident(out, off, self.results.sizes[name], stream)
                    for name, off in self.results.offset.items()}

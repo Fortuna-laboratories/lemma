@@ -79,6 +79,35 @@ def test_blocks_that_do_not_tile_the_sum_are_refused(near_miss, monkeypatch):
     assert not check(dot(None), dot(**near_miss), monkeypatch).ok
 
 
+def lanes(threads: int, steps: int = 3, stride: int | None = None, shift: int = 0):
+    """The same sum as `threads` partial sums, thread r taking the terms at c * threads + r:
+    every `threads`-th term, so that neighbouring threads read neighbouring terms."""
+    i, c, r = IVar("i"), IVar("c"), IVar("r")
+    inputs = [Input("a", (12,)), Input("b", (12, 5))]
+    position = plus(times(c, threads if stride is None else stride), r)
+    if shift:
+        position = plus(position, IConst(shift))
+    part = Def("part", ("i", "r"), (5, threads), Sum("c", steps, Mul(Read("a", (position,)), Read("b", (position, i)))))
+    ret = Def("ret", ("i",), (5,), Sum("r", threads, Read("part", (i, r))))
+    return Program(inputs, [part, ret], ["ret"])
+
+
+def test_a_sum_taken_by_every_nth_term_is_the_whole_sum(monkeypatch):
+    result = check(dot(None), lanes(4), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "sum_swap" in result.certificate and "sum_split" in result.certificate
+
+
+@pytest.mark.parametrize("near_miss", [
+    dict(threads=4, steps=2),                 # every thread drops its last term
+    dict(threads=3, steps=3),                 # a thread is missing
+    dict(threads=4, steps=3, stride=3),       # threads share terms
+    dict(threads=4, steps=2, shift=4),        # the first terms are missing
+])
+def test_threads_that_do_not_cover_the_sum_are_refused(near_miss, monkeypatch):
+    assert not check(dot(None), lanes(**near_miss), monkeypatch).ok
+
+
 def test_block_sums_under_a_function_and_with_a_bias(monkeypatch):
     """relu(bias + the block sums): the split sits below the top, next to a moved start value."""
     i, k, c, r = IVar("i"), IVar("k"), IVar("c"), IVar("r")

@@ -17,23 +17,22 @@ __global__ void final_norm(float* t7, const float* x, const float* head_norm) {
     t7[i] = x[i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * head_norm[i];
 }
 
-// lemma: shape pl 151936 28
+// lemma: shape pl 151936 32
 
-// The output layer. A block takes 8 vocabulary entries: for each, 28 lanes add 32 terms of
-// its row, then one lane adds the 28 partial sums.
-// lemma: launch unembed grid 18992 block 224
+// One block per vocabulary entry. Lane c takes every 32nd term of the row, so the 32 lanes
+// read 32 neighbouring weights at each step; then lane 0 adds the 32 partial sums.
+// lemma: launch unembed grid 151936 block 32
 __global__ void unembed(float* ret, const float* t7, const float* head_embedding) {
-    __shared__ float pl[224];
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int o = i / 28;
-    int c = i % 28;
+    __shared__ float pl[32];
+    int o = blockIdx.x;
+    int c = threadIdx.x;
     float s = 0.0f;
-    for (int r = 0; r < 32; r++) s += head_embedding[o * 896 + c * 32 + r] * t7[c * 32 + r];
-    pl[threadIdx.x] = s;
+    for (int q = 0; q < 28; q++) s += head_embedding[o * 896 + q * 32 + c] * t7[q * 32 + c];
+    pl[c] = s;
     __syncthreads();
-    if (threadIdx.x < 8) {
+    if (c < 1) {
         float total = 0.0f;
-        for (int p = 0; p < 28; p++) total += pl[threadIdx.x * 28 + p];
-        ret[blockIdx.x * 8 + threadIdx.x] = total;
+        for (int p = 0; p < 32; p++) total += pl[p];
+        ret[o] = total;
     }
 }
