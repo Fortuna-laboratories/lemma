@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, cuda, gpu, nn, optim, prove
+from lemma import core, cuda, gpu, nn, optim, prove, verify
 import lemma.nn.functional as F
 
 from conftest import HAVE_BEND, T
@@ -186,7 +186,7 @@ def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
 
 def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch, rng):
     """`010` is 8 in C, so this kernel sums 8 of the 10 columns.  The front-end refuses
-    the literal, and a compiled call still returns the sum over all 10 columns."""
+    the literal, and the compiled call raises instead of running anything."""
     monkeypatch.setenv("LEMMA_DEVICE", "auto")
 
     def rowsum(a):
@@ -199,9 +199,9 @@ def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch
     with open(os.path.join(k0.dir, "candidate.cu"), "w") as fh:
         fh.write(candidate)
     f = lm.compile(rowsum)
-    for _ in range(3):
-        a = rng.uniform(1.0, 2.0, size=(3, 10))
-        np.testing.assert_allclose(f(T(a)).numpy(), a.sum(1), **F32)
-    assert f.last.dir == k0.dir
-    assert f.status == "reference" and "rejected by the front-end" in f.last.detail and "number '01'" in f.last.detail
-    assert f.last.executor is None
+    with pytest.raises(verify.Rejected) as e:
+        f(T(rng.uniform(1.0, 2.0, size=(3, 10))))
+    k = e.value.kernel
+    assert k.dir == k0.dir
+    assert "rejected by the front-end" in k.detail and "number '01'" in k.detail
+    assert k.executor is None

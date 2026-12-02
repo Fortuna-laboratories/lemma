@@ -11,7 +11,11 @@ Each traced function gets a directory next to the file that defines it:
         report.txt       what happened
 
 A candidate runs only if the front-end can lift it and Bend accepts the
-proof.  Anything else leaves the function running as written.
+proof.  A rejected candidate never runs: the reason goes back to the LLM,
+which gets LEMMA_LLM_ATTEMPTS tries (default 3) in all, and if none is
+proved the call raises `Rejected`.  Only a function with no candidate at all
+(LEMMA_LLM=0 and nothing cached, or a spec with no CUDA lowering) runs as
+written.
 """
 from __future__ import annotations
 
@@ -25,6 +29,15 @@ import tempfile
 import numpy as np
 
 from . import core, cuda, gpu, kernels, prove
+
+
+class Rejected(RuntimeError):
+    """No candidate for a compiled function was proved, and none will run in its place.
+    `kernel` is the specialization that was refused; its `detail` says why."""
+
+    def __init__(self, message, kernel=None):
+        super().__init__(message)
+        self.kernel = kernel
 
 
 def _cache_base(fn):
@@ -132,38 +145,56 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
+    ask = d is not None and os.environ.get("LEMMA_LLM", "1") != "0"
+    budget = int(os.environ.get("LEMMA_LLM_ATTEMPTS", 3))
+    rejected: list[tuple[str, str]] = []      # (candidate, why the verifier refused it)
+    asked = 0
     generated = False
-    generation_error = None
-    if src is None and d and os.environ.get("LEMMA_LLM", "1") != "0":
-        from . import llm
-        try:
-            src = llm.propose(fn, spec.text(), baseline)
-            if not src:
-                raise ValueError("empty model response")
-            generated = True
-            lines.append("proposed by Codex")
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            src = None
-            generation_error = f"LLM generation failed: {e}"
-            lines.append(generation_error)
     certificate = None
-    if src is None:
-        kernel.status, kernel.detail = "reference", generation_error or "no candidate"
-        if device == "gpu" and gpu.available():
-            _install(kernel, spec, "gpu", lines, "naive kernels")
-    else:
-        certificate = _candidate(kernel, d, src, device, lines, own=own)
-        if generated and kernel.status == "verified":
-            # Publish only a complete, verified file. Preserve concurrent proposals.
+    failure = None
+    while True:
+        if src is None:
+            if not ask or asked >= budget:
+                break
+            from . import llm
+            asked += 1
             try:
-                with tempfile.NamedTemporaryFile(mode="w", dir=d) as draft:
+                src = llm.propose(fn, spec.text(), baseline, rejected)
+                if not src:
+                    raise ValueError("empty model response")
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                failure = f"LLM generation failed: {e}"
+                lines.append(failure)
+                break
+            generated, own = True, False
+            lines.append(f"proposed by Codex (attempt {asked} of {budget})")
+        kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
+        certificate = _candidate(kernel, d, src, device, lines, own=own)
+        if kernel.status == "verified":
+            break
+        reason = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
+        rejected.append((src, reason))
+        lines.append(f"rejected: {kernel.detail}")
+        src, generated, certificate = None, False, None
+    if kernel.status == "verified":
+        if generated:
+            # Publish only a complete, verified file. It replaces a cached candidate that was refused.
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
                     draft.write(src)
-                    draft.flush()
-                    os.link(draft.name, os.path.join(d, "candidate.cu"))
-            except FileExistsError:
-                pass
+                os.replace(draft.name, os.path.join(d, "candidate.cu"))
             except OSError as e:
                 lines.append(f"could not cache generated candidate: {e}")
+    elif rejected or failure:
+        why = "; ".join(r.split("\n", 1)[0] for _, r in rejected) or failure
+        if failure and rejected:
+            why += f"; {failure}"
+        kernel.status, kernel.detail = "rejected", f"no candidate was proved ({why})"
+    elif device == "gpu" and gpu.available():
+        kernel.status, kernel.detail = "reference", "no candidate"
+        _install(kernel, spec, "gpu", lines, "naive kernels")
+    else:
+        kernel.status, kernel.detail = "reference", "no candidate"
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -179,6 +210,8 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         _write(os.path.join(d, "report.txt"), "\n".join(lines) + "\n")
     if not os.environ.get("LEMMA_QUIET"):
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
+    if kernel.status == "rejected":
+        raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
 
 
 def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
@@ -210,6 +243,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
+        kernel.rejection = (r.output or "")[-4000:] or None
         lines.append(r.output)
         return
     lines.append(f"  bend: {r.reason}")

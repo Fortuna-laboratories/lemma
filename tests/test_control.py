@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import control, gpu, prove
+from lemma import control, gpu, prove, verify
 from lemma.compiler import Compiled
 from conftest import HAVE_BEND, close
 from proposal import group_iterations
@@ -354,16 +354,17 @@ def test_divide_and_conquer_retains_two_calls_at_every_input_size(monkeypatch, r
 
 @needs_bend
 @pytest.mark.parametrize('flat_dir', [True, False])
-def test_supplied_cuda_still_wins_for_a_general_loop(flat_dir):
+def test_supplied_cuda_is_still_checked_for_a_general_loop(flat_dir):
     x = lm.ones(3, 2)
     state = lm.zeros(2)
     f = lm.compile(filter_rows, loops=not flat_dir)
     f(x, state)
     (Path(f.last.dir) / 'candidate.cu').write_text('invalid CUDA')
     checked = lm.compile(filter_rows)
-    checked(x, state)
-    assert checked.status == 'reference' and 'front-end' in checked.last.detail
-    assert isinstance(checked.spec, lm.core.Program)
+    with pytest.raises(verify.Rejected) as e:
+        checked(x, state)
+    assert 'front-end' in e.value.kernel.detail
+    assert isinstance(e.value.kernel.spec, lm.core.Program)
 
 
 @needs_bend

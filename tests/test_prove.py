@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, cuda, prove
+from lemma import core, cuda, prove, verify
 import lemma.nn.functional as F
 
 from conftest import HAVE_BEND, T, close
@@ -442,6 +442,13 @@ def install(k, candidate):
     (Path(k.dir) / "candidate.cu").write_text(candidate)
 
 
+def refused(f, *args):
+    """Call `f`, which must refuse its candidate; return the refused specialization."""
+    with pytest.raises(verify.Rejected) as e:
+        f(*args)
+    return e.value.kernel
+
+
 def run_with(candidate, rng):
     """Trace to find the cache directory, supply just CUDA, then compile again."""
     k0 = trace()
@@ -472,16 +479,17 @@ def test_candidate_is_automatically_proved_and_installed(src, rng):
 
 
 @pytest.mark.parametrize("src", [DROPPED, WRONG_OPERAND], ids=["dropped term", "wrong operand"])
-def test_unproven_candidate_falls_back(src, rng):
-    f, results = run_with(src, rng)
-    assert f.status == "reference" and "candidate not proven" in f.last.detail
-    assert f.last.executor is None and f.last.candidate is None
-    for got, want in results:
-        np.testing.assert_allclose(got, want, rtol=1e-12)
-    directory = Path(f.last.dir)
+def test_unproven_candidate_is_refused(src, rng):
+    k0 = trace()
+    install(k0, src)
+    a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
+    k = refused(lm.compile(spec_fn), T(a), T(b))
+    assert k.dir == k0.dir and k.status == "rejected" and "candidate not proven" in k.detail
+    assert k.executor is None and k.candidate is None
+    directory = Path(k.dir)
     assert not (directory / "PROOF.auto.bend").exists()
     assert {"LAWS.bend", "PROOF.skeleton.bend", "candidate.lm"} <= set(os.listdir(directory))
-    assert f.last.detail in (directory / "report.txt").read_text()
+    assert k.detail in (directory / "report.txt").read_text()
 
 
 @needs_bend
@@ -502,8 +510,8 @@ def test_changed_candidate_regenerates_its_own_certificate(rng):
     assert certificate.read_text() != old
     assert user_proof.read_text() == old
     install(fresh, WRONG_OPERAND)
-    rejected = trace()
-    assert rejected.status == "reference" and rejected.executor is None
+    rejected = refused(lm.compile(spec_fn), lm.rand(3, 4), lm.rand(4))
+    assert rejected.status == "rejected" and rejected.executor is None
     assert not certificate.exists() and user_proof.read_text() == old
 
 
@@ -514,20 +522,16 @@ def test_all_outputs_must_be_proved_even_if_the_trace_sample_agrees():
     a, b = lm.zeros(3, 4), lm.zeros(4)
     first = trace(pair, a, b)
     install(first, FUSED.replace("void ret(", "void ret0(") + DROPPED.replace("void ret(", "void ret1("))
-    f = lm.compile(pair)
-    f(a, b)
-    assert f.status == "reference" and f.last.executor is None
-    assert "candidate not proven" in f.last.detail
-    for value in f(lm.ones(3, 4), lm.ones(4)):
-        close(value, np.full((3, 4), 2.0))
+    k = refused(lm.compile(pair), a, b)
+    assert k.executor is None and "candidate not proven" in k.detail
 
 
 def test_generated_certificate_requires_an_independent_verdict(monkeypatch, rng):
     monkeypatch.setenv("LEMMA_BEND", "/bin/true")
-    f, _ = run_with(FUSED, rng)
-    assert f.status == "reference" and f.last.executor is None
-    assert "bend rejected the proof" in f.last.detail
-    assert not (Path(f.last.dir) / "PROOF.auto.bend").exists()
+    install(trace(), FUSED)
+    k = refused(lm.compile(spec_fn), T(rng.normal(size=(3, 4))), T(rng.normal(size=(4,))))
+    assert k.executor is None and "bend rejected the proof" in k.detail
+    assert not (Path(k.dir) / "PROOF.auto.bend").exists()
 
 
 def test_candidate_outside_the_subset_never_runs(rng):
@@ -536,10 +540,9 @@ def test_candidate_outside_the_subset_never_runs(rng):
     install(k0, bad)
     f = lm.compile(spec_fn)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    for _ in range(2):
-        close(f(T(a), T(b)), (a + b) * a)
-    assert f.status == "reference" and "rejected by the front-end" in f.last.detail
-    assert f.last.executor is None
+    for _ in range(2):                    # nothing is cached: the second call is refused again
+        k = refused(f, T(a), T(b))
+        assert "rejected by the front-end" in k.detail and k.executor is None
 
 
 def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, monkeypatch):
@@ -549,14 +552,12 @@ def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, 
     monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
     k0 = trace()
     install(k0, DROPPED)
-    f = lm.compile(spec_fn)
-    for _ in range(3):
-        a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-        close(f(T(a), T(b)), (a + b) * a)
-    assert f.last.dir == k0.dir
-    assert f.status == "reference" and "disagree with the reference numerically" in f.last.detail
-    assert f.last.executor is None
-    with open(os.path.join(f.last.dir, "report.txt")) as fh:
+    a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
+    k = refused(lm.compile(spec_fn), T(a), T(b))
+    assert k.dir == k0.dir
+    assert "disagree with the reference numerically" in k.detail
+    assert k.executor is None
+    with open(os.path.join(k.dir, "report.txt")) as fh:
         assert "NUMERIC MISMATCH against the reference: ret differs" in fh.read()
     # the same forged verdict for a candidate that does compute the function installs it
     k1 = trace(spec_fn, lm.rand(2, 4), lm.rand(4))
