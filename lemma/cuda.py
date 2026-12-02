@@ -50,13 +50,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import core
+from . import core, ipoly
+from .clang import Reject
 from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Input, Mul, Neg,
                    Program, Read, Select, Sum)
 
 
-class Reject(Exception):
-    """The CUDA is outside the subset the front-end can vouch for."""
 
 
 # Names a buffer may not have: they mean something else inside a kernel.
@@ -652,51 +651,32 @@ def _hi(e: IExpr, ranges: dict[str, int], bounds: dict[str, int | None], who: st
 def _split(e: IExpr, shape: tuple[int, ...], hi) -> tuple[IExpr, ...]:
     """Read a flat row-major index as one index per axis.
 
-    `A * c + r` with c the size of a trailing block of axes and r < c splits
-    into A (the leading axes) and r (that block); anything else addresses the
-    whole block at once.  Every piece is checked to be in range, which is what
+    The index is a polynomial over the naturals. Dividing it by the size of
+    the last axis leaves that axis's index as the remainder and the position
+    among the leading axes as the quotient, and so on axis by axis. A rest
+    known to stay below the divisor is the remainder itself; `hi` bounds every
+    atom. The whole index is checked to stay inside the buffer, which is what
     makes the per-axis reading the same element as the flat one.
     """
-    if not shape:
-        if e != IConst(0):
-            raise Reject("a scalar buffer is read at index 0")
-        return ()
-    head = rest = None
-    if isinstance(e, IBin) and e.op == "+" and isinstance(e.a, IBin) and e.a.op == "*" and isinstance(e.a.b, IConst):
-        head, c, rest = e.a.a, e.a.b.value, e.b
-    elif isinstance(e, IBin) and e.op == "*" and isinstance(e.b, IConst):
-        head, c, rest = e.a, e.b.value, IConst(0)
-    if head is not None:
-        ds = [d for d in range(1, len(shape)) if core._size(shape[d:]) == c]
-        if ds and hi(rest) < c:
-            d = max(ds)
-            return _split(head, shape[:d], hi) + _split(rest, shape[d:], hi)
-    if hi(e) >= core._size(shape):
-        raise Reject(f"index may reach {hi(e)}, past the end of a buffer of {core._size(shape)}")
-    return (e,) if len(shape) == 1 else core.unflat_index(e, shape)
+    p = ipoly.poly(e, hi)
+    if ipoly.upper(p, hi) >= core._size(shape):
+        raise Reject(f"index may reach {ipoly.upper(p, hi)}, past the end of a buffer of {core._size(shape)}")
+    out = []
+    for n in reversed(shape[1:]):
+        p, rest = ipoly.divide(p, n, hi)
+        out.append(ipoly.expr(rest))
+    if shape:
+        out.append(ipoly.expr(p))
+    return tuple(reversed(out))
 
 
 def _layout(d: Def, shapes, bounds) -> Def:
     """Turn the flat thread index and flat reads into per-axis ones."""
-    us = core.unflat_index(IVar("i"), d.shape)
     vars = tuple(f"x{k}" for k in range(len(d.shape)))
-    pats = {u: IVar(v) for u, v, n in zip(us, vars, d.shape) if n != 1}
+    # the thread index is the row-major position of the element it computes
+    flat = core.flat_index(tuple(IVar(v) for v in vars), d.shape)
     ranges: dict[str, int] = {v: n for v, n in zip(vars, d.shape)}
     who = d.name
-
-    def axes(e: IExpr) -> IExpr:
-        if e in pats:
-            return pats[e]
-        if isinstance(e, IVar):
-            # a bare thread index is the row-major position of the element
-            return core.flat_index(tuple(IVar(v) for v in vars), d.shape) if e.name == "i" else e
-        if isinstance(e, IConst):
-            return e
-        if isinstance(e, IBin):
-            return IBin(e.op, axes(e.a), axes(e.b))
-        if isinstance(e, IRead):
-            return IRead(e.tensor, tuple(axes(x) for x in e.idx))
-        raise TypeError(e)
 
     def hi(e):
         return _hi(e, ranges, bounds, who)
@@ -708,7 +688,9 @@ def _layout(d: Def, shapes, bounds) -> Def:
             raise Reject(f"{who}: reading {name}: {r}") from None
 
     def gi(e: IExpr) -> IExpr:
-        if isinstance(e, (IVar, IConst)):
+        if isinstance(e, IVar):
+            return flat if e.name == "i" else e
+        if isinstance(e, IConst):
             return e
         if isinstance(e, IBin):
             return IBin(e.op, gi(e.a), gi(e.b))
@@ -734,14 +716,12 @@ def _layout(d: Def, shapes, bounds) -> Def:
             del ranges[x.var]
             return type(x)(x.var, x.size, body, init)
         if isinstance(x, Select):
-            hi(x.i), hi(x.j)
-            return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
+            i, j = gi(x.i), gi(x.j)
+            hi(i), hi(j)
+            return Select(ipoly.canon(i, hi), ipoly.canon(j, hi), g(x.a), g(x.b))
         raise TypeError(x)
 
-    body = core.map_reads(d.body, lambda r: Read(r.tensor, tuple(axes(x) for x in r.idx)),
-                          lambda r: IRead(r.tensor, tuple(axes(x) for x in r.idx)))
-    body = _map_index(body, axes)
-    return Def(d.name, vars, d.shape, g(body))
+    return Def(d.name, vars, d.shape, g(d.body))
 
 
 def _map_index(e: Expr, f) -> Expr:

@@ -246,3 +246,215 @@ def bounded_sum_select_rev(R, add, zero, comm, unit, g, miss, m, y, bound):
   ab = sum_cong(~R, ~add, ~zero, ~(+j => g(Nat.is_eq(j, y))), ~(+j => g(Nat.is_eq(y, j))),
     ~(+j => Equal.cong(Bool, R, g, Nat.is_eq(j, y), Nat.is_eq(y, j), index_eq_comm(j, y))), m)
   Equal.trans(R, a, b, g(True{}), ab, bounded_sum_select(~R, ~add, ~zero, ~comm, ~unit, ~g, ~miss, m, y, bound))
+
+# A fold depends only on its start value and its terms.
+law sum_ext:
+  for ~R: Data
+  for ~combine: R -> R -> R
+  for ~a: R
+  for ~b: R
+  for ~f: @+i: Nat -> R
+  for ~g: @+i: Nat -> R
+  for ~init: {a == b : R}
+  for ~body: @+i: Nat -> {f(i) == g(i) : R}
+  for +n: Nat
+  {P.sum(~R, ~combine, ~a, ~f, n) == P.sum(~R, ~combine, ~b, ~g, n) : R}
+
+def sum_ext(R, combine, a, b, f, g, init, body, n):
+  match n:
+    case 0n: init
+    case 1n+p:
+      +s = P.sum(~R, ~combine, ~a, ~f, p)
+      +u = P.sum(~R, ~combine, ~b, ~g, p)
+      Equal.trans(R, combine(s, f(p)), combine(u, f(p)), combine(u, g(p)),
+        Equal.cong(R, R, x => combine(x, f(p)), s, u, sum_ext(~R, ~combine, ~a, ~b, ~f, ~g, ~init, ~body, p)),
+        Equal.cong(R, R, x => combine(u, x), f(p), g(p), body(p)))
+
+# Natural-number addition commutes. Base defines it by recursion on the left.
+law add_zero_r:
+  for +a: Nat
+  {Nat.add(a, 0n) == a : Nat}
+
+def add_zero_r(a):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      Equal.cong(Nat, Nat, x => 1n+x, Nat.add(p, 0n), p, add_zero_r(p))
+
+law add_succ_r:
+  for +a: Nat
+  for +b: Nat
+  {Nat.add(a, 1n+b) == 1n+Nat.add(a, b) : Nat}
+
+def add_succ_r(a, b):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      Equal.cong(Nat, Nat, x => 1n+x, Nat.add(p, 1n+b), 1n+Nat.add(p, b), add_succ_r(p, b))
+
+law add_comm:
+  for +a: Nat
+  for +b: Nat
+  {Nat.add(a, b) == Nat.add(b, a) : Nat}
+
+def add_comm(a, b):
+  match a:
+    case 0n:
+      Equal.sym(Nat, Nat.add(b, 0n), b, add_zero_r(b))
+    case 1n+p:
+      Equal.trans(Nat, 1n+Nat.add(p, b), 1n+Nat.add(b, p), Nat.add(b, 1n+p),
+        Equal.cong(Nat, Nat, x => 1n+x, Nat.add(p, b), Nat.add(b, p), add_comm(p, b)),
+        Equal.sym(Nat, Nat.add(b, 1n+p), 1n+Nat.add(b, p), add_succ_r(b, p)))
+
+# The first m terms of a sum, then the next n.
+law sum_append:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~f: @+i: Nat -> R
+  for +m: Nat
+  for +n: Nat
+  {P.sum(~R, ~add, ~zero, ~f, Nat.add(n, m)) == add(P.sum(~R, ~add, ~zero, ~f, m), P.sum(~R, ~add, ~zero, ~(+r => f(Nat.add(m, r))), n)) : R}
+
+def sum_append(R, add, zero, assoc, unit, f, m, n):
+  match n:
+    case 0n:
+      Equal.sym(R, add(P.sum(~R, ~add, ~zero, ~f, m), zero), P.sum(~R, ~add, ~zero, ~f, m), unit(P.sum(~R, ~add, ~zero, ~f, m)))
+    case 1n+q:
+      +head = P.sum(~R, ~add, ~zero, ~f, m)
+      +tail = P.sum(~R, ~add, ~zero, ~(+r => f(Nat.add(m, r))), q)
+      +both = P.sum(~R, ~add, ~zero, ~f, Nat.add(q, m))
+      Equal.trans(R, add(both, f(Nat.add(q, m))), add(add(head, tail), f(Nat.add(m, q))), add(head, add(tail, f(Nat.add(m, q)))),
+        Equal.trans(R, add(both, f(Nat.add(q, m))), add(add(head, tail), f(Nat.add(q, m))), add(add(head, tail), f(Nat.add(m, q))),
+          Equal.cong(R, R, x => add(x, f(Nat.add(q, m))), both, add(head, tail), sum_append(~R, ~add, ~zero, ~assoc, ~unit, ~f, m, q)),
+          Equal.cong(Nat, R, k => add(add(head, tail), f(k)), Nat.add(q, m), Nat.add(m, q), add_comm(q, m))),
+        assoc(head, tail, f(Nat.add(m, q))))
+
+# A sum over a * b terms, taken b at a time.
+law sum_split:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~f: @+i: Nat -> R
+  for +a: Nat
+  for +b: Nat
+  {P.sum(~R, ~add, ~zero, ~f, Nat.mul(a, b)) == P.sum(~R, ~add, ~zero, ~(+c => P.sum(~R, ~add, ~zero, ~(+r => f(Nat.add(Nat.mul(c, b), r))), b)), a) : R}
+
+def sum_split(R, add, zero, assoc, unit, f, a, b):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      +whole = P.sum(~R, ~add, ~zero, ~f, Nat.mul(p, b))
+      +rows = P.sum(~R, ~add, ~zero, ~(+c => P.sum(~R, ~add, ~zero, ~(+r => f(Nat.add(Nat.mul(c, b), r))), b)), p)
+      +last = P.sum(~R, ~add, ~zero, ~(+r => f(Nat.add(Nat.mul(p, b), r))), b)
+      Equal.trans(R, P.sum(~R, ~add, ~zero, ~f, Nat.add(b, Nat.mul(p, b))), add(whole, last), add(rows, last),
+        sum_append(~R, ~add, ~zero, ~assoc, ~unit, ~f, Nat.mul(p, b), b),
+        Equal.cong(R, R, x => add(x, last), whole, rows, sum_split(~R, ~add, ~zero, ~assoc, ~unit, ~f, p, b)))
+
+# Sums whose terms need only agree below the size. A premise can be used once, so the
+# two facts a step needs travel as a pair.
+law lt_self:
+  for +p: Nat
+  {Nat.is_lt(p, 1n+p) == True{} : Bool}
+
+def lt_self(p):
+  match p:
+    case 0n:
+      {==}
+    case 1n+q:
+      lt_self(q)
+
+law lt_add:
+  for +p: Nat
+  for +d: Nat
+  {Nat.is_lt(p, 1n+Nat.add(p, d)) == True{} : Bool}
+
+def lt_add(p, d):
+  match p:
+    case 0n:
+      {==}
+    case 1n+q:
+      lt_add(q, d)
+
+# From "p + 1 and d more reach the bound": p and d + 1 more reach it, and p is below it.
+law step_down:
+  for ~bound: Nat
+  for +p: Nat
+  for +d: Nat
+  for fits: {Nat.add(1n+p, d) == bound : Nat}
+  {Nat.add(p, 1n+d) == bound : Nat} & {Nat.is_lt(p, bound) == True{} : Bool}
+
+def step_down(bound, p, d, fits):
+  %fits : {Nat.add(p, 1n+d) == _ : Nat} & {Nat.is_lt(p, _) == True{} : Bool}
+  (add_succ_r(p, d), lt_add(p, d))
+
+# One more term than p, when the terms up to p are below the bound.
+law sum_cong_upto:
+  for ~R: Data
+  for ~combine: R -> R -> R
+  for ~init: R
+  for ~f: @+i: Nat -> R
+  for ~g: @+i: Nat -> R
+  for ~bound: Nat
+  for ~pointwise: @+i: Nat -> @below: {Nat.is_lt(i, bound) == True{} : Bool} -> {f(i) == g(i) : R}
+  for +p: Nat
+  for +d: Nat
+  for both: {Nat.add(p, 1n+d) == bound : Nat} & {Nat.is_lt(p, bound) == True{} : Bool}
+  {combine(P.sum(~R, ~combine, ~init, ~f, p), f(p)) == combine(P.sum(~R, ~combine, ~init, ~g, p), g(p)) : R}
+
+def sum_cong_upto(R, combine, init, f, g, bound, pointwise, p, d, both):
+  match p:
+    case 0n:
+      (rest, below) = both
+      Equal.cong(R, R, x => combine(init, x), f(0n), g(0n), pointwise(0n, below))
+    case 1n+q:
+      (rest, below) = both
+      +s = P.sum(~R, ~combine, ~init, ~f, 1n+q)
+      +u = P.sum(~R, ~combine, ~init, ~g, 1n+q)
+      Equal.trans(R, combine(s, f(1n+q)), combine(u, f(1n+q)), combine(u, g(1n+q)),
+        Equal.cong(R, R, x => combine(x, f(1n+q)), s, u,
+          sum_cong_upto(~R, ~combine, ~init, ~f, ~g, ~bound, ~pointwise, q, 1n+d, step_down(~bound, q, 1n+d, rest))),
+        Equal.cong(R, R, x => combine(u, x), f(1n+q), g(1n+q), pointwise(1n+q, below)))
+
+law add_one_r:
+  for +a: Nat
+  {Nat.add(a, 1n) == 1n+a : Nat}
+
+def add_one_r(a):
+  Equal.trans(Nat, Nat.add(a, 1n), 1n+Nat.add(a, 0n), 1n+a, add_succ_r(a, 0n),
+    Equal.cong(Nat, Nat, x => 1n+x, Nat.add(a, 0n), a, add_zero_r(a)))
+
+# The last index of a size that is a successor, and the count that reaches it.
+law last_below:
+  for ~bound: Nat
+  for ~pred: Nat
+  for ~succ: {bound == 1n+pred : Nat}
+  {Nat.add(pred, 1n) == bound : Nat} & {Nat.is_lt(pred, bound) == True{} : Bool}
+
+def last_below(bound, pred, succ):
+  %Equal.sym(Nat, bound, 1n+pred, succ) : {Nat.add(pred, 1n) == _ : Nat} & {Nat.is_lt(pred, _) == True{} : Bool}
+  (add_one_r(pred), lt_self(pred))
+
+# A pointwise equality on the terms below the size is enough for the whole fold.
+law sum_cong_bounded:
+  for ~R: Data
+  for ~combine: R -> R -> R
+  for ~init: R
+  for ~f: @+i: Nat -> R
+  for ~g: @+i: Nat -> R
+  for ~bound: Nat
+  for ~pred: Nat
+  for ~succ: {bound == 1n+pred : Nat}
+  for ~pointwise: @+i: Nat -> @below: {Nat.is_lt(i, bound) == True{} : Bool} -> {f(i) == g(i) : R}
+  {P.sum(~R, ~combine, ~init, ~f, bound) == P.sum(~R, ~combine, ~init, ~g, bound) : R}
+
+def sum_cong_bounded(R, combine, init, f, g, bound, pred, succ, pointwise):
+  %Equal.sym(Nat, bound, 1n+pred, succ) : {P.sum(~R, ~combine, ~init, ~f, _) == P.sum(~R, ~combine, ~init, ~g, _) : R}
+  sum_cong_upto(~R, ~combine, ~init, ~f, ~g, ~bound, ~pointwise, pred, 0n, last_below(~bound, ~pred, ~succ))

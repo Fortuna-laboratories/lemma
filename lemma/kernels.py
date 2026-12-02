@@ -1,0 +1,1356 @@
+"""What a CUDA program computes.
+
+`lift` takes CUDA as `clang` read it, with the launches its author asked for,
+and returns the same computation in the core calculus: one definition
+"element [i...] of this buffer equals ..." per stretch of memory a launch
+writes. It is the trusted reading of the candidate, so it refuses whatever it
+cannot account for.
+
+    // lemma: shape h 1 128                      (optional: the layout of private memory)
+    // lemma: launch mlp grid 1 block 128        (one line per launch, in the order they run)
+    __global__ void mlp(float* ret, const float* x, const float* w, const float* b,
+                        const float* v, const float* c) {
+        __shared__ float h[128];
+        int t = threadIdx.x;
+        float s = b[t];
+        for (int k = 0; k < 784; k++) s += x[k] * w[k * 128 + t];
+        h[t] = fmaxf(s, 0.0f);
+        __syncthreads();
+        if (t < 10) {
+            float r = c[t];
+            for (int k = 0; k < 128; k++) r += h[k] * v[k * 10 + t];
+            ret[t] = r;
+        }
+    }
+
+A launch is read once, for a thread that stands for all of them. Its position
+is a variable g ranging over grid * block, so `threadIdx.x` is g % block and
+`blockIdx.x` is g / block. Running the kernel's statements on that thread
+gives, for every store, the element written and its value as functions of g
+and of the loops around the store.
+
+The language:
+
+* Buffers. A kernel's parameters are `const float*`, `const int*` or
+  `float*`, and each is named after the buffer it is bound to: an input of
+  the spec (read through a const pointer), an output of the spec, or private
+  memory, which exists from the first launch that writes it. A flat buffer
+  holds a tensor in row-major order. `__shared__ float name[n]` declares
+  memory for one launch; every block has its own copy, and a thread reaches
+  only its block's. `p + offset` is a pointer.
+* Values. `int`, `unsigned` and `float` locals; float literals with an `f`
+  suffix; `+ - * /`, `expf logf sqrtf fabsf fmaxf fminf fmaf`; integer
+  `+ * / % << >>` and a `-` that cannot go below zero; a thread's own
+  `float a[n]`, used at constant positions; `__device__` functions, which are
+  read in place of their calls and return in their last statement.
+  Conditional expressions: `i == j ? a : b` on indices, and on floats the
+  forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
+  (`x > 0.0f ? 1.0f : 0.0f`).
+* Loops are `for (int k = start; k < stop; k += step)`, of three kinds. A
+  loop that only accumulates into floats declared outside it (`s += e`,
+  `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
+  between constant bounds. A loop around stores tells their executions
+  apart: it runs between constants, or strides from the thread's own index
+  (`for (int j = threadIdx.x; j < n; j += blockDim.x)`). Any other loop is
+  executed iteration by iteration if it has at most 64 of them.
+* Branches. `if (index < constant)` splits the threads; the index is the
+  thread's position (`blockIdx.x * blockDim.x + threadIdx.x`), or its lane
+  `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
+  stores. `if (i >= n) return;` at the top of a kernel ends the other
+  threads. A condition that is the same for every thread is simply taken.
+* Private memory without a shape line gets the layout its value uses: if the
+  stored value takes the index apart as `i / 12` and `i % 12`, those are its
+  axes.
+
+What makes the reading sound:
+
+* The runtime gives every buffer its own storage, so two names never alias.
+* A store defines a tensor only if its executions and the elements they write
+  correspond one to one: the index is a row-major position of the variables
+  that tell the executions apart. Each element then has exactly one writer.
+  An output is written once, whole, by one store.
+* `__syncthreads()` splits a kernel into phases, and it must be reached by
+  every thread: at the top level of the kernel, outside loops and branches. A
+  value is read only from a phase before the one that wrote it; a phase that
+  reads and writes the same stretch of a buffer is refused. Between blocks
+  nothing orders a launch's stores, so with more than one block a launch
+  does not read what it writes, except in `__shared__` memory, which no
+  other block can reach.
+* Every load is shown in bounds by interval arithmetic, for every thread,
+  whether or not its value is used, and no index arithmetic overflows.
+* Integers are natural numbers throughout, which is also why unsigned
+  wrap-around cannot occur.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import clang, core, cuda, ipoly
+from .clang import Node, Reject
+from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
+
+INT_MAX = 2 ** 31 - 1
+UNROLL = 64                 # the longest loop executed iteration by iteration
+STEPS = 200_000             # statements executed per launch, unrolled loops included
+
+
+@dataclass
+class Region:
+    """A stretch of a buffer that one definition fills."""
+    lo: int
+    hi: int
+    name: str                      # the tensor in the lifted program
+    shape: tuple[int, ...]
+    launch: int
+
+
+@dataclass
+class Buffer:
+    name: str
+    kind: str                      # 'real' or 'index'
+    size: int | None               # None: private memory, as large as what is written to it
+    regions: list[Region] = field(default_factory=list)
+    shared: bool = False
+    written: int | None = None     # the last launch that stored into it
+    per_block: int = 0             # shared memory: the length of one block's copy
+
+
+@dataclass(frozen=True)
+class Launch:
+    kernel: str
+    grid: int
+    block: int
+    args: tuple[str, ...]          # the buffer bound to each parameter
+
+
+@dataclass
+class Plan:
+    """How to run the candidate: its launches, and the memory it writes."""
+    launches: tuple[Launch, ...]
+    buffers: dict[str, int]        # every buffer a launch writes -> its length
+
+
+@dataclass(frozen=True)
+class _Pointer:
+    buffer: str
+    offset: dict                   # an ipoly polynomial
+    const: bool
+
+
+@dataclass
+class _Store:
+    buffer: str
+    index: dict
+    value: Expr
+    domain: tuple[tuple[str, int], ...]
+
+
+@dataclass
+class _Frame:
+    kind: str                      # 'top', 'sum' or 'domain'
+    local: set = field(default_factory=set)
+    deltas: dict = field(default_factory=dict)
+
+
+class _Array(list):
+    """A thread's own array: elements are read and written at constant positions."""
+
+
+class _Unroll(Reject):
+    """This loop is not a sum, a maximum or a loop around stores as it stands.
+    If it is short it can still be executed iteration by iteration."""
+
+
+class _Split(Reject):
+    """A condition tests the thread's lane or its block on its own. It can be
+    decided once the position is read as two variables, block and lane."""
+
+
+_POISON = object()
+_UNSET = object()
+
+
+def _sub(p: dict, q: dict, who: str) -> dict:
+    out = dict(p)
+    for m, c in q.items():
+        if out.get(m, 0) < c:
+            raise Reject(f"{who}: a subtraction may go below zero")
+        out[m] -= c
+        if not out[m]:
+            del out[m]
+    return out
+
+
+def _constant(p: dict) -> int | None:
+    if not p:
+        return 0
+    return p[()] if set(p) == {()} else None
+
+
+def _tidy(x: Expr, ranges: dict, bounds: dict, who: str) -> Expr:
+    """Rewrite every index expression in canonical form, using the ranges in scope."""
+    ranges = dict(ranges)
+
+    def canon(i):
+        return ipoly.canon(i, lambda e: cuda._hi(e, ranges, bounds, who))
+
+    def g(x):
+        if isinstance(x, Const):
+            return x
+        if isinstance(x, Read):
+            return Read(x.tensor, tuple(canon(i) for i in x.idx))
+        if isinstance(x, (Add, Mul)):
+            return type(x)(g(x.a), g(x.b))
+        if isinstance(x, Neg):
+            return Neg(g(x.a))
+        if isinstance(x, Fn):
+            return Fn(x.name, g(x.a))
+        if isinstance(x, core.Reduction):
+            init = g(x.init)
+            ranges[x.var] = x.size
+            body = g(x.body)
+            del ranges[x.var]
+            return type(x)(x.var, x.size, body, init)
+        if isinstance(x, Select):
+            return Select(canon(x.i), canon(x.j), g(x.a), g(x.b))
+        raise TypeError(x)
+
+    return g(x)
+
+
+def _digits(d: Def) -> tuple[int, ...] | None:
+    """A shape for a flat tensor whose value takes its own index apart: if the value
+    mentions i / 768, i / 12 % 64 and i % 12, the index has the digits of shape
+    (n / 768, 64, 12). Any shape of the right size is a correct layout; this one
+    makes the digits the tensor's axes."""
+    v, n = d.vars[0], d.shape[0]
+    strides: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op in ("//", "%") and isinstance(i.b, IConst) and i.b.value > 1:
+                if i.a == IVar(v):
+                    strides.add(i.b.value)
+                elif (i.op == "%" and isinstance(i.a, IBin) and i.a.op == "//" and i.a.a == IVar(v)
+                      and isinstance(i.a.b, IConst)):
+                    strides.add(i.a.b.value)
+                    strides.add(i.a.b.value * i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+
+    core.map_index(d.body, lambda i: (gi(i), i)[1])
+    cuts = sorted((s for s in strides if s < n), reverse=True)
+    if not cuts or n % cuts[0] or any(a % b for a, b in zip(cuts, cuts[1:])):
+        return None
+    cuts = cuts[:3]                     # at most four axes
+    shape = (n // cuts[0], *(a // b for a, b in zip(cuts, cuts[1:])), cuts[-1])
+    return shape if len(shape) > 1 else None
+
+
+class _Lift:
+    def __init__(self, unit: clang.Unit, spec: Program):
+        self.unit, self.spec = unit, spec
+        self.buffers: dict[str, Buffer] = {}
+        self.bounds = {i.name: i.bound for i in spec.inputs}
+        self.out_shapes = {d.name: d.shape for d in spec.defs if d.name in spec.outputs}
+        self.defs: list[Def] = []
+        self.taken = {i.name for i in spec.inputs} | set(spec.outputs) | set(cuda.RESERVED)
+        self.counter = 0
+        for i in spec.inputs:
+            n = core._size(i.shape)
+            self.buffers[i.name] = Buffer(i.name, i.kind, n, [Region(0, n, i.name, i.shape, -1)])
+
+    def fresh(self) -> str:
+        self.counter += 1
+        return f"q{self.counter}"
+
+    def name(self, buf: Buffer) -> str:
+        """A name for the tensor a store defines."""
+        if buf.name in self.out_shapes:
+            return buf.name
+        base = buf.name.split("@")[0]
+        name, k = base, 1
+        while name in self.taken:
+            k += 1
+            name = f"{base}_{k}"
+        self.taken.add(name)
+        return name
+
+    def run(self) -> tuple[Program, Plan]:
+        if not self.unit.launches:
+            raise Reject("no `// lemma: launch KERNEL grid G block B` line")
+        launches = []
+        for k, (kernel, grid, block) in enumerate(self.unit.launches):
+            fn = self.unit.functions.get(kernel)
+            if fn is None or fn.value[0] != "global":
+                raise Reject(f"launch of {kernel}: no such `__global__` function")
+            if not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX:
+                raise Reject(f"launch of {kernel}: grid {grid} block {block} is not a launch geometry")
+            thread = _Kernel(self, fn, grid, block, k)
+            thread.run()
+            launches.append(Launch(kernel, grid, block, thread.args))
+        for name in self.spec.outputs:
+            buf = self.buffers.get(name)
+            size = core._size(self.out_shapes[name])
+            if buf is None or [(r.lo, r.hi) for r in buf.regions] != [(0, size)]:
+                raise Reject(f"no launch computes all of {name}")
+        inputs = {i.name for i in self.spec.inputs}
+        written = {b.name: b.size if b.size is not None else max((r.hi for r in b.regions), default=1)
+                   for b in self.buffers.values() if b.name not in inputs and not b.shared}
+        prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
+        return core.normalize(prog), Plan(tuple(launches), written)
+
+
+class _Kernel:
+    """One launch, read for the thread at position g."""
+
+    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int):
+        self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
+        self.who = fn.value[1]
+        self.ranges: dict[str, int] = {}
+        self.domain: list[str] = []
+        self.env: dict[str, object] = {}
+        self.frames = [_Frame("top")]
+        self.stores: list[_Store] = []
+        self.loads: list[tuple[str, int, int]] = []
+        self.nested = 0             # inside a loop, a branch or a call: no barrier here
+        self.uniform = True         # every thread is still running
+        self.exited = False
+        self.steps = STEPS
+        self.shared: list[str] = []
+        self.args: tuple[str, ...] = ()
+        self.calls = 0
+        self.summing = 0            # loops being read as sums around the current statement
+        self.arrays: list[_Array] = []      # every array the thread has declared
+
+    def fail(self, why: str):
+        raise Reject(f"{self.who}: {why}")
+
+    # -- integers ------------------------------------------------------------
+
+    def hi(self, atom) -> int:
+        return cuda._hi(atom, self.ranges, self.L.bounds, self.who)
+
+    def upper(self, p: dict) -> int:
+        return ipoly.upper(p, self.hi)
+
+    def checked(self, p: dict) -> dict:
+        if self.upper(p) > INT_MAX:
+            self.fail("integer arithmetic may overflow int")
+        return p
+
+    def variable(self, n: int) -> dict:
+        """A new index variable with n values, as a polynomial."""
+        if n == 1:
+            return {}
+        name = self.L.fresh()
+        self.ranges[name] = n
+        return {(IVar(name),): 1}
+
+    def tidy(self, x: Expr) -> Expr:
+        return _tidy(x, self.ranges, self.L.bounds, self.who)
+
+    # -- the launch ----------------------------------------------------------
+
+    def run(self):
+        *params, body = self.fn.kids
+        # The thread's position g, and from it the lane and the block. They live with the
+        # thread's variables, so whatever narrows or renames g rewrites them too.
+        g = self.variable(self.grid * self.block)
+        self.domain = [a.name for m in g for a in m]
+        if self.grid == 1 or not g:
+            lane, block = g, {}
+        elif self.block == 1:
+            lane, block = {}, g
+        else:
+            lane = ipoly.poly(IBin("%", ipoly.expr(g), IConst(self.block)), self.hi)
+            block = ipoly.poly(IBin("//", ipoly.expr(g), IConst(self.block)), self.hi)
+        self.env["%lane"], self.env["%block"] = lane, block
+        args = []
+        for prm in params:
+            name = prm.value
+            target = self.who if name == "out" else name      # the older convention: `out` is the kernel's own buffer
+            if prm.type in ("const float*", "const int*"):
+                buf = self.L.buffers.get(target)
+                kind = "real" if "float" in prm.type else "index"
+                if buf is None or buf.kind != kind or buf.shared:
+                    self.fail(f"parameter {name} is not a {kind} input or a buffer written by an earlier launch")
+            elif prm.type == "float*":
+                if target in {i.name for i in self.L.spec.inputs}:
+                    self.fail(f"parameter {name}: an input is read through a const pointer")
+                buf = self.L.buffers.get(target)
+                if buf is None:
+                    size = core._size(self.L.out_shapes[target]) if target in self.L.out_shapes else None
+                    buf = self.L.buffers[target] = Buffer(target, "real", size)
+            else:
+                self.fail(f"parameter {name} has type {prm.type}; parameters are float* or int* buffers")
+            if target in args:
+                self.fail(f"buffer {target} is passed twice")
+            args.append(target)
+            self.env[name] = _Pointer(target, {}, prm.type.startswith("const"))
+            self.frames[0].local.add(name)
+        self.args = tuple(args)
+        self.block_(body, top=True)
+        self.finish()
+        for name in self.shared:
+            del self.L.buffers[name]
+
+    def spend(self):
+        self.steps -= 1
+        if self.steps < 0:
+            self.fail("too many statements to execute")
+
+    def block_(self, body: Node, top: bool = False):
+        declared = []
+        for st in body.kids if body.op == "block" else (body,):
+            if self.exited:
+                break
+            self.stmt(st, declared, top)
+        for name in declared:
+            self.env.pop(name, None)
+            self.frames[-1].local.discard(name)
+
+    def stmt(self, st: Node, declared: list, top: bool = False):
+        self.spend()
+        op = st.op
+        if op == "block":
+            if st.value == "declarations":
+                for k in st.kids:
+                    self.stmt(k, declared, top)
+            else:
+                self.block_(st)
+        elif op == "decl":
+            self.declare(st, declared)
+        elif op == "assign":
+            self.assign(st)
+        elif op == "for":
+            self.loop(st)
+        elif op == "if":
+            self.branch(st, top)
+        elif op == "sync":
+            if not top or self.nested or not self.uniform:
+                self.fail("__syncthreads() must be reached by every thread, outside loops and branches")
+            self.finish()
+        elif op == "return":
+            if st.kids or not top:
+                self.fail("a kernel returns only from its own top level")
+            self.exited = True
+        elif op == "eval":
+            self.call(st.kids[0], statement=True)
+        else:
+            self.fail(f"unsupported statement {op}")
+
+    def declare(self, st: Node, declared: list):
+        name, shared = st.value
+        if st.type.startswith("float["):
+            n = int(st.type[6:-1])
+            if n < 1:
+                self.fail(f"{name} is an empty array")
+            if shared:
+                if self.nested:
+                    self.fail("__shared__ memory is declared at the top of the kernel")
+                # Every block has its own copy. Read as one buffer, block after block:
+                # a thread reaches only the part that belongs to its own block.
+                unique = f"{name}@{self.launch}"
+                self.L.buffers[unique] = Buffer(unique, "real", n * self.grid, shared=True, per_block=n)
+                self.shared.append(unique)
+                self.env[name] = _Pointer(unique, {}, False)
+            else:
+                self.env[name] = _Array([None] * n)
+                self.arrays.append(self.env[name])
+        elif st.kids:
+            self.env[name] = self.value(st.kids[0])
+        else:
+            self.env[name] = _UNSET
+        declared.append(name)
+        self.frames[-1].local.add(name)
+
+    # -- assignment and stores -----------------------------------------------
+
+    def assign(self, st: Node):
+        target, source = st.kids
+        op = st.value
+        if target.op == "index":
+            return self.store(target, op, source)
+        name = target.value
+        if name not in self.env:
+            self.fail(f"assignment to {name}, which is not in scope")
+        value = self.value(source)
+        frame = self.frames[-1]
+        if target.type == "float":
+            if name in frame.local:
+                self.env[name] = value if op == "=" else self.combine(op, self.read(name), value)
+            elif frame.kind == "sum" and op in ("+=", "-="):
+                frame.deltas.setdefault(name, []).append(value if op == "+=" else Neg(value))
+            elif frame.kind == "sum":
+                raise _Unroll(f"{self.who}: {name} is overwritten inside a loop; a loop may only accumulate "
+                              "with += or -=")
+            else:
+                self.fail(f"{name} is assigned inside a loop around stores, or under a condition on the thread")
+        elif target.type in ("int", "uint"):
+            if name not in frame.local:
+                if frame.kind == "sum":
+                    raise _Unroll(f"{self.who}: the integer {name} is changed inside a loop")
+                self.fail(f"the integer {name} is changed inside a loop around stores or under a condition on the thread")
+            old = self.read(name)
+            if op == "=":
+                new = value
+            elif op == "+=":
+                new = ipoly.add(old, value)
+            elif op == "-=":
+                new = _sub(old, value, self.who)
+            elif op == "*=":
+                new = ipoly.mul(old, value)
+            else:
+                self.fail(f"unsupported integer assignment {op}")
+            self.env[name] = self.checked(new)
+        elif target.type.endswith("*") and op == "=":
+            if name not in frame.local:
+                self.fail(f"the pointer {name} is changed inside a loop or a branch")
+            self.env[name] = value
+        else:
+            self.fail(f"unsupported assignment to {name}")
+
+    def combine(self, op: str, old: Expr, value: Expr) -> Expr:
+        if op == "+=":
+            return Add(old, value)
+        if op == "-=":
+            return Add(old, Neg(value))
+        if op == "*=":
+            return Mul(old, value)
+        if op == "/=":
+            return Mul(old, Fn("recip", value))
+        self.fail(f"unsupported assignment {op}")
+
+    def read(self, name: str):
+        value = self.env.get(name, _UNSET)
+        if value is _UNSET:
+            self.fail(f"{name} is read before it has a value")
+        if value is _POISON:
+            raise _Unroll(f"{self.who}: {name.split('#')[0]} is read inside the loop that accumulates into it")
+        return value
+
+    def store(self, target: Node, op: str, source: Node):
+        base, index = self.value(target.kids[0]), self.value(target.kids[1])
+        value = self.value(source)
+        if isinstance(base, _Array):
+            k = _constant(index)
+            if k is None or not 0 <= k < len(base):
+                self.fail("a thread's own array is written at a constant position inside it")
+            if self.summing or any(f.kind == "domain" for f in self.frames):
+                self.fail("a thread's own array is written in straight-line code or in a loop short enough to unroll")
+            base[k] = value if op == "=" else self.combine(op, self.element(base, k), value)
+            return
+        if op != "=":
+            self.fail("a store is `buffer[index] = value`")
+        if base.const:
+            self.fail("store through a const pointer")
+        if self.summing:
+            self.fail("a store inside a loop that also accumulates")
+        flat = self.position(base, index, "store to")
+        self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+
+    def position(self, base: _Pointer, index: dict, what: str) -> dict:
+        """Where `base[index]` lies in its buffer. In shared memory that is inside the
+        copy of the thread's own block."""
+        flat = self.checked(ipoly.add(base.offset, index))
+        buf = self.L.buffers[base.buffer]
+        if not buf.shared:
+            return flat
+        if self.upper(flat) >= buf.per_block:
+            self.fail(f"{what} {buf.name.split('@')[0]}: index may reach {self.upper(flat)}, past the end of "
+                      f"a buffer of {buf.per_block}")
+        block = self.thread("blockIdx", "x")
+        return self.checked(self.rejoin(ipoly.add(ipoly.mul(block, ipoly.const(buf.per_block)), flat)))
+
+    def element(self, array: _Array, k: int):
+        if array[k] is None:
+            self.fail("an array element is read before it is written")
+        return array[k]
+
+    def finish(self):
+        """End a phase: every store of the phase becomes a definition."""
+        claimed: list[tuple[str, int, int]] = []
+        pending = []
+        for s in self.stores:
+            buf = self.L.buffers[s.buffer]
+            lo, order = self.cover(s)
+            shape = tuple(n for _, n in order) or (1,)
+            hi = lo + core._size(shape)
+            if buf.size is not None and hi > buf.size:
+                self.fail(f"store to {buf.name.split('@')[0]}: index may reach {hi - 1}, past the end of a buffer of {buf.size}")
+            for name, a, b in claimed:
+                if name == buf.name and a < hi and lo < b:
+                    self.fail(f"two stores write the same elements of {buf.name.split('@')[0]}")
+            for name, a, b in self.loads:
+                if name == buf.name and a < hi and lo < b:
+                    self.fail(f"{buf.name.split('@')[0]} is read and written between the same two barriers")
+            claimed.append((buf.name, lo, hi))
+            pending.append((buf, lo, hi, shape, order, s))
+        for buf, lo, hi, shape, order, s in pending:
+            kept = []
+            for r in buf.regions:
+                if r.hi <= lo or hi <= r.lo:
+                    kept.append(r)
+                elif not (lo <= r.lo and r.hi <= hi):
+                    self.fail(f"a store overwrites part of what {r.name} holds")
+            if buf.name in self.L.out_shapes and (buf.written is not None or (lo, hi) != (0, buf.size)):
+                self.fail(f"the output {buf.name} is written once, whole, by a single store")
+            name = self.L.name(buf)
+            d = Def(name, tuple(v for v, _ in order) or (self.L.fresh(),), shape, s.value)
+            want = self.L.out_shapes.get(buf.name) or self.L.unit.shapes.get(buf.name.split("@")[0])
+            if want is None and len(d.vars) == 1:
+                want = _digits(d)       # private memory without a declared shape: the layout its value uses
+            if want is not None and want != shape:
+                if core._size(want) != core._size(shape) or any(n < 1 for n in want):
+                    self.fail(f"{buf.name}: shape {list(want)} does not have the {core._size(shape)} elements stored")
+                d = self.reshape(d, want)
+            self.L.defs.append(d)
+            buf.regions = kept + [Region(lo, hi, name, d.shape, self.launch)]
+            buf.written = self.launch
+        self.stores, self.loads = [], []
+
+    def cover(self, s: _Store) -> tuple[int, list[tuple[str, int]]]:
+        """Check that the store's executions and the elements they write correspond
+        one to one, and return the first element and the variables from the
+        slowest to the fastest."""
+        where = s.buffer.split("@")[0]
+        coefficient = {}
+        lo = 0
+        names = dict(s.domain)
+        for m, c in s.index.items():
+            if m == ():
+                lo = c
+            elif len(m) == 1 and isinstance(m[0], IVar) and m[0].name in names:
+                coefficient[m[0].name] = c
+            else:
+                self.fail(f"store to {where}: the index {core.pi(ipoly.expr(s.index))} is not a row-major position "
+                          "of the thread and the loops around the store")
+        missing = [v for v in names if v not in coefficient]
+        if missing:
+            self.fail(f"store to {where}: several threads or iterations write the same element")
+        order = sorted(names.items(), key=lambda item: -coefficient[item[0]])
+        stride = 1
+        for v, n in reversed(order):
+            if coefficient[v] != stride:
+                self.fail(f"store to {where}: the index {core.pi(ipoly.expr(s.index))} skips or repeats elements")
+            stride *= n
+        return lo, order
+
+    def reshape(self, d: Def, shape: tuple[int, ...]) -> Def:
+        """The same elements in row-major order, under another shape."""
+        vars = tuple(self.L.fresh() for _ in shape)
+        flat = core.flat_index(tuple(IVar(v) for v in vars), shape)
+        old = core.unflat_index(flat, d.shape)
+        body = core.subst(d.body, dict(zip(d.vars, old, strict=True)))
+        return Def(d.name, vars, shape, _tidy(body, dict(zip(vars, shape)), self.L.bounds, self.who))
+
+    # -- loops ---------------------------------------------------------------
+
+    def loop(self, st: Node):
+        init, cond, step, body = st.kids
+        if init.op != "decl" or init.type not in ("int", "uint") or not init.kids:
+            self.fail("a loop declares its counter: for (int k = start; ...")
+        name = init.value[0]
+        start = self.value(init.kids[0])
+        counter = cond.kids[0] if cond.op == "binary" else cond
+        while counter.op == "convert" and counter.type in ("int", "uint"):
+            counter = counter.kids[0]
+        if cond.op != "binary" or cond.value not in ("<", "<=") or counter.op != "var" or counter.value != name:
+            self.fail("a loop runs while its counter is below a bound: k < n")
+        if (step.op != "assign" or step.value != "+=" or step.kids[0].op != "var"
+                or step.kids[0].value != name):
+            self.fail("a loop advances its counter by a constant: k++ or k += c")
+        stride = _constant(self.value(step.kids[1]))
+        if stride is None or stride < 1:
+            self.fail("a loop advances its counter by a positive constant")
+        stop = self.value(cond.kids[1])
+        if cond.value == "<=":
+            stop = ipoly.add(stop, ipoly.const(1))
+        self.checked(ipoly.add(stop, ipoly.const(stride)))
+        # C tests the bound and adds the step on every iteration; they are read once here,
+        # so nothing they mention may change while the loop runs.
+        for fixed in {name} | self._names(cond.kids[1]) | self._names(step.kids[1]):
+            if self._assigns(body, fixed):
+                self.fail(f"{fixed.split('#')[0]} is changed inside the loop whose range it sets")
+        a, b = _constant(start), _constant(stop)
+        trip = None if a is None or b is None else max(0, -(-(b - a) // stride))
+        stores, barrier = self._effects(body)
+        if stores and trip is None and self.whole() is not None and start == self.env["%lane"]:
+            self.split()                    # each block strides over its own lanes
+            start = self.value(init.kids[0])
+        if barrier:
+            self.fail("__syncthreads() inside a loop")
+        saved = self.snapshot()
+        try:
+            if stores:
+                self.domain_loop(name, start, stop, stride, trip, body)
+            else:
+                self.sum_loop(name, a, stride, trip, body)
+        except _Unroll as reason:
+            if trip is None or trip > UNROLL:
+                raise Reject(f"{reason} (and the loop is too long to execute iteration by iteration)") from None
+            self.restore(saved)
+            for k in range(trip):
+                self.env[name] = ipoly.const(a + k * stride)
+                self.frames[-1].local.add(name)
+                self.nested += 1
+                self.block_(body)
+                self.nested -= 1
+            self.env.pop(name, None)
+            self.frames[-1].local.discard(name)
+
+    def snapshot(self):
+        # An array may be reachable under several names (a pointer to it, a helper's
+        # parameter), here and in the functions that called this one. Its elements are
+        # saved by object and put back in place, so every name still means the same array.
+        arrays = {id(a): (a, list(a)) for a in self.arrays}
+        return (dict(self.env), arrays, dict(self.ranges), list(self.domain), len(self.stores), len(self.loads),
+                [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}) for f in self.frames],
+                self.nested, self.uniform, self.exited)
+
+    def restore(self, saved):
+        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited = saved
+        self.env = dict(env)
+        for array, elements in arrays.values():
+            array[:] = elements
+        self.ranges, self.domain = dict(ranges), list(domain)
+        del self.stores[stores:], self.loads[loads:]
+        self.frames = [_Frame(kind, set(local), {k: list(v) for k, v in deltas.items()}) for kind, local, deltas in frames]
+
+    def _effects(self, body: Node) -> tuple[bool, bool]:
+        """Whether a statement may store into a buffer, and whether it holds a barrier."""
+        stores = barrier = False
+        stack = [body]
+        seen = set()
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            if n.op == "sync":
+                barrier = True
+            elif n.op == "assign" and n.kids[0].op == "index":
+                base = n.kids[0].kids[0]
+                held = self.env.get(base.value) if base.op == "var" else None
+                if not isinstance(held, _Array) and not (base.op == "var" and base.value in self._arrays(body)):
+                    stores = True
+            elif n.op == "call" and n.kids and n.kids[0].op == "user" and n.value not in seen:
+                seen.add(n.value)
+                stack.append(self.L.unit.functions[n.value].kids[-1])
+            stack.extend(n.kids)
+        return stores, barrier
+
+    @staticmethod
+    def _arrays(body: Node) -> set:
+        out, stack = set(), [body]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "decl" and n.type.startswith("float[") and not n.value[1]:
+                    out.add(n.value[0])
+                stack.extend(n.kids)
+        return out
+
+    @staticmethod
+    def _names(e: Node) -> set:
+        out, stack = set(), [e]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "var":
+                    out.add(n.value)
+                stack.extend(n.kids)
+        return out
+
+    @staticmethod
+    def _assigns(body: Node, name: str) -> bool:
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "assign" and n.kids[0].op == "var" and n.kids[0].value == name:
+                    return True
+                stack.extend(n.kids)
+        return False
+
+    def substitute(self, m: dict):
+        """Rewrite the variables of `m` in everything the thread holds."""
+        def poly(p):
+            return self.checked(ipoly.poly(core.subst_i(ipoly.expr(p), m), self.hi))
+
+        def one(v):
+            if isinstance(v, dict):
+                return poly(v)
+            if isinstance(v, Expr):
+                return self.tidy(core.subst(v, m))
+            if isinstance(v, _Pointer):
+                return _Pointer(v.buffer, poly(v.offset), v.const)
+            if isinstance(v, _Array):
+                return _Array(None if x is None else one(x) for x in v)
+            return v
+
+        self.env = {k: one(v) for k, v in self.env.items()}
+
+    def domain_loop(self, name, start, stop, stride, trip, body):
+        """A loop around stores: its counter tells the executions apart."""
+        outer_env, outer_ranges, outer_domain = dict(self.env), dict(self.ranges), list(self.domain)
+        limit = _constant(stop)
+        atom = next(iter(start))[0] if len(start) == 1 and next(iter(start.values())) == 1 and len(next(iter(start))) == 1 else None
+        if trip is not None:
+            if trip == 0:
+                return
+            counter = self.variable(trip)
+            self.domain += [a.name for m in counter for a in m]
+            value = ipoly.add(start, ipoly.mul(counter, ipoly.const(stride)))
+        elif (isinstance(atom, IVar) and atom.name in self.domain and self.ranges[atom.name] == stride
+              and limit is not None):
+            # for (j = t; j < n; j += T), with t ranging over T: thread t takes every j that
+            # leaves remainder t, so (t, iteration) and j below n correspond one to one.
+            if limit == 0:
+                return
+            counter = self.variable(limit)
+            j = [a.name for m in counter for a in m]
+            self.domain = [v for v in self.domain if v != atom.name] + j
+            del self.ranges[atom.name]
+            residue = ipoly.poly(IBin("%", ipoly.expr(counter), IConst(stride)), self.hi) if j else {}
+            self.substitute({atom.name: ipoly.expr(residue)})
+            value = counter
+        else:
+            self.fail("a loop around stores runs between constants, or strides from the thread's own index")
+        self.env[name] = self.checked(value)
+        self.frames.append(_Frame("domain", {name}))
+        self.nested += 1
+        try:
+            self.block_(body)
+        finally:
+            self.nested -= 1
+            self.frames.pop()
+        self.env, self.ranges, self.domain = outer_env, outer_ranges, outer_domain
+
+    def sum_loop(self, name, start, stride, trip, body):
+        """A loop that only accumulates is a sum, or a maximum."""
+        if trip is None:
+            self.fail("a loop that accumulates runs between constants")
+        if trip < 1:
+            self.fail("a loop needs at least one iteration")
+        if trip == 1:
+            raise _Unroll(f"{self.who}: a loop of one iteration")
+        targets = sorted(self._targets(body))
+        frame = self.frames[-1]
+        for t in targets:
+            # an accumulator of a loop around this one is poisoned here, and is still a float
+            if not isinstance(self.env.get(t), Expr) and self.env.get(t) is not _POISON:
+                raise _Unroll(f"{self.who}: the loop assigns {t}, which is not a float with a value")
+        saved = {t: self.env[t] for t in targets}
+        counter = self.variable(trip)
+        k = next(iter(counter))[0].name
+        for t in targets:
+            self.env[t] = _POISON
+        self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
+        inner = _Frame("sum", {name})
+        maximum = self._maximum(body, targets)
+        self.frames.append(inner)
+        self.nested += 1
+        self.summing += 1
+        try:
+            if maximum is not None:
+                declared = []
+                for st in maximum[0]:
+                    self.stmt(st, declared)
+                term = self.value(maximum[1])
+                for local in declared:
+                    self.env.pop(local, None)
+            else:
+                self.block_(body)
+        finally:
+            self.summing -= 1
+            self.nested -= 1
+            self.frames.pop()
+        del self.ranges[k]
+        self.env.pop(name, None)
+        for t in targets:
+            self.env[t] = saved[t]
+            if maximum is not None:
+                if t not in frame.local:
+                    self.fail("a max accumulator is initialized in the scope around its loop")
+                self.env[t] = core.Max(k, trip, term, saved[t])
+                continue
+            terms = inner.deltas.get(t)
+            if not terms:
+                raise _Unroll(f"{self.who}: {t} is not accumulated in its loop")
+            total = terms[0]
+            for x in terms[1:]:
+                total = Add(total, x)
+            if t in frame.local:
+                self.env[t] = Sum(k, trip, total, saved[t])
+            elif frame.kind == "sum":
+                frame.deltas.setdefault(t, []).append(Sum(k, trip, total))
+            else:
+                self.fail(f"{t} accumulates across a loop around stores")
+
+    def _targets(self, body: Node) -> set:
+        """The variables a loop body assigns without declaring them."""
+        assigned, declared, stack = set(), set(), [body]
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            if n.op == "assign" and n.kids[0].op == "var":
+                assigned.add(n.kids[0].value)
+            elif n.op == "assign" and n.kids[0].op == "index":
+                base = n.kids[0].kids[0]
+                if base.op == "var" and isinstance(self.env.get(base.value), _Array):
+                    raise _Unroll(f"{self.who}: a thread's own array is written inside a loop")
+            elif n.op == "decl":
+                declared.add(n.value[0])
+            stack.extend(n.kids)
+        return assigned - declared
+
+    @staticmethod
+    def _maximum(body: Node, targets):
+        """For a loop that ends in `s = fmaxf(s, e);` and assigns nothing else
+        outside itself: the statements before it, and e."""
+        statements = list(body.kids) if body.op == "block" and body.value is None else [body]
+        while len(statements) == 1 and statements[0].op == "block" and statements[0].value is None:
+            statements = list(statements[0].kids)
+        if not statements or len(targets) != 1:
+            return None
+        *before, st = statements
+        if st.op != "assign" or st.value != "=":
+            return None
+        target, source = st.kids
+        if (target.op != "var" or target.value != targets[0] or source.op != "call" or source.value != "fmaxf"
+                or source.kids[0].op != "builtin"):
+            return None
+        a, e = source.kids[1], source.kids[2]
+        if a.op != "var" or a.value != target.value or _Kernel._assigns(Node("block", kids=tuple(before)), target.value):
+            return None
+        return before, e
+
+    # -- branches ------------------------------------------------------------
+
+    def branch(self, st: Node, top: bool):
+        cond, then, *other = st.kids
+        other = other[0] if other else None
+        try:
+            verdict = self.decide(self.condition(cond))
+        except _Split:
+            self.split()
+            verdict = self.decide(self.condition(cond))
+        if verdict is True:
+            return self.guarded(then, top)
+        if verdict is False:
+            return self.guarded(other, top) if other is not None else None
+        kind, v, c = verdict            # the domain variable v is below c, or not
+        n = self.ranges[v]
+        low, high = (then, other) if kind == "below" else (other, then)
+        returns = [self._returns(b) for b in (low, high)]
+        if top and not self.nested and (returns[0] or returns[1]) and not (returns[0] and returns[1]):
+            # `if (i >= n) return;`: the other threads carry on to the end of the kernel
+            keep = high if returns[0] else low
+            if returns[0]:
+                self.shift(v, c, n)
+            else:
+                self.ranges[v] = c
+                self.narrowed(v)
+            self.uniform = False
+            if keep is not None:
+                self.guarded(keep, top)
+            return
+        saved = dict(self.env), dict(self.ranges), list(self.domain)
+        for body, lower in ((low, True), (high, False)):
+            if body is None:
+                continue
+            if lower:
+                self.ranges[v] = c
+                self.narrowed(v)
+            else:
+                self.shift(v, c, n)
+            self.frames.append(_Frame("domain"))
+            self.nested += 1
+            try:
+                self.block_(body)
+            finally:
+                self.nested -= 1
+                self.frames.pop()
+            self.env, self.ranges, self.domain = dict(saved[0]), dict(saved[1]), list(saved[2])
+
+    def guarded(self, body: Node, top: bool):
+        """A branch every thread takes."""
+        if body.op == "return" or (body.op == "block" and len(body.kids) == 1 and body.kids[0].op == "return"):
+            return self.stmt(body.kids[0] if body.op == "block" else body, [], top and not self.nested)
+        self.nested += 1
+        try:
+            self.block_(body)
+        finally:
+            self.nested -= 1
+
+    @staticmethod
+    def _returns(body: Node | None) -> bool:
+        while body is not None and body.op == "block" and len(body.kids) == 1 and body.value is None:
+            body = body.kids[0]
+        return body is not None and body.op == "return" and not body.kids
+
+    def narrowed(self, v: str):
+        """`v` now has `self.ranges[v]` values; one value is the constant 0."""
+        if self.ranges[v] == 1:
+            del self.ranges[v]
+            self.domain = [d for d in self.domain if d != v]
+            self.substitute({v: IConst(0)})
+        else:
+            self.env = dict(self.env)
+            self.substitute({})
+
+    def shift(self, v: str, c: int, n: int):
+        """Continue for the values of v from c up: v = c + a new variable."""
+        fresh = self.variable(n - c)
+        names = [a.name for m in fresh for a in m]
+        self.domain = [d for d in self.domain if d != v] + names
+        del self.ranges[v]
+        self.substitute({v: ipoly.expr(ipoly.add(ipoly.const(c), fresh))})
+
+    def condition(self, e: Node):
+        if e.op == "int":
+            return ("const", bool(e.value))
+        if e.op == "unary" and e.value == "!":
+            return ("not", self.condition(e.kids[0]))
+        if e.op == "binary" and e.value in ("&&", "||"):
+            return ("and" if e.value == "&&" else "or", self.condition(e.kids[0]), self.condition(e.kids[1]))
+        if e.op == "binary" and e.value in ("<", "<=", ">", ">=", "==", "!="):
+            a, b = e.kids
+            if a.type == "float" and b.type == "float":
+                return ("float", e.value, self.value(a), self.value(b))
+            if a.type in ("int", "uint", "bool") and b.type in ("int", "uint", "bool"):
+                return ("int", e.value, self.value(a), self.value(b))
+        self.fail("unsupported condition")
+
+    def decide(self, cond):
+        """True, False, or a split of one domain variable: ('below' | 'from', v, c)."""
+        kind = cond[0]
+        if kind == "const":
+            return cond[1]
+        if kind == "not":
+            inner = self.decide(cond[1])
+            if isinstance(inner, bool):
+                return not inner
+            return ("from" if inner[0] == "below" else "below", inner[1], inner[2])
+        if kind in ("and", "or"):
+            a, b = self.decide(cond[1]), self.decide(cond[2])
+            absorbing = kind == "or"
+            if a is absorbing or b is absorbing:
+                return absorbing
+            if isinstance(a, bool):
+                return b
+            if isinstance(b, bool):
+                return a
+            self.fail("a condition on the thread compares one index with a constant")
+        if kind == "float":
+            self.fail("a branch on a float value is written as a conditional expression")
+        _, op, p, q = cond
+        if op in (">", ">="):
+            op, p, q = ("<" if op == ">" else "<="), q, p
+        # Every atom is a natural number, so a polynomial is at least its constant term.
+        lo_p, hi_p, lo_q, hi_q = p.get((), 0), self.upper(p), q.get((), 0), self.upper(q)
+        exact_p, exact_q = _constant(p), _constant(q)
+        if op == "<":
+            if hi_p < lo_q:
+                return True
+            if lo_p >= hi_q:
+                return False
+        elif op == "<=":
+            if hi_p <= lo_q:
+                return True
+            if lo_p > hi_q:
+                return False
+        elif exact_p is not None and exact_q is not None:
+            return (exact_p == exact_q) == (op == "==")
+        elif hi_p < lo_q or hi_q < lo_p:
+            return op == "!="
+        # one domain variable against a constant
+        def single(x):
+            if len(x) == 1:
+                (m, c), = x.items()
+                if c == 1 and len(m) == 1 and isinstance(m[0], IVar) and m[0].name in self.domain:
+                    return m[0].name
+            return None
+        v, c = single(p), exact_q
+        if v is not None and c is not None:
+            if op == "<":
+                return ("below", v, c)
+            if op == "<=":
+                return ("below", v, c + 1)
+            if c == 0:
+                return ("below", v, 1) if op == "==" else ("from", v, 1)
+        v, c = single(q), exact_p
+        if v is not None and c is not None:
+            if op == "<":
+                return ("from", v, c + 1)
+            if op == "<=":
+                return ("from", v, c)
+            if c == 0:
+                return ("below", v, 1) if op == "==" else ("from", v, 1)
+        if self.whole() is not None and any(x in (self.env["%lane"], self.env["%block"]) for x in (p, q)):
+            raise _Split(f"{self.who}: a condition on the lane or the block of a thread")
+        self.fail("a condition on the thread compares one index with a constant")
+
+    # -- values --------------------------------------------------------------
+
+    def value(self, e: Node):
+        op = e.op
+        if op == "int":
+            return ipoly.const(e.value)
+        if op == "float":
+            v = float(np.float32(e.value))
+            if not np.isfinite(v) or (v == 0.0) != (e.value == 0.0):
+                self.fail(f"float literal {e.value!r} is outside the float32 range")
+            return Const(v)
+        if op == "var":
+            return self.read(e.value)
+        if op == "thread":
+            return self.thread(*e.value)
+        if op == "convert":
+            a = self.value(e.kids[0])
+            if e.type == "float":
+                k = _constant(a)
+                if k is None:
+                    self.fail("only a constant integer is converted to float")
+                return Const(float(np.float32(k)))
+            return a
+        if op == "unary":
+            a = self.value(e.kids[0])
+            if e.type == "float":
+                return Const(-a.value) if isinstance(a, Const) else Neg(a)
+            self.fail("integers are natural numbers: no unary minus")
+        if op == "binary":
+            return self.binary(e)
+        if op == "index":
+            return self.load(e)
+        if op == "call":
+            return self.call(e)
+        if op == "select":
+            return self.select(e)
+        self.fail(f"unsupported expression {op}")
+
+    def thread(self, what: str, axis: str):
+        if axis != "x":
+            return ipoly.const(1 if what in ("blockDim", "gridDim") else 0)
+        if what == "blockDim":
+            return ipoly.const(self.block)
+        if what == "gridDim":
+            return ipoly.const(self.grid)
+        return self.env["%lane" if what == "threadIdx" else "%block"]
+
+    def whole(self) -> IVar | None:
+        """The position variable g, while the lane is still g % block and no thread has been set aside."""
+        lane = self.env.get("%lane")
+        if self.grid == 1 or self.block == 1 or not lane or len(lane) != 1:
+            return None
+        (m, c), = lane.items()
+        atom = m[0] if len(m) == 1 and c == 1 else None
+        if (isinstance(atom, IBin) and atom.op == "%" and isinstance(atom.a, IVar) and atom.b == IConst(self.block)
+                and self.ranges.get(atom.a.name) == self.grid * self.block):
+            return atom.a
+        return None
+
+    def rejoin(self, p: dict) -> dict:
+        """(g / B) * B + g % B is g: the thread's position from its block and lane,
+        like any number from its quotient and remainder."""
+        return ipoly.recompose(p)
+
+    def split(self):
+        """Read the position as two variables: g = block * B + lane."""
+        g = self.whole()
+        if g is None or self.calls:
+            self.fail("a condition on the thread compares one index with a constant")
+        block, lane = self.variable(self.grid), self.variable(self.block)
+        names = [a.name for p in (block, lane) for m in p for a in m]
+        self.domain = [d for d in self.domain if d != g.name] + names
+        position = ipoly.expr(ipoly.add(ipoly.mul(block, ipoly.const(self.block)), lane))
+        del self.ranges[g.name]
+        self.substitute({g.name: position})
+
+    def binary(self, e: Node):
+        op = e.value
+        a, b = e.kids
+        if e.type == "bool":
+            self.fail("a comparison is used as a condition")
+        x, y = self.value(a), self.value(b)
+        if e.type == "float":
+            if op == "+":
+                return Add(x, y)
+            if op == "-":
+                return Add(x, Neg(y))
+            if op == "*":
+                return Mul(x, y)
+            if op == "/":
+                return Fn("recip", y) if x == Const(1.0) else Mul(x, Fn("recip", y))
+            self.fail(f"unsupported float operator {op}")
+        if e.type.endswith("*"):
+            pointer, offset = (x, y) if isinstance(x, _Pointer) else (y, x)
+            if op != "+" or not isinstance(pointer, _Pointer) or not isinstance(offset, dict):
+                self.fail("pointer arithmetic is pointer + offset")
+            return _Pointer(pointer.buffer, self.checked(ipoly.add(pointer.offset, offset)), pointer.const)
+        if not isinstance(x, dict) or not isinstance(y, dict):
+            self.fail(f"unsupported operands of {op}")
+        if op == "+":
+            return self.checked(self.rejoin(ipoly.add(x, y)))
+        if op == "-":
+            return _sub(x, y, self.who)
+        if op == "*":
+            return self.checked(ipoly.mul(x, y))
+        k = _constant(y)
+        if op in ("/", "%", "<<", ">>") and (k is None or (k < 1 and op in ("/", "%")) or (k > 30 and op in ("<<", ">>"))):
+            self.fail(f"the right side of {op} is a positive constant")
+        if op == "<<":
+            return self.checked(ipoly.mul(x, ipoly.const(2 ** k)))
+        if op in ("/", ">>"):
+            return ipoly.divide(x, k if op == "/" else 2 ** k, self.hi)[0]
+        if op == "%":
+            return ipoly.divide(x, k, self.hi)[1]
+        self.fail(f"unsupported integer operator {op}")
+
+    def load(self, e: Node):
+        base, index = self.value(e.kids[0]), self.value(e.kids[1])
+        if isinstance(base, _Array):
+            k = _constant(index)
+            if k is None and self.summing:
+                raise _Unroll(f"{self.who}: a thread's own array is read at a position that changes in a loop")
+            if k is None or not 0 <= k < len(base):
+                self.fail("a thread's own array is read at a constant position inside it")
+            return self.element(base, k)
+        if not isinstance(base, _Pointer):
+            self.fail("unsupported subscript")
+        flat = self.position(base, index, "reading")
+        buf = self.L.buffers[base.buffer]
+        where = buf.name.split("@")[0]
+        lo, hi = flat.get((), 0), self.upper(flat)
+        if buf.written == self.launch and self.grid > 1 and not buf.shared:
+            self.fail(f"{where} is read in the launch that writes it, and blocks do not wait for each other")
+        region = next((r for r in buf.regions if r.lo <= lo and hi < r.hi), None)
+        if region is None:
+            limit = buf.size if buf.size is not None else max((r.hi for r in buf.regions), default=0)
+            if hi >= limit:
+                self.fail(f"reading {where}: index may reach {hi}, past the end of a buffer of {limit}")
+            self.fail(f"reading {where}[{lo}..{hi}]: not one tensor written before the last barrier")
+        self.loads.append((buf.name, lo, hi + 1))
+        rel = _sub(flat, ipoly.const(region.lo), self.who)
+        try:
+            axes = cuda._split(ipoly.expr(rel), region.shape, self.hi)
+        except Reject as r:
+            raise Reject(f"{self.who}: reading {where}: {r}") from None
+        if buf.kind == "index":
+            return {(IRead(region.name, axes),): 1}
+        return Read(region.name, axes)
+
+    def call(self, e: Node, statement: bool = False):
+        marker, *args = e.kids
+        name = e.value
+        if marker.op == "user":
+            return self.inline(name, args, statement)
+        if statement:
+            self.fail(f"the value of {name}(...) is not used")
+        xs = [self.value(a) for a in args]
+        if name in ("expf", "logf", "sqrtf"):
+            return Fn(name[:-1], xs[0])
+        if name == "fmaxf":
+            a, b = xs
+            if b == Const(0.0):
+                return Fn("relu", a)
+            if a == Const(0.0):
+                return Fn("relu", b)
+            return Add(b, Fn("relu", Add(a, Neg(b))))        # max(a, b) = b + relu(a - b)
+        if name == "fminf":
+            a, b = xs
+            return Add(a, Neg(Fn("relu", Add(a, Neg(b)))))    # min(a, b) = a - relu(a - b)
+        if name == "fabsf":
+            return Add(Fn("relu", xs[0]), Fn("relu", Neg(xs[0])))
+        if name == "fmaf":
+            return Add(Mul(xs[0], xs[1]), xs[2])
+        self.fail(f"unsupported call {name}(...)")
+
+    def inline(self, name: str, args, statement: bool):
+        """Run a `__device__` function in place of its call."""
+        fn = self.L.unit.functions[name]
+        *params, body = fn.kids
+        if self.calls >= 32:
+            self.fail("calls are nested too deeply")
+        values = [self.value(a) for a in args]
+        outer_env, outer_who = self.env, self.who
+        self.env = {p.value: v for p, v in zip(params, values, strict=True)}
+        self.env["%lane"], self.env["%block"] = outer_env["%lane"], outer_env["%block"]
+        self.frames.append(_Frame("top", {p.value for p in params}))
+        self.calls += 1
+        self.nested += 1
+        result = None
+        try:
+            statements = list(body.kids)
+            last = statements[-1] if statements else None
+            if fn.type != "void":
+                if last is None or last.op != "return" or len(last.kids) != 1:
+                    self.fail(f"{name} returns its value in its last statement")
+                statements.pop()
+            declared = []
+            for st in statements:
+                if st.op == "return":
+                    self.fail(f"{name} returns only in its last statement")
+                self.stmt(st, declared)
+            if fn.type != "void":
+                result = self.value(last.kids[0])
+            elif not statement:
+                self.fail(f"{name} has no value")
+        finally:
+            self.frames.pop()
+            self.nested -= 1
+            self.calls -= 1
+            self.env, self.who = outer_env, outer_who
+        return result
+
+    def select(self, e: Node):
+        c, a, b = e.kids
+        if e.type != "float":
+            self.fail("a conditional expression chooses between two floats")
+        cond = self.condition(c)
+        if cond[0] == "float":
+            _, op, p, q = cond
+            if op not in ("<", "<=", ">", ">="):
+                self.fail("a float condition is a comparison with < or >")
+            if op in ("<", "<="):
+                p, q = q, p                        # the test now reads p > q, or p >= q
+            strict = op in ("<", ">")
+            x, y = self.value(a), self.value(b)
+            zero = Const(0.0)
+            # Where p equals q a maximum or a minimum has the same value on both
+            # branches, so >= and > select the same function. A step does not.
+            if (x, y) == (p, q):                   # p > q ? p : q
+                return Fn("relu", p) if q == zero else Fn("relu", q) if p == zero else Add(q, Fn("relu", Add(p, Neg(q))))
+            if (x, y) == (q, p):                   # p > q ? q : p
+                return Add(p, Neg(Fn("relu", Add(p, Neg(q)))))
+            if strict and q == zero and (x, y) == (Const(1.0), zero):
+                return Fn("step", p)
+            self.fail("a float condition selects a maximum, a minimum, relu or step")
+        if cond[0] == "int" and cond[1] == "==":
+            verdict = None
+            try:
+                verdict = self.decide(cond)
+            except Reject:
+                pass
+            if not isinstance(verdict, bool):
+                i, j = ipoly.expr(cond[2]), ipoly.expr(cond[3])
+                return Select(i, j, self.value(a), self.value(b))
+        verdict = self.decide(cond)
+        if isinstance(verdict, bool):
+            return self.value(a if verdict else b)
+        self.fail("a conditional expression on indices tests equality")
+
+
+def lift(src: str, spec: Program) -> tuple[Program, Plan]:
+    """Lift CUDA with launch lines into a program with the spec's inputs and outputs."""
+    return _Lift(clang.parse(src), spec).run()
+
+
+def has_launches(src: str) -> bool:
+    return bool(clang._LAUNCH.search(src))

@@ -1,14 +1,15 @@
 """Ask the configured Codex CLI for a proposal on a specialization miss."""
 import inspect
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
 
-from . import cuda
+from . import clang, cuda, kernels
 
 
-def propose(fn, ir, baseline):
+def _propose_kernels_per_tensor(fn, ir, baseline):
     try:
         source = textwrap.dedent(inspect.getsource(fn))
     except (OSError, TypeError):
@@ -26,6 +27,69 @@ guarded out[i] store per kernel. Use its explicit constant loop bounds and index
 expressions; derivatives of the baseline must not need CUDA libraries or intrinsics.
 
 {cuda.__doc__}
+
+Python function:
+{source}
+
+spec.lm:
+{ir}
+
+spec.cu:
+{baseline}
+"""
+    return _request(prompt)
+
+
+def propose(fn, ir, baseline):
+    if clang.binary() is None:
+        # Without clang only the older format can be read back: one kernel per tensor.
+        return _propose_kernels_per_tensor(fn, ir, baseline)
+    try:
+        source = textwrap.dedent(inspect.getsource(fn))
+    except (OSError, TypeError):
+        source = "(Python source unavailable)"
+    prompt = f"""Write fast CUDA for the following Lemma function, for this traced specialization.
+Return only the full CUDA translation unit, without Markdown or commentary.
+
+spec.lm says what every tensor equals and is the correctness reference. spec.cu is its
+naive lowering, one launch per tensor. Your CUDA replaces all of spec.cu. It is read back
+into equations, proved equal to spec.lm, and then compiled and run on the GPU exactly as
+you wrote it. If it is not understood or not proved, the slow version runs instead.
+
+Per call the host uploads the inputs, runs your launches in order and downloads the
+outputs. At these sizes a launch costs several microseconds whatever it computes, and a
+thread that loops over hundreds of terms costs tens of microseconds. So:
+- Use as few launches as you can. A small function fits in one launch of one block, with
+  `__shared__` arrays for its intermediate tensors and `__syncthreads()` between phases.
+- Use many blocks for a phase with thousands of elements. A block of such a launch may
+  still keep its own `__shared__` memory and barriers.
+- Spread a long sum over several threads: let c * b + r run over the terms, give each
+  (element, c) pair a thread that sums over r < b, and add the a partial sums afterwards
+  (a at most b). Write the position exactly as `c * b + r`. Under such a sum a tensor is
+  read at that position, in a flat buffer or along one axis. The one other form the proof
+  follows is a tensor that spec.lm reads at `[k / n, k % n]`, summed in blocks of exactly
+  n terms; a tensor flattened from three or more axes is summed whole.
+
+What the proof can follow, and what it cannot yet:
+- Any tensor of spec.lm may be folded into the code that uses it, and intermediate
+  tensors may be laid out as you like. An accumulator may start from a bias. Terms of a
+  sum or product may be written in any order.
+- Keep every other sum a loop over the same range as in spec.lm, with nested loops in
+  the same order. Do not unroll, tile or interchange them.
+- Keep constants as they are: write `x * 0.125f`, not `x / 8.0f`, and give float
+  literals nine significant digits.
+- When a private buffer holds exactly a tensor of spec.lm, give it that tensor's name
+  and shape (`// lemma: shape t7 16 4 4`). Long proofs are split at such buffers.
+- Give every other private buffer and `__shared__` array a shape as well, with one axis
+  per index of the tensor it holds (partial sums: the element's axes, then the block), and
+  compute its flat index row-major from those. Index arithmetic that mixes block and lane
+  numbers into a position is correct but is not followed by the proof yet.
+- Prefer the plainest structure that is fast. Spread only sums of several hundred terms.
+- Parameters are named after the inputs and outputs of spec.lm, spelled as there.
+
+The language your CUDA is read in:
+
+{kernels.__doc__}
 
 Python function:
 {source}
@@ -74,7 +138,8 @@ def _request(prompt):
         subprocess.run(
             ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox",
              "read-only", "--output-last-message", str(result), "-"],
-            input=prompt, text=True, cwd=work, capture_output=True, check=True, timeout=300,
+            input=prompt, text=True, cwd=work, capture_output=True, check=True,
+            timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
         )
         return result.read_text().strip()
 

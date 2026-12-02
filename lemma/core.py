@@ -735,7 +735,9 @@ def normalize(p: Program) -> Program:
     """Unit-axis clean-up, applied to every program before it is compared:
     an index into an axis of size 1 is 0, a variable ranging over one value
     is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
-    Constants are rounded to float32, the precision CUDA literals have."""
+    Constants are rounded to float32, the precision CUDA literals have.
+    Index expressions are written as polynomials in one fixed order
+    (`ipoly`), by rewrites that hold for every natural number."""
     shapes = {i.name: i.shape for i in p.inputs} | {d.name: d.shape for d in p.defs}
     return Program(list(p.inputs), [normalize_def(d, shapes) for d in p.defs], list(p.outputs))
 
@@ -805,4 +807,28 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
         raise TypeError(x)
 
     m0 = {v: IConst(0) for v, n in zip(d.vars, d.shape) if n == 1}
-    return canon(Def(d.name, d.vars, d.shape, g(d.body, m0)))
+    d = canon(Def(d.name, d.vars, d.shape, g(d.body, m0)))
+    # One spelling per index polynomial, chosen after the variables have their final names.
+    from . import ipoly
+    return Def(d.name, d.vars, d.shape, map_index(d.body, ipoly.canon))
+
+
+def map_index(e: Expr, f) -> Expr:
+    """Rebuild `e`, replacing every outermost index expression x by f(x)."""
+    if isinstance(e, Const):
+        return e
+    if isinstance(e, Read):
+        return Read(e.tensor, tuple(f(x) for x in e.idx))
+    if isinstance(e, (Add, Mul)):
+        return type(e)(map_index(e.a, f), map_index(e.b, f))
+    if isinstance(e, Neg):
+        return Neg(map_index(e.a, f))
+    if isinstance(e, Fn):
+        return Fn(e.name, map_index(e.a, f))
+    if isinstance(e, Reduction):
+        return type(e)(e.var, e.size, map_index(e.body, f), map_index(e.init, f))
+    if isinstance(e, Select):
+        return Select(f(e.i), f(e.j), map_index(e.a, f), map_index(e.b, f))
+    if isinstance(e, Rand):
+        return Rand(e.stream, f(e.idx))
+    raise TypeError(e)

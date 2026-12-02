@@ -24,7 +24,7 @@ import tempfile
 
 import numpy as np
 
-from . import core, cuda, gpu, prove
+from . import core, cuda, gpu, kernels, prove
 
 
 def _cache_base(fn):
@@ -183,12 +183,18 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
 
 def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     spec = kernel.ir
+    plan = None
     try:
-        cand = cuda.lift(src, spec)
+        if kernels.has_launches(src):
+            # The candidate states its own launches: read it with clang.
+            cand, plan = kernels.lift(src, spec)
+        else:
+            cand = cuda.lift(src, spec)
     except cuda.Reject as e:
         kernel.status, kernel.detail = "reference", f"candidate rejected by the front-end: {e}"
         return
-    lines.append(f"candidate: {len(cand.defs)} kernels, cost {core.cost(cand):,} scalar ops")
+    launches = len(plan.launches) if plan else len(cand.defs)
+    lines.append(f"candidate: {len(cand.defs)} tensors in {launches} launches, cost {core.cost(cand):,} scalar ops")
     try:
         l = prove.laws(spec, cand)
     except prove.Unsupported as e:
@@ -209,19 +215,25 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     lines.append(f"  bend: {r.reason}")
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, cand, where, lines, f"proven candidate, {len(cand.defs)} kernels", source=src, cooperative=own)
+    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
+             plan=plan)
     return r.certificate
 
 
-def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False) -> None:
+def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False, plan=None) -> None:
     """Install `prog`. On the GPU a candidate runs as `source`, the exact text
     that was lifted and proved, so the proof covers the run only as far as
-    `cuda.lift` reads that text the way NVRTC compiles it. Without `source`
+    the front-end reads that text the way NVRTC compiles it. Without `source`
     (the naive kernels) Lemma prints the CUDA. `cooperative` lets the backend
-    replace a row sum with its own template; it is off for supplied source."""
+    replace a row sum with its own template; it is off for supplied source.
+    `plan` holds the launches a candidate chose for itself."""
     try:
         if where == "gpu":
-            run = gpu.GpuProgram(cuda.emit(prog) if source is None else source, prog, cooperative=cooperative)
+            launches = {} if plan is None else {"plan": plan}
+            run = gpu.GpuProgram(cuda.emit(prog) if source is None else source, prog, cooperative=cooperative,
+                                 **launches)
+            # A tensor's array is never written after it is made: the same array is the same value.
+            run.immutable_inputs = True
             if run.cooperative_names:
                 lines.append("  cooperative reduction: " + ", ".join(run.cooperative_names))
         else:
@@ -229,7 +241,7 @@ def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
         lines.append(f"  could not build: {e}")
         if where == "gpu" and prog is not kernel.ir:
-            return _install(kernel, prog, "cpu", lines, what, source=source, cooperative=cooperative)
+            return _install(kernel, prog, "cpu", lines, what, source=source, cooperative=cooperative, plan=plan)
         return
     # Defence in depth: the proof is about the reals, but a bug in the lifter
     # or the law generator would show up as different numbers.

@@ -70,30 +70,45 @@ class _Prover:
         self.laws = laws
         self.helpers = []
         self.remaining = 0
+        self.rendered: dict = {}
 
     def render(self, x):
         # The expanded terms only read opaque tensors, common to both sides.
-        return self.emitter.e(x, "S")
+        text = self.rendered.get(x)
+        if text is None:
+            text = self.rendered[x] = self.emitter.e(x, "S")
+        return text
 
     def _term(self, left, right, axes):
         """Give a subproof a name if Bend rewrites need their own definition."""
         body = self.body(left, right, axes)
         if body is None or ("\n" not in body and len(body) < 1024):
             return body
+        return self.named(left, right, axes, body)
+
+    def named(self, left, right, axes, body, premise=None):
+        """State `left == right` as its own definition, proved by `body`. A `premise`
+        (name, type, evidence) is one more argument, for a proof that takes a fact apart."""
         name = f"subproof{len(self.helpers)}"
         binders = [f"~{p}: {ty}" for p, ty in self.laws.declarations]
         binders.extend(f"+{v}: Nat" for v in axes)
+        args = [f"~{p}" for p in self.laws.params] + list(axes)
+        if premise is not None:
+            binders.append(f"{premise[0]}: {premise[1]}")
+            args.append(premise[2])
         claim = f"{{{self.render(left)} == {self.render(right)} : R}}"
         self.helpers.append(f"def {name}({', '.join(binders)}) -> {claim}:\n  {body}\n")
-        args = [f"~{p}" for p in self.laws.params] + axes
         return f"{name}({', '.join(args)})"
 
-    def body(self, left, right, axes):
-        from . import algebra, sumproof
-
+    def spend(self):
         self.remaining -= 1
         if self.remaining < 0:
             raise prove.Unsupported("proof search budget exceeded")
+
+    def body(self, left, right, axes):
+        from . import algebra, normal, sumproof
+
+        self.spend()
         if left == right:
             return "{==}"
         term = sumproof.proof(left, right, self.emitter)
@@ -107,7 +122,7 @@ class _Prover:
             if result is not None:
                 return result
             del self.helpers[checkpoint:]
-        return algebra.proof(left, right, self.render)
+        return algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
 
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):

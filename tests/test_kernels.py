@@ -1,0 +1,415 @@
+"""kernels.py: CUDA with its own launches, read through clang into the core calculus.
+
+Ground truth for a lifted launch is the equation written by hand here. The
+second half is the other direction: programs that compile and run, and that
+the front-end must refuse because it cannot account for what they compute.
+"""
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import lemma as lm
+from lemma import clang, core, cuda, kernels, prove
+from lemma.core import Const, Def, Input, Program
+
+from conftest import HAVE_BEND
+
+pytestmark = pytest.mark.skipif(clang.binary() is None, reason="the launch-line front-end reads CUDA with clang")
+
+PROPOSALS = Path(__file__).resolve().parents[1] / "examples/proposals"
+FUSED = PROPOSALS / "fused"          # written by hand, to find out what the front-end and the prover needed
+CODEX = PROPOSALS / "codex"          # replies of the Codex CLI to `llm.propose`, kept as received
+
+
+def spec(outs: dict, output=None):
+    """Fixed inputs and outputs of the given shapes (lift only reads the interface)."""
+    inputs = [Input("a", (4, 128)), Input("b", (128,)), Input("m", (3, 5)), Input("sc", ()),
+              Input("y", (4,), "index", 128), Input("u", (4,), "index", None)]
+    defs = [Def(n, tuple(f"v{k}" for k in range(len(s))), s, Const(0.0)) for n, s in outs.items()]
+    return Program(inputs, defs, [output or list(outs)[-1]])
+
+
+def lifted(src, outs=None, output=None):
+    return kernels.lift(src, spec(outs or {"o": (4,)}, output))
+
+
+def text(prog):
+    return [core.print_def(d) for d in prog.defs]
+
+
+def rejected(src, why, outs=None):
+    with pytest.raises(cuda.Reject, match=why):
+        lifted(src, outs)
+
+
+ALL = "float* o, const float* a, const float* b, const int* y, const int* u"
+
+
+def one(body, block=4, grid=1, params="float* o, const float* a, const float* b", before=""):
+    return (f"{before}// lemma: launch f grid {grid} block {block}\n"
+            f"__global__ void f({params}) {{\n{body}\n}}\n")
+
+
+# -- what a launch computes ----------------------------------------------------------------
+
+MATVEC = one("""    int t = threadIdx.x;
+    float s = 0.0f;
+    for (int k = 0; k < 128; k++) s += a[t * 128 + k] * b[k];
+    o[t] = s;""")
+
+
+def test_one_thread_per_element():
+    prog, plan = lifted(MATVEC)
+    assert text(prog) == ["def o[v0:4] = sum[v1:128](a[v0, v1] * b[v1])"]
+    assert plan.launches == (kernels.Launch("f", 1, 4, ("o", "a", "b")),)
+    assert plan.buffers == {"o": 4}
+
+
+def test_the_older_prologue_reads_the_same_way():
+    src = one("""    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 4) return;
+    float s = 0.0f;
+    for (int k = 0; k < 128; k++) s += a[i * 128 + k] * b[k];
+    o[i] = s;""", block=3, grid=2)
+    assert text(lifted(src)[0]) == ["def o[v0:4] = sum[v1:128](a[v0, v1] * b[v1])"]
+
+
+def test_an_accumulator_may_start_anywhere():
+    src = one("""    int t = threadIdx.x;
+    float s = b[t];
+    for (int k = 0; k < 128; k++) s += a[t * 128 + k] * b[k];
+    o[t] = s;""")
+    assert text(lifted(src)[0]) == ["def o[v0:4] = b[v0] + sum[v1:128](a[v0, v1] * b[v1])"]
+
+
+def test_a_loop_striding_from_the_thread_covers_every_element():
+    src = one("""    for (int j = threadIdx.x; j < 128; j += blockDim.x) {
+        float s = 0.0f;
+        for (int r = 0; r < 4; r++) s += a[r * 128 + j];
+        o[j] = s * b[j];
+    }""", block=32)
+    assert text(lifted(src, {"o": (128,)})[0]) == ["def o[v0:128] = sum[v1:4](a[v1, v0]) * b[v0]"]
+
+
+def test_shared_memory_and_a_barrier_give_two_tensors():
+    src = one("""    __shared__ float h[128];
+    int t = threadIdx.x;
+    h[t] = fmaxf(b[t], 0.0f);
+    __syncthreads();
+    if (t < 4) {
+        float s = 0.0f;
+        for (int k = 0; k < 128; k++) s += a[t * 128 + k] * h[k];
+        o[t] = s;
+    }""", block=128)
+    prog, plan = lifted(src)
+    assert text(prog) == ["def h[v0:128] = relu(b[v0])", "def o[v0:4] = sum[v1:128](a[v0, v1] * h[v1])"]
+    assert plan.buffers == {"o": 4}            # shared memory is the kernel's own
+
+
+def test_a_declared_shape_gives_private_memory_its_axes():
+    src = one("""    __shared__ float h[15];
+    int t = threadIdx.x;
+    if (t < 15) h[t] = m[t] * m[t];
+    __syncthreads();
+    if (t < 3) {
+        float s = 0.0f;
+        for (int k = 0; k < 5; k++) s += h[t * 5 + k];
+        o[t] = s;
+    }""", block=16, params="float* o, const float* m", before="// lemma: shape h 3 5\n")
+    assert text(lifted(src, {"o": (3,)})[0]) == ["def h[v0:3, v1:5] = m[v0, v1] * m[v0, v1]",
+                                                 "def o[v0:3] = sum[v1:5](h[v0, v1])"]
+
+
+def test_device_functions_and_pointer_offsets_are_read_in_place():
+    src = """__device__ float dot(const float* row, const float* w, int n) {
+    float s = 0.0f;
+    for (int k = 0; k < n; k++) s += row[k] * w[k];
+    return s;
+}
+// lemma: launch f grid 1 block 4
+__global__ void f(float* o, const float* a, const float* b) {
+    o[threadIdx.x] = dot(a + threadIdx.x * 128, b, 128);
+}
+"""
+    assert text(lifted(src)[0]) == ["def o[v0:4] = sum[v1:128](a[v0, v1] * b[v1])"]
+
+
+def test_two_launches_pass_a_private_buffer():
+    src = """// lemma: launch first grid 1 block 128
+__global__ void first(float* sq, const float* b) {
+    sq[threadIdx.x] = b[threadIdx.x] * b[threadIdx.x];
+}
+// lemma: launch second grid 2 block 2
+__global__ void second(float* o, const float* a, const float* sq) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float s = 0.0f;
+    for (int k = 0; k < 128; k++) s += a[i * 128 + k] * sq[k];
+    o[i] = s;
+}
+"""
+    prog, plan = lifted(src)
+    assert text(prog) == ["def sq[v0:128] = b[v0] * b[v0]", "def o[v0:4] = sum[v1:128](a[v0, v1] * sq[v1])"]
+    assert plan.buffers == {"sq": 128, "o": 4}
+    assert [(l.kernel, l.grid, l.block) for l in plan.launches] == [("first", 1, 128), ("second", 2, 2)]
+
+
+def test_maximum_minimum_and_the_other_conditional_forms():
+    src = one("""    int t = threadIdx.x;
+    float x = b[t];
+    float big = b[0];
+    for (int k = 0; k < 128; k++) big = fmaxf(big, b[k]);
+    float r = x > 0.0f ? x : 0.0f;
+    float st = x > 0.0f ? 1.0f : 0.0f;
+    o[t] = big + r * st + (t == y[t] ? x : 0.0f) + fminf(x, big);""", params=ALL)
+    assert text(lifted(src)[0]) == [
+        "def o[v0:4] = max[v1:128](init=b[0], b[v1]) + relu(b[v0]) * step(b[v0]) + select(v0 == y[v0], b[v0], 0.0) "
+        "+ (b[v0] - relu(b[v0] - max[v2:128](init=b[0], b[v2])))"]
+
+
+def test_a_short_loop_that_is_not_a_sum_is_executed():
+    src = one("""    int t = threadIdx.x;
+    float acc[2];
+    for (int r = 0; r < 2; r++) acc[r] = b[t * 2 + r];
+    float p = 1.0f;
+    for (int r = 0; r < 2; r++) p = p * acc[r];
+    o[t] = p;""")
+    assert text(lifted(src)[0]) == ["def o[v0:4] = b[v0 * 2] * b[v0 * 2 + 1]"]
+
+
+def test_an_array_keeps_its_identity_under_another_name():
+    """A loop that writes an array through a pointer, or inside a helper, is executed
+    iteration by iteration after a first reading is abandoned. The array must be the same one."""
+    through_pointer = one("""    int t = threadIdx.x;
+    float acc[2];
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    float* p = acc;
+    for (int r = 0; r < 2; r++) p[r] = b[t * 2 + r];
+    o[t] = acc[0] + acc[1];""")
+    assert text(lifted(through_pointer)[0]) == ["def o[v0:4] = b[v0 * 2] + b[v0 * 2 + 1]"]
+    in_a_helper = """__device__ void fill(float* p, const float* b, int t) {
+    for (int r = 0; r < 2; r++) p[r] = b[t * 2 + r];
+}
+// lemma: launch f grid 1 block 4
+__global__ void f(float* o, const float* b) {
+    int t = threadIdx.x;
+    float acc[2];
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    fill(acc, b, t);
+    o[t] = acc[0] + acc[1];
+}
+"""
+    assert text(lifted(in_a_helper)[0]) == ["def o[v0:4] = b[v0 * 2] + b[v0 * 2 + 1]"]
+
+
+def test_macros_are_expanded_by_clang():
+    src = "#define WIDTH 128\n" + one("""    int t = threadIdx.x;
+    float s = 0.0f;
+    for (int k = 0; k < WIDTH; k++) s += a[t * WIDTH + k];
+    o[t] = s;""")
+    assert text(lifted(src)[0]) == ["def o[v0:4] = sum[v1:128](a[v0, v1])"]
+
+
+# -- what must be refused -------------------------------------------------------------------
+
+READ = "    int t = threadIdx.x;\n"
+
+
+@pytest.mark.parametrize(("body", "why"), [
+    ("    o[0] = b[threadIdx.x];", "several threads or iterations write the same element"),
+    (READ + "    if (t < 2) o[2 * t] = b[t];", "skips or repeats elements"),
+    (READ + "    o[t] = b[t];\n    o[t] = a[t];", "two stores write the same elements"),
+    (READ + "    if (t < 2) o[t] = b[t];", "no launch computes all of o|written once, whole"),
+    (READ + "    o[t] = b[t + 125];", "index may reach 128"),
+    (READ + "    o[t + 1] = b[t];", "past the end of a buffer of 4"),
+    (READ + "    o[t] = b[t - 1];", "may go below zero"),
+    (READ + "    o[t] = b[t] * 0.5;", "f suffix"),
+    (READ + "    float s = 0.0f;\n    for (int k = 0; k < 128; k++) s = s * 0.5f + b[k];\n    o[t] = s;",
+     "accumulates into it .and the loop is too long"),
+    (READ + "    float s = 0.0f;\n    for (int k = 0; k < 128; k++) { s += b[k]; k++; }\n    o[t] = s;",
+     "changed inside the loop"),
+    (READ + "    int n = 100;\n    float s = 0.0f;\n    for (int k = 0; k < n; k++) { s += b[k]; n = 50; }\n    o[t] = s;",
+     "changed inside the loop"),
+    (READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k++) s += b[k];\n    o[t] = s;", "runs between constants"),
+    (READ + "    o[t] = b[t] > a[t] ? 1.0f : 2.0f;", "maximum, a minimum, relu or step"),
+    (READ + "    o[t] = b[t] >= 0.0f ? 1.0f : 0.0f;", "maximum, a minimum, relu or step"),
+    (READ + "    while (t < 4) { o[t] = b[t]; }", "unsupported statement"),
+])
+def test_refused_single_phase(body, why):
+    rejected(one(body), why)
+
+
+@pytest.mark.parametrize(("body", "why"), [
+    # a thread reads what another thread writes between the same two barriers
+    ("    __shared__ float h[4];\n" + READ + "    h[t] = b[t];\n    o[t] = h[3 - 0];", "not one tensor written before"),
+    ("    __shared__ float h[4];\n" + READ + "    h[t] = b[t];\n    __syncthreads();\n"
+     "    o[t] = h[(t + 1) % 4];\n    h[t] = a[t];", "read and written between the same two barriers"),
+    # a barrier some threads do not reach
+    ("    __shared__ float h[4];\n" + READ + "    h[t] = b[t];\n    if (t < 2) { __syncthreads(); }\n    o[t] = h[t];",
+     "must be reached by every thread"),
+    ("    __shared__ float h[4];\n" + READ + "    if (t >= 2) return;\n    h[t] = b[t];\n    __syncthreads();\n    o[t] = h[t];",
+     "must be reached by every thread"),
+    ("    __shared__ float h[4];\n" + READ + "    for (int r = 0; r < 2; r++) { h[t] = b[t]; __syncthreads(); }\n    o[t] = h[t];",
+     "inside a loop"),
+    # memory never written
+    ("    __shared__ float h[4];\n" + READ + "    o[t] = h[t];", "not one tensor written before"),
+    ("    __shared__ float h[4];\n" + READ + "    h[t + 1] = b[t];\n    __syncthreads();\n    o[t] = b[t];",
+     "past the end of a buffer of 4"),
+])
+def test_refused_phases(body, why):
+    rejected(one(body), why)
+
+
+def test_an_index_tensor_without_a_bound_is_not_an_index():
+    rejected(one(READ + "    o[t] = b[u[t]];", params=ALL), "no known bound")
+    assert text(lifted(one(READ + "    o[t] = b[y[t]];", params=ALL))[0]) == ["def o[v0:4] = b[y[v0]]"]
+
+
+def test_code_after_a_return_every_thread_takes_is_not_run():
+    src = one(READ + "    o[t] = b[t];\n    return;\n    o[t] = a[t];")
+    assert text(lifted(src)[0]) == ["def o[v0:4] = b[v0]"]
+
+
+def test_lanes_of_a_block_take_different_roles():
+    """Two blocks of four lanes. Every lane squares one element of its block's row of m;
+    after the barrier lanes 0 and 1 each add two of the squares."""
+    body = """    __shared__ float h[4];
+    int lane = threadIdx.x;
+    int row = blockIdx.x;
+    h[lane] = m[row * 5 + lane] * m[row * 5 + lane];
+    __syncthreads();
+    if (lane < 2) o[row * 2 + lane] = h[lane * 2] + h[lane * 2 + 1];"""
+    src = one(body, block=4, grid=2, params="float* o, const float* m", before="// lemma: shape h 2 4\n")
+    assert text(lifted(src, {"o": (2, 2)})[0]) == [
+        "def h[v0:2, v1:4] = m[v0, v1] * m[v0, v1]",
+        "def o[v0:2, v1:2] = h[v0, v1 * 2] + h[v0, v1 * 2 + 1]"]
+
+
+def test_the_thread_index_follows_a_branch_on_it():
+    """Inside `if (t < 2)` and its else, threadIdx.x is the narrowed index too."""
+    src = one(READ + "    if (t < 2) s[threadIdx.x] = b[t]; else s[threadIdx.x] = a[t];\n    o[t] = b[t];",
+              params="float* o, float* s, const float* a, const float* b")
+    prog, plan = lifted(src)
+    assert text(prog) == ["def s[v0:2] = b[v0]", "def s_2[v0:2] = a[0, v0 + 2]", "def o[v0:4] = b[v0]"]
+    assert plan.buffers == {"o": 4, "s": 4}
+
+
+def test_blocks_do_not_wait_for_each_other():
+    src = one("""    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    s[i] = b[i];
+    __syncthreads();
+    o[i] = s[(i + 1) % 4];""", block=2, grid=2, params="float* o, float* s, const float* b")
+    rejected(src, "blocks do not wait for each other")
+
+
+def test_every_block_has_its_own_shared_memory():
+    """Two blocks of two lanes: each block squares its row of m, then sums what it holds."""
+    body = """    __shared__ float h[2];
+    int row = blockIdx.x;
+    int lane = threadIdx.x;
+    h[lane] = m[row * 5 + lane] * m[row * 5 + lane];
+    __syncthreads();
+    o[row * 2 + lane] = h[0] + h[1] + m[row * 5 + lane];"""
+    src = one(body, block=2, grid=2, params="float* o, const float* m", before="// lemma: shape h 2 2\n")
+    assert text(lifted(src, {"o": (2, 2)})[0]) == [
+        "def h[v0:2, v1:2] = m[v0, v1] * m[v0, v1]",
+        "def o[v0:2, v1:2] = h[v0, 0] + h[v0, 1] + m[v0, v1]"]
+    # a lane cannot reach past its block's copy into the next one
+    rejected(one(body.replace("h[0] + h[1]", "h[lane + 1]"), block=2, grid=2, params="float* o, const float* m"),
+             "past the end of a buffer of 2", {"o": (2, 2)})
+
+
+@pytest.mark.parametrize(("src", "why"), [
+    ("#ifdef __clang__\n" + MATVEC + "#endif\n", "preprocessor"),
+    ("#include <math.h>\n" + MATVEC, "preprocessor|string|digraph"),
+    ("#define SQ(x) ((x) * (x))\n" + MATVEC, "preprocessor"),
+    (MATVEC.replace("float s = 0.0f;", "float s = 0.0f; int __v = 0;"), "reserved"),
+    (MATVEC.replace("__global__ void f", "__device__ float expf(float x) { return x; }\n__global__ void f"),
+     "redefines a built-in|clang"),
+    (MATVEC.replace("__global__ void f", "static float table[4];\n__global__ void f"), "top level"),
+    (MATVEC.replace("// lemma: launch f grid 1 block 4", "// lemma: launch g grid 1 block 4"), "no such"),
+    (MATVEC.replace("block 4", "block 2000"), "launch geometry"),
+    (MATVEC.replace("const float* a", "float* a"), "an input is read through a const pointer"),
+    (MATVEC.replace("o[t] = s;", "o[t] = sinf(s);"), "clang"),
+    (MATVEC.replace("o[t] = s;", "o[t] = (float)t;"), "constant integer"),
+])
+def test_refused_text(src, why):
+    rejected(src, why)
+
+
+def test_without_launch_lines_the_older_front_end_reads_it():
+    assert not kernels.has_launches("__global__ void o(float* out) {}")
+    assert kernels.has_launches(MATVEC)
+    with pytest.raises(cuda.Reject, match="no `// lemma: launch"):
+        lifted(MATVEC.replace("// lemma: launch f grid 1 block 4\n", ""))
+
+
+# -- whole functions in one launch, proved and run ----------------------------------------------
+
+def _cases(directory=FUSED):
+    from examples.historical_architectures import cases as historical
+    from examples.small_architectures import cases as small
+    return [pytest.param(case, directory, id=f"{directory.name}-{case.name}")
+            for case in (*historical(), *small()) if (directory / f"{case.name}.cu").exists()]
+
+
+def test_private_memory_takes_the_layout_its_value_uses():
+    """No shape line: the value takes the index apart as (i / 5, i % 5), so those are the axes."""
+    src = one("""    __shared__ float h[15];
+    int t = threadIdx.x;
+    if (t < 15) h[t] = m[(t / 5) * 5 + t % 5] * 2.0f;
+    __syncthreads();
+    if (t < 3) o[t] = h[t * 5] + h[t * 5 + 4];""", block=16, params="float* o, const float* m")
+    assert text(lifted(src, {"o": (3,)})[0]) == ["def h[v0:3, v1:5] = m[v0, v1] * 2.0",
+                                                 "def o[v0:3] = h[v0, 0] + h[v0, 4]"]
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+@pytest.mark.parametrize(("case", "FUSED"), [*_cases(), *_cases(CODEX)])
+def test_fused_candidates_derive_their_claim(case, FUSED, monkeypatch):
+    """Each saved candidate, most of them a single launch, is admitted under LEMMA_STRICT: Bend
+    derives the claim that it computes what the Lemma function computes."""
+    from examples.benchmark_small_architectures import check_outputs
+
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    source = (FUSED / f"{case.name}.cu").read_text()
+    args = case.inputs(3)
+    probe = lm.compile(case.model, loops=False)
+    probe(*args)
+    cand, plan = kernels.lift(source, probe.last.ir)
+    assert len(plan.launches) < len(probe.last.ir.defs)
+    result = prove.check(probe.last.ir, cand)
+    assert result.ok and result.claim, result.reason
+    Path(probe.last.dir, "candidate.cu").write_text(source)
+    compiled = lm.compile(case.model, loops=False)
+    for seed in (3, 4):
+        args = case.inputs(seed)
+        check_outputs(compiled(*args), case.expected(*args), rtol=2e-5, atol=2e-6)
+        assert compiled.last.status == "verified", compiled.last.detail
+    assert compiled.last.candidate == cand
+
+
+@pytest.mark.parametrize(("case", "FUSED"), [*_cases(), *_cases(CODEX)])
+def test_the_gpu_runs_the_text_that_was_read(case, FUSED, monkeypatch):
+    """The lifted program on the reference interpreter and the same text on the GPU agree."""
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    source = (FUSED / f"{case.name}.cu").read_text()
+    args = case.inputs(5)
+    probe = lm.compile(case.model, loops=False)
+    probe(*args)
+    kernel = probe.last
+    cand, plan = kernels.lift(source, kernel.ir)
+    bound = dict(probe.sig.bind(*args).arguments)
+    inputs = {inp.name: (bound[what]._v.data if how == "arg" else what)
+              for inp, (how, what) in zip(kernel.spec.inputs, kernel.sources)}
+    want = core.run(cand, inputs)
+    got = gpu.GpuProgram(source, cand, plan=plan)(inputs)
+    for name in cand.outputs:
+        np.testing.assert_allclose(got[name].reshape(want[name].shape), want[name], rtol=2e-5, atol=2e-6)

@@ -96,45 +96,80 @@ Here is a comparison with the torch compiler with a tensor of shape `[2, 8, 16]`
 
 | | Time | Lemma speedup |
 |---|---:|---:|
-| Lemma, verified model schedule | **0.155 ms** | — |
-| `torch.compile(replay, fullgraph=True)` | 0.368 ms | 2.4× |
-| `torch.compile`, hand-written KV cache | 0.439 ms | 2.8× |
-| PyTorch eager | 0.454 ms | 2.9× |
+| Lemma, verified model schedule | **0.153 ms** | — |
+| `torch.compile(replay, fullgraph=True)` | 0.392 ms | 2.6× |
+| `torch.compile`, hand-written KV cache | 0.455 ms | 3.0× |
+| PyTorch eager | 0.507 ms | 3.3× |
 
-FP32, median of three runs (10 warmups, 51 inputs each). Every call uploads the input and weights and copies the outputs back. With PyTorch's tensors already on the GPU, `torch.compile` takes 0.340 ms. Proposal, proof and compile time are excluded. [Benchmark](examples/benchmark_transformer.py)
+FP32, median of three runs (10 warmups, 51 inputs each). Every call uploads the input and weights and copies the outputs back. With PyTorch's tensors already on the GPU, `torch.compile` takes 0.360 ms. Proposal, proof and compile time are excluded. [Benchmark](examples/benchmark_transformer.py)
 
 ### Example: historical classifiers
 
-Four small classifiers, batch 1: an MNIST MLP, a LeNet-style CNN, a two-block ResNet and a one-block Transformer encoder. Lemma first lowers each one naively, one CUDA kernel per tensor. The LLM then rewrites the CUDA, and the verifier proves the rewrite equal to the Lemma code. [The LLM's CUDA](examples/proposals/historical/)
+Four small classifiers, batch 1: an MNIST MLP, a LeNet-style CNN, a two-block ResNet and a one-block Transformer encoder. Lemma first lowers each one naively, one CUDA launch per tensor. The LLM then writes its own CUDA for the whole function: a few launches, `__shared__` memory and `__syncthreads()` inside a block, long sums spread over several threads. Lemma reads that CUDA back into equations, Bend proves them equal to the Lemma code, and the LLM's text is what runs on the GPU. [The LLM's CUDA](examples/proposals/codex/)
 
-| Classifier | CUDA launches, naive → LLM | Naive | LLM, verified | `torch.compile` |
-|---|---:|---:|---:|---:|
-| MNIST MLP | 6 → 2 | 0.113 ms | 0.104 ms | **0.098 ms** |
-| LeNet-style CNN | 17 → 7 | 0.224 ms | 0.197 ms | **0.173 ms** |
-| Small ResNet | 22 → 7 | 0.199 ms | **0.152 ms** | 0.157 ms |
-| Transformer encoder | 46 → 22 | 0.410 ms | 0.382 ms | **0.306 ms** |
+Median time per call in ms, on the RTX 5090. *Host*: every call uploads the input and the weights and copies the output back. *Resident*: the input and the weights are already on the GPU.
 
-Same measurement as above. Lemma can't yet keep weights on the GPU between calls. With its weights resident, `torch.compile` takes 0.056, 0.116, 0.120 and 0.149 ms. [Benchmark](examples/benchmark_torch_compile.py)
+| Classifier | CUDA launches, naive → LLM | Host: naive | Host: LLM, verified | Host: `torch.compile` | Resident: LLM, verified | Resident: `torch.compile` |
+|---|---:|---:|---:|---:|---:|---:|
+| MNIST MLP | 6 → 2 | 0.075 | **0.058** | 0.095 | **0.026** | 0.053 |
+| LeNet-style CNN | 17 → 7 | 0.105 | **0.089** | 0.171 | **0.070** | 0.114 |
+| Small ResNet | 22 → 5 | 0.095 | **0.063** | 0.150 | **0.051** | 0.118 |
+| Transformer encoder | 46 → 7 | 0.309 | **0.211** | 0.352 | **0.130** | 0.174 |
+
+FP32, median of three runs with Lemma and PyTorch alternating (10 warmups, 51 inputs each). Lemma's resident figure still copies the output back to the host; PyTorch's leaves it on the GPU. Proposal, proof and compile time are excluded. The LeNet row uses the LLM's reply in the [older format](examples/proposals/historical/), one kernel per tensor: its reply in the new format computes the right values but is not proved yet. [Benchmark](examples/benchmark_torch_compile.py) · [Hand-written kernels for the same functions](examples/proposals/fused/)
 
 ### Example: small layers
 
-Five single layers. No LLM proposals yet: three run Lemma's naive kernels, the linear readout uses Lemma's built-in fusion, and the streaming sum pool runs a verified loop rewrite as one kernel. [Layers](examples/small_architectures.py) · [PyTorch versions](examples/torch_small.py)
+Five single layers. The LLM's CUDA computes each of the first four in a single launch. The streaming sum pool runs a verified loop rewrite as one kernel; that path uploads its input on every call, so it has no resident figure. [Layers](examples/small_architectures.py) · [PyTorch versions](examples/torch_small.py)
 
-| Layer | Lemma path | CUDA launches | Lemma | `torch.compile` |
-|---|---|---:|---:|---:|
-| Linear readout | built-in fusion | 1 | 0.043 ms | **0.040 ms** |
-| Residual MLP | naive | 5 | 0.072 ms | **0.070 ms** |
-| Attention pool | naive | 8 | 0.069 ms | **0.053 ms** |
-| Temporal conv | naive | 11 | 0.080 ms | **0.043 ms** |
-| Streaming sum pool | verified loop rewrite | 1 | **0.044 ms** | 0.058 ms |
+| Layer | CUDA launches, naive → LLM | Host: naive | Host: LLM, verified | Host: `torch.compile` | Resident: LLM, verified | Resident: `torch.compile` |
+|---|---:|---:|---:|---:|---:|---:|
+| Linear readout | 1 → 1 | 0.023 | **0.023** | 0.036 | **0.018** | 0.025 |
+| Residual MLP | 5 → 1 | 0.034 | **0.026** | 0.064 | **0.020** | 0.047 |
+| Attention pool | 8 → 1 | 0.040 | **0.026** | 0.050 | **0.021** | 0.038 |
+| Temporal conv | 11 → 1 | 0.044 | **0.025** | 0.039 | **0.020** | 0.028 |
+| Streaming sum pool | 1 (verified loop rewrite) | | **0.042** | 0.055 | | 0.028 |
 
-Same measurement as above. Run `python -m examples.benchmark_torch_compile --suite small --backend lemma` (or `--backend torch`).
+Same measurement as above. The linear readout's naive column is Lemma's built-in fusion. Run `python -m examples.benchmark_torch_compile --backend lemma --variant model --candidate-dir examples/proposals/codex` (add `--suite small` for the layers; use `--candidate-dir examples/proposals/historical --case lenet_mnist` for LeNet, and `--backend torch` for PyTorch).
+
+This is the residual MLP as the LLM wrote it: the hidden layer goes to shared memory, a barrier, then the output.
+
+```c
+// lemma: shape t2 3 7
+// lemma: launch residual_mlp grid 1 block 21
+__global__ void residual_mlp(float* ret, const float* x, const float* up,
+                             const float* bias, const float* down) {
+    __shared__ float t2[21];
+    int i = threadIdx.x;
+    int row = i / 7;
+    int hidden = i % 7;
+
+    float s = 0.00000000f;
+    for (int k = 0; k < 4; k++) {
+        s += x[row * 4 + k] * up[k * 7 + hidden];
+    }
+    t2[i] = fmaxf(s + bias[hidden], 0.00000000f);
+    __syncthreads();
+
+    if (i < 12) {
+        int out_row = i / 4;
+        int col = i % 4;
+        float v = 0.00000000f;
+        for (int k = 0; k < 7; k++) {
+            v += t2[out_row * 7 + k] * down[k * 4 + col];
+        }
+        ret[i] = x[i] + v;
+    }
+}
+```
+
+The accepted CUDA and what makes reading it sound are described in [lemma/kernels.py](lemma/kernels.py).
 
 
 ## Open problems
 
-- A formal semantics of the CUDA subset in Bend2. This is the real trusted base and most of the engineering.
-- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities.
+- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,400 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
+- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: a sum taken in blocks is proved only when the tensors under it are read at the block position, or along the two axes that position splits into.
 - Verified autodiff: proving an optimized backward pass equals the gradient of the spec.
 - Above the kernel: fusion across ops and memory planning.
 - Floating-point error bounds for reordered reductions.

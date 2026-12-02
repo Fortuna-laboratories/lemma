@@ -23,6 +23,10 @@ The laws the gate obeys:
       maximum, constants that are not finite reals (`_Reifier`).
   G4  the model: every line of `AXIOMS` holds in the real numbers, and the
       generated hypotheses hold for this program's own sizes and index bounds.
+      They are: `lt_` (an index input stays below its bound), `sz_` (a size
+      is the product of two others) and, only for a candidate that sums in
+      blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
+      c and remainder r by b (`_hypotheses`, `_block_lengths`).
 
 Trusted: Kernel.bend's definitions, Prelude.bend, `_Reifier`, `AXIOMS`, and
 Bend's checker (run with --check-only). Assumed of the caller: reads are in
@@ -404,7 +408,48 @@ def _hypotheses(em, spec):
                 if 1 < b <= c2 and a == b * c2:
                     hyps.append((f"sz_{a}_{b}_{c2}",
                                  f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
+    for b in sorted(_block_lengths(em.cand)):
+        # Position c * b + r of a sum taken b terms at a time: its quotient by b is the
+        # block c and its remainder is r. Stated only for a candidate that sums that way.
+        size = f"n({_nat(em.sid[b])})"
+        at = f"Nat.add(Nat.mul(c, {size}), r)"
+        hyps.append((f"dm_{b}",
+                     f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
+                     f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
     return hyps
+
+
+def _block_lengths(p: Program) -> set[int]:
+    """The lengths b of the sums in `p` whose terms are read at a position `c * b + r`,
+    r being the sum's own variable."""
+    found: set[int] = set()
+
+    def has(i, b, r) -> bool:
+        if isinstance(i, IBin):
+            if (i.op == "+" and i.b == IVar(r) and isinstance(i.a, IBin) and i.a.op == "*"
+                    and isinstance(i.a.a, IVar) and i.a.b == IConst(b)):
+                return True
+            return has(i.a, b, r) or has(i.b, b, r)
+        if isinstance(i, IRead):
+            return any(has(x, b, r) for x in i.idx)
+        return False
+
+    def walk(x, sums):
+        if isinstance(x, Read):
+            for b, r in sums:
+                if any(has(i, b, r) for i in x.idx):
+                    found.add(b)
+        elif isinstance(x, (Add, Mul, Select)):
+            walk(x.a, sums), walk(x.b, sums)
+        elif isinstance(x, (Neg, Fn)):
+            walk(x.a, sums)
+        elif isinstance(x, core.Reduction):
+            walk(x.init, sums)
+            walk(x.body, sums + [(x.size, x.var)] if isinstance(x, Sum) else sums)
+
+    for d in p.defs:
+        walk(d.body, [])
+    return found
 
 
 def _laws(spec, cand, *, cuts=False):

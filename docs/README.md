@@ -21,3 +21,13 @@ PYTHONPATH=. .venv/bin/python -m pytest tests -q
 ```
 
 `cupy` is optional; it compiles the kernels through NVRTC. Without it, or with `LEMMA_DEVICE=cpu`, everything runs on the reference interpreter. Changed equations require [Bend](https://github.com/bendlang/bend); identical equations pass by structural comparison. Set `LEMMA_LLM=0` to compile offline from cached proposals.
+
+CUDA that states its own launches (`// lemma: launch ...`) is read with `clang`; any recent version will do and no CUDA SDK is needed. Without clang the LLM is asked for the older format, one kernel per tensor.
+
+The PyTorch side of the benchmarks runs in its own environment, because installing torch next to cupy replaces the NVRTC that Lemma compiles with:
+
+```bash
+uv venv --python 3.14 .venv-torch && uv pip install --python .venv-torch/bin/python torch numpy
+PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_torch_compile --backend torch
+PYTHONPATH=. .venv/bin/python -m examples.benchmark_torch_compile --backend lemma --variant model --candidate-dir examples/proposals/codex
+```

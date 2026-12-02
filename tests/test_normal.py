@@ -1,0 +1,126 @@
+"""normal.py: equations proved by bringing both sides to one normal form.
+
+Each pair below is the same function spelled two ways, as a fused or
+parallel kernel spells it. The gate must derive the claim for the equal pairs
+(checked under LEMMA_STRICT) and refuse the near misses.
+"""
+import pytest
+
+from lemma import core, prove
+from lemma.core import Add, Def, Fn, IBin, IConst, IVar, Input, Mul, Program, Read, Sum
+from conftest import HAVE_BEND
+
+pytestmark = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
+
+
+def plus(a, b):
+    return IBin("+", a, b)
+
+
+def times(a, n):
+    return IBin("*", a, IConst(n))
+
+
+def check(spec, cand, monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    return prove.check(core.normalize(spec), core.normalize(cand))
+
+
+def mlp(start_at_bias: bool, wrong: bool = False):
+    """relu(b + sum x * w) feeding a second sum, with each accumulator started at 0 or at its bias."""
+    i, j, k = IVar("i"), IVar("j"), IVar("k")
+    inputs = [Input("x", (8,)), Input("w", (8, 4)), Input("b", (4,)), Input("v", (4, 3)), Input("c", (3,))]
+    inner = Mul(Read("x", (k,)), Read("w", (k, j)))
+    outer = Mul(Read("h", (j,)), Read("v", (j, i)))
+    bias = Read("c" if not wrong else "b", (i,)) if not wrong else Read("c", (IConst(0),))
+    if start_at_bias:
+        h = Fn("relu", Sum("k", 8, inner, Read("b", (j,))))
+        ret = Sum("j", 4, outer, bias)
+    else:
+        h = Fn("relu", Add(Sum("k", 8, inner), Read("b", (j,))))
+        ret = Add(Sum("j", 4, outer), bias)
+    return Program(inputs, [Def("h", ("j",), (4,), h), Def("ret", ("i",), (3,), ret)], ["ret"])
+
+
+def test_an_accumulator_started_at_the_bias_below_the_top(monkeypatch):
+    result = check(mlp(False), mlp(True), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert not check(mlp(False), mlp(True, wrong=True), monkeypatch).ok
+
+
+def dot(blocks: int | None, length: int = 4, stride: int | None = None, shift: int = 0):
+    """sum over k < 12 of a[k] * b[k, i], whole or as `blocks` partial sums of `length` terms."""
+    i, k, c, r = IVar("i"), IVar("k"), IVar("c"), IVar("r")
+    inputs = [Input("a", (12,)), Input("b", (12, 5))]
+    if blocks is None:
+        return Program(inputs, [Def("ret", ("i",), (5,), Sum("k", 12, Mul(Read("a", (k,)), Read("b", (k, i)))))],
+                       ["ret"])
+    position = plus(times(c, length if stride is None else stride), r)
+    if shift:
+        position = plus(position, IConst(shift))
+    part = Def("part", ("i", "c"), (5, blocks), Sum("r", length, Mul(Read("a", (position,)), Read("b", (position, i)))))
+    ret = Def("ret", ("i",), (5,), Sum("c", blocks, Read("part", (i, c))))
+    return Program(inputs, [part, ret], ["ret"])
+
+
+def test_a_sum_taken_in_blocks_is_the_whole_sum(monkeypatch):
+    result = check(dot(None), dot(3), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "sum_split" in result.certificate
+
+
+@pytest.mark.parametrize("near_miss", [
+    dict(blocks=3, length=3),                 # each block drops its last term
+    dict(blocks=2, length=4),                 # the last block is missing
+    dict(blocks=3, length=4, stride=3),       # blocks overlap
+    dict(blocks=2, length=4, shift=4),        # the first block is missing
+])
+def test_blocks_that_do_not_tile_the_sum_are_refused(near_miss, monkeypatch):
+    assert not check(dot(None), dot(**near_miss), monkeypatch).ok
+
+
+def test_block_sums_under_a_function_and_with_a_bias(monkeypatch):
+    """relu(bias + the block sums): the split sits below the top, next to a moved start value."""
+    i, k, c, r = IVar("i"), IVar("k"), IVar("c"), IVar("r")
+    inputs = [Input("a", (12,)), Input("b", (12, 5)), Input("z", (5,))]
+    term = lambda p: Mul(Read("a", (p,)), Read("b", (p, i)))
+    spec = Program(inputs, [Def("ret", ("i",), (5,), Fn("relu", Add(Sum("k", 12, term(k)), Read("z", (i,)))))],
+                   ["ret"])
+    position = plus(times(c, 4), r)
+    part = Def("part", ("i", "c"), (5, 3), Sum("r", 4, term(position)))
+    ret = Def("ret", ("i",), (5,), Fn("relu", Sum("c", 3, Read("part", (i, c)), Read("z", (i,)))))
+    result = check(spec, Program(inputs, [part, ret], ["ret"]), monkeypatch)
+    assert result.ok and result.claim, result.reason
+
+
+def rows(digits_right: bool = True):
+    """sum over k < 12 of a[k / 4, k % 4] * b[k]: a flattened 3 x 4 tensor against a vector."""
+    k, c, r = IVar("k"), IVar("c"), IVar("r")
+    inputs = [Input("a", (3, 4)), Input("b", (12,))]
+    flat = Def("flat", ("k",), (12,), Read("a", (IBin("//", k, IConst(4)), IBin("%", k, IConst(4)))))
+    spec = Program(inputs, [flat, Def("ret", (), (), Sum("k", 12, Mul(Read("flat", (k,)), Read("b", (k,)))))], ["ret"])
+    position = plus(times(c, 4), r)
+    row = Read("a", (c, r) if digits_right else (r, c))
+    part = Def("part", ("c",), (3,), Sum("r", 4, Mul(row, Read("b", (position,)))))
+    return spec, Program(inputs, [part, Def("ret", (), (), Sum("c", 3, Read("part", (c,))))], ["ret"])
+
+
+def test_a_block_and_its_offset_are_the_digits_of_the_position(monkeypatch):
+    """A kernel that sums a flattened image row by row reads a[row, column], where the
+    spec reads a[k / 4, k % 4]. Below 4, the two are the same element."""
+    result = check(*rows(), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "dm_4" in result.claim and "sum_cong_bounded" in result.certificate
+
+
+def test_the_digits_must_be_the_right_ones(monkeypatch):
+    spec, cand = rows(digits_right=False)
+    cand = Program([Input("a", (4, 4)), Input("b", (12,))], cand.defs, cand.outputs)
+    spec = Program([Input("a", (4, 4)), Input("b", (12,))], spec.defs, spec.outputs)
+    assert not check(spec, cand, monkeypatch).ok
+
+
+def test_the_block_facts_are_stated_only_for_candidates_that_sum_in_blocks():
+    spec, cand = rows()
+    assert "dm_4" in prove.claim(core.normalize(spec), core.normalize(cand)).text
+    assert "dm_" not in prove.claim(core.normalize(spec), core.normalize(spec)).text

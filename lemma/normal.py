@@ -1,0 +1,290 @@
+"""Prove an equation by bringing both sides to one normal form.
+
+`autoprove` first tries to line the two sides up as they are written. That
+fails when the same value is spelled with a different shape on each side: an
+accumulator that starts at the bias instead of at zero, or terms regrouped
+somewhere below the top of the expression. Here each side is rewritten
+bottom-up on its own, and every rewrite carries its Bend proof:
+
+  * a sum that starts at `z` becomes the sum from zero plus `z` (`sum_init`);
+  * a sum taken in blocks, sum over c < a of sum over r < b of f(c * b + r),
+    becomes the one sum of f over a * b terms (`sum_split`): this is how a
+    kernel that spreads a long sum over several threads is recognized;
+  * every sum, product and negation is flattened and sorted, treating whatever
+    is not ring arithmetic (reads, sums, functions) as an atom (`algebra`).
+
+Nothing here is trusted. The result is a proof term that Bend checks against
+the laws like any other certificate.
+"""
+from __future__ import annotations
+
+from . import algebra, core, prove
+from .core import IBin, IConst, IVar
+
+
+class _Normalizer:
+    def __init__(self, prover, expand: bool):
+        self.prover, self.em, self.expand = prover, prover.emitter, expand
+        self.cache: dict = {}
+
+    def render(self, x) -> str:
+        return self.prover.render(x)
+
+    # proof terms: None stands for "the two sides are the same text"
+    def trans(self, a, b, c, p, q):
+        if p is None:
+            return q
+        if q is None:
+            return p
+        return f"Equal.trans(R, {self.render(a)}, {self.render(b)}, {self.render(c)}, {p}, {q})"
+
+    def cong(self, context, a, b, p):
+        if p is None:
+            return None
+        return f"Equal.cong(R, R, u => {context('u')}, {self.render(a)}, {self.render(b)}, {p})"
+
+    def norm(self, x, axes):
+        """Return the normal form of `x` and a proof that `x` equals it."""
+        key = (x, tuple(axes))
+        if key not in self.cache:
+            self.prover.spend()
+            y, p = self._norm(x, axes)
+            if p is not None and (len(p) > 512 or "\n" in p):
+                p = self.prover.named(x, y, axes, p)
+            self.cache[key] = y, p
+        return self.cache[key]
+
+    def _norm(self, x, axes):
+        em = self.em
+        if isinstance(x, (core.Const, core.Read)):
+            return x, None
+        if isinstance(x, core.Fn):
+            a, p = self.norm(x.a, axes)
+            code = em.operation(x, "{}")
+            return core.Fn(x.name, a), self.cong(lambda u: code.format(u), x.a, a, p)
+        if isinstance(x, core.Neg):
+            a, p = self.norm(x.a, axes)
+            y = core.Neg(a)
+            return self.ring(x, y, self.cong(lambda u: f"neg({u})", x.a, a, p), axes)
+        if isinstance(x, (core.Add, core.Mul, core.Select)):
+            a, pa = self.norm(x.a, axes)
+            b, pb = self.norm(x.b, axes)
+            mid, y = type(x)(*self._rest(x), a, x.b), type(x)(*self._rest(x), a, b)
+            first = self.cong(lambda u: em.operation(x, u, self.render(x.b)), x.a, a, pa)
+            second = self.cong(lambda u: em.operation(x, self.render(a), u), x.b, b, pb)
+            p = self.trans(x, mid, y, first, second)
+            return (y, p) if isinstance(x, core.Select) else self.ring(x, y, p, axes)
+        if isinstance(x, core.Reduction):
+            return self._reduction(x, axes)
+        raise TypeError(x)
+
+    @staticmethod
+    def _rest(x):
+        return (x.i, x.j) if isinstance(x, core.Select) else ()
+
+    def _reduction(self, x, axes):
+        em = self.em
+        body, pb = self.norm(x.body, axes + [x.var])
+        init, pi = self.norm(x.init, axes)
+        size, combine = em.i(core.IConst(x.size)), em.combine(x)
+
+        def f(e):
+            return f"~(+{x.var} => {self.render(e)})"
+
+        if isinstance(x, core.Max) or x.init == core.ZERO:
+            # same fold, with its start value and its terms normalized
+            y = type(x)(x.var, x.size, body, init)
+            if pb is None and pi is None:
+                return self.merge(y, axes) if isinstance(x, core.Sum) else (y, None)
+            start = pi or "{==}"
+            terms = pb or "{==}"
+            p = (f"Lem.sum_ext(~R, ~{combine}, ~({self.render(x.init)}), ~({self.render(init)}), {f(x.body)}, {f(body)}, "
+                 f"~({start}), ~(+{x.var} => {terms}), {size})")
+            if isinstance(x, core.Sum):
+                whole, pw = self.merge(y, axes)
+                return whole, self.trans(x, y, whole, p, pw)
+            return y, p
+        # a sum from z is the sum from zero, plus z
+        terms = type(x)(x.var, x.size, body, x.init)
+        p = None
+        if pb is not None:
+            p = (f"Lem.sum_cong(~R, ~add, ~({self.render(x.init)}), {f(x.body)}, {f(body)}, "
+                 f"~(+{x.var} => {pb}), {size})")
+        zero = core.Sum(x.var, x.size, body)
+        hoisted = core.Add(zero, x.init)
+        move = (f"Lem.sum_init(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, {f(body)}, {size}, "
+                f"{self.render(x.init)})")
+        p = self.trans(x, terms, hoisted, p, move)
+        whole, pw = self.merge(zero, axes)
+        if pw is not None:
+            # a sum taken in blocks is one sum
+            joined = core.Add(whole, x.init)
+            p = self.trans(x, hoisted, joined, p, self.cong(lambda u: f"add({u}, {self.render(x.init)})", zero, whole, pw))
+            zero, hoisted = whole, joined
+        y = core.Add(zero, init)
+        p = self.trans(x, hoisted, y, p, self.cong(lambda u: f"add({self.render(zero)}, {u})", x.init, init, pi))
+        return self.ring(x, y, p, axes)
+
+    def merge(self, outer, axes):
+        """`outer` is sum over c < a of (sum over r < b of e), from zero. Its terms are the
+        terms of one sum over k < a * b, with k = c * b + r, c = k / b and r = k % b.
+        Return that sum, normalized, and the proof that `outer` equals it."""
+        inner = outer.body
+        if not (isinstance(inner, core.Sum) and inner.init == core.ZERO and outer.init == core.ZERO):
+            return outer, None
+        a, b, c, r = outer.size, inner.size, outer.var, inner.var
+        em = self.em
+        known = {n for n, _ in self.prover.laws.declarations}
+        name = f"sz_{a * b}_{a}_{b}"
+        if a * b not in em.sid or name not in known:
+            return outer, None
+        position = IBin("+", IBin("*", IVar(c), IConst(b)), IVar(r))
+        k = "merged"
+        # e with the position named: T(c, r, k), read at k = position
+        named = core.map_index(inner.body, lambda i: _replace(i, position, IVar(k)))
+        if k not in _free(named):
+            return outer, None                      # no term is read at the block position
+        digits = {c, r} & _free(named)
+        if digits and f"dm_{b}" not in known:
+            return outer, None
+        quotient, remainder = IBin("//", IVar(k), IConst(b)), IBin("%", IVar(k), IConst(b))
+        # `autoprove` names a binder j<depth>; the merged sum takes the outer one's place
+        depth = max((int(v[1:]) + 1 for v in axes if v[0] == "j" and v[1:].isdigit()), default=0)
+        whole = _rename(core.Sum(k, a * b, core.subst(named, {c: quotient, r: remainder})), depth)
+        fun = f"~(+{whole.var} => {self.render(whole.body)})"
+        na, nb, nab = (em.i(IConst(v)) for v in (a, b, a * b))
+        product = f"Nat.mul({na}, {nb})"
+
+        def at(cu, rw):
+            """T(cu, rw, position): the term with c and r, where they stand alone, replaced."""
+            return core.subst(named, {c: cu, r: rw, k: position})
+
+        # what `sum_split` states: the merged term read at the position
+        io0, io1 = IBin("//", position, IConst(b)), IBin("%", position, IConst(b))
+        blocks = core.Sum(c, a, core.Sum(r, b, at(io0, io1)))
+        resize = (f"Equal.cong(Nat, R, m => P.sum(~R, ~add, ~(c(0n)), {fun}, m), {nab}, {product}, {name})")
+        split = f"Lem.sum_split(~R, ~add, ~(c(0n)), ~add_assoc, ~add_zero, {fun}, {na}, {nb})"
+        mid = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {product})"
+        forward = f"Equal.trans(R, {self.render(whole)}, {mid}, {self.render(blocks)}, {resize}, {split})"
+        if digits:
+            # below b, the position's quotient is c and its remainder is r (`dm_b`)
+            half = at(IVar(c), io1)
+            step = (f"Equal.trans(R, {self.render(at(io0, io1))}, {self.render(half)}, {self.render(inner.body)}, "
+                    f"Equal.cong(Nat, R, u => {self.render(at(IVar('u'), io1))}, {em.i(io0)}, {c}, block), "
+                    f"Equal.cong(Nat, R, u => {self.render(at(IVar(c), IVar('u')))}, {em.i(io1)}, {r}, lane))")
+            pair = f"{{{em.i(io0)} == {c} : Nat}} & {{{em.i(io1)} == {r} : Nat}}"
+            lemma = self.prover.named(at(io0, io1), inner.body, axes + [c, r], f"(block, lane) = both\n  {step}",
+                                      ("both", pair, f"dm_{b}({c}, {r}, below)"))
+            sid = prove._nat(em.sid[b])
+            row = (f"Lem.sum_cong_bounded(~R, ~add, ~(c(0n)), ~(+{r} => {self.render(at(io0, io1))}), "
+                   f"~(+{r} => {self.render(inner.body)}), ~({nb}), ~(np({sid})), ~(n_succ({sid})), "
+                   f"~(+{r} => below => {lemma}))")
+            rows = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{c} => {self.render(blocks.body)}), "
+                    f"~(+{c} => {self.render(inner)}), ~(+{c} => {row}), {na})")
+            forward = f"Equal.trans(R, {self.render(whole)}, {self.render(blocks)}, {self.render(outer)}, {forward}, {rows})"
+        p = f"Equal.sym(R, {self.render(whole)}, {self.render(outer)}, {forward})"
+        # the merged terms may sort differently than the two-level ones did
+        body, pb = self.norm(whole.body, axes + [whole.var])
+        final = core.Sum(whole.var, whole.size, body)
+        if pb is not None:
+            size = em.i(IConst(whole.size))
+            again = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), {fun}, ~(+{whole.var} => {self.render(body)}), "
+                     f"~(+{whole.var} => {pb}), {size})")
+            p = self.trans(outer, whole, final, p, again)
+        return final, self.prover.named(outer, final, axes, p)
+
+    def ring(self, x, y, p, axes):
+        """Flatten and sort the ring arithmetic at the top of `y`."""
+        z = algebra.normal(y, self.render, self.expand)
+        if z == y:
+            return y, p
+        steps = algebra.proof(y, z, self.render)
+        if steps is None:
+            return y, p
+        return z, self.trans(x, y, z, p, self.prover.named(y, z, axes, steps))
+
+
+def _replace(i, old, new):
+    """`i` with every occurrence of the index expression `old` replaced."""
+    if i == old:
+        return new
+    if isinstance(i, IBin):
+        return IBin(i.op, _replace(i.a, old, new), _replace(i.b, old, new))
+    if isinstance(i, core.IRead):
+        return core.IRead(i.tensor, tuple(_replace(x, old, new) for x in i.idx))
+    return i
+
+
+def _free(x) -> set:
+    """The index variables `x` mentions outside its own binders."""
+    out: set = set()
+
+    def gi(i):
+        if isinstance(i, IVar):
+            out.add(i.name)
+        elif isinstance(i, IBin):
+            gi(i.a), gi(i.b)
+        elif isinstance(i, core.IRead):
+            for y in i.idx:
+                gi(y)
+
+    def g(x, bound):
+        if isinstance(x, core.Read):
+            before = set(out)
+            for i in x.idx:
+                gi(i)
+            out.difference_update((out - before) & bound)
+        elif isinstance(x, (core.Add, core.Mul)):
+            g(x.a, bound), g(x.b, bound)
+        elif isinstance(x, (core.Neg, core.Fn)):
+            g(x.a, bound)
+        elif isinstance(x, core.Reduction):
+            g(x.init, bound)
+            g(x.body, bound | {x.var})
+        elif isinstance(x, core.Select):
+            before = set(out)
+            gi(x.i), gi(x.j)
+            out.difference_update((out - before) & bound)
+            g(x.a, bound), g(x.b, bound)
+
+    g(x, set())
+    return out
+
+
+def _rename(x, depth: int):
+    """Name every binder after its depth, as `autoprove` does when it unfolds a
+    definition. Bend reads the result as the same term."""
+    def g(x, m, depth):
+        if isinstance(x, core.Reduction):
+            var = f"j{depth}"
+            return type(x)(var, x.size, g(x.body, {**m, x.var: IVar(var)}, depth + 1), g(x.init, m, depth))
+        if isinstance(x, core.Const):
+            return x
+        if isinstance(x, core.Read):
+            return core.Read(x.tensor, tuple(core.subst_i(i, m) for i in x.idx))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(g(x.a, m, depth), g(x.b, m, depth))
+        if isinstance(x, core.Neg):
+            return core.Neg(g(x.a, m, depth))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, g(x.a, m, depth))
+        if isinstance(x, core.Select):
+            return core.Select(core.subst_i(x.i, m), core.subst_i(x.j, m), g(x.a, m, depth), g(x.b, m, depth))
+        raise TypeError(x)
+
+    return g(x, {}, depth)
+
+
+def proof(left, right, axes, prover) -> str | None:
+    """A Bend proof that `left == right`, or None when their normal forms differ."""
+    for expand in (False, True):
+        normalizer = _Normalizer(prover, expand)
+        checkpoint = len(prover.helpers)
+        a, pa = normalizer.norm(left, list(axes))
+        b, pb = normalizer.norm(right, list(axes))
+        if a == b:
+            if pb is not None:
+                pb = f"Equal.sym(R, {prover.render(right)}, {prover.render(b)}, {pb})"
+            return normalizer.trans(left, a, right, pa, pb) or "{==}"
+        del prover.helpers[checkpoint:]
+    return None

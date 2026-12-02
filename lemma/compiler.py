@@ -203,10 +203,15 @@ class Kernel:
     def key(self) -> str:
         return hashlib.sha256((self.ir or self.spec).text().encode()).hexdigest()[:12]
 
-    def run(self, bound: dict):
+    def inputs(self, bound: dict) -> dict:
+        """The program's inputs for a call: arguments, captured tensors and literals."""
         inputs = {}
         for inp, (how, what) in zip(self.spec.inputs, self.sources):
             inputs[inp.name] = bound[what]._v.data if how == "arg" else what._v.data if how == "cell" else what
+        return inputs
+
+    def run(self, bound: dict):
+        inputs = self.inputs(bound)
         if self.executor is not None:
             out = self.executor(inputs)
             env = {n: np.asarray(out[n], dtype=core.real_dtype()).reshape(self.spec.shape_of(n)) for n in self.spec.outputs}
@@ -233,6 +238,9 @@ class Compiled:
         self.loops = loops
         self.checked = types.checked(fn)
         self.sig = inspect.signature(fn)
+        # Plain positional parameters bind by position; `inspect` is only needed for the rest.
+        self.positional = (tuple(self.sig.parameters)
+                           if all(p.kind is p.POSITIONAL_OR_KEYWORD for p in self.sig.parameters.values()) else None)
         self.kernels: dict[tuple, Kernel | ControlKernel] = {}
         self.last: Kernel | ControlKernel | None = None
         self.__name__ = fn.__name__
@@ -242,9 +250,12 @@ class Compiled:
         from .tensor import _TRACE
         if _TRACE:                       # called from inside another compiled function: just part of it
             return self.checked(*args, **kwargs)
-        ba = self.sig.bind(*args, **kwargs)
-        ba.apply_defaults()
-        bound = dict(ba.arguments)
+        if not kwargs and self.positional is not None and len(args) == len(self.positional):
+            bound = dict(zip(self.positional, args))
+        else:
+            ba = self.sig.bind(*args, **kwargs)
+            ba.apply_defaults()
+            bound = dict(ba.arguments)
         from .nn import _refresh_list_parameters
         _refresh_list_parameters()
         cells, settings, opaque = discover(self.fn, bound)

@@ -113,6 +113,21 @@ def _next(expr, path, expand, render):
     return []
 
 
+def normal(expr: Expr, render: Callable[[Expr], str], expand: bool = False) -> Expr:
+    """Where `proof` takes one side when nothing stops it early: associated,
+    sorted, and with `expand` also distributed."""
+    for mode in (False, True) if expand else (False,):
+        budget = 100_000
+        while budget:
+            steps = _next(expr, (), mode, render)
+            if not steps:
+                break
+            for step in steps:
+                expr = _context(expr, step.path, step.result, None)
+            budget -= 1
+    return expr
+
+
 def proof(left: Expr, right: Expr, render: Callable[[Expr], str]) -> str | None:
     """Return a Bend proof body, or None when this bounded tactic finds none."""
     lines = []

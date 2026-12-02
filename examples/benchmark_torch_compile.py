@@ -3,7 +3,8 @@
 --suite small times the small layers (examples/small_architectures.py) against
 their PyTorch twins (examples/torch_small.py). Their Lemma side stages the same
 offline candidates as the small-suite tests: emitted kernels, built-in fusion or
-the saved loop proposal; --variant and --candidate-dir apply to the classifiers.
+the saved loop proposal. With --variant model --candidate-dir DIR, a layer that
+has DIR/<case name>.cu replays that CUDA instead, as the classifiers do.
 
 Run --backend lemma --variant emitted, --backend lemma --variant model
 --candidate-dir DIR, and --backend torch on the same --device. Model replay
@@ -82,21 +83,53 @@ def prepare_flat(case, args, variant, candidate_dir):
     return lm.compile(case.model), baseline_ir
 
 
+def resident_call(compiled, arrays, expected):
+    """Time a call whose inputs and weights are already on the device.
+
+    New tensors are made from the same arrays and uploaded first, outside the
+    clock; the call then finds them on the device, runs the kernels, and brings
+    the output back to the host. (PyTorch's resident figure leaves the output on
+    the device.) None when the executor keeps nothing resident."""
+    import lemma as lm
+    from lemma import gpu
+    from examples.benchmark_small_architectures import check_outputs
+
+    kernel = compiled.last
+    if not isinstance(getattr(kernel, "executor", None), gpu.GpuProgram) or not kernel.executor.immutable_inputs:
+        return None, None
+    args = tuple(lm.tensor(arr) for arr in arrays)
+    bound = dict(zip(compiled.sig.parameters, args, strict=True))
+    kernel.executor.preload(kernel.inputs(bound))
+    output, ms = timed(compiled, args)
+    check_outputs(output, expected, rtol=2e-5, atol=2e-6)
+    if compiled.last is not kernel:
+        raise RuntimeError("model recompiled during measurement")
+    return output, ms
+
+
 def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="historical"):
     import lemma as lm
     from lemma import gpu
     from examples.benchmark_small_architectures import check_outputs, execution_path, prepare
 
     details = {}
-    times = []
+    times, resident = [], []
     for i, (arrays, expected) in enumerate(data):
         args = tuple(lm.tensor(arr) for arr in arrays)
+        if i and i % 2:
+            # Alternate the order of the two modes, as the PyTorch side does.
+            again, ms_resident = resident_call(compiled, arrays, expected)
+            if ms_resident is not None and i > warmups:
+                resident.append(ms_resident)
         if i == 0:
             for arg, original in zip(args, arrays, strict=True):
                 recovered = arg.numpy()
                 assert recovered.dtype == np.float32
                 np.testing.assert_array_equal(recovered, original)
-            if suite == "small":
+            # A saved CUDA reply for this case is replayed whatever the suite.
+            staged = suite != "small" or (
+                variant == "model" and candidate_dir is not None and (candidate_dir / f"{case.name}.cu").exists())
+            if not staged:
                 compiled, baseline_ir = prepare(case, args), None
                 live = False
             else:
@@ -108,7 +141,7 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
             output, ms = timed(compiled, args)
         check_outputs(output, expected, rtol=2e-5, atol=2e-6)
         path = execution_path(case, compiled, device)
-        if i == 0 and suite == "small":
+        if i == 0 and not staged:
             kernel = compiled.last
             details["path"] = path
             if isinstance(kernel.executor, gpu.GpuProgram):
@@ -129,7 +162,14 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
         assert all(out.numpy().dtype == np.float32 for out in as_tuple(output)), "public outputs must be float32"
         if i > warmups:
             times.append(ms)
-    return {"host": median(times)}, details
+        if not i % 2:
+            again, ms_resident = resident_call(compiled, arrays, expected)
+            if ms_resident is not None and i > warmups:
+                resident.append(ms_resident)
+    results = {"host": median(times)}
+    if resident:
+        results["resident"] = median(resident)
+    return results, details
 
 
 def torch_run(case, data, device, warmups, suite="historical"):
