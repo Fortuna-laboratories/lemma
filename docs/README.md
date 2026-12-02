@@ -9,6 +9,7 @@ Reference material behind the top-level [README](../README.md).
 | [flat-compilation.md](flat-compilation.md) | The six-stage flat pipeline (trace → lower → propose → lift → prove → execute), MLP and row-energy workloads |
 | [loops.md](loops.md) | Keeping loops and recursion in the IR, `prove.check`, the transformer replay and its KV-cache proof and GPU schedule |
 | [verification-boundaries.md](verification-boundaries.md) | What a proof covers and what remains trusted |
+| [qwen.md](qwen.md) | A pretrained 494M-parameter transformer (Qwen2.5-0.5B): what is compiled, the CUDA and its proof, the check against Hugging Face |
 | [pipeline.py](pipeline.py) | Generates `pipeline-{light,dark}.svg` |
 
 ## Running
@@ -31,3 +32,5 @@ uv venv --python 3.14 .venv-torch && uv pip install --python .venv-torch/bin/pyt
 PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_torch_compile --backend torch
 PYTHONPATH=. .venv/bin/python -m examples.benchmark_torch_compile --backend lemma --variant model --candidate-dir examples/proposals/codex
 ```
+
+The Qwen example reads its weights from the Hugging Face cache (`huggingface-cli download Qwen/Qwen2.5-0.5B`); its reference run against Hugging Face's own implementation also needs `transformers` in `.venv-torch`. See [qwen.md](qwen.md).

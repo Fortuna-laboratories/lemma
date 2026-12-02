@@ -11,8 +11,9 @@ Two measurements, both ending when the next token's id is a Python int on the ho
     PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_qwen --backend torch --mode decode
 
 Lemma is asked for LEMMA_DEVICE=gpu and LEMMA_LLM=0 unless they are set: it runs
-the candidates cached next to examples/qwen.py, or the naive lowering where there
-are none. Either way every token must equal the one Hugging Face generates.
+the proved candidates next to examples/qwen.py (examples/.lemma/), or with
+--naive the naive lowering, one launch per tensor. Either way every token must
+equal the one Hugging Face generates.
 """
 import argparse
 import os
@@ -31,7 +32,10 @@ def report(name, samples, note=""):
           flush=True)
 
 
-def lemma_backend(mode, runs, context):
+def lemma_backend(mode, runs, context, naive=False):
+    if naive:
+        import tempfile
+        os.environ["LEMMA_CACHE"] = tempfile.mkdtemp(prefix="lemma-naive-")     # no candidates there
     os.environ.setdefault("LEMMA_DEVICE", "gpu")
     os.environ.setdefault("LEMMA_LLM", "0")
     os.environ.setdefault("LEMMA_QUIET", "1")
@@ -80,7 +84,7 @@ def lemma_backend(mode, runs, context):
     states = [on_gpu(u) for u in units]
     print(f"lemma {mode}: a block is {states[1]}; {sum(len(u.last.executor.launches) for u in units)} launches per "
           f"{'pass' if mode == 'forward' else 'token'}")
-    report(f"lemma {mode}", samples)
+    report(f"lemma {'naive ' if naive else ''}{mode}", samples)
 
 
 def torch_backend(mode, runs, context, variants):
@@ -184,11 +188,12 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("forward", "decode"), default="decode")
     parser.add_argument("--runs", type=int, default=None, help="timed passes (forward) or sequences (decode)")
     parser.add_argument("--context", type=int, default=CONTEXT, help="rows of the key/value cache")
+    parser.add_argument("--naive", action="store_true", help="lemma only: ignore the candidates")
     parser.add_argument("--variants", default="eager,compile,compile-reduce-overhead,huggingface",
                         help="torch only: which of eager, compile, compile-reduce-overhead, huggingface")
     args = parser.parse_args()
     runs = args.runs or (50 if args.mode == "forward" else 3)
     if args.backend == "lemma":
-        lemma_backend(args.mode, runs, args.context)
+        lemma_backend(args.mode, runs, args.context, args.naive)
     else:
         torch_backend(args.mode, runs, args.context, args.variants.split(","))

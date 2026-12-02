@@ -25,9 +25,11 @@ cannot account for.
 
 A launch is read once, for a thread that stands for all of them. Its position
 is a variable g ranging over grid * block, so `threadIdx.x` is g % block and
-`blockIdx.x` is g / block. Running the kernel's statements on that thread
-gives, for every store, the element written and its value as functions of g
-and of the loops around the store.
+`blockIdx.x` is g / block. Where a condition or the index of a store takes the
+lane and the block apart, the position is read as those two variables
+instead. Running the kernel's statements on that thread gives, for every
+store, the element written and its value as functions of g and of the loops
+around the store.
 
 The language:
 

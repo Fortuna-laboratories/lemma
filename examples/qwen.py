@@ -10,7 +10,11 @@ closes over that layer's weights, so all 24 share one traced specification
 (and one CUDA candidate and proof) while each keeps its weights on the GPU.
 The loop over the layers is ordinary Python.
 
-    PYTHONPATH=. python -m examples.qwen "The capital of Italy is"
+    PYTHONPATH=. python -m examples.qwen
+
+continues a fixed prompt greedily and checks the tokens against the ones
+Hugging Face's implementation generates (prompts are token ids here: Lemma
+has no tokenizer).
 
 Positions are data. `Positions` holds, for a context of fixed length, every
 row's rotary angles, the rows it may attend to and the cache row it fills. A
