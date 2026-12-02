@@ -347,6 +347,67 @@ def test_a_block_fills_rows_of_its_own_memory():
              "write the same element|row-major", {"o": (2, 2)})
 
 
+def test_division_of_a_mixed_radix_number_agrees_with_integers():
+    """`ipoly.divide` with ranges: floor((S * d + T) / (c * d)) is floor(S / c) when T stays below
+    d. Checked against integer division at every point of small ranges."""
+    import itertools
+    import random
+
+    from lemma import ipoly
+    from lemma.core import IBin, IConst, IVar
+
+    def value(e, env):
+        if isinstance(e, IVar):
+            return env[e.name]
+        if isinstance(e, IConst):
+            return e.value
+        a, b = value(e.a, env), value(e.b, env)
+        return a + b if e.op == "+" else a * b if e.op == "*" else a // b if e.op == "//" else a % b
+
+    rng = random.Random(7)
+    simplified = 0
+    for _ in range(400):
+        names = ["x", "y", "z"][:rng.randint(1, 3)]
+        ranges = {n: rng.choice([2, 3, 4, 5, 8, 16]) for n in names}
+        p = {(IVar(n),): rng.choice([1, 2, 3, 4, 6, 8, 12, 16, 32]) for n in names}
+        if rng.random() < 0.3:
+            p[()] = rng.randint(1, 9)
+        c = rng.choice([2, 3, 4, 6, 8, 16, 32])
+
+        def hi(atom):
+            if isinstance(atom, IVar):
+                return ranges[atom.name] - 1
+            inner = ipoly.upper(ipoly.poly(atom.a), hi)
+            return inner // atom.b.value if atom.op == "//" else min(inner, atom.b.value - 1)
+
+        q, r = ipoly.divide(p, c, hi)
+        simplified += (q, r) != ipoly.divide(p, c)
+        for point in itertools.product(*(range(ranges[n]) for n in names)):
+            env = dict(zip(names, point))
+            n = value(ipoly.expr(p), env)
+            assert (value(ipoly.expr(q), env), value(ipoly.expr(r), env)) == (n // c, n % c), (p, c, env)
+    assert simplified > 50          # the ranges were used
+
+
+def test_the_digits_of_a_lane_and_a_block_are_coordinates():
+    """Four blocks of four lanes as a 2 x 2 grid of 2 x 2 tiles: the kernel takes the block and
+    the lane apart with / and %, and each thread writes the element at (tile row, tile column,
+    row, column). The position is read in those four digits, so the store covers the output."""
+    body = """    int I = blockIdx.x / 2;
+    int J = blockIdx.x % 2;
+    int row = threadIdx.x / 2;
+    int col = threadIdx.x % 2;
+    o[(I * 2 + row) * 4 + J * 2 + col] = a[(I * 2 + row) * 128 + J * 2 + col] * b[J * 2 + col];"""
+    src = one(body, block=4, grid=4)
+    assert text(lifted(src, {"o": (4, 4)})[0]) == ["def o[v0:4, v1:4] = a[v0, v1] * b[v1]"]
+    # the same digits with one left out leave elements unwritten and others written twice
+    rejected(one(body.replace("J * 2 + col] =", "J * 2 + row] ="), block=4, grid=4), "same element|row-major",
+             {"o": (4, 4)})
+    # parts that are not the digits of one number (3 does not divide the 4 lanes) are not coordinates
+    rejected(one(body.replace("threadIdx.x / 2", "threadIdx.x / 3"), block=4, grid=4), "row-major|same element",
+             {"o": (4, 4)})
+
+
 def test_a_stored_value_is_read_once():
     """A transposed store makes the position be read as block and lane after the target was
     first read. The value, here a helper that adds into the thread's own array, is read once."""

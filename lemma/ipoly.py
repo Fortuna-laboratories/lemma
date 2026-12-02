@@ -7,13 +7,16 @@ a polynomial back in one fixed order, so two index expressions that are the
 same polynomial become the same text.
 
 Every rewrite here holds for all natural numbers (among them: a quotient
-times its divisor plus the remainder is the number), with two exceptions that
+times its divisor plus the remainder is the number), with the exceptions that
 need `hi`, an upper bound for each atom: a remainder below the divisor is
-its own remainder, and its quotient is zero. Those are only used where the
-values are known to stay in range (the CUDA front-end's layout reasoning).
+its own remainder, and its quotient is zero; and in a mixed-radix number the
+digits below a unit do not reach the next one, so floor((S * d + T) / (c * d))
+is floor(S / c) when T stays below d. Those are only used where the values are
+known to stay in range (the CUDA front-end's layout reasoning).
 """
 from __future__ import annotations
 
+from math import gcd
 import re
 
 from .core import IBin, IConst, IExpr, IRead, IVar
@@ -79,6 +82,17 @@ def divide(p: Poly, c: int, hi=None) -> tuple[Poly, Poly]:
             rest[m] = k % c
     if not rest or (hi is not None and upper(rest, hi) < c):
         return quotient, rest
+    if hi is not None:
+        # Mixed radix. Let d divide c and the coefficients of the terms S, and let the
+        # other terms T stay below d. T / d is then a fraction below one beside the whole
+        # number S / d, so floor((S + T) / c) = floor((S / d) / (c / d)), and what is left
+        # is d * ((S / d) % (c / d)) + T.
+        for d in sorted({gcd(c, k) for k in rest.values()} - {1, c}, reverse=True):
+            high = {m: k // d for m, k in rest.items() if k % d == 0}
+            low = {m: k for m, k in rest.items() if k % d}
+            if high and upper(low, hi) < d:
+                above, left = divide(high, c // d, hi)
+                return add(quotient, above), add(mul(left, const(d)), low)
     inner = expr(rest)
     if isinstance(inner, IBin) and inner.op == "//" and isinstance(inner.b, IConst):
         # floor(floor(a / b) / c) = floor(a / (b * c))

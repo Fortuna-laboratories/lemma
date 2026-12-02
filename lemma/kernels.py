@@ -554,13 +554,13 @@ class _Kernel:
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
         flat = self.position(base, index, "store to")
-        if (not self.positional(flat) and self.whole() is not None and not self.calls
-                and not self._calls_in(target)):
-            # The lane and the block enter the index separately (`p[t * 64 + threadIdx.x]`
-            # in a block's own memory): read the position as those two variables. The
-            # target is read again in them; it holds no call, so reading it twice changes
-            # nothing, and the stored value has not been read yet.
-            self.split()
+        while (not self.positional(flat) and not self.calls and not self._calls_in(target)
+               and self.take_apart(flat)):
+            # The index takes a variable apart: the lane and the block of the position
+            # (`p[t * 64 + threadIdx.x]` in a block's own memory), or the row and the column
+            # of a lane (`threadIdx.x / 4`, `threadIdx.x % 4`). The variable is now read as
+            # those digits. The target is read again in them; it holds no call, so reading
+            # it twice changes nothing, and the stored value has not been read yet.
             base, index = self.value(target.kids[0]), self.value(target.kids[1])
             flat = self.position(base, index, "store to")
         value = self.value(source)
@@ -569,6 +569,62 @@ class _Kernel:
     def positional(self, flat: dict) -> bool:
         """Is the index a constant plus multiples of the variables that tell the executions apart?"""
         return all(m == () or (len(m) == 1 and isinstance(m[0], IVar) and m[0].name in self.domain) for m in flat)
+
+    def take_apart(self, flat: dict) -> bool:
+        """Read as its digits every variable that the thread takes apart with / and %.
+
+        A variable v below n that the kernel uses as v / c and v % c, for constants
+        c1 | c2 | ... | n, is the mixed-radix number of its digits: v = d0 + d1 * c1 +
+        d2 * c2 + ..., with d0 < c1, d1 < c2 / c1 and so on. Those digits become the
+        variables, one value of v for every combination of them, and every quotient and
+        remainder of v the thread holds is then a sum of digits. The cuts are collected
+        from the index of the store and from everything in scope, so that one reading
+        serves all of them. Returns whether any variable was taken apart."""
+        cuts: dict[str, set[int]] = {}
+
+        def walk(atom):
+            """(variable, the unit the atom counts it in) for v, v / c, v % c and their nestings."""
+            if isinstance(atom, IVar):
+                return (atom.name, 1) if atom.name in self.domain else None
+            if isinstance(atom, IBin) and atom.op in ("//", "%") and isinstance(atom.b, IConst):
+                inner = walk(atom.a)
+                if inner is None:
+                    return None
+                v, unit = inner
+                cut = unit * atom.b.value
+                cuts.setdefault(v, set()).add(cut)
+                return (v, cut) if atom.op == "//" else (v, unit)
+            return None
+
+        def collect(p: dict):
+            for mono in p:
+                for atom in mono:
+                    if not isinstance(atom, IVar):
+                        walk(atom)
+
+        collect(flat)
+        wanted = set(cuts)                   # only variables the store itself takes apart
+        for held in self.env.values():
+            if isinstance(held, dict):
+                collect(held)
+            elif isinstance(held, _Pointer):
+                collect(held.offset)
+        changed = False
+        for v in sorted(wanted):
+            n = self.ranges.get(v)
+            chain = sorted(c for c in cuts[v] if 1 < c < (n or 0))
+            if n is None or not chain or any(b % a for a, b in zip(chain, chain[1:] + [n])):
+                continue                     # not the digits of one number: left as it is
+            position, names = {}, []
+            for unit, size in zip([1] + chain, [b // a for a, b in zip([1] + chain, chain + [n])]):
+                digit = self.variable(size)
+                names = [a.name for m in digit for a in m] + names
+                position = ipoly.add(position, ipoly.mul(digit, ipoly.const(unit)))
+            self.domain = [d for d in self.domain if d != v] + names
+            del self.ranges[v]
+            self.substitute({v: ipoly.expr(position)})
+            changed = True
+        return changed
 
     @staticmethod
     def _calls_in(e: Node) -> bool:
