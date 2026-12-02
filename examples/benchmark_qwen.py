@@ -166,19 +166,24 @@ def torch_backend(mode, runs, context, variants):
                     assert out[len(prompt):] == expected
         return samples
 
+    def measure(variant):
+        if variant == "huggingface":
+            return huggingface()
+        if variant == "eager":
+            return forward_samples(model.forward) if mode == "forward" else decode_samples(model.decode)
+        options = {} if variant == "compile" else {"mode": variant.removeprefix("compile-")}
+        if mode == "forward":
+            return forward_samples(torch.compile(model.forward, fullgraph=True, **options))
+        mark = torch.compiler.cudagraph_mark_step_begin if options else None
+        return decode_samples(torch.compile(model.decode, fullgraph=True, **options), mark)
+
     for variant in variants:
         begin = perf_counter()
-        if variant == "huggingface":
-            samples = huggingface()
-        elif variant == "eager":
-            samples = forward_samples(model.forward) if mode == "forward" else decode_samples(model.decode)
-        else:
-            options = {} if variant == "compile" else {"mode": variant.removeprefix("compile-")}
-            if mode == "forward":
-                samples = forward_samples(torch.compile(model.forward, fullgraph=True, **options))
-            else:
-                mark = torch.compiler.cudagraph_mark_step_begin if options else None
-                samples = decode_samples(torch.compile(model.decode, fullgraph=True, **options), mark)
+        try:
+            samples = measure(variant)
+        except Exception as e:               # one variant failing does not cost the others their run
+            print(f"torch {variant} {mode}: failed ({type(e).__name__}: {str(e).splitlines()[0][:200]})", flush=True)
+            continue
         report(f"torch {variant} {mode}", samples, f"   (total {perf_counter() - begin:.0f} s)")
 
 

@@ -58,4 +58,4 @@ PYTHONPATH=. .venv/bin/python -m examples.qwen       # generate with the proved 
 PYTHONPATH=. .venv-torch/bin/python -m examples.torch_qwen --reference /tmp/qwen.npz   # needs transformers
 ```
 
-The first call of a process traces each layer on the reference interpreter, proves each unit once and compiles the CUDA: about 20 seconds for the decode path.
+The first call of a process traces each layer on the reference interpreter, proves each unit once and compiles the CUDA. Loading the weights, all of that and 47 decode steps take about 8 seconds.
