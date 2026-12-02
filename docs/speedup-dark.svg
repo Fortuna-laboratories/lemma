@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="150" viewBox="0 0 640 150" role="img">
+<title>Lemma is faster than PyTorch</title>
+<desc>Median time per call on an RTX 5090 in FP32. Training step, MLP on MNIST: Lemma 0.075 ms, torch.compile 0.185 ms, PyTorch eager 0.249 ms; Transformer inference loop: Lemma 0.153 ms, torch.compile 0.392 ms, PyTorch eager 0.507 ms; MNIST MLP: Lemma 0.026 ms, torch.compile 0.053 ms; LeNet-style CNN: Lemma 0.070 ms, torch.compile 0.114 ms; Small ResNet: Lemma 0.051 ms, torch.compile 0.118 ms; Transformer encoder: Lemma 0.130 ms, torch.compile 0.174 ms; Linear readout: Lemma 0.018 ms, torch.compile 0.025 ms; Residual MLP: Lemma 0.020 ms, torch.compile 0.047 ms; Attention pool: Lemma 0.021 ms, torch.compile 0.038 ms; Temporal conv: Lemma 0.020 ms, torch.compile 0.028 ms.</desc>
+<style>
+* { animation-duration: 30.0s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
+.bar { transform-box: fill-box; transform-origin: 0 50%; }
+.s { opacity: 0; }
+text { font-family: ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace; font-size: 14px; white-space: pre; }
+@keyframes b0 { 0.000% { transform: scaleX(0.7143) } 2.000% { transform: scaleX(0.3012) } 10.000% { transform: scaleX(0.3012) } 12.000% { transform: scaleX(0.3018) } 20.000% { transform: scaleX(0.3018) } 22.000% { transform: scaleX(0.4906) } 30.000% { transform: scaleX(0.4906) } 32.000% { transform: scaleX(0.6140) } 40.000% { transform: scaleX(0.6140) } 42.000% { transform: scaleX(0.4322) } 50.000% { transform: scaleX(0.4322) } 52.000% { transform: scaleX(0.7471) } 60.000% { transform: scaleX(0.7471) } 62.000% { transform: scaleX(0.7200) } 70.000% { transform: scaleX(0.7200) } 72.000% { transform: scaleX(0.4255) } 80.000% { transform: scaleX(0.4255) } 82.000% { transform: scaleX(0.5526) } 90.000% { transform: scaleX(0.5526) } 92.000% { transform: scaleX(0.7143) } 100.000% { transform: scaleX(0.7143) } }
+@keyframes b1 { 0.000% { transform: scaleX(1.0000) } 2.000% { transform: scaleX(0.7430) } 10.000% { transform: scaleX(0.7430) } 12.000% { transform: scaleX(0.7732) } 20.000% { transform: scaleX(0.7732) } 22.000% { transform: scaleX(1.0000) } 30.000% { transform: scaleX(1.0000) } 32.000% { transform: scaleX(1.0000) } 40.000% { transform: scaleX(1.0000) } 42.000% { transform: scaleX(1.0000) } 50.000% { transform: scaleX(1.0000) } 52.000% { transform: scaleX(1.0000) } 60.000% { transform: scaleX(1.0000) } 62.000% { transform: scaleX(1.0000) } 70.000% { transform: scaleX(1.0000) } 72.000% { transform: scaleX(1.0000) } 80.000% { transform: scaleX(1.0000) } 82.000% { transform: scaleX(1.0000) } 90.000% { transform: scaleX(1.0000) } 92.000% { transform: scaleX(1.0000) } 100.000% { transform: scaleX(1.0000) } }
+@keyframes b2 { 0.000% { transform: scaleX(0.0000) } 2.000% { transform: scaleX(1.0000) } 10.000% { transform: scaleX(1.0000) } 12.000% { transform: scaleX(1.0000) } 20.000% { transform: scaleX(1.0000) } 22.000% { transform: scaleX(0.0000) } 30.000% { transform: scaleX(0.0000) } 32.000% { transform: scaleX(0.0000) } 40.000% { transform: scaleX(0.0000) } 42.000% { transform: scaleX(0.0000) } 50.000% { transform: scaleX(0.0000) } 52.000% { transform: scaleX(0.0000) } 60.000% { transform: scaleX(0.0000) } 62.000% { transform: scaleX(0.0000) } 70.000% { transform: scaleX(0.0000) } 72.000% { transform: scaleX(0.0000) } 80.000% { transform: scaleX(0.0000) } 82.000% { transform: scaleX(0.0000) } 90.000% { transform: scaleX(0.0000) } 92.000% { transform: scaleX(0.0000) } 100.000% { transform: scaleX(0.0000) } }
+#b0 { animation-name: b0; }
+#b1 { animation-name: b1; }
+#b2 { animation-name: b2; }
+@keyframes e { 0.000% { opacity: 0.4 } 2.000% { opacity: 1 } 10.000% { opacity: 1 } 12.000% { opacity: 1 } 20.000% { opacity: 1 } 22.000% { opacity: 0.4 } 30.000% { opacity: 0.4 } 32.000% { opacity: 0.4 } 40.000% { opacity: 0.4 } 42.000% { opacity: 0.4 } 50.000% { opacity: 0.4 } 52.000% { opacity: 0.4 } 60.000% { opacity: 0.4 } 62.000% { opacity: 0.4 } 70.000% { opacity: 0.4 } 72.000% { opacity: 0.4 } 80.000% { opacity: 0.4 } 82.000% { opacity: 0.4 } 90.000% { opacity: 0.4 } 92.000% { opacity: 0.4 } 100.000% { opacity: 0.4 } }
+#e { animation-name: e; }
+@keyframes t0 { 0.000% { opacity: 1 } 9.333% { opacity: 1 } 10.000% { opacity: 0 } 99.333% { opacity: 0 } 100.000% { opacity: 1 } }
+@keyframes v0 { 0.000% { opacity: 0 } 1.667% { opacity: 0 } 2.333% { opacity: 1 } 9.333% { opacity: 1 } 10.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t0 { animation-name: t0; } .v0 { animation-name: v0; }
+@keyframes t1 { 0.000% { opacity: 0 } 10.000% { opacity: 0 } 10.667% { opacity: 1 } 19.333% { opacity: 1 } 20.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v1 { 0.000% { opacity: 0 } 11.667% { opacity: 0 } 12.333% { opacity: 1 } 19.333% { opacity: 1 } 20.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t1 { animation-name: t1; } .v1 { animation-name: v1; }
+@keyframes t2 { 0.000% { opacity: 0 } 20.000% { opacity: 0 } 20.667% { opacity: 1 } 29.333% { opacity: 1 } 30.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v2 { 0.000% { opacity: 0 } 21.667% { opacity: 0 } 22.333% { opacity: 1 } 29.333% { opacity: 1 } 30.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t2 { animation-name: t2; } .v2 { animation-name: v2; }
+@keyframes t3 { 0.000% { opacity: 0 } 30.000% { opacity: 0 } 30.667% { opacity: 1 } 39.333% { opacity: 1 } 40.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v3 { 0.000% { opacity: 0 } 31.667% { opacity: 0 } 32.333% { opacity: 1 } 39.333% { opacity: 1 } 40.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t3 { animation-name: t3; } .v3 { animation-name: v3; }
+@keyframes t4 { 0.000% { opacity: 0 } 40.000% { opacity: 0 } 40.667% { opacity: 1 } 49.333% { opacity: 1 } 50.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v4 { 0.000% { opacity: 0 } 41.667% { opacity: 0 } 42.333% { opacity: 1 } 49.333% { opacity: 1 } 50.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t4 { animation-name: t4; } .v4 { animation-name: v4; }
+@keyframes t5 { 0.000% { opacity: 0 } 50.000% { opacity: 0 } 50.667% { opacity: 1 } 59.333% { opacity: 1 } 60.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v5 { 0.000% { opacity: 0 } 51.667% { opacity: 0 } 52.333% { opacity: 1 } 59.333% { opacity: 1 } 60.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t5 { animation-name: t5; } .v5 { animation-name: v5; }
+@keyframes t6 { 0.000% { opacity: 0 } 60.000% { opacity: 0 } 60.667% { opacity: 1 } 69.333% { opacity: 1 } 70.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v6 { 0.000% { opacity: 0 } 61.667% { opacity: 0 } 62.333% { opacity: 1 } 69.333% { opacity: 1 } 70.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t6 { animation-name: t6; } .v6 { animation-name: v6; }
+@keyframes t7 { 0.000% { opacity: 0 } 70.000% { opacity: 0 } 70.667% { opacity: 1 } 79.333% { opacity: 1 } 80.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v7 { 0.000% { opacity: 0 } 71.667% { opacity: 0 } 72.333% { opacity: 1 } 79.333% { opacity: 1 } 80.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t7 { animation-name: t7; } .v7 { animation-name: v7; }
+@keyframes t8 { 0.000% { opacity: 0 } 80.000% { opacity: 0 } 80.667% { opacity: 1 } 89.333% { opacity: 1 } 90.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v8 { 0.000% { opacity: 0 } 81.667% { opacity: 0 } 82.333% { opacity: 1 } 89.333% { opacity: 1 } 90.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t8 { animation-name: t8; } .v8 { animation-name: v8; }
+@keyframes t9 { 0.000% { opacity: 0 } 90.000% { opacity: 0 } 90.667% { opacity: 1 } 99.333% { opacity: 1 } 100.000% { opacity: 0 } 100.000% { opacity: 0 } }
+@keyframes v9 { 0.000% { opacity: 0 } 91.667% { opacity: 0 } 92.333% { opacity: 1 } 99.333% { opacity: 1 } 100.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.t9 { animation-name: t9; } .v9 { animation-name: v9; }
+</style>
+<rect x="0.5" y="0.5" width="639" height="149" rx="6" fill="#151b23" stroke="#3d444d"/>
+<text class="s t0" x="24" y="38" fill="#9198a1"># Training step, MLP on MNIST</text>
+<text class="s v0" x="255.3" y="72" fill="#f0f6fc">0.075 ms</text>
+<text class="s v0" x="356.9" y="96" fill="#f0f6fc">0.185 ms<tspan fill="#9198a1">   (2.5× slower)</tspan></text>
+<text class="s v0" x="416.0" y="120" fill="#f0f6fc">0.249 ms<tspan fill="#9198a1">   (3.3× slower)</tspan></text>
+<text class="s t1" x="24" y="38" fill="#9198a1"># Transformer inference loop</text>
+<text class="s v1" x="255.4" y="72" fill="#f0f6fc">0.153 ms</text>
+<text class="s v1" x="363.8" y="96" fill="#f0f6fc">0.392 ms<tspan fill="#9198a1">   (2.6× slower)</tspan></text>
+<text class="s v1" x="416.0" y="120" fill="#f0f6fc">0.507 ms<tspan fill="#9198a1">   (3.3× slower)</tspan></text>
+<text class="s t2" x="24" y="38" fill="#9198a1"># MNIST MLP</text>
+<text class="s v2" x="298.8" y="72" fill="#f0f6fc">0.026 ms</text>
+<text class="s v2" x="416.0" y="96" fill="#f0f6fc">0.053 ms<tspan fill="#9198a1">   (2.0× slower)</tspan></text>
+<text class="s v2" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t3" x="24" y="38" fill="#9198a1"># LeNet-style CNN</text>
+<text class="s v3" x="327.2" y="72" fill="#f0f6fc">0.070 ms</text>
+<text class="s v3" x="416.0" y="96" fill="#f0f6fc">0.114 ms<tspan fill="#9198a1">   (1.6× slower)</tspan></text>
+<text class="s v3" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t4" x="24" y="38" fill="#9198a1"># Small ResNet</text>
+<text class="s v4" x="285.4" y="72" fill="#f0f6fc">0.051 ms</text>
+<text class="s v4" x="416.0" y="96" fill="#f0f6fc">0.118 ms<tspan fill="#9198a1">   (2.3× slower)</tspan></text>
+<text class="s v4" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t5" x="24" y="38" fill="#9198a1"># Transformer encoder</text>
+<text class="s v5" x="357.8" y="72" fill="#f0f6fc">0.130 ms</text>
+<text class="s v5" x="416.0" y="96" fill="#f0f6fc">0.174 ms<tspan fill="#9198a1">   (1.3× slower)</tspan></text>
+<text class="s v5" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t6" x="24" y="38" fill="#9198a1"># Linear readout</text>
+<text class="s v6" x="351.6" y="72" fill="#f0f6fc">0.018 ms</text>
+<text class="s v6" x="416.0" y="96" fill="#f0f6fc">0.025 ms<tspan fill="#9198a1">   (1.4× slower)</tspan></text>
+<text class="s v6" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t7" x="24" y="38" fill="#9198a1"># Residual MLP</text>
+<text class="s v7" x="283.9" y="72" fill="#f0f6fc">0.020 ms</text>
+<text class="s v7" x="416.0" y="96" fill="#f0f6fc">0.047 ms<tspan fill="#9198a1">   (2.4× slower)</tspan></text>
+<text class="s v7" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t8" x="24" y="38" fill="#9198a1"># Attention pool</text>
+<text class="s v8" x="313.1" y="72" fill="#f0f6fc">0.021 ms</text>
+<text class="s v8" x="416.0" y="96" fill="#f0f6fc">0.038 ms<tspan fill="#9198a1">   (1.8× slower)</tspan></text>
+<text class="s v8" x="176" y="120" fill="#9198a1">not measured</text>
+<text class="s t9" x="24" y="38" fill="#9198a1"># Temporal conv</text>
+<text class="s v9" x="350.3" y="72" fill="#f0f6fc">0.020 ms</text>
+<text class="s v9" x="416.0" y="96" fill="#f0f6fc">0.028 ms<tspan fill="#9198a1">   (1.4× slower)</tspan></text>
+<text class="s v9" x="176" y="120" fill="#9198a1">not measured</text>
+<text x="24" y="72" fill="#f0f6fc">Lemma</text>
+<rect id="b0" class="bar" x="176" y="59" width="230" height="17" fill="#f0f6fc"/>
+<text x="24" y="96" fill="#f0f6fc">torch.compile</text>
+<rect id="b1" class="bar" x="176" y="83" width="230" height="17" fill="#f0f6fc"/>
+<text id="e" x="24" y="120" fill="#f0f6fc">PyTorch eager</text>
+<rect id="b2" class="bar" x="176" y="107" width="230" height="17" fill="#f0f6fc"/>
+</svg>

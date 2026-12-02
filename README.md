@@ -1,6 +1,20 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.svg">
+    <img src="docs/logo/flare-regular-light.svg" alt="Lemma" width="360">
+  </picture>
+</p>
+
 # Lemma: A stochastically-compiled ML-library
 
 **Lemma is a tiny PyTorch-style ML library. It uses an LLM as a stochastic compiler that writes optimized kernels and it formally verifies the correctness**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
+    <img src="docs/speedup-light.svg" alt="Bar chart: Lemma is 1.3× to 3.3× faster than torch.compile and PyTorch eager across ten benchmarks on an RTX 5090" width="640">
+  </picture>
+</p>
 
 
 > [!CAUTION]
@@ -73,13 +87,16 @@ x, y = lm.rand(4, 1, 28, 28), lm.tensor([2, 4, 3, 7])
 for i in range(10):
     print(i, step(x, y).item())
 ```
-As you can see, you don't need to specify the device or how the tensors ought to de sharded accross multiple devices (although multi-device verification is not ready yet). That's because the Lemma code is just a spec-- a constraint that the efficient cuda code must follow, but all the hardware optimizations are left to the harness.
+That's because the Lemma code is just a spec-- a constraint that the efficient CUDA code must follow, but all the LLM optimizations are left to the harness.
+That's why for example you don't need to specify the device. The LLM figures that out.
 
-### Let's run it!
-Now let's run the training-run above and see how it compares against PyTorch 
+I only have one GPU for now, but multi-GPU is where Lemma should shine: you write the Lemma code, the LLM picks the sharding, and the verifier proves it correct. Multi-GPU support isn't ready yet. 
+
+### But how fast is Lemma?
+Very fast! here is the training run above against PyTorch 
 |Test done on a 5090 | Lemma | PyTorch eager | `torch.compile` |
 |---|---:|---:|---:|
-| Time per step | **0.075 ms** | 0.249 ms | 0.185 |
+| Time per step | **0.075 ms** | 0.249 ms | 0.185 ms |
 | Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
 | Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
 
@@ -133,6 +150,19 @@ Four classifiers and four single layers, batch 1. The LLM writes CUDA for each w
 Median ms per call on the RTX 5090, FP32, with the input and weights already on the GPU. Lemma still copies the output back to the host; PyTorch doesn't.
 
 
+
+### Example: a real pretrained transformer
+
+[Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B), 494M parameters, with the weights from Hugging Face. The compiled unit is one transformer block: all 24 layers are the same Lemma code, so the LLM writes CUDA for one block, Bend proves it once, and every layer runs it. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
+
+| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|
+| Generating, per token | **1.87 ms** | 1.95 ms | 5.05 ms | 4.99 ms |
+| Reading a 24-token prompt | 3.66 ms | **3.11 ms** | 4.96 ms | 5.78 ms |
+
+Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
+
+The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
 
 ## Open problems
 
