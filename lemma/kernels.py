@@ -538,8 +538,8 @@ class _Kernel:
 
     def store(self, target: Node, op: str, source: Node):
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
-        value = self.value(source)
         if isinstance(base, _Array):
+            value = self.value(source)
             k = _constant(index)
             if k is None or not 0 <= k < len(base):
                 self.fail("a thread's own array is written at a constant position inside it")
@@ -554,17 +554,32 @@ class _Kernel:
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
         flat = self.position(base, index, "store to")
-        if not self.positional(flat) and self.whole() is not None and not self.calls:
+        if (not self.positional(flat) and self.whole() is not None and not self.calls
+                and not self._calls_in(target)):
             # The lane and the block enter the index separately (`p[t * 64 + threadIdx.x]`
-            # in a block's own memory): read the position as those two variables.
+            # in a block's own memory): read the position as those two variables. The
+            # target is read again in them; it holds no call, so reading it twice changes
+            # nothing, and the stored value has not been read yet.
             self.split()
-            base, index, value = self.value(target.kids[0]), self.value(target.kids[1]), self.value(source)
+            base, index = self.value(target.kids[0]), self.value(target.kids[1])
             flat = self.position(base, index, "store to")
+        value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
 
     def positional(self, flat: dict) -> bool:
         """Is the index a constant plus multiples of the variables that tell the executions apart?"""
         return all(m == () or (len(m) == 1 and isinstance(m[0], IVar) and m[0].name in self.domain) for m in flat)
+
+    @staticmethod
+    def _calls_in(e: Node) -> bool:
+        stack = [e]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "call":
+                    return True
+                stack.extend(n.kids)
+        return False
 
     def position(self, base: _Pointer, index: dict, what: str) -> dict:
         """Where `base[index]` lies in its buffer. In shared memory that is inside the

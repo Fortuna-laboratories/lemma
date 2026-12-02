@@ -347,6 +347,23 @@ def test_a_block_fills_rows_of_its_own_memory():
              "write the same element|row-major", {"o": (2, 2)})
 
 
+def test_a_stored_value_is_read_once():
+    """A transposed store makes the position be read as block and lane after the target was
+    first read. The value, here a helper that adds into the thread's own array, is read once."""
+    src = """__device__ float bump(float* acc, float x) {
+    acc[0] += x;
+    return acc[0];
+}
+// lemma: launch f grid 2 block 2
+__global__ void f(float* o, const float* m) {
+    float acc[1];
+    acc[0] = 0.0f;
+    o[threadIdx.x * 2 + blockIdx.x] = bump(acc, m[blockIdx.x * 5 + threadIdx.x]);
+}
+"""
+    assert text(lifted(src, {"o": (2, 2)})[0]) == ["def o[v0:2, v1:2] = m[v1, v0]"]
+
+
 @pytest.mark.parametrize(("src", "why"), [
     ("#ifdef __clang__\n" + MATVEC + "#endif\n", "preprocessor"),
     ("#include <math.h>\n" + MATVEC, "preprocessor|string|digraph"),
