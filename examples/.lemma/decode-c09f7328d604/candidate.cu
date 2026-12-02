@@ -1,4 +1,4 @@
-// One Qwen2.5-0.5B block for one arriving token, against a cache of 128 rows, in 7 launches.
+// One Qwen2.5-0.5B block for one arriving token, against a cache of 128 rows, in 9 launches.
 // Private buffers named after tensors of spec.lm hold exactly those tensors.
 
 // lemma: shape sq1 28
@@ -72,103 +72,101 @@ __global__ void project(float* t24, float* t14, float* t9, const float* t6,
     }
 }
 
-// lemma: shape t33 1 2 32
-// lemma: shape t19 1 2 32
 // lemma: shape t38 1 2 7 32
 // lemma: shape t29 1 2 7 32
+
+// Rotate the new key and the queries by the angles of this position, and write the cache
+// row: one thread per cache element, each working out the rotated value it may need.
+// lemma: launch write_cache grid 64 block 256
+__global__ void write_cache(float* ret1, float* ret2, float* ret3, float* t38, float* t29,
+                            const float* t24, const float* t14, const float* t9,
+                            const float* cos, const float* sin, const float* slot,
+                            const float* keys_a, const float* keys_b, const float* values) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ret3[i] = values[i] + slot[i / 128] * (t9[i % 128] - values[i]);
+    if (i < 8192) {
+        int g = (i / 32) % 2;
+        int d = i % 32;
+        float a = t14[g * 64 + d];
+        float b = t14[g * 64 + d + 32];
+        ret1[i] = keys_a[i] + slot[i / 64] * ((a * cos[d] - b * sin[d]) - keys_a[i]);
+        ret2[i] = keys_b[i] + slot[i / 64] * ((b * cos[d] + a * sin[d]) - keys_b[i]);
+    }
+    if (i < 448) {
+        int h = i / 32;
+        int d = i % 32;
+        float a = t24[h * 64 + d];
+        float b = t24[h * 64 + d + 32];
+        t38[i] = a * cos[d] - b * sin[d];
+        t29[i] = b * cos[d] + a * sin[d];
+    }
+}
+
 // lemma: shape t42 2 7 1 128
 // lemma: shape t43 2 7 1 1
 // lemma: shape t45 2 7 1 128
-// lemma: shape t46 2 7 1 1
+// lemma: shape ps 2 7 8
 // lemma: shape t47 2 7 1 128
+
+// Attention weights, one block per head: a lane scores one cached row, then the softmax,
+// its sum taken as 8 partial sums of 16 terms.
+// lemma: launch attend grid 14 block 128
+__global__ void attend(float* t47, const float* t38, const float* t29,
+                       const float* ret1, const float* ret2, const float* mask) {
+    __shared__ float t42[128];
+    __shared__ float t43[1];
+    __shared__ float t45[128];
+    __shared__ float ps[8];
+    int h = blockIdx.x;
+    int g = blockIdx.x / 7;
+    int s = threadIdx.x;
+    float sa = 0.0f;
+    float sb = 0.0f;
+    for (int d = 0; d < 32; d++) {
+        sa += t38[h * 32 + d] * ret1[(s * 2 + g) * 32 + d];
+        sb += t29[h * 32 + d] * ret2[(s * 2 + g) * 32 + d];
+    }
+    t42[s] = (sa + sb) * 0.125f + mask[s];
+    __syncthreads();
+    if (s < 1) {
+        float m = t42[0];
+        for (int p = 0; p < 128; p++) m = fmaxf(m, t42[p]);
+        t43[0] = m;
+    }
+    __syncthreads();
+    t45[s] = expf(t42[s] - t43[0]);
+    __syncthreads();
+    if (s < 8) {
+        float part = 0.0f;
+        for (int r = 0; r < 16; r++) part += t45[s * 16 + r];
+        ps[s] = part;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    for (int c = 0; c < 8; c++) total += ps[c];
+    t47[h * 128 + s] = t45[s] / total;
+}
+
+// lemma: shape pm 2 7 64 8
 // lemma: shape t49 1 896
 
-// Attention in one block: rotate the new key and the queries, write the cache row,
-// score every cached row, softmax, and mix the values.
-// lemma: launch attend grid 1 block 1024
-__global__ void attend(float* ret1, float* ret2, float* ret3, float* t49,
-                       const float* t24, const float* t14, const float* t9,
-                       const float* cos, const float* sin, const float* mask, const float* slot,
-                       const float* keys_a, const float* keys_b, const float* values) {
-    __shared__ float t33[64];
-    __shared__ float t19[64];
-    __shared__ float t38[448];
-    __shared__ float t29[448];
-    __shared__ float t42[1792];
-    __shared__ float t43[14];
-    __shared__ float t45[1792];
-    __shared__ float t46[14];
-    __shared__ float t47[1792];
-    int lane = threadIdx.x;
-    if (lane < 64) {
-        int g = lane / 32;
-        int d = lane % 32;
-        float a = t14[g * 64 + d];
-        float b = t14[g * 64 + d + 32];
-        t33[lane] = a * cos[d] - b * sin[d];
-        t19[lane] = b * cos[d] + a * sin[d];
-    }
-    if (lane < 448) {
-        int h = lane / 32;
-        int d = lane % 32;
-        float a = t24[h * 64 + d];
-        float b = t24[h * 64 + d + 32];
-        t38[lane] = a * cos[d] - b * sin[d];
-        t29[lane] = b * cos[d] + a * sin[d];
-    }
+// Mix the cached values with those weights, one block per head: 8 lanes of 16 terms for
+// each of its 64 outputs.
+// lemma: launch mix grid 14 block 512
+__global__ void mix(float* t49, const float* t47, const float* ret3) {
+    __shared__ float pm[512];
+    int g = blockIdx.x / 7;
+    int r = blockIdx.x % 7;
+    int d = threadIdx.x / 8;
+    int c = threadIdx.x % 8;
+    float v = 0.0f;
+    for (int q = 0; q < 16; q++) v += t47[(g * 7 + r) * 128 + c * 16 + q] * ret3[((c * 16 + q) * 2 + g) * 64 + d];
+    pm[threadIdx.x] = v;
     __syncthreads();
-    for (int j = lane; j < 8192; j += blockDim.x) {
-        int s = j / 64;
-        int e = j % 64;
-        ret1[j] = keys_a[j] + slot[s] * (t33[e] - keys_a[j]);
-        ret2[j] = keys_b[j] + slot[s] * (t19[e] - keys_b[j]);
-    }
-    for (int j = lane; j < 16384; j += blockDim.x) {
-        int s = j / 128;
-        int e = j % 128;
-        ret3[j] = values[j] + slot[s] * (t9[e] - values[j]);
-    }
-    __syncthreads();
-    for (int j = lane; j < 1792; j += blockDim.x) {
-        int h = j / 128;
-        int g = j / 896;
-        int s = j % 128;
-        float sa = 0.0f;
-        float sb = 0.0f;
-        for (int d = 0; d < 32; d++) {
-            sa += t38[h * 32 + d] * ret1[(s * 2 + g) * 32 + d];
-            sb += t29[h * 32 + d] * ret2[(s * 2 + g) * 32 + d];
-        }
-        t42[j] = (sa + sb) * 0.125f + mask[s];
-    }
-    __syncthreads();
-    if (lane < 14) {
-        float m = t42[lane * 128];
-        for (int p = 0; p < 128; p++) m = fmaxf(m, t42[lane * 128 + p]);
-        t43[lane] = m;
-    }
-    __syncthreads();
-    for (int j = lane; j < 1792; j += blockDim.x) {
-        t45[j] = expf(t42[j] - t43[j / 128]);
-    }
-    __syncthreads();
-    if (lane < 14) {
+    if (threadIdx.x < 64) {
         float total = 0.0f;
-        for (int p = 0; p < 128; p++) total += t45[lane * 128 + p];
-        t46[lane] = total;
-    }
-    __syncthreads();
-    for (int j = lane; j < 1792; j += blockDim.x) {
-        t47[j] = t45[j] / t46[j / 128];
-    }
-    __syncthreads();
-    if (lane < 896) {
-        int g = lane / 448;
-        int r = (lane / 64) % 7;
-        int d = lane % 64;
-        float v = 0.0f;
-        for (int s = 0; s < 128; s++) v += t47[(g * 7 + r) * 128 + s] * ret3[(s * 2 + g) * 64 + d];
-        t49[lane] = v;
+        for (int p = 0; p < 8; p++) total += pm[threadIdx.x * 8 + p];
+        t49[blockIdx.x * 64 + threadIdx.x] = total;
     }
 }
 
