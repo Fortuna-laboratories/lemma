@@ -579,13 +579,48 @@ def test_refused_loops_with_barriers(change, why):
         kernels.lift(TILED.replace(old, new), product_spec())
 
 
+def test_a_loop_with_barriers_is_read_once_only_where_that_is_what_runs():
+    """Three readings that would be wrong, each refused: the loop is read for one iteration
+    that stands for all, so nothing in it may depend on which iterations came before."""
+    # a helper adds into the thread's own array on every iteration; read once it would add once
+    counting = TILED.replace("__global__ void mm", "__device__ float bump(float* acc, float x) {\n"
+                             "    acc[0] += x;\n    return acc[0];\n}\n__global__ void mm")
+    counting = counting.replace("    float acc = 0.0f;", "    float acc = 0.0f;\n    float n[1];\n    n[0] = 0.0f;")
+    counting = counting.replace("        a[threadIdx.x] = A[", "        bump(n, 1.0f);\n        a[threadIdx.x] = A[")
+    counting = counting.replace("    C[row * 8 + J * 4 + col] = acc;", "    C[row * 8 + J * 4 + col] = acc * n[0];")
+    with pytest.raises(cuda.Reject, match="own array is written"):
+        kernels.lift(counting, product_spec())
+    # memory that is not tied to the iteration: the first iterations would read what the last one writes
+    ahead = one("""    float acc = 0.0f;
+    for (int tile = 0; tile < 3; tile++) {
+        p[tile * 4 + threadIdx.x] = b[tile * 4 + threadIdx.x];
+        __syncthreads();
+        acc += p[8 + threadIdx.x];
+        __syncthreads();
+    }
+    o[threadIdx.x] = acc;""", block=4, grid=1, params="float* o, float* p, const float* b")
+    rejected(ahead, "stores only into __shared__ memory")
+
+
+def test_a_change_of_variables_inside_a_loop_reaches_what_the_loop_started_from():
+    """The accumulator starts from a value of the thread, and the position is first read as
+    digits inside the loop: the start value is rewritten with everything else."""
+    started = TILED.replace("    float acc = 0.0f;", "    float acc = B[J * 4 + col];")
+    cand, _ = kernels.lift(started, product_spec())
+    assert text(cand)[-1] == ("def C[v0:8, v1:8] = B[0, v1] + sum[v2:3](sum[v3:4](a[v1 // 4, v2, v0, v3] * "
+                              "b[v1 // 4, v2, v3, v1 % 4]))")
+    rng = np.random.default_rng(6)
+    A, B = rng.normal(size=(8, 12)), rng.normal(size=(12, 8))
+    np.testing.assert_allclose(core.run(cand, {"A": A, "B": B})["C"], A @ B + B[0], rtol=1e-5, atol=1e-6)
+
+
 def test_a_loop_with_barriers_may_not_be_nested_or_write_one_element_twice():
     nested = TILED.replace("    for (int tile = 0; tile < 3; tile++) {", "    for (int z = 0; z < 2; z++)\n    for (int tile = 0; tile < 3; tile++) {")
     with pytest.raises(cuda.Reject, match="ends its body with one|top level"):
         kernels.lift(nested, product_spec())
     # a store to global memory in the loop must tell the iterations apart
     twice = TILED.replace("        __syncthreads();\n    }\n", "        C[row * 8 + J * 4 + col] = 1.0f;\n        __syncthreads();\n    }\n")
-    with pytest.raises(cuda.Reject, match="same element|written once|iterations"):
+    with pytest.raises(cuda.Reject, match="stores only into __shared__ memory"):
         kernels.lift(twice, product_spec())
 
 

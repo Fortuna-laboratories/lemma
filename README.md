@@ -166,8 +166,8 @@ The CUDA here was written by Claude: 219 kernel launches per token instead of 1,
 
 ## Open problems
 
-- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,400 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
-- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: a sum taken in blocks is proved only when the tensors under it are read at the block position, or along the two axes that position splits into.
+- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,550 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
+- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: the prover knows that a number is its quotient times the divisor plus its remainder, and little else about them. A tensor also has at most four axes, which a two-dimensional grid of tiles exceeds.
 - Verified autodiff: proving an optimized backward pass equals the gradient of the spec.
 - Above the kernel: fusion across ops and memory planning.
 - Floating-point error bounds for reordered reductions.
@@ -175,5 +175,5 @@ The CUDA here was written by Claude: 219 kernel launches per token instead of 1,
 
 ## Next experiment
 
-A tiled matrix multiplication would exercise shared input tiles, synchronization and reuse across output elements. The existing row-sum theorem covers independent blocks with a single reduction output each.
+A tiled matrix multiplication is now read and proved for a row of strips: tiles of both operands in shared memory, a barrier inside the loop over tiles, threads addressed by the row and column of their lane ([how](docs/qwen.md)). At 24 tokens it is slower than the kernels above. The next step is the same product over a two-dimensional grid of tiles, and then tensors sharded across devices, which have the same shape: device c holds positions `c * b + r`.
  

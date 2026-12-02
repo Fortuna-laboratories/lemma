@@ -556,7 +556,9 @@ class _Kernel:
             k = _constant(index)
             if k is None or not 0 <= k < len(base):
                 self.fail("a thread's own array is written at a constant position inside it")
-            if self.summing or any(f.kind == "domain" for f in self.frames):
+            if self.summing or self.phased is not None or any(f.kind == "domain" for f in self.frames):
+                # A loop read once for all its iterations cannot follow a write that every
+                # iteration repeats: not a sum, not a loop around stores, not a loop over tiles.
                 self.fail("a thread's own array is written in straight-line code or in a loop short enough to unroll")
             base[k] = value if op == "=" else self.combine(op, self.element(base, k), value)
             return
@@ -566,6 +568,10 @@ class _Kernel:
             self.fail("store through a const pointer")
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
+        if self.phased is not None and not self.L.buffers[base.buffer].shared:
+            # Shared memory is tied to the iteration that stored it; other memory would be
+            # read as if every iteration had already written its part.
+            self.fail("a loop with __syncthreads() inside stores only into __shared__ memory")
         flat = self.position(base, index, "store to", storing=True)
         while (not self.positional(flat) and not self.calls and not self._calls_in(target)
                and self.take_apart(flat)):
@@ -846,12 +852,13 @@ class _Kernel:
         for t in targets:
             if not isinstance(self.env.get(t), Expr) or t not in frame.local:
                 self.fail(f"the loop assigns {t.split('#')[0]}, which is not a float declared before it")
-        saved = {t: self.env[t] for t in targets}
         counter = self.variable(trip)
         k = next(iter(counter))[0].name if counter else None
         if k is None:                       # one iteration: nothing is rewritten
             self.fail("a loop with __syncthreads() inside has more than one iteration")
         for t in targets:
+            # kept in scope, so that a change of variables inside the loop reaches it
+            self.env[f"%start#{t}"] = self.env[t]
             self.env[t] = _POISON
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         self.domain.append(k)
@@ -883,7 +890,7 @@ class _Kernel:
             total = terms[0]
             for x in terms[1:]:
                 total = Add(total, x)
-            self.env[t] = Sum(k, trip, total, saved[t])
+            self.env[t] = Sum(k, trip, total, self.env.pop(f"%start#{t}"))
 
     def snapshot(self):
         # An array may be reachable under several names (a pointer to it, a helper's
@@ -975,6 +982,8 @@ class _Kernel:
             return v
 
         self.env = {k: one(v) for k, v in self.env.items()}
+        for frame in self.frames:           # terms already collected for the sums being read
+            frame.deltas = {k: [one(x) for x in terms] for k, terms in frame.deltas.items()}
 
     def domain_loop(self, name, start, stop, stride, trip, body):
         """A loop around stores: its counter tells the executions apart."""
@@ -1026,10 +1035,13 @@ class _Kernel:
             # an accumulator of a loop around this one is poisoned here, and is still a float
             if not isinstance(self.env.get(t), Expr) and self.env.get(t) is not _POISON:
                 raise _Unroll(f"{self.who}: the loop assigns {t}, which is not a float with a value")
-        saved = {t: self.env[t] for t in targets}
         counter = self.variable(trip)
         k = next(iter(counter))[0].name
+        # What each accumulator held before the loop stays in scope under its own key, so
+        # that a change of variables while the loop is read reaches it as well.
+        start_of = {t: f"%start{len(self.frames)}#{t}" for t in targets}
         for t in targets:
+            self.env[start_of[t]] = self.env[t]
             self.env[t] = _POISON
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         inner = _Frame("sum", {name})
@@ -1054,11 +1066,11 @@ class _Kernel:
         del self.ranges[k]
         self.env.pop(name, None)
         for t in targets:
-            self.env[t] = saved[t]
+            before = self.env[t] = self.env.pop(start_of[t])
             if maximum is not None:
                 if t not in frame.local:
                     self.fail("a max accumulator is initialized in the scope around its loop")
-                self.env[t] = core.Max(k, trip, term, saved[t])
+                self.env[t] = core.Max(k, trip, term, before)
                 continue
             terms = inner.deltas.get(t)
             if not terms:
@@ -1067,7 +1079,7 @@ class _Kernel:
             for x in terms[1:]:
                 total = Add(total, x)
             if t in frame.local:
-                self.env[t] = Sum(k, trip, total, saved[t])
+                self.env[t] = Sum(k, trip, total, before)
             elif frame.kind == "sum":
                 frame.deltas.setdefault(t, []).append(Sum(k, trip, total))
             else:
