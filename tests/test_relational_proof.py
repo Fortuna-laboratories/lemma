@@ -20,3 +20,23 @@ def test_bend_rejects_a_false_relational_obligation(changed):
     invalid = proof.check(**pairs, counter=t)
     assert not invalid.ok and 'SOME PROOFS FAIL' in invalid.output
     assert not proof.check(**pairs, counter=t, proof=valid.certificate).ok
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
+def test_product_induction_checks_each_cutpoint_obligation():
+    t = terms.var('iteration')
+    n = terms.var('length')
+    row = terms.Term('input_row', (t,))
+    after = terms.succ(t)
+    obligations = dict(base=[(terms.empty(), terms.empty())],
+                       step=[(after, after), (row, row)],
+                       exit=[(n, n)])
+    valid = proof.check_product(**obligations, counter=t, length=n)
+    assert valid.ok, valid.output
+    assert 'for +size: Nat\n  for +cuts: Nat' in valid.certificate
+    assert 'R.Size{size}' in valid.certificate
+    # A bad secondary preservation claim cannot be hidden behind the first one.
+    obligations['step'][1] = (row, terms.Term('input_row', (n,)))
+    invalid = proof.check_product(**obligations, counter=t, length=n)
+    assert not invalid.ok and 'SOME PROOFS FAIL' in invalid.output
+    assert not proof.check_product(**obligations, counter=t, length=n, proof=valid.certificate).ok

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import lemma as lm
+from conftest import HAVE_BEND
 from examples import transformer
 from lemma import control, core, native_loop, native_match, structured_proposal
 
@@ -67,6 +68,7 @@ def test_native_schedule_checks_memory_and_dependencies():
     assert not native_match.validate(program, {'before': 0, 'after': 4}, 8, groups)
 
 
+@pytest.mark.skipif(not HAVE_BEND, reason='specialization requires Bend')
 def test_cached_transformer_cuda_rejects_projection_operand_change():
     model = transformer.TransformerLayer(4, 3, 6)
     x = lm.ones(2, 3, 4)
@@ -110,6 +112,7 @@ def test_reduction_cannot_capture_the_output_lane_or_reassociate_fp64_updates():
     assert changed != source and not native_match.verify_source(program, changed, {}, 1, groups)
 
 
+@pytest.mark.skipif(not HAVE_BEND, reason='specialization requires Bend')
 def test_specialization_preserves_independent_inputs_after_aliasing_on_first_call():
     x = control.Expr('local', arg='x')
     weight = control.Expr('capture', arg='weight')

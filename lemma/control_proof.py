@@ -166,9 +166,8 @@ def check(spec, candidate, proof=None, timeout=60):
             raise Unsupported('different entry arities')
         # Compare typed operands explicitly. Dataclass equality would equate
         # Python literals such as False and 0, or 0.0 and -0.0.
-        if proof is None and (a is b or len(a.code) == len(b.code) and
-                all(x.label() == y.label() and x.edges == y.edges for x, y in zip(a.code, b.code))):
-            return Result(True, 'identical control-flow graph', identical=['entry'])
+        identical = proof is None and (a is b or len(a.code) == len(b.code) and
+                all(x.label() == y.label() and x.edges == y.edges for x, y in zip(a.code, b.code)))
         generated = _equivalence(a, b)
     except (ValueError, KeyError, IndexError, TypeError) as e:
         return Result(False, str(e))
@@ -178,5 +177,11 @@ def check(spec, candidate, proof=None, timeout=60):
     if not bend:
         return Result(False, 'Bend is not installed')
     ok, detail = check_generated('Equivalence.bend', generated, (('Control.bend', LIBRARY.read_text()),), bend, timeout)
-    return Result(ok, 'ALL PROOFS CHECK' if ok else 'control-flow induction failed', ['equivalent'],
-                  output=detail, certificate=generated if ok else None)
+    if identical:
+        # Same instructions and edges. Still an accept, so still Bend's to give.
+        return Result(ok, 'identical control-flow graph' if ok else 'control-flow induction failed',
+                      identical=['entry'], output=detail)
+    verdict = Result(ok, 'ALL PROOFS CHECK' if ok else 'control-flow induction failed', ['equivalent'],
+                     output=detail, certificate=generated if ok else None)
+    from . import control_execution
+    return control_execution.check(a, b, verdict, timeout)

@@ -7,7 +7,7 @@ can be mutated. Unsupported instructions stop proof search.
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from . import control
+from . import control, sequence_certificate
 from . import relational_terms as rt
 from .source import Unsupported
 
@@ -15,6 +15,17 @@ from .source import Unsupported
 @dataclass(frozen=True)
 class Rows:
     seq: rt.Term
+    # Present only for the input or an unmodified prefix of it. An empty
+    # sequence still retains its batch/channel shape through this identity.
+    input_id: int | None = None
+
+
+@dataclass(frozen=True)
+class _InputSlice:
+    input_id: int
+    start: rt.Term
+    stop: rt.Term
+    size: rt.Term
 
 
 @dataclass(frozen=True)
@@ -67,7 +78,7 @@ def _tensor(value):
     # tensors; Python scalar arithmetic enters only through explicit numbers.
     return isinstance(value, rt.Term) and value.op in {
         'input_row', 'pure_call', 'capture', 'linear', 'affine', 'add', 'sub', 'mul', 'div',
-        'neg', 'mean', 'sum', 'maximum', 'sqrt', 'relu', 'exp', 'log',
+        'neg', 'mean', 'sum', 'maximum', 'sqrt', 'relu', 'exp', 'log', 'row_sum',
     }
 
 
@@ -128,6 +139,7 @@ def _pure_reduction(fn):
     pure = {'literal', 'local', 'capture', 'index', 'shape', 'slice', 'pack', 'range', 'map',
             'tuple', 'list', 'zip', 'zip_strict', 'builtin_sum', 'add', 'sub', 'mul', 'div',
             'pow', 'neg', 'sum', 'mean', 'sqrt', 'exp', 'log', 'relu', 'maximum', 'linear', 'affine'}
+    fresh = {'builtin_sum', 'sum', 'mean', 'maximum'}
     def safe(body):
         for s in body:
             if isinstance(s, (control.Bind, control.Return)):
@@ -136,17 +148,22 @@ def _pure_reduction(fn):
                 e = s.iterable
             else:
                 return False
-            if any(n.op not in pure for n in _exprs(e)):
+            # Every return, early ones included, must build a new tensor.
+            if isinstance(s, control.Return) and e.op not in fresh:
+                return False
+            # sum(items, start) returns `start` itself when there are no items.
+            if any(n.op not in pure or n.op == 'builtin_sum' and len(n.args) != 1 for n in _exprs(e)):
                 return False
         return True
     # The symbolic value of a helper is an atomic tensor row. Never assign
-    # that interpretation to a function that might return a container or view.
-    result = fn.body[-1].value
-    return result.op in {'builtin_sum', 'sum', 'mean', 'maximum'} and safe(fn.body)
+    # that interpretation to a function that might return a container, a view,
+    # or one of its own arguments.
+    return safe(fn.body)
 
 
 class Evaluator:
-    def __init__(self, program, bounds=(), on_fold=None):
+    def __init__(self, program, bounds=(), on_fold=None, *, canonical_indices=False):
+        self.canonical_indices = canonical_indices
         self.program = program
         self.bounds = tuple(bounds)
         self.on_fold = on_fold
@@ -293,6 +310,14 @@ class Evaluator:
             return _Shape(args[0])
         if op == 'index' and len(args) == 2:
             return self._index(*args)
+        if op == 'sum' and e.arg == () and len(args) == 2 and args[1] == rt.lit(1):
+            source = args[0]
+            if isinstance(source, Rows) and source.input_id is not None:
+                size = rt.length(source.seq)
+                return rt.input_sum(source.input_id, rt.lit(0), size, size, self.bounds)
+            if isinstance(source, _InputSlice):
+                return rt.input_sum(source.input_id, source.start, source.stop,
+                                    source.size, self.bounds)
         if any(isinstance(v, Rows) for v in args):
             return self._rowwise(op, args, e.arg)
         if op in ('linear', 'affine'):
@@ -305,7 +330,14 @@ class Evaluator:
         elif op == 'neg':
             valid = len(args) == 1 and (_tensor(args[0]) or _number(args[0]))
         elif op == 'add' and len(args) == 2 and all(map(_nat, args)):
+            if self.canonical_indices and e.arg is None:
+                for v, offset in (args, args[::-1]):
+                    if offset.op == 'literal':
+                        return rt.shift_index(v, offset.arg)
             valid = True
+        elif (op == 'sub' and e.arg is None and len(args) == 2 and _nat(args[0])
+              and isinstance(args[1], rt.Term) and args[1].op == 'literal' and type(args[1].arg) is int):
+            return rt.shift_index(args[0], -args[1].arg)
         elif op in ('add', 'sub', 'div', 'mul'):
             valid = (len(args) == 2 and any(map(_tensor, args))
                      and all(_tensor(v) or _number(v) for v in args))
@@ -334,9 +366,14 @@ class Evaluator:
         elif not isinstance(value, (Seq, ListValue)):
             raise Unsupported('unsupported index operand')
         if isinstance(key, _Slice):
+            if (isinstance(value, Rows) and value.input_id is not None and
+                    key.step == none and _nat(key.start) and _nat(key.stop)):
+                return _InputSlice(value.input_id, key.start, key.stop, rt.length(value.seq))
             if key.start != none or key.step != none or not _nat(key.stop):
                 raise Unsupported('expected a prefix slice')
             result = rt.prefix(value.seq, key.stop, self.bounds)
+            if isinstance(value, Rows):
+                return Rows(result, value.input_id)
             return type(value)(result)
         item = rt.at(value.seq, _scalar(key), self.bounds)
         if item.op == 'at':
@@ -372,4 +409,17 @@ class Evaluator:
         with self.assuming((rt.succ(i), size)):
             values = tuple(rt.at(a.seq, i, self.bounds) if isinstance(a, Rows) else a for a in args)
             value = rt.prim(op, values, kw)
-        return Rows(rt.tabulate(size, i, value))
+        result = rt.tabulate(size, i, value)
+        if (audit := sequence_certificate.active.get()) is not None:
+            # Compare the returned row, at a universally quantified valid index,
+            # with the original operation applied to the operand rows.
+            if size == rt.lit(0):
+                audit.record('equal', rt.empty(), None, result)
+            else:
+                pos = rt.lit(0) if size == rt.lit(1) else i
+                with self.assuming((rt.succ(pos), size)):
+                    operands = tuple(rt.at(a.seq, pos, self.bounds) if isinstance(a, Rows) else a for a in args)
+                    audit.record('equal', rt.Term(op, operands, kw), None, rt.at(result, pos, self.bounds))
+            fixed = tuple(None if isinstance(a, Rows) else a for a in args)
+            audit.maps[((op, kw, fixed), tuple(seqs), size)] = None
+        return Rows(result)

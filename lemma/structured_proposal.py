@@ -36,6 +36,14 @@ class Reader:
             return ir.Expr('neg', (self.expr(n.operand),))
         if isinstance(n, ast.BinOp) and type(n.op) in (ast.Add, ast.Sub):
             return ir.Expr('add' if isinstance(n.op, ast.Add) else 'sub', (self.expr(n.left), self.expr(n.right)))
+        if isinstance(n, ast.Compare) and len(n.ops) == 1:
+            op = {ast.Gt: 'gt', ast.GtE: 'ge', ast.Lt: 'lt', ast.LtE: 'le',
+                  ast.Eq: 'eq', ast.NotEq: 'ne'}.get(type(n.ops[0]))
+            if op:
+                return ir.Expr(op, (self.expr(n.left), self.expr(n.comparators[0])))
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == 'sum' and len(n.args) == 1 and not n.keywords):
+            return ir.Expr('sum', (self.expr(n.func.value), self.expr(n.args[0])), ())
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
             name = n.func.id
             args = tuple(map(self.expr, n.args))
@@ -58,6 +66,11 @@ class Reader:
             return ir.Bind(self.target(n.targets[0]), self.expr(n.value))
         if isinstance(n, ast.For) and isinstance(n.target, ast.Name) and not n.orelse:
             return ir.Fold(n.target.id, self.expr(n.iter), tuple(map(self.stmt, n.body)), ())
+        if isinstance(n, ast.If):
+            branches = tuple(map(self.stmt, n.body)), tuple(map(self.stmt, n.orelse))
+            if all(isinstance(s, ir.Bind) for branch in branches for s in branch):
+                return ir.If(self.expr(n.test), *branches)
+            raise Unsupported('a proposal guard must contain only assignments and appends')
         if isinstance(n, ast.Return):
             return ir.Return(self.expr(n.value))
         if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):
@@ -97,6 +110,9 @@ def _live(body, live, *, check):
             live = (live - written) | set(_used(s.value))
         elif isinstance(s, ir.Return):
             live = set(_used(s.value))
+        elif isinstance(s, ir.If):
+            live = (_live(s.body, live, check=check) | _live(s.otherwise, live, check=check)
+                    | set(_used(s.guard)))
         elif isinstance(s, ir.Fold):
             head = live
             while True:
@@ -114,12 +130,13 @@ def decode(spec, raw):
     if len(raw) > 65536:
         raise Unsupported('proposal exceeds 64 KiB')
     data = json.loads(raw)
-    if type(data) is not dict or set(data) != {'body', 'align', 'invariant'}:
-        raise Unsupported('expected body, align and invariant')
+    required = {'body', 'align', 'invariant'}
+    if type(data) is not dict or not required <= data.keys() <= required | {'reference_invariant'}:
+        raise Unsupported('expected body, align, invariant and an optional reference_invariant')
     reader = Reader(spec)
     body = tuple(map(reader.stmt, ast.parse(data['body']).body))
     if type(data['invariant']) is not dict:
-        raise Unsupported('expected a mapping of history variables')
+        raise Unsupported('expected a mapping of loop-carried variables')
     if (sum(isinstance(s, ir.Fold) for s in body) != 1 or not body or not isinstance(body[-1], ir.Return)
             or any(isinstance(s, ir.Return) for s in body[:-1])
             or any(not isinstance(child, ir.Bind) for s in body if isinstance(s, ir.Fold) for child in s.body)):
@@ -127,4 +144,4 @@ def decode(spec, raw):
     _live(body, set(), check=True)
     entry = spec.functions[0]
     candidate = ir.Program((ir.Function(entry.name, entry.params, body), *spec.functions[1:]))
-    return candidate, {k: data[k] for k in ('align', 'invariant')}
+    return candidate, {k: v for k, v in data.items() if k != 'body'}

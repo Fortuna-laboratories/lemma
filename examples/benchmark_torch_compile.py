@@ -1,0 +1,244 @@
+"""Time the historical classifiers or the small suite in separate Lemma and PyTorch environments.
+
+--suite small times the small layers (examples/small_architectures.py) against
+their PyTorch twins (examples/torch_small.py). Their Lemma side stages the same
+offline candidates as the small-suite tests: emitted kernels, built-in fusion or
+the saved loop proposal; --variant and --candidate-dir apply to the classifiers.
+
+Run --backend lemma --variant emitted, --backend lemma --variant model
+--candidate-dir DIR, and --backend torch on the same --device. Model replay
+reads the exact CUDA replies from DIR/<case name>.cu. Omit --candidate-dir
+with --variant model to call the compiler's live CUDA optimizer. Use --run-cache DIR to
+keep each Lemma run's proposals, compiler reports and proof artifacts.
+Matching fixture digests identify matching input, weight and bias values.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+from statistics import median
+import tempfile
+from time import perf_counter_ns
+from unittest.mock import patch
+
+import numpy as np
+
+SUITES = ("historical", "small")
+
+
+def cases(suite="historical"):
+    if suite == "small":
+        from examples.small_architectures import cases as small
+        return small()
+    from examples.historical_architectures import cases as historical
+    return historical()
+
+
+def torch_models(suite):
+    if suite == "small":
+        from examples.torch_small import MODELS
+    else:
+        from examples.torch_historical import MODELS
+    return MODELS
+
+
+def as_tuple(output):
+    return output if isinstance(output, tuple) else (output,)
+
+
+def fixtures(case, count, digest):
+    for seed in range(count):
+        arrays = tuple(np.ascontiguousarray(t.numpy(), dtype=np.float32) for t in case.inputs(seed))
+        for arr in arrays:
+            digest.update(memoryview(arr).cast("B"))
+        expected = case.numpy_model(*(arr.astype(np.float64) for arr in arrays))
+        yield arrays, expected
+
+
+def timed(fn, args, synchronize=None):
+    if synchronize:
+        synchronize()
+    start = perf_counter_ns()
+    output = fn(*args)
+    if synchronize:
+        synchronize()
+    return output, (perf_counter_ns() - start) / 1e6
+
+
+def prepare_flat(case, args, variant, candidate_dir):
+    """Stage the chosen source after discovering this specialization offline."""
+    import lemma as lm
+    from lemma import cuda
+
+    probe = lm.compile(case.model)
+    probe(*args)
+    directory = Path(probe.last.dir)
+    baseline = directory.joinpath("spec.cu").read_bytes()
+    if variant == "emitted" or candidate_dir is not None:
+        source = baseline if variant == "emitted" else (candidate_dir / f"{case.name}.cu").read_bytes()
+        directory.joinpath("candidate.cu").write_bytes(source)
+    print(f"{case.name}: cache={directory}", flush=True)
+    baseline_ir = cuda.lift(baseline.decode(), probe.last.ir)
+    return lm.compile(case.model), baseline_ir
+
+
+def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="historical"):
+    import lemma as lm
+    from lemma import gpu
+    from examples.benchmark_small_architectures import check_outputs, execution_path, prepare
+
+    details = {}
+    times = []
+    for i, (arrays, expected) in enumerate(data):
+        args = tuple(lm.tensor(arr) for arr in arrays)
+        if i == 0:
+            for arg, original in zip(args, arrays, strict=True):
+                recovered = arg.numpy()
+                assert recovered.dtype == np.float32
+                np.testing.assert_array_equal(recovered, original)
+            if suite == "small":
+                compiled, baseline_ir = prepare(case, args), None
+                live = False
+            else:
+                compiled, baseline_ir = prepare_flat(case, args, variant, candidate_dir)
+                live = variant == "model" and candidate_dir is None
+            with patch.dict(os.environ, LEMMA_LLM="1" if live else "0"):
+                output, ms = timed(compiled, args)
+        else:
+            output, ms = timed(compiled, args)
+        check_outputs(output, expected, rtol=2e-5, atol=2e-6)
+        path = execution_path(case, compiled, device)
+        if i == 0 and suite == "small":
+            kernel = compiled.last
+            details["path"] = path
+            if isinstance(kernel.executor, gpu.GpuProgram):
+                details["cuda_launches"] = len(kernel.executor.launches)
+            elif kernel.native is not None:
+                details["cuda_launches"] = 1
+        elif i == 0:
+            kernel = compiled.last
+            source = (Path(kernel.dir) / "candidate.cu").read_bytes()
+            details["source_sha256"] = hashlib.sha256(source).hexdigest()
+            details["baseline_stages"] = len(baseline_ir.defs)
+            details["candidate_stages"] = len(kernel.candidate.defs)
+            details["changed_ir"] = kernel.candidate != baseline_ir
+            if device == "gpu":
+                details["cuda_launches"] = len(kernel.executor.launches)
+        elif compiled.last is not kernel:
+            raise RuntimeError("model recompiled during measurement")
+        assert all(out.numpy().dtype == np.float32 for out in as_tuple(output)), "public outputs must be float32"
+        if i > warmups:
+            times.append(ms)
+    return {"host": median(times)}, details
+
+
+def torch_run(case, data, device, warmups, suite="historical"):
+    import torch
+
+    gpu = device == "gpu"
+    compiled = torch.compile(torch_models(suite)[case.name], backend="inductor", fullgraph=True, dynamic=False)
+
+    def transfer(*host):
+        output = compiled(*(arg.to("cuda", non_blocking=True) for arg in host))
+        return tuple(out.cpu() for out in output) if isinstance(output, tuple) else output.cpu()
+
+    times = {"host": []}
+    if gpu:
+        times["resident"] = []
+    with torch.inference_mode():
+        for i, (arrays, expected) in enumerate(data):
+            host = tuple(torch.from_numpy(arr) for arr in arrays)
+            modes = list(times)
+            if i % 2:
+                modes.reverse()
+            for mode in modes:
+                if mode == "resident":
+                    resident = tuple(arg.to("cuda", non_blocking=True) for arg in host)
+                    output, ms = timed(compiled, resident, torch.cuda.synchronize)
+                else:
+                    output, ms = timed(transfer if gpu else compiled, host)
+                outputs, references = as_tuple(output), as_tuple(expected)
+                assert len(outputs) == len(references), "output signature differs"
+                for out, reference in zip(outputs, references, strict=True):
+                    actual = out.cpu().numpy()
+                    assert actual.dtype == np.float32
+                    assert actual.shape == reference.shape and np.isfinite(actual).all()
+                    np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=2e-6, equal_nan=False)
+                if i > warmups:
+                    times[mode].append(ms)
+    return {mode: median(samples) for mode, samples in times.items()}, {}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("lemma", "torch"), required=True)
+    parser.add_argument("--variant", choices=("emitted", "model"), default="emitted",
+                        help="CUDA proposal to admit on the Lemma backend")
+    parser.add_argument("--candidate-dir", type=Path, help="replay <case name>.cu instead of live model generation")
+    parser.add_argument("--run-cache", type=Path, help="keep a fresh Lemma cache beneath this directory")
+    parser.add_argument("--suite", choices=SUITES, default="historical")
+    parser.add_argument("--case", choices=[case.name for suite in SUITES for case in cases(suite)],
+                        action="append",
+                        help="run a selected architecture (repeatable)")
+    parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu")
+    parser.add_argument("--warmups", type=int, default=10)
+    parser.add_argument("--samples", type=int, default=51)
+    args = parser.parse_args()
+    if args.warmups < 0 or args.samples < 1:
+        parser.error("warmups must be nonnegative and samples must be positive")
+    if args.candidate_dir is not None and args.variant != "model":
+        parser.error("--candidate-dir requires --variant model")
+    if args.backend == "torch" and (args.variant != "emitted" or args.run_cache):
+        parser.error("CUDA proposal selection and --run-cache apply to the Lemma backend")
+
+    with tempfile.TemporaryDirectory() as cache:
+        # Both backends draw their inputs through the same Case.inputs fixture.
+        os.environ["LEMMA_DTYPE"] = "float32"
+        if args.backend == "torch":
+            import torch
+            torch.set_num_threads(1)
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cudnn.allow_tf32 = False
+            if args.device == "gpu" and not torch.cuda.is_available():
+                parser.error("PyTorch cannot access CUDA")
+            print(f"PyTorch {torch.__version__}, backend=inductor, mode=default, fullgraph=True")
+            if args.device == "gpu":
+                print(torch.cuda.get_device_name())
+        else:
+            from lemma import gpu
+            if args.run_cache:
+                args.run_cache.mkdir(parents=True, exist_ok=True)
+                cache = tempfile.mkdtemp(prefix=f"{args.variant}-", dir=args.run_cache)
+            os.environ.update(LEMMA_DEVICE=args.device, LEMMA_LLM="0", LEMMA_QUIET="1", LEMMA_CACHE=cache)
+            if args.device == "gpu" and not gpu.available():
+                parser.error("Lemma cannot access CUDA")
+            origin = "emitted" if args.variant == "emitted" else ("replay" if args.candidate_dir else "live model")
+            print(f"Lemma variant={origin} strict={os.getenv('LEMMA_STRICT', '0')} cache={cache}",
+                  flush=True)
+        print(f"device={args.device} dtype=float32 warmups={args.warmups} samples={args.samples}; median ms",
+              flush=True)
+        failures = []
+        for case in cases(args.suite):
+            if args.case and case.name not in args.case:
+                continue
+            digest = hashlib.sha256()
+            data = fixtures(case, 1 + args.warmups + args.samples, digest)
+            try:
+                if args.backend == "lemma":
+                    results, details = lemma_run(case, data, args.device, args.warmups,
+                                                 args.variant, args.candidate_dir, args.suite)
+                else:
+                    results, details = torch_run(case, data, args.device, args.warmups, args.suite)
+            except (OSError, ValueError, RuntimeError, AssertionError) as error:
+                print(f"{case.name:20} FAILED: {error}", flush=True)
+                failures.append(case.name)
+                continue
+            fields = " ".join(f"{mode}={ms:.4f}" for mode, ms in results.items())
+            metadata = " ".join(f"{key}={value}" for key, value in details.items())
+            print(f"{case.name:20} {fields}  fixtures={digest.hexdigest()[:16]} {metadata}", flush=True)
+        if failures:
+            raise SystemExit("Failed: " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()

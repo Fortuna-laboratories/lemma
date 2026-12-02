@@ -8,7 +8,7 @@ import tempfile
 
 import numpy as np
 
-from . import control, control_proof, cuda, gpu, types, verify
+from . import control, control_proof, core, cuda, gpu, prove, types, verify
 from .nn import Module
 from .source import Unsupported
 from .tensor import Tensor, Value, _array_module
@@ -16,6 +16,7 @@ from .tensor import Tensor, Value, _array_module
 
 class ControlKernel:
     def __init__(self, fn, capture):
+        self.dtype = core.real_dtype()
         self.spec = self.ir = capture.program
         self.modules = capture.modules
         self.guards = capture.guards
@@ -42,7 +43,7 @@ class ControlKernel:
         self.dir = None
 
     def valid(self, bound):
-        return (self.guards.valid() and all(bound.get(n) is obj for n, obj in self.modules.items())
+        return (self.dtype is core.real_dtype() and self.guards.valid() and all(bound.get(n) is obj for n, obj in self.modules.items())
                 and (self.input_domain is None or self.input_domain == _domain(bound, self.params)))
 
     def matches(self, capture, bound):
@@ -115,7 +116,7 @@ class ControlKernel:
                     return tuple(map(to_device, value))
                 if type(value) is Tensor:
                     if value not in transferred:
-                        data = xp.asarray(value._v.data)
+                        data = xp.asarray(value._v.data, dtype=self.dtype if value.kind == 'real' else None)
                         transferred[value] = Tensor(Value(value.shape, value.kind, data), value.axes)
                     return transferred[value]
                 return value
@@ -131,7 +132,7 @@ class ControlKernel:
             if t.kind != 'real':
                 raise TypeError('only real outputs are supported')
             data = t._v.data if xp is None else xp.asnumpy(t._v.data)
-            return Tensor(Value(t.shape, t.kind, data))
+            return Tensor(Value(t.shape, t.kind, np.asarray(data, dtype=self.dtype)))
         if result is None:
             return None
         return tuple(map(output, result)) if type(result) is tuple else output(result)
@@ -157,7 +158,7 @@ def _check_outputs(expected, actual):
 
 
 def _admit_native(base, path, bound, cells, expected):
-    from . import llm, native_schedule
+    from . import llm, native_proof, native_schedule
     from cupy.cuda.compiler import CompileException
 
     native, origin, note = base, 'compiler', ''
@@ -193,6 +194,10 @@ def _admit_native(base, path, bound, cells, expected):
             verify._write(path / 'kernel.cu', native.source)
             verify._write(path / 'spec.lm', native.flat.text())
             verify._write(path / 'Schedule.bend', cert)
+            for name, content in base.specialization_files.items():
+                verify._write(path / name, content)
+            for name, content in native_proof.dependencies():
+                verify._write(path / name, content)
             verify._write(path / 'report.txt', detail + '\n')
         except OSError:
             pass
@@ -219,7 +224,7 @@ def _try_relational(bound, kernel, directory):
         if generated:
             raw = llm.propose_control(kernel.spec.text())
         program, hints = structured_proposal.decode(kernel.spec, raw)
-        verdict = relational.check(kernel.spec, program, hints)
+        verdict = prove.strict(relational.check(kernel.spec, program, hints))
         if not verdict.ok:
             raise Unsupported(verdict.reason)
         graph = control.lower(program)
@@ -247,6 +252,9 @@ def _try_relational(bound, kernel, directory):
         verify._write(directory / 'candidate.control.lm', program.text())
         verify._write(directory / 'Equivalence.bend', verdict.certificate)
         verify._write(directory / 'Relational.bend', relational_proof.LIBRARY.read_text())
+        verify._write(directory / 'Fold.bend', relational_proof.fold_coverage.LIBRARY.read_text())
+        for name, source in verdict.auxiliary_files.items():
+            verify._write(directory / name, source)
     except OSError:
         pass
     if kernel.device is not None:
@@ -266,7 +274,7 @@ def install(fn, bound, kernel):
         except OSError:
             kernel.dir = None
         return result, kernel
-    verdict = control_proof.check(kernel.spec, kernel.executor)
+    verdict = prove.strict(control_proof.check(kernel.spec, kernel.executor))
     if verdict.ok:
         kernel.candidate = kernel.executor
         kernel.status = 'verified'
@@ -282,6 +290,8 @@ def install(fn, bound, kernel):
         if verdict.certificate:
             verify._write(directory / 'Equivalence.bend', verdict.certificate)
             verify._write(directory / 'Control.bend', control_proof.LIBRARY.read_text())
+            for name, source in verdict.auxiliary_files.items():
+                verify._write(directory / name, source)
     except OSError:
         kernel.dir = None
     return kernel.run(bound), kernel

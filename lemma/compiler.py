@@ -209,7 +209,7 @@ class Kernel:
             inputs[inp.name] = bound[what]._v.data if how == "arg" else what._v.data if how == "cell" else what
         if self.executor is not None:
             out = self.executor(inputs)
-            env = {n: np.asarray(out[n], dtype=np.float64).reshape(self.spec.shape_of(n)) for n in self.spec.outputs}
+            env = {n: np.asarray(out[n], dtype=core.real_dtype()).reshape(self.spec.shape_of(n)) for n in self.spec.outputs}
         else:
             env = core.run(self.spec, inputs)
         rets = {}
@@ -251,7 +251,7 @@ class Compiled:
         tensors = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)]
         # which handles hold the very same value: a trace would merge them into one input
         held = [id(v._v) for _, v in tensors] + [id(c._v) for _, c in cells]
-        key = (tuple((n, v.shape, v.kind) for n, v in tensors), settings, tuple(held.index(h) for h in held))
+        key = (core.real_dtype(), tuple((n, v.shape, v.kind) for n, v in tensors), settings, tuple(held.index(h) for h in held))
         for _, c in cells:
             if c.is_param and c.grad is not None:
                 raise RuntimeError(

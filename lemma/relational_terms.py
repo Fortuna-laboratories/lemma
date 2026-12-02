@@ -2,13 +2,16 @@
 
 A tabulation stores its length and an expression in a bound natural index.
 De Bruijn indices make tabulations independent of the frontend's local names.
-Tensor primitives are opaque here. Only natural index arithmetic, sequence
-construction, and in-bounds sequence reads have reduction rules.
+The normalizer implements natural index arithmetic, sequence construction,
+in-bounds reads and the additive algebra of real row sums. Other tensor
+primitives are opaque.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+
+from . import sequence_certificate
 
 
 def _metadata(value):
@@ -104,7 +107,10 @@ def _shift(t, by):
     def visit(node, depth):
         if node.op == 'bound' and node.arg >= depth:
             return Term('bound', arg=node.arg + by)
-    return _walk(t, visit)
+    result = _walk(t, visit)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.record('shift', t, by, result)
+    return result
 
 
 def subst(t, old, new):
@@ -112,7 +118,10 @@ def subst(t, old, new):
     def visit(node, depth):
         if node == _shift(old, depth):
             return _shift(new, depth)
-    return _walk(t, visit)
+    result = _walk(t, visit)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.record('substitute', t, (old, new), result)
+    return result
 
 
 def tabulate(n, index, body):
@@ -128,7 +137,10 @@ def _instantiate(body, value):
                 return _shift(value, depth)
             if node.arg > depth:
                 return Term('bound', arg=node.arg - 1)
-    return _walk(body, visit)
+    result = _walk(body, visit)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.record('instantiate', body, value, result)
+    return result
 
 
 def _tab(n, body, bounds=()):
@@ -140,6 +152,13 @@ def _tab(n, body, bounds=()):
 
 
 def length(seq):
+    result = _length(seq)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.lengths[(seq, result)] = None
+    return result
+
+
+def _length(seq):
     if seq.op == 'tabulate':
         return seq.args[0]
     if seq.op == 'empty':
@@ -157,14 +176,97 @@ def length(seq):
 def _offset(t):
     """Represent a successor chain as (symbol, integer displacement)."""
     offset = 0
-    while t.op == 'succ':
-        t, = t.args
-        offset += 1
+    while True:
+        if t.op == 'succ':
+            t, = t.args
+            offset += 1
+        elif t.op == 'nat_add' and _int(t.args[1]) is not None:
+            t, displacement = t.args
+            offset += displacement.arg
+        elif t.op == 'nat_add' and _int(t.args[0]) is not None:
+            displacement, t = t.args
+            offset += displacement.arg
+        else:
+            break
     k = _int(t)
     return (None, offset + k) if k is not None else (t, offset)
 
 
+def shift_index(t, displacement):
+    """Translate a natural index when the result is manifestly nonnegative."""
+    base, old = _offset(t)
+    offset = old + displacement
+    if offset < 0:
+        raise ValueError('index subtraction may be negative')
+    if base is None:
+        return lit(offset)
+    if offset > 32:
+        return Term('nat_add', (base, lit(offset)))
+    for _ in range(offset):
+        base = succ(base)
+    return base
+
+
+def clip_index(i, n, bounds):
+    if _le(i, n, bounds):
+        return i
+    if _le(n, i, bounds):
+        return n
+    raise ValueError('slice endpoint cannot be ordered against the sequence length')
+
+
+def _row_sum(input_id, endpoints):
+    """Canonical integer combination of sums of x[:, :end], in real arithmetic."""
+    audit = sequence_certificate.active.get()
+    if audit is not None:
+        endpoints = tuple(endpoints)
+    coefficients = {}
+    for end, coefficient in endpoints:
+        end = shift_index(end, 0)
+        if _int(end) != 0:
+            coefficients[end] = coefficients.get(end, 0) + coefficient
+    terms = tuple(sorted((end for end, c in coefficients.items() if c), key=repr))
+    result = Term('row_sum', terms, (input_id, tuple(coefficients[end] for end in terms)))
+    if audit is not None:
+        before = Term('row_sum', tuple(e for e, _ in endpoints), (input_id, tuple(c for _, c in endpoints)))
+        audit.sums[before, result] = None
+    return result
+
+
+def input_sum(input_id, start, stop, size, bounds):
+    """Nonnegative Python slice endpoints, including empty and clipped slices."""
+    start = clip_index(start, size, bounds)
+    stop = clip_index(stop, size, bounds)
+    if _le(stop, start, bounds):
+        empty_slice = True
+        result = _row_sum(input_id, ())
+    else:
+        if not _le(start, stop, bounds):
+            raise ValueError('slice boundaries cannot be ordered')
+        empty_slice = False
+        result = _row_sum(input_id, ((start, -1), (stop, 1)))
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.sums[Term('interval', (start, stop), (input_id, empty_slice)), result] = None
+    return result
+
+
+def _sum_parts(t):
+    if t.op == 'input_row':
+        i, = t.args
+        return t.arg, ((i, -1), (succ(i), 1))
+    if t.op == 'row_sum':
+        input_id, coefficients = t.arg
+        return input_id, tuple(zip(t.args, coefficients, strict=True))
+
+
 def _le(a, b, bounds):
+    proven = _derive_le(a, b, bounds)
+    if proven and (audit := sequence_certificate.active.get()) is not None:
+        audit.orders[(a, b, tuple(bounds))] = None
+    return proven
+
+
+def _derive_le(a, b, bounds):
     # A hypothesis u+i <= v+j contributes the difference bound u-v <= j-i.
     # A path composes such bounds by addition (zero is the constant vertex).
     u, i = _offset(a)
@@ -192,13 +294,20 @@ def _le(a, b, bounds):
 
 
 def _at(seq, index, bounds):
+    result = _read(seq, index, bounds)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.read(seq, index, bounds, result)
+    return result
+
+
+def _read(seq, index, bounds):
     n = length(seq)
     if _int(index) == -1:
         if n.op == 'succ':
             index, = n.args
         elif _int(n) is not None and n.arg > 0:
             index = lit(n.arg - 1)
-    if seq.op == 'singleton' and _int(index) == 0:
+    if seq.op == 'singleton' and _nat(index) and _le(index, lit(0), bounds):
         return seq.args[0]
     if seq.op == 'tabulate' and _nat(index) and _le(succ(index), n, bounds):
         return _normalize(_instantiate(seq.args[1], index), bounds)
@@ -208,6 +317,13 @@ def _at(seq, index, bounds):
 
 
 def _prefix(seq, end, bounds):
+    result = _take(seq, end, bounds)
+    if (audit := sequence_certificate.active.get()) is not None:
+        audit.take(seq, end, bounds, result)
+    return result
+
+
+def _take(seq, end, bounds):
     n = length(seq)
     if _int(end) == 0:
         return empty()
@@ -221,6 +337,17 @@ def _prefix(seq, end, bounds):
 
 
 def _concat(parts, bounds):
+    audit = sequence_certificate.active.get()
+    if audit is None:
+        return _join(parts, bounds, None)
+    parts = tuple(parts)
+    merges = {}
+    result = _join(parts, bounds, merges)
+    audit.joins[(parts, result, tuple(merges.items()))] = None
+    return result
+
+
+def _join(parts, bounds, merges):
     flat = []
     for part in parts:
         if part.op == 'empty':
@@ -230,7 +357,16 @@ def _concat(parts, bounds):
             if flat and flat[-1].op == 'tabulate' and chunk.op == 'singleton':
                 n, body = flat[-1].args
                 if _normalize(_instantiate(body, n), bounds) == chunk.args[0]:
+                    previous = flat[-1]
                     flat[-1] = _tab(succ(n), body, bounds)
+                    if (audit := sequence_certificate.active.get()) is not None:
+                        if flat[-1].op != 'tabulate':
+                            raise ValueError('unexpected normalized tabulation extension')
+                        size, after = flat[-1].args
+                        expected = _normalize(_instantiate(body, n), bounds)
+                        audit.record('equal', expected, None, chunk.args[0])
+                        audit.arrays[('extend', n, body, n, size, after, None)] = None
+                        merges[flat[-1]] = (previous, chunk)
                     continue
             flat.append(chunk)
     if not flat:
@@ -239,7 +375,16 @@ def _concat(parts, bounds):
 
 
 @lru_cache(maxsize=4096)
+def _normalize_cached(t, bounds):
+    return _normalize_body(t, bounds)
+
+
 def _normalize(t, bounds):
+    audit = sequence_certificate.active.get()
+    return _normalize_cached(t, bounds) if audit is None else audit.normalize(t, bounds)
+
+
+def _normalize_body(t, bounds):
     if t.op == 'tabulate':
         n, body = t.args
         n = _normalize(n, bounds)
@@ -260,6 +405,19 @@ def _normalize(t, bounds):
         return succ(args[0])
     if t.op == 'nat_add':
         return _add(*args)
+    if t.op == 'row_sum':
+        return _row_sum(t.arg[0], zip(args, t.arg[1], strict=True))
+    if (t.op in ('add', 'sub') and t.arg is None and len(args) == 2
+            and any(a.op == 'row_sum' for a in args)):
+        a, b = map(_sum_parts, args)
+        if a is not None and b is not None and a[0] == b[0]:
+            sign = 1 if t.op == 'add' else -1
+            right = tuple((end, sign * c) for end, c in b[1])
+            result = _row_sum(a[0], a[1] + right)
+            audit = sequence_certificate.active.get()
+            if audit is not None:
+                audit.sums[Term(t.op, args), result] = None
+            return result
     return prim(t.op, args, t.arg)
 
 

@@ -92,12 +92,12 @@ def _ci(e: IExpr, names: dict[str, str], shapes) -> str:
     raise TypeError(e)
 
 
-def element(d: Def, shapes: dict[str, tuple[int, ...]], *, fp64=False) -> tuple[list[str], str]:
+def element(d: Def, shapes: dict[str, tuple[int, ...]], *, fp64=False, native=False) -> tuple[list[str], str]:
     """Emit the calculation of one flat element with index i."""
     d = core.canon(d)
     scalar = 'double' if fp64 else 'float'
     suffix = '' if fp64 else 'f'
-    maximum = 'lemma_max' if fp64 else 'fmaxf'
+    maximum = 'lemma_max' if fp64 or native else 'fmaxf'
     body: list[str] = []
     counter = [0]
     names: dict[str, str] = {}
@@ -124,7 +124,7 @@ def element(d: Def, shapes: dict[str, tuple[int, ...]], *, fp64=False) -> tuple[
                 return f"({g(e.a, ind, out)} - {g(e.b.a, ind, out)})"
             return f"({g(e.a, ind, out)} + {g(e.b, ind, out)})"
         if isinstance(e, Mul):
-            if not fp64 and isinstance(e.b, Fn) and e.b.name == "recip":
+            if not (fp64 or native) and isinstance(e.b, Fn) and e.b.name == "recip":
                 return f"({g(e.a, ind, out)} / {g(e.b.a, ind, out)})"
             return f"({g(e.a, ind, out)} * {g(e.b, ind, out)})"
         if isinstance(e, Neg):

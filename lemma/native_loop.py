@@ -23,8 +23,9 @@ def _clone(tensor):
     return Tensor(Value(tensor.shape, tensor.kind, tensor._v.data), tensor.axes)
 
 
-def _specialize(program, graph, bound, captures):
+def _specialize(program, graph, bound, captures, *, evidence=None):
     from .compiler import Compiled
+    from . import native_specialization
 
     canonical = control.lower(program)
     if (canonical.arity != graph.arity or len(canonical.code) != len(graph.code)
@@ -63,7 +64,12 @@ def _specialize(program, graph, bound, captures):
             bindings.append(('cell', keys[id(value)]))
         else:
             bindings.append(('const', value))
-    return flat, tuple(bindings)
+    bindings = tuple(bindings)
+    certificate = native_specialization.check(program, bound, captures, flat, bindings)
+    if evidence is not None:
+        evidence['Specialization.bend'] = certificate
+        evidence.update(native_specialization.dependencies())
+    return flat, bindings
 
 
 def independent_groups(program):
@@ -109,7 +115,9 @@ def _storage(program, groups):
     return offsets, workspace
 
 
-def _source(program, groups, offsets, workspace):
+def _source(program, groups, offsets, workspace, *, fp64=True):
+    scalar = "double" if fp64 else "float"
+    maximum = "fmax" if fp64 else "fmaxf"
     names = {p.name: f'w{i}' for i, p in enumerate(program.inputs)}
     names.update((d.name, f'd{i}') for i, d in enumerate(program.defs))
     shapes = {names[p.name]: p.shape for p in (*program.inputs, *program.defs)}
@@ -120,16 +128,16 @@ def _source(program, groups, offsets, workspace):
         new = replace(d, name=names[d.name], body=core.map_reads(d.body, rename, rename))
         deps = tuple(dict.fromkeys(core.reads_of(new.body)))
         reads.append(deps)
-        args = ''.join(f', const double* {n}' for n in deps)
-        statements, value = cuda.element(new, shapes, fp64=True)
-        bodies.extend((f'__device__ double stage{i}(int i{args}) {{', *statements, f'    return {value};', '}'))
+        args = ''.join(f', const {scalar}* {n}' for n in deps)
+        statements, value = cuda.element(new, shapes, fp64=fp64, native=True)
+        bodies.extend((f'__device__ {scalar} stage{i}(int i{args}) {{', *statements, f'    return {value};', '}'))
 
-    lines = ['__device__ double lemma_max(double a, double b) { return isnan(a) || isnan(b) ? a + b : fmax(a, b); }',
-             *bodies, 'extern "C" __global__ void lemma_loop(double* out, const double* inputs) {',
-             f'    __shared__ double scratch[{workspace}];']
+    lines = [f'__device__ {scalar} lemma_max({scalar} a, {scalar} b) {{ return isnan(a) || isnan(b) ? a + b : {maximum}(a, b); }}',
+             *bodies, f'extern "C" __global__ void lemma_loop({scalar}* out, const {scalar}* inputs) {{',
+             f'    __shared__ {scalar} scratch[{workspace}];']
     offset = 0
     for p in program.inputs:
-        lines.append(f'    const double* {names[p.name]} = inputs + {offset};')
+        lines.append(f'    const {scalar}* {names[p.name]} = inputs + {offset};')
         offset += prod(p.shape)
     out_offsets, offset = {}, 0
     for n in program.outputs:
@@ -137,7 +145,7 @@ def _source(program, groups, offsets, workspace):
         offset += prod(shapes[names[n]])
     for d in program.defs:
         pointer = f'out + {out_offsets[d.name]}' if d.name in out_offsets else f'scratch + {offsets[d.name]}'
-        lines.append(f'    double* {names[d.name]} = {pointer};')
+        lines.append(f'    {scalar}* {names[d.name]} = {pointer};')
     for group in groups:
         for i in group:
             args = ''.join(f', {n}' for n in reads[i])
@@ -148,7 +156,7 @@ def _source(program, groups, offsets, workspace):
 
 
 class Native:
-    def __init__(self, flat, bindings, shape, groups, threads):
+    def __init__(self, flat, bindings, shape, groups, threads, *, dtype=None):
         from . import native_match
         import cupy as cp
 
@@ -158,12 +166,17 @@ class Native:
         self.threads = threads
         self.flat, self.bindings, self.shape = flat, bindings, shape
         offsets, workspace = _storage(flat, self.groups)
-        if workspace * 8 > 48 * 1024:
+        self.offsets, self.workspace = offsets, workspace
+        self.dtype = np.dtype(core.real_dtype() if dtype is None else dtype)
+        if self.dtype not in (np.dtype("float32"), np.dtype("float64")):
+            raise cuda.Reject("unsupported native buffer precision")
+        self.fp64 = self.dtype == np.float64
+        if workspace * self.dtype.itemsize > 48 * 1024:
             raise _OutsideDomain('single-block scratch exceeds 48 KiB')
         if not native_match.validate(flat, offsets, workspace, self.groups):
             raise cuda.Reject('single-block storage or scheduling constraints failed')
-        self.source = _source(flat, self.groups, offsets, workspace)
-        if not native_match.verify_source(flat, self.source, offsets, workspace, self.groups):
+        self.source = _source(flat, self.groups, offsets, workspace, fp64=self.fp64)
+        if not native_match.verify_source(flat, self.source, offsets, workspace, self.groups, fp64=self.fp64):
             raise cuda.Reject('fused CUDA source did not verify')
         self.device = cp.cuda.runtime.getDevice()
         self.kernel = cp.RawKernel(self.source, 'lemma_loop', options=('--std=c++14', '--fmad=false'))
@@ -175,7 +188,7 @@ class Native:
         self.out_sizes = tuple(map(prod, self.out_shapes))
 
     def with_schedule(self, groups, threads):
-        return type(self)(self.flat, self.bindings, self.shape, groups, threads)
+        return type(self)(self.flat, self.bindings, self.shape, groups, threads, dtype=self.dtype)
 
     def run(self, bound, captures):
         cp = self.cp
@@ -188,14 +201,14 @@ class Native:
             else:
                 value = (bound if kind == 'arg' else captures)[key]
                 a = value._v.data
-            if a.shape != p.shape or a.dtype != np.float64:
+            if a.shape != p.shape or a.dtype != self.dtype:
                 raise cuda.Reject('fused input shape or dtype changed')
             arrays.append(a.ravel())
         if all(isinstance(a, np.ndarray) for a in arrays):
             packed = cp.asarray(np.concatenate(arrays))
         else:
             packed = cp.concatenate([cp.asarray(a) for a in arrays])
-        out = cp.empty(sum(self.out_sizes), dtype=cp.float64)
+        out = cp.empty(sum(self.out_sizes), dtype=self.dtype)
         self.kernel((1,), (self.threads,), (out, packed))
         host = cp.asnumpy(out)
         results, offset = [], 0
@@ -208,7 +221,10 @@ class Native:
 def build(program, graph, bound, captures):
     """Return one verified CUDA executable, or decline an unsupported specialization."""
     try:
-        flat, bindings = _specialize(program, graph, bound, captures)
-        return Native(flat, bindings, bound[program.functions[0].params[0]].shape, independent_groups(flat), 128)
+        evidence = {}
+        flat, bindings = _specialize(program, graph, bound, captures, evidence=evidence)
+        native = Native(flat, bindings, bound[program.functions[0].params[0]].shape, independent_groups(flat), 128)
+        native.specialization_files = evidence
+        return native
     except (_OutsideDomain, NotImplementedError):
         return None

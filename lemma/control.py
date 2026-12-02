@@ -9,7 +9,7 @@ from itertools import chain
 import operator
 
 from .nn import functional
-from .tensor import Tensor, Value, _TRACE, ones, tensor, zeros
+from .tensor import Tensor, Value, _TRACE, _equations_only, ones, tensor, zeros
 
 
 @dataclass(frozen=True)
@@ -322,7 +322,7 @@ def _apply(name, args, keywords):
         result = getattr(Tensor, name)(x, *pos[:n], **dict(zip(keywords, pos[n:], strict=True)))
     else:
         result = _PRIMITIVES[name](*args)
-    if not _TRACE and type(result) is Tensor and not (name == 'index' and
+    if not _TRACE and not _equations_only.get() and type(result) is Tensor and not (name == 'index' and
                                        (type(args[0]) is not Tensor or result is args[0])):
         # Only the current values are live between steps of a compiled call.
         # Never detach an input handle or alter its existing eager graph.

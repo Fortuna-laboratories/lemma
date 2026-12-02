@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 
 from . import core, cuda
 
@@ -126,8 +127,8 @@ def validate(program, offsets, workspace, groups=None):
 _DOUBLE = re.compile(r'(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+')
 
 
-def _tokens(source):
-    """Use CUDA's token boundaries; native kernels use unsuffixed FP64 literals."""
+def _tokens(source, fp64):
+    """Use CUDA token boundaries and require literals of the selected precision."""
     tokens = []
     pos = 0
     while pos < len(source):
@@ -135,12 +136,12 @@ def _tokens(source):
             tokens.append(('string', '"C"'))
             pos += 3
             continue
-        m = _DOUBLE.match(source, pos)
+        m = _DOUBLE.match(source, pos) if fp64 else None
         if m is None:
             m = cuda._TOKEN.match(source, pos)
             _need(m is not None, 'invalid native CUDA token')
             kind = m.lastgroup
-            _need(kind != 'float', 'FP32 literal in FP64 kernel')
+            _need(not fp64 or kind != 'float', 'FP32 literal in FP64 kernel')
         else:
             kind = 'float'
             _need(math.isfinite(float(m[0])), 'nonfinite native CUDA literal')
@@ -155,19 +156,30 @@ def _tokens(source):
 
 
 class _Parser(cuda._Parser):
+    def __init__(self, source, fp64):
+        super().__init__(_tokens(source, fp64))
+        self.fp64 = fp64
+        self.scalar = "double" if fp64 else "float"
+
+    def literal(self):
+        token = self.take()
+        return float(token) if self.fp64 else cuda._fval(token)
+
     def expect(self, text):
-        for _, tok in _tokens(text):
+        for _, tok in _tokens(text, self.fp64):
             self.take(tok)
 
     def atom(self):
         if self.kind() == 'float':
-            return ('float', float(self.take()))
+            return ('float', self.literal())
         call = self.kind() == 'id' and self.peek(1) == '('
         tree = super().atom()
         if call:
             # The existing scalar lifter names operations after its FP32 CUDA
-            # grammar. Map only these exact FP64 operations into that algebra.
-            names = {'exp': 'expf', 'sqrt': 'sqrtf', 'log': 'logf', 'lemma_max': 'fmaxf'}
+            # grammar. Map the exact functions for this ABI into that algebra.
+            suffix = '' if self.fp64 else 'f'
+            names = {op + suffix: op + 'f' for op in ('exp', 'sqrt', 'log')}
+            names['lemma_max'] = 'fmaxf'
             _need(tree[1] in names, 'unrecognized native function')
             return ('call', names[tree[1]], tree[2])
         return tree
@@ -176,24 +188,59 @@ class _Parser(cuda._Parser):
         if self.peek() == '-':
             self.take('-')
             if self.kind() == 'float':
-                return ('float', -float(self.take()))
+                return ('float', -self.literal())
             return ('neg', self.unary())
         return self.atom()
 
     def stmt(self):
-        if self.peek() == 'double':
-            self.take('double')
+        if self.peek() == self.scalar:
+            self.take(self.scalar)
             name = self.take_kind('id')
             self.take('=')
             e = self.expr()
             self.take(';')
             return ('decl', 'float', name, e)
-        _need(self.peek() != 'float', 'unexpected precision change')
+        _need(self.peek() not in ('double', 'float'), 'unexpected precision change')
         return super().stmt()
 
 
+@dataclass(frozen=True)
+class Access:
+    buffer: str
+    index: core.IExpr
+    ranges: tuple[tuple[str, int], ...]
+    size: int
+
+
+@dataclass(frozen=True)
+class Stage:
+    expression: core.Expr
+    accesses: tuple[Access, ...]
+    arguments: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class Decoded:
+    stages: tuple[Stage, ...]
+    inputs: tuple[int, ...]
+    outputs: tuple[int, ...]
+    offsets: dict[str, int]
+    workspace: int
+
+
 class _Lifter(cuda._Lifter):
-    """Lift only updates with the same FP64 operation order as one core fold."""
+    """Lift only updates with the same scalar operation order as one core fold."""
+    def ix(self, expression):
+        index = super().ix(expression)
+        # A discarded real temporary may still evaluate integer arithmetic in
+        # its predicate. Bound those computations even when no load uses them.
+        _index_hi(index, self.ranges)
+        return index
+
+    def load(self, buf, idx):
+        super().load(buf, idx)
+        self.accesses.append(Access(buf, idx, tuple(self.ranges.items()), _size(self.shapes[buf])))
+
     def fx(self, e):
         if e[0] == '/':
             _need(e[1] == ('float', 1.0), 'native division must implement reciprocal')
@@ -230,16 +277,16 @@ def _flat_body(d, shapes, names):
 
 
 def _equation(body):
-    # Canonicalize loop binders, preserving FP64 literals (including -0.0).
+    # Canonicalize loop binders, preserving represented literals (including -0.0).
     # repr also distinguishes signed zeros which ordinary dataclass == conflates.
     return repr(core.canon(core.Def('scalar', ('i',), (1,), body)).body)
 
 
 def _check_stage(parser, index, d, shapes, names):
     read = [names[n] for n in dict.fromkeys(core.reads_of(d.body))]
-    parser.expect(f'__device__ double stage{index}(int i')
+    parser.expect(f'__device__ {parser.scalar} stage{index}(int i')
     for n in read:
-        parser.expect(f', const double* {n}')
+        parser.expect(f', const {parser.scalar}* {n}')
     parser.expect(') {')
     statements = []
     while parser.peek() != 'return':
@@ -249,62 +296,91 @@ def _check_stage(parser, index, d, shapes, names):
     parser.expect('; }')
     available = {names[n]: shapes[n] for n in dict.fromkeys(core.reads_of(d.body))}
     lifter = _Lifter(d.name, available, dict.fromkeys(read, 'real'), _size(d.shape), {})
+    lifter.accesses = []
     lifter.run(statements, None, {'i'})
     actual = lifter.fx(result)
     _need(_equation(actual) == _equation(_flat_body(d, shapes, names)),
           f'stage {index} computes a different scalar equation')
-    return read
+    return read, Stage(actual, tuple(lifter.accesses))
 
 
-def check_source(program, source, offsets, workspace, groups=None):
+def check_source(program, source, offsets, workspace, groups=None, *, fp64=True):
     """Raise Reject unless the supplied bytes realize the requested equations and schedule.
 
     NVRTC receives the same checked string, unchanged, in native_loop.Native.
     The host must provide one block and disjoint, correctly sized ABI buffers.
     """
     groups = _schedule(program, offsets, workspace, groups)
-    parser = _Parser(_tokens(cuda._strip(source)))
-    parser.expect('__device__ double lemma_max(double a, double b) { '
-                  'return isnan(a) || isnan(b) ? a + b : fmax(a, b); }')
+    parser = _Parser(cuda._strip(source), fp64)
+    scalar = parser.scalar
+    maximum = 'fmax' if fp64 else 'fmaxf'
+    parser.expect(f'__device__ {scalar} lemma_max({scalar} a, {scalar} b) {{ '
+                  f'return isnan(a) || isnan(b) ? a + b : {maximum}(a, b); }}')
     names = {p.name: f'w{i}' for i, p in enumerate(program.inputs)}
     names.update((d.name, f'd{i}') for i, d in enumerate(program.defs))
     shapes = {p.name: p.shape for p in (*program.inputs, *program.defs)}
-    params = [_check_stage(parser, i, d, shapes, names) for i, d in enumerate(program.defs)]
+    stages = [_check_stage(parser, i, d, shapes, names) for i, d in enumerate(program.defs)]
 
-    parser.expect('extern "C" __global__ void lemma_loop(double* out, const double* inputs) {')
-    parser.expect(f'__shared__ double scratch[{workspace}];')
+    parser.expect(f'extern "C" __global__ void lemma_loop({scalar}* out, const {scalar}* inputs) {{')
+    parser.expect(f'__shared__ {scalar} scratch[')
+    declared_workspace = int(parser.take_kind('int'))
+    parser.expect('];')
+    _need(declared_workspace == workspace, 'unexpected scratch size')
+
+    def offset():
+        parser.take('+')
+        value = int(parser.take_kind('int'))
+        parser.take(';')
+        return value
+
+    input_layout = []
     position = 0
     for p in program.inputs:
-        parser.expect(f'const double* {names[p.name]} = inputs + {position};')
+        parser.expect(f'const {scalar}* {names[p.name]} = inputs')
+        input_layout.append(offset())
+        _need(input_layout[-1] == position, 'unexpected input offset')
         position += _size(p.shape)
     output_positions = {}
     position = 0
     for name in program.outputs:
         output_positions[name] = position
         position += _size(shapes[name])
+    output_layout, scratch_layout = {}, {}
     for d in program.defs:
-        parser.expect(f'double* {names[d.name]} =')
+        parser.expect(f'{scalar}* {names[d.name]} =')
         if d.name in output_positions:
-            parser.expect(f'out + {output_positions[d.name]};')
+            parser.take('out')
+            output_layout[d.name] = offset()
+            _need(output_layout[d.name] == output_positions[d.name], 'unexpected output offset')
         else:
-            parser.expect(f'scratch + {offsets[d.name]};')
+            parser.take('scratch')
+            scratch_layout[d.name] = offset()
+            _need(scratch_layout[d.name] == offsets[d.name], 'unexpected scratch offset')
     for group in groups:
         for i in group:
             size = _size(program.defs[i].shape)
             parser.expect(f'for (int i = threadIdx.x; i < {size}; i += blockDim.x) {{')
             parser.expect(f'd{i}[i] = stage{i}(i')
-            for n in params[i]:
-                parser.expect(f', {n}')
+            params, stage = stages[i]
+            arguments = []
+            for n in params:
+                parser.take(',')
+                passed = parser.take_kind('id')
+                _need(passed == n, 'wrong tensor passed to a stage')
+                arguments.append((n, passed))
+            stages[i] = params, Stage(stage.expression, stage.accesses, tuple(arguments))
             parser.expect('); }')
         parser.expect('__syncthreads();')
     parser.expect('}')
     _need(parser.peek() is None, 'unexpected additional native code')
+    return Decoded(tuple(body for _, body in stages), tuple(input_layout),
+                   tuple(output_layout[n] for n in program.outputs), scratch_layout, declared_workspace)
 
 
-def verify_source(program, source, offsets, workspace, groups=None):
+def verify_source(program, source, offsets, workspace, groups=None, *, fp64=True):
     """Certify the actual CUDA bytes; any other source is ineligible for execution."""
     try:
-        check_source(program, source, offsets, workspace, groups)
+        check_source(program, source, offsets, workspace, groups, fp64=fp64)
         return True
     except (cuda.Reject, KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError):
         return False

@@ -18,6 +18,7 @@ from . import core
 from .core import (IConst, IExpr, IRead, IVar, Read, Const, Fn, Sum, Def, add, mul, neg)
 
 _array_module = ContextVar("lemma_array_module", default=np)
+_equations_only = ContextVar("lemma_equations_only", default=False)
 _ids = itertools.count()
 _TRACE: list["Trace"] = []
 PARAMS: "weakref.WeakSet[Tensor]" = weakref.WeakSet()
@@ -72,7 +73,7 @@ def build(shape, fn, parents: list[Value], *, stop_gradient: bool = False) -> Va
     body = fn(*[IVar(v) for v in vars])
     ps = {p.name: p for p in parents}
     d = Def("_", vars, shape, body)
-    data = core.evaluate(d, {n: p.data for n, p in ps.items()}, xp=_array_module.get())
+    data = None if _equations_only.get() else core.evaluate(d, {n: p.data for n, p in ps.items()}, xp=_array_module.get())
     return Value(shape, "real", data, vars, body, ps, stop_gradient=stop_gradient)
 
 
@@ -105,7 +106,7 @@ class Tensor[*Axes]:
         return self._v.kind
 
     def _require_eager_data(self):
-        if _TRACE:
+        if _TRACE or _equations_only.get():
             raise NotImplementedError("reading tensor values in Python inside @lm.compile is unsupported")
 
     def __bool__(self):
@@ -160,7 +161,7 @@ class Tensor[*Axes]:
     def _binary(self, other, f, swap=False) -> "Tensor":
         self._real("arithmetic")
         if isinstance(other, (int, float)):
-            c = Const(float(other))
+            c = Const(float(core.real_dtype()(other)))
             v = self._v
             g = (lambda *i: f(c, Read(v.name, i))) if swap else (lambda *i: f(Read(v.name, i), c))
             return Tensor(build(v.shape, g, [v]), self.axes)
@@ -433,4 +434,4 @@ def tensor(data) -> Tensor:
         if a.size and a.min() < 0:
             raise ValueError("index tensors hold natural numbers")
         return Tensor(Value(a.shape, "index", a.astype(np.intp)))
-    return Tensor(Value(a.shape, "real", a.astype(np.float64)))
+    return Tensor(Value(a.shape, "real", a.astype(core.real_dtype())))

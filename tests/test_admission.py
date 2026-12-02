@@ -5,10 +5,12 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, cuda, gpu, verify
+from lemma import core, gpu, verify
 
 
-def test_gpu_compiles_the_checked_equations(monkeypatch):
+def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
+    """The text that was lifted and proved is the text handed to the GPU backend,
+    comments included, and the backend may not swap in a kernel of its own."""
     def square(x):
         return x * x
 
@@ -16,14 +18,13 @@ def test_gpu_compiles_the_checked_equations(monkeypatch):
     first = lm.compile(square)
     first(x)
     directory = Path(first.last.dir)
-    canonical = (directory / "spec.cu").read_text()
-    (directory / "candidate.cu").write_text("// independent proposal\n" + canonical)
+    candidate = "// independent proposal\n" + (directory / "spec.cu").read_text()
+    (directory / "candidate.cu").write_text(candidate)
     built = []
 
     def build(src, ir, *, cooperative):
-        assert cooperative
+        assert not cooperative
         built.append(src)
-        assert src == cuda.emit(ir)
         def replay(inputs):
             return core.run(ir, inputs)
         replay.cooperative_names = ()
@@ -35,7 +36,7 @@ def test_gpu_compiles_the_checked_equations(monkeypatch):
     compiled = lm.compile(square)
     compiled(x)
     np.testing.assert_array_equal(compiled(x).numpy(), [4, 9])
-    assert compiled.status == "verified" and built == [canonical]
+    assert compiled.status == "verified" and built == [candidate]
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])

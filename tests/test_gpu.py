@@ -178,6 +178,8 @@ def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
     f, results = tp.run_with(tp.SWAPPED, rng)
     assert f.status == "verified" and f.last.detail == "proven candidate, 1 kernels on the GPU"
     assert isinstance(f.last.executor, gpu.GpuProgram)
+    assert f.last.executor.source == tp.SWAPPED          # the supplied text runs, not a re-print of its IR
+    assert f.last.executor.source != cuda.emit(f.last.candidate)
     for got, want in results:
         np.testing.assert_allclose(got, want, **F32)
 

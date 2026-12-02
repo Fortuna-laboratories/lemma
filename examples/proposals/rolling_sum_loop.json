@@ -1,0 +1,21 @@
+{
+  "body": "result = []\ntotal = x[:, :3].sum(1)\nfor j in range(3, x.shape[1]):\n    result.append(total)\n    total = total - x[:, j - 3] + x[:, j]\nreturn tuple(result)",
+  "align": {
+    "reference": {
+      "loop": "end",
+      "peel": 0
+    },
+    "candidate": {
+      "loop": "j",
+      "peel": 0
+    }
+  },
+  "invariant": {
+    "result": {
+      "history": "rows"
+    },
+    "total": {
+      "value": "x[:, i:i+3].sum(1)"
+    }
+  }
+}

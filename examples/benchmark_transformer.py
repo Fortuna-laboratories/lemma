@@ -64,7 +64,7 @@ def lemma_run(inputs, weights):
             elapsed = benchmark(lambda inp: cached(inp, layer), tensors)
             assert cached.last is kernel and kernel.native is not None and kernel.native_origin == origin, kernel.detail
             label = "compiler" if origin == "compiler" else "saved model"
-            print(f"Lemma verified KV cache ({label} CUDA schedule, float64, host inputs/outputs): {elapsed:.4f} ms")
+            print(f"Lemma verified KV cache ({label} CUDA schedule, {result.dtype}, host inputs/outputs): {elapsed:.4f} ms")
             return kernel, result
 
         kernel, result = time_native("compiler")
@@ -79,53 +79,61 @@ def torch_run(inputs, weights):
     import torch
     import torch.nn.functional as F
 
-    class TorchLayer(torch.nn.Module):
-        def project(self, x):
-            z = F.rms_norm(x, (x.shape[-1],), eps=1e-5)
-            return self.q(z), self.k(z), self.v(z)
+    # Weights are explicit arguments so the host-to-host timing can upload them on every
+    # call, exactly as Lemma's native kernel packs its input and weights per call.
+    def project(x, w):
+        z = F.rms_norm(x, (x.shape[-1],), eps=1e-5)
+        return F.linear(z, w["q"]), F.linear(z, w["k"]), F.linear(z, w["v"])
 
-        def finish(self, x, attention):
-            x = x + self.out(attention)
-            return x + self.down(self.up(F.rms_norm(x, (x.shape[-1],), eps=1e-5)).relu())
+    def finish(x, attention, w):
+        x = x + F.linear(attention, w["out"])
+        hidden = F.linear(F.rms_norm(x, (x.shape[-1],), eps=1e-5), w["up"]).relu()
+        return x + F.linear(hidden, w["down"])
 
-        def forward(self, x):
-            q, k, v = self.project(x)
-            attention = F.scaled_dot_product_attention(q[:, None], k[:, None],
-                                                       v[:, None], is_causal=True)[:, 0]
-            return self.finish(x, attention).unbind(dim=1)
+    def layer(x, w):
+        q, k, v = project(x, w)
+        attention = F.scaled_dot_product_attention(q[:, None], k[:, None],
+                                                   v[:, None], is_causal=True)[:, 0]
+        return finish(x, attention, w)
 
-    def cached_replay(x, layer):
+    def torch_replay(x, w):
+        return torch.stack([layer(x[:, :end], w)[:, -1] for end in range(1, x.shape[1] + 1)], dim=1)
+
+    def cached_replay(x, w):
         keys, values, outputs = [], [], []
         for t in range(x.shape[1]):
             row = x[:, t]
-            q, k, v = layer.project(row)
+            q, k, v = project(row, w)
             keys.append(k)
             values.append(v)
             attention = F.scaled_dot_product_attention(
                 q[:, None, None], torch.stack(keys, dim=1)[:, None], torch.stack(values, dim=1)[:, None]
             )[:, 0, 0]
-            outputs.append(layer.finish(row, attention))
-        return tuple(outputs)
+            outputs.append(finish(row, attention, w))
+        return torch.stack(outputs, dim=1)
 
-    layer = TorchLayer()
-    for name, value in weights.items():
-        weight = torch.from_numpy(value)
-        out_dim, in_dim = weight.shape
-        linear = torch.nn.Linear(in_dim, out_dim, bias=False, device="cuda", dtype=weight.dtype)
-        linear.weight.data.copy_(weight)
-        setattr(layer, name, linear)
-    tensors = torch.from_numpy(inputs).cuda().unbind()
+    host_weights = {name: torch.from_numpy(value) for name, value in weights.items()}
+    gpu_weights = {name: value.cuda() for name, value in host_weights.items()}
+    host_inputs = torch.from_numpy(inputs).unbind()
+    gpu_inputs = [x.cuda() for x in host_inputs]
     with torch.inference_mode():
-        eager = torch.stack(replay(tensors[0], layer), dim=1)
-        fresh = torch.stack(replay(tensors[-1], layer), dim=1)
-        variants = (("PyTorch eager replay", replay),
-                    ("torch.compile replay", torch.compile(replay, fullgraph=True)),
+        eager = torch_replay(gpu_inputs[0], gpu_weights)
+        fresh = torch_replay(gpu_inputs[-1], gpu_weights)
+        variants = (("PyTorch eager replay", torch_replay),
+                    ("torch.compile replay", torch.compile(torch_replay, fullgraph=True)),
                     ("torch.compile explicit KV cache", torch.compile(cached_replay, fullgraph=True)))
         for label, fn in variants:
-            for x, expected in ((tensors[0], eager), (tensors[-1], fresh)):
-                torch.testing.assert_close(torch.stack(fn(x, layer), dim=1), expected, rtol=2e-5, atol=2e-6)
-            elapsed = benchmark(lambda inp: fn(inp, layer), tensors, torch.cuda.synchronize)
-            print(f"{label} ({inputs.dtype}, GPU inputs/outputs): {elapsed:.4f} ms")
+            for x, expected in ((gpu_inputs[0], eager), (gpu_inputs[-1], fresh)):
+                torch.testing.assert_close(fn(x, gpu_weights), expected, rtol=2e-5, atol=2e-6)
+
+            def host_to_host(x):
+                w = {name: value.to("cuda", non_blocking=True) for name, value in host_weights.items()}
+                return fn(x.to("cuda", non_blocking=True), w).cpu()
+
+            host = benchmark(host_to_host, host_inputs)
+            resident = benchmark(lambda inp: fn(inp, gpu_weights), gpu_inputs, torch.cuda.synchronize)
+            print(f"{label} ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+            print(f"{label} ({inputs.dtype}, GPU-resident, for reference): {resident:.4f} ms")
         return eager.cpu().numpy()
 
 

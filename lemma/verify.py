@@ -121,12 +121,14 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     kernel.dir = d
 
     src = _read(candidate_path or os.path.join(d, "candidate.cu")) if d else None
+    own = False                      # True when Lemma printed the candidate source itself
     if src is None and d and fuse:
         from . import fusion
         proposal = fusion.propose(spec)
         if proposal is not None:
             try:
                 src = cuda.emit(proposal)
+                own = True
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
@@ -150,7 +152,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         if device == "gpu" and gpu.available():
             _install(kernel, spec, "gpu", lines, "naive kernels")
     else:
-        certificate = _candidate(kernel, d, src, device, lines)
+        certificate = _candidate(kernel, d, src, device, lines, own=own)
         if generated and kernel.status == "verified":
             # Publish only a complete, verified file. Preserve concurrent proposals.
             try:
@@ -179,7 +181,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
 
 
-def _candidate(kernel, d, src, device, lines) -> str | None:
+def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     spec = kernel.ir
     try:
         cand = cuda.lift(src, spec)
@@ -207,16 +209,19 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
     lines.append(f"  bend: {r.reason}")
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, cand, where, lines, f"proven candidate, {len(cand.defs)} kernels")
+    _install(kernel, cand, where, lines, f"proven candidate, {len(cand.defs)} kernels", source=src, cooperative=own)
     return r.certificate
 
 
-def _install(kernel, prog, where, lines, what) -> None:
+def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False) -> None:
+    """Install `prog`. On the GPU a candidate runs as `source`, the exact text
+    that was lifted and proved, so the proof covers the run only as far as
+    `cuda.lift` reads that text the way NVRTC compiles it. Without `source`
+    (the naive kernels) Lemma prints the CUDA. `cooperative` lets the backend
+    replace a row sum with its own template; it is off for supplied source."""
     try:
-        # Both backends consume the IR whose equations were checked. A difference
-        # between the candidate parser and the C++ compiler cannot change the run.
         if where == "gpu":
-            run = gpu.GpuProgram(cuda.emit(prog), prog, cooperative=prog is not kernel.ir)
+            run = gpu.GpuProgram(cuda.emit(prog) if source is None else source, prog, cooperative=cooperative)
             if run.cooperative_names:
                 lines.append("  cooperative reduction: " + ", ".join(run.cooperative_names))
         else:
@@ -224,7 +229,7 @@ def _install(kernel, prog, where, lines, what) -> None:
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
         lines.append(f"  could not build: {e}")
         if where == "gpu" and prog is not kernel.ir:
-            return _install(kernel, prog, "cpu", lines, what)
+            return _install(kernel, prog, "cpu", lines, what, source=source, cooperative=cooperative)
         return
     # Defence in depth: the proof is about the reals, but a bug in the lifter
     # or the law generator would show up as different numbers.

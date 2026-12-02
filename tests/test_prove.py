@@ -252,8 +252,8 @@ def test_names_that_only_contain_main_or_do_pass_the_screen():
 
 
 def test_bend_is_run_check_only(monkeypatch, tmp_path):
-    """The proof is checked, never executed: `bend PROOF.bend --check-only`, in a directory holding
-    exactly the prelude, the lemmas, the regenerated laws and the proof."""
+    """The proof is checked, never executed: `bend GLUE.bend --check-only`, in a directory holding
+    exactly the libraries, the regenerated laws, the proof, the claim and its derivation."""
     import subprocess
     calls = []
 
@@ -274,9 +274,12 @@ def test_bend_is_run_check_only(monkeypatch, tmp_path):
     r = prove.check(k.ir, cand, proof)
     assert r.ok and r.reason == "ALL PROOFS CHECK"
     (argv, files), = calls
-    assert argv == ["/somewhere/bend", "PROOF.bend", "--check-only"]
-    assert sorted(files) == ["LAWS.bend", "Lemmas.bend", "PROOF.bend", "Prelude.bend"]
+    # GLUE.bend imports the proof and the claim: one run checks the proof and that it yields the claim.
+    assert argv == ["/somewhere/bend", "GLUE.bend", "--check-only"]
+    assert sorted(files) == ["CLAIM.bend", "GLUE.bend", "Kernel.bend", "LAWS.bend", "Lemmas.bend", "PROOF.bend",
+                             "Prelude.bend"]
     assert files["PROOF.bend"] == proof and files["LAWS.bend"] == l.text
+    assert files["CLAIM.bend"] == prove.claim(k.ir, cand).text == r.claim
 
 
 def test_no_bend_no_candidate(monkeypatch):
@@ -288,11 +291,16 @@ def test_no_bend_no_candidate(monkeypatch):
     assert not r.ok
 
 
-def test_verbatim_candidate_needs_no_proof(monkeypatch):
-    monkeypatch.setenv("LEMMA_BEND", "/bin/false")
+@needs_bend
+def test_verbatim_candidate_needs_no_proof_text_but_needs_bend(monkeypatch):
+    """No accept without Bend: "same equations" is Python's opinion until Bend derives the claim."""
     k = trace()
-    r = prove.check(k.ir, cuda.lift(cuda.emit(k.ir), k.ir), "")
-    assert r.ok and r.laws == [] and r.identical == ["ret"]
+    cand = cuda.lift(cuda.emit(k.ir), k.ir)
+    r = prove.check(k.ir, cand, "")
+    assert r.ok and r.laws == [] and r.identical == ["ret"] and r.claim == prove.claim(k.ir, cand).text
+    monkeypatch.setenv("LEMMA_BEND", "/bin/false")
+    r = prove.check(k.ir, cand, "")
+    assert not r.ok and r.reason == "bend rejected the derivation of the claim"
 
 
 # -- Bend ---------------------------------------------------------------------------------------------
@@ -559,8 +567,8 @@ def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, 
     assert g.last.dir == k1.dir and g.status == "verified" and g.last.executor is not None
 
 
-def test_verbatim_candidate_is_installed_without_a_proof(rng, monkeypatch):
-    monkeypatch.setenv("LEMMA_BEND", "/bin/false")
+@needs_bend
+def test_verbatim_candidate_is_installed_without_a_proof(rng):
     k0 = trace()
     with open(os.path.join(k0.dir, "spec.cu")) as fh:
         install(k0, fh.read())

@@ -53,7 +53,7 @@ def _all(items):
     return f'Bool.and({_all(items[:split])}, {_all(items[split:])})'
 
 
-def certificate(flat, source, groups):
+def certificate(flat, source, groups, *, decoded=None, threads=None):
     """Check that the actual barrier epochs respect every defining-equation edge.
 
     verify_source has already lifted the scalar functions and matched these
@@ -64,8 +64,12 @@ def certificate(flat, source, groups):
         raise cuda.Reject('schedule does not cover the traced equations')
     ids = {d.name: i for i, d in enumerate(flat.defs)}
     digest = sha256(source.encode()).hexdigest()
-    lines = ['import Base', '', f'# SHA-256 of checked CUDA: {digest}',
-             '# epoch is the number of CTA barriers preceding a stage.', '']
+    lines = ['import Base']
+    if decoded is not None:
+        from . import native_proof
+        lines.extend(native_proof.IMPORTS)
+    lines += ['', f'# SHA-256 of checked CUDA: {digest}',
+              '# epoch is the number of CTA barriers preceding a stage.', '']
     checks = []
     for i, d in enumerate(flat.defs):
         lines.append(f'def epoch{i}() -> Nat: {epochs[i]}n')
@@ -77,13 +81,20 @@ def certificate(flat, source, groups):
             checks.append(name)
     lines += ['', f'def ordered() -> Bool: {_all(checks)}',
               'def checked() -> {ordered() == True{} : Bool}:', '  {==}', '']
+    if decoded is not None:
+        lines.append(native_proof.obligations(flat, decoded, groups, threads))
     return '\n'.join(lines)
 
 
 def certify(native):
-    from . import prove
-    text = certificate(native.flat, native.source, native.groups)
-    ok, detail = prove.check_generated('Schedule.bend', text, (), prove.bend_binary(), 60)
+    """Re-decode the source bound to this launch and require all Bend verdicts."""
+    from . import native_match, native_proof, prove
+    decoded = native_match.check_source(native.flat, native.source, native.offsets, native.workspace, native.groups,
+                                        fp64=getattr(native, "fp64", True))
+    text = certificate(native.flat, native.source, native.groups, decoded=decoded, threads=native.threads)
+    ok, detail = prove.check_generated('Schedule.bend', text, native_proof.dependencies(), prove.bend_binary(), 60)
     if not ok:
-        raise cuda.Reject(f'CUDA dependency-order certificate rejected: {detail[:500]}')
+        location = next((line for line in detail.splitlines() if line.startswith('Location:')), '')
+        summary = f'{location}\n{detail}' if location else detail
+        raise cuda.Reject(f'native CUDA certificate rejected: {summary[:600]}')
     return text

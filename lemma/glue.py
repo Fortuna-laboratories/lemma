@@ -1,0 +1,243 @@
+"""Untrusted. Derive the claim from proved obligations.
+
+`prove.claim` states what the gate asserts: the two programs, as Kernel.bend
+data, compute the same outputs. Proofs are written against friendlier
+obligations (`prove.laws`): inlined private tensors, opaque cut points,
+equations dropped because the candidate repeats them verbatim. This module
+writes the Bend proof that those obligations imply the claim. Bend checks
+it, so a mistake here can only reject a candidate.
+
+The proof is an induction along the candidate's definitions, which is a
+topological order of its DAG. It is stated over any family of tensors `d`
+that satisfies both programs' equations (`K.Holds`), so every tensor stays a
+name and nothing is unfolded twice. `K.solves` then says that the programs'
+own values are such a family.
+"""
+from __future__ import annotations
+
+from . import core, prove
+
+VALUE = (f"+j => +a0 => +a1 => +a2 => +a3 => "
+         f"K.value({prove.PRE_ARGS}, C.system(), j, a0, a1, a2, a3)")
+
+
+def _pad(idx):
+    return ", ".join(list(idx) + ["0n"] * (4 - len(idx)))
+
+
+def _table(name, decl, ret, rows):
+    """A function of a literal Nat `k`. Bend bounds a successor pattern, so long tables nest."""
+    out = [f"def {name}({decl}) -> {ret}:"]
+    indent, arg = "  ", "k"
+    for start in range(0, len(rows), 128):
+        chunk = rows[start:start + 128]
+        out.append(f"{indent}match {arg}:")
+        out.extend(f"{indent}  case {i}n: {row}" for i, row in enumerate(chunk))
+        tail = f"{indent}  case {len(chunk)}n+rest:"
+        if start + len(chunk) == len(rows):
+            out.extend([f"{tail} {rows[0]}", ""])
+        else:
+            out.append(tail)
+            indent, arg = indent + "    ", "rest"
+    return "\n".join(out)
+
+
+class _Sides(prove._Emitter):
+    """One expression, rendered under different readings of its tensor reads."""
+
+    def __init__(self, spec, cand, cuts):
+        super().__init__(spec, cand, cuts)
+        self.readers = {}
+
+    def read(self, name, idx, side):
+        return self.readers[side](name, idx)
+
+
+class _Glue:
+    def __init__(self, spec, cand, laws, claim, cuts):
+        self.em = em = _Sides(spec, cand, cuts)
+        self.spec, self.cand, self.laws, self.claim = spec, cand, laws, claim
+        self.sdefs = {d.name: core.canon(d) for d in spec.defs}
+        self.cdefs = {d.name: core.canon(d) for d in cand.defs}
+        self.claimed = set(em.claimed)
+        self.todo = set(laws.vars)
+        if [a for a, _ in laws.declarations] != [a for a, _ in prove.PRE + claim.hyps]:
+            raise prove.Unsupported("the obligations and the claim assume different hypotheses")
+        shared = set(em.tid) | set(em.xid)
+        self.verbatim = set()
+        for d in cand.defs:
+            if (d.name in self.sdefs and self.cdefs[d.name] == self.sdefs[d.name]
+                    and all(n in shared or n in self.verbatim for n in core.reads_of(d.body))):
+                self.verbatim.add(d.name)
+
+        hyps = "".join(f", ~{a}: {ty}" for a, ty in claim.hyps)
+        self.decl = (f"{prove.PRE_DECL}{hyps}, ~d: {prove.LOOK}, "
+                     f"~eqs: @+k: Nat -> K.Holds({prove.PRE_ARGS}, ~d, C.system(), k, 0n)")
+        self.args = prove.PRE_ARGS + "".join(f", ~{a}" for a, _ in claim.hyps) + ", ~d, ~eqs"
+        # The obligations read inputs and cut tensors through one function t. Here the cut
+        # tensors are the spec's own, so that function is `remap` below.
+        opaque = "+q0 => +q1 => +q2 => +q3 => +q4 => remap(~R, ~t, ~d, q0, q1, q2, q3, q4)"
+        self.law_args = ", ".join(f"~({opaque})" if a == "t" else f"~{a}" for a in laws.params)
+        self.def_args = ", ".join(f"~({opaque})" if a == "t" else f"~{a}" for a, _ in prove.PRE)
+
+        em.readers = {
+            "S": lambda n, i: self.d("S", n, i) if n in self.sdefs else self.t(n, i),
+            "C": lambda n, i: self.d("C", n, i) if n in self.cdefs else self.t(n, i),
+            "LS": lambda n, i: self.inlined("S", n, i),
+            "LC": lambda n, i: self.inlined("C", n, i),
+        }
+        self.out = []
+        self.done = {}      # (kind, tensor) -> lemma name
+
+    # -- terms ---------------------------------------------------------------------------
+
+    def d(self, side, name, idx):
+        return f"d({self.claim.place[side][name]}n, {_pad(idx)})"
+
+    def t(self, name, idx):
+        return f"t({self.em.tid[name]}n, {_pad(idx)})"
+
+    def inlined(self, side, name, idx):
+        """A read as the obligations' S_/C_ functions see it."""
+        if name in self.claimed:
+            return self.d("S", name, idx)
+        if name not in (self.sdefs if side == "S" else self.cdefs):
+            return self.t(name, idx)
+        return f"L.{side}_{name}({', '.join([self.def_args] + list(idx))})"
+
+    def call(self, lemma, idx):
+        return f"{lemma}({', '.join([self.args] + list(idx))})"
+
+    def equation(self, side, name, vars):
+        return f"eqs({self.claim.place[side][name]}n)({_pad(vars)})"
+
+    # -- congruence ----------------------------------------------------------------------
+
+    def cong(self, x, a, b, leaf):
+        """A proof that x read as `a` equals x read as `b`, or None if the two are the same term.
+        leaf(read) proves it for one tensor read."""
+        em = self.em
+        if isinstance(x, core.Read):
+            return leaf(x)
+        if isinstance(x, (core.Neg, core.Fn)):
+            p = self.cong(x.a, a, b, leaf)
+            if p is None:
+                return None
+            return f"Equal.cong(R, R, u => {em.operation(x, 'u')}, {em.e(x.a, a)}, {em.e(x.a, b)}, {p})"
+        if isinstance(x, (core.Add, core.Mul, core.Select)):
+            pa, pb = self.cong(x.a, a, b, leaf), self.cong(x.b, a, b, leaf)
+            xa, ya, xb, yb = em.e(x.a, a), em.e(x.a, b), em.e(x.b, a), em.e(x.b, b)
+            first = f"Equal.cong(R, R, u => {em.operation(x, 'u', xb)}, {xa}, {ya}, {pa})"
+            second = f"Equal.cong(R, R, u => {em.operation(x, ya, 'u')}, {xb}, {yb}, {pb})"
+            if pa is None or pb is None:
+                return None if pa is pb else first if pb is None else second
+            return (f"Equal.trans(R, {em.operation(x, xa, xb)}, {em.operation(x, ya, xb)}, "
+                    f"{em.operation(x, ya, yb)}, {first}, {second})")
+        if isinstance(x, core.Reduction):
+            pi, pb = self.cong(x.init, a, b, leaf), self.cong(x.body, a, b, leaf)
+            if pi is None and pb is None:
+                return None
+            return (f"K.sum_ext(~R, ~{em.combine(x)}, ~({em.e(x.init, a)}), ~({em.e(x.init, b)}), "
+                    f"~(+{x.var} => {em.e(x.body, a)}), ~(+{x.var} => {em.e(x.body, b)}), "
+                    f"~({pi or '{==}'}), ~(+{x.var} => {pb or '{==}'}), {em.i(core.IConst(x.size))})")
+        return None
+
+    def lemma(self, key, vars, lhs, rhs, body):
+        name = f"step{len(self.done)}"
+        binders = "".join(f", +{v}: Nat" for v in vars)
+        self.out.append(f"def {name}({self.decl}{binders}) -> {{{lhs} == {rhs} : R}}:\n  {body}\n")
+        self.done[key] = name
+
+    def indices(self, read):
+        return [self.em.i(i) for i in read.idx]
+
+    # -- the three kinds of step -----------------------------------------------------------
+
+    def unfold(self, side, name):
+        """This side's tensor equals the obligations' S_/C_ function for it."""
+        d = (self.sdefs if side == "S" else self.cdefs)[name]
+        defs = self.sdefs if side == "S" else self.cdefs
+
+        def leaf(read):
+            if read.tensor in self.claimed:
+                if side == "S":
+                    return None
+                idx = self.indices(read)
+                return (f"Equal.sym(R, {self.d('S', read.tensor, idx)}, {self.d('C', read.tensor, idx)}, "
+                        f"{self.call(self.done['agree', read.tensor], idx)})")
+            if read.tensor in defs:
+                return self.call(self.done[side, read.tensor], self.indices(read))
+            return None
+
+        lhs, mid = self.d(side, name, d.vars), self.em.e(d.body, side)
+        rhs = self.inlined_call(side, name, d.vars)
+        eq, p = self.equation(side, name, d.vars), self.cong(d.body, side, "L" + side, leaf)
+        self.lemma((side, name), d.vars, lhs, rhs, eq if p is None else f"Equal.trans(R, {lhs}, {mid}, {rhs}, {eq}, {p})")
+
+    def inlined_call(self, side, name, vars):
+        return f"L.{side}_{name}({', '.join([self.def_args] + list(vars))})"
+
+    def agree(self, name):
+        """The spec's tensor equals the candidate's tensor of the same name."""
+        s, c = self.sdefs[name], self.cdefs[name]
+        lhs, rhs = self.d("S", name, s.vars), self.d("C", name, s.vars)
+        if name in self.verbatim:
+            def leaf(read):
+                if read.tensor not in self.sdefs:
+                    return None
+                return self.call(self.done["agree", read.tensor], self.indices(read))
+
+            a, b = self.em.e(s.body, "S"), self.em.e(s.body, "C")
+            back = f"Equal.sym(R, {rhs}, {b}, {self.equation('C', name, s.vars)})"
+            p = self.cong(s.body, "S", "C", leaf)
+            rest = back if p is None else f"Equal.trans(R, {a}, {b}, {rhs}, {p}, {back})"
+            body = f"Equal.trans(R, {lhs}, {a}, {rhs}, {self.equation('S', name, s.vars)}, {rest})"
+        else:
+            a, b = self.inlined_call("S", name, s.vars), self.inlined_call("C", name, s.vars)
+            proved = f"L.eq_{name}({', '.join([self.law_args] + list(s.vars))})"
+            back = f"Equal.sym(R, {rhs}, {b}, {self.call(self.done['C', name], s.vars)})"
+            body = (f"Equal.trans(R, {lhs}, {a}, {rhs}, {self.call(self.done['S', name], s.vars)}, "
+                    f"Equal.trans(R, {a}, {b}, {rhs}, {proved}, {back}))")
+        self.lemma(("agree", name), s.vars, lhs, rhs, body)
+
+    def text(self):
+        em = self.em
+        rows = [None] * len(em.tid)
+        for name, k in em.tid.items():
+            place = f"d({self.claim.place['S'][name]}n" if name in self.claimed else f"t({k}n"
+            rows[k] = f"{place}, a0, a1, a2, a3)"
+        head = ["# Generated by lemma. Not trusted: Bend checks that this derives CLAIM.bend.",
+                "import Base", "import ./Prelude.bend as P", "import ./Kernel.bend as K",
+                "import ./LAWS.bend as L", "import ./PROOF.bend as Pf", "import ./CLAIM.bend as C", "",
+                _table("remap", f"~R: Data, ~t: {prove.LOOK}, ~d: {prove.LOOK}, k: Nat, "
+                                "a0: Nat, a1: Nat, a2: Nat, a3: Nat", "R", rows)]
+        # The obligations define S_ for every spec tensor the candidate lacks or must match by proof.
+        for d in self.spec.defs:
+            if d.name not in self.claimed or d.name in self.todo:
+                self.unfold("S", d.name)
+        for d in self.cand.defs:        # a topological order of the candidate
+            if d.name in self.verbatim:
+                self.agree(d.name)
+                if d.name in em.temps:
+                    self.unfold("C", d.name)
+            elif d.name in self.claimed:
+                self.unfold("C", d.name)
+                self.agree(d.name)
+            else:
+                self.unfold("C", d.name)
+        params = [a for a, _ in prove.PRE + self.claim.hyps]
+        ground = prove.PRE_ARGS + "".join(f", ~{a}" for a, _ in self.claim.hyps)
+        for law, name in zip(self.claim.names, self.claim.outputs, strict=True):
+            vars = self.claim.vars[law]
+            solved = f"~(+k => K.solves({prove.PRE_ARGS}, C.system(), k))"
+            call = ", ".join([ground, f"~({VALUE})", solved] + vars)
+            self.out.append(f"def C.{law}({', '.join(params + vars)}):\n  {self.done['agree', name]}({call})\n")
+        return "\n".join(head + self.out)
+
+
+def flat(spec, cand, laws, claim, *, cuts=False) -> str:
+    """GLUE.bend: the claim, from the laws of `prove._laws(spec, cand, cuts=cuts)`."""
+    try:
+        return _Glue(spec, cand, laws, claim, cuts).text()
+    except KeyError as e:
+        raise prove.Unsupported(f"no derivation of the claim: {e} is read before it is related") from e

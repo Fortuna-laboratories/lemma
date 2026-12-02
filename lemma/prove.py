@@ -1,21 +1,58 @@
-"""The Bend side: state the laws, check the proof.
+"""The Bend side: state the claim, check the proof.
 
-For flat programs, both the spec and lifted CUDA are in the core calculus.
-`laws` turns the claim "they compute the same tensors" into a
-`LAWS.bend` file. `check` runs Bend on it together with the certificate.
+What an accept means, for flat programs. `claim(spec, cand)` prints the two
+programs as `bend/Kernel.bend` data and states that every output has the same
+`Kernel.value` in both. `check` accepts only if Bend derives that statement.
+The laws the gate obeys:
 
-The observable contract is equality of every declared output for the same
-inputs. The symbolic tactic can optionally prove extra intermediate equalities
-to split a large proof. A failed intermediate correspondence is discarded.
-Fixed-shape output proofs can also enumerate positions with symbolic inputs.
-Structured programs use control-flow induction.
+  K1  extensionality (`Kernel.ext`): an expression's value depends only on
+      the tensors it reads.
+  K2  prefix independence (`Kernel.climb`): later definitions cannot change
+      earlier ones.
+  K3  the DAG theorem (`Kernel.solves`): evaluating the definitions in order
+      solves the program's equation system, so "any tensors that satisfy the
+      equations" is never an empty assumption.
+      K1-K3 are proved in Bend, once, for every program and every model.
+  G1  the claim is a function of the two programs: no proof, lemma, hint or
+      search strategy can change it (`claim`, `_Reifier`).
+  G2  no accept without Bend's verdict on the claim. Verbatim equations, cut
+      points, dead code and inlining are how a proof is found (`laws`,
+      `glue`); Bend checks that they yield the claim, per pair.
+  G3  what the kernel cannot mean is refused, not approximated: unbound index
+      variables, wrong arity, literals that are not natural numbers, an empty
+      maximum, constants that are not finite reals (`_Reifier`).
+  G4  the model: every line of `AXIOMS` holds in the real numbers, and the
+      generated hypotheses hold for this program's own sizes and index bounds.
+
+Trusted: Kernel.bend's definitions, Prelude.bend, `_Reifier`, `AXIOMS`, and
+Bend's checker (run with --check-only). Assumed of the caller: reads are in
+bounds and index arithmetic fits a machine integer, which the tracer and the
+CUDA lifter establish for what they produce.
 
 Equality is over the reals, stated abstractly.  Scalars are an opaque type R
 with opaque operations, and a law may use only the hypotheses in `AXIOMS`:
 the commutative ring laws, and a few facts about exp, log and 1/x that hold
 in the reals (with 1/0 read as 0).  Float constants are opaque, sizes are
 opaque natural numbers, sqrt has no laws at all.  Nothing here is about
-floating point: a proof says nothing on rounding, overflow or NaN.
+floating point: a proof says nothing on rounding, overflow or NaN, and the
+reference interpreter's inf at 1/0 is not the model's 0.
+
+Structured programs. One fragment derives a claim in the same sense: two
+row loops (`loop_claim`, `bend/Loop.bend`, `row_loops` below). The claim
+prints both programs as Loop.bend data and states that `Loop.run` returns
+the same rows for every input length; `Loop.align`, the loop-induction law,
+is proved in Bend once; `loop_glue` is the untrusted derivation. Trusted
+there: Loop.bend's definitions, the printer `loop_claim`, the four group
+hypotheses in `loop_claim.HYPS`, and Bend's checker. The structured gate is
+not closed by this: a pair with no derivation falls through to the routes
+below, which can still accept it without a claim.
+
+Routes that do not derive a claim and leave `Result.claim` empty: the
+fixed-shape route (`_finite`), where Python evaluates both programs before
+Bend sees them; control-flow graph simulation (`control_proof`); and every
+loop-invariant pair outside the row-loop fragment (`relational`), where
+Python evaluates both programs symbolically. LEMMA_STRICT=1 refuses all
+three.
 """
 from __future__ import annotations
 
@@ -117,6 +154,9 @@ class _Emitter:
         for i in spec.inputs:
             if i.bound is not None:
                 ints.add(i.bound)
+        if any(v < 0 for v in ints):
+            # n_succ says every size is at least 1; a negative literal would make it false.
+            raise Unsupported("negative integer literal")
         self.cid = {0.0: 0, 1.0: 1}
         for v in sorted(consts - {0.0, 1.0}):
             self.cid[v] = len(self.cid)
@@ -147,10 +187,7 @@ class _Emitter:
         if isinstance(x, Const):
             return f"c({_nat(self.cid[x.value])})"
         if isinstance(x, Read):
-            idx = [self.i(y) for y in x.idx]
-            if x.tensor in self.tid:
-                return f"t({_nat(self.tid[x.tensor])}, {', '.join(idx + ['0n'] * (4 - len(idx)))})"
-            return f"{side}_{x.tensor}({', '.join([PRE_ARGS] + idx)})"
+            return self.read(x.tensor, [self.i(y) for y in x.idx], side)
         if isinstance(x, (Add, Mul, Select)):
             return self.operation(x, self.e(x.a, side), self.e(x.b, side))
         if isinstance(x, (Neg, Fn)):
@@ -159,6 +196,11 @@ class _Emitter:
             return (f"P.sum(~R, ~{self.combine(x)}, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
                     f"{self.i(IConst(x.size))})")
         raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
+
+    def read(self, name: str, idx: list[str], side: str) -> str:
+        if name in self.tid:
+            return f"t({_nat(self.tid[name])}, {', '.join(idx + ['0n'] * (4 - len(idx)))})"
+        return f"{side}_{name}({', '.join([PRE_ARGS] + idx)})"
 
     @staticmethod
     def combine(x: core.Reduction) -> str:
@@ -214,6 +256,120 @@ def laws(spec: Program, cand: Program, *, cuts=False) -> Laws:
     return _laws(*_proof_programs(spec, cand), cuts=cuts)
 
 
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_INDEX_LIMIT = 2 ** 62      # every index value stays far inside a machine integer
+
+
+def _wellformed(p: Program, side: str) -> None:
+    """Refuse a program the reference interpreter would not run on every valid input.
+
+    Checked on the whole program, dead definitions included, before anything is
+    proved. Names are plain identifiers, every variable is bound, every read has
+    the tensor's rank and is in bounds for all index values, no index can
+    overflow, and literals are what they say. Index ranges are exact intervals:
+    variables range over boxes and the index operators are monotone."""
+    def fail(why):
+        raise Unsupported(f"the {side} is not well-formed: {why}")
+
+    def natural(v, what, least=0):
+        if type(v) is not int or not least <= v < MAX_LITERAL:
+            fail(f"{what} {v!r} is not a natural number in [{least}, 2^31)")
+        return v
+
+    shape, kind, bound = {}, {}, {}
+    for i in p.inputs:
+        if type(i.name) is not str or not _NAME.match(i.name) or i.name in shape:
+            fail(f"input name {i.name!r}")
+        if i.kind not in ("real", "index") or len(i.shape) > (4 if i.kind == "real" else 2):
+            fail(f"input {i.name} has kind {i.kind!r} and {len(i.shape)} axes")
+        if i.bound is not None and (i.kind != "index" or type(i.bound) is not int or not 0 < i.bound < MAX_LITERAL):
+            fail(f"input {i.name} has bound {i.bound!r}")
+        shape[i.name] = tuple(natural(n, f"axis of {i.name}") for n in i.shape)
+        kind[i.name], bound[i.name] = i.kind, i.bound
+
+    def span(e, env):
+        """The interval of an index expression, or None inside an empty range."""
+        if isinstance(e, IVar):
+            if e.name not in env:
+                fail(f"index variable {e.name} is not bound")
+            return env[e.name]
+        if isinstance(e, IConst):
+            v = natural(e.value, "index literal")
+            return v, v
+        if isinstance(e, IBin):
+            a, b = span(e.a, env), span(e.b, env)
+            if a is None or b is None:
+                return None
+            if e.op == "+":
+                r = a[0] + b[0], a[1] + b[1]
+            elif e.op == "*":
+                r = a[0] * b[0], a[1] * b[1]
+            elif e.op in ("//", "%"):
+                if b[0] < 1:
+                    fail(f"{core.pi(e)} may divide by zero")
+                r = (a[0] // b[1], a[1] // b[0]) if e.op == "//" else (0, min(a[1], b[1] - 1))
+            else:
+                fail(f"unknown index operator {e.op!r}")
+            if r[1] >= _INDEX_LIMIT:
+                fail(f"{core.pi(e)} may overflow")
+            return r
+        if isinstance(e, IRead):
+            if kind.get(e.tensor) != "index":
+                fail(f"{e.tensor} is not an index input")
+            if not inside(e.tensor, e.idx, env):
+                return None
+            return 0, (bound[e.tensor] or _INDEX_LIMIT) - 1
+        fail(f"unknown index expression {type(e).__name__}")
+
+    def inside(tensor, idx, env):
+        if len(idx) != len(shape[tensor]):
+            fail(f"{tensor} has {len(shape[tensor])} axes, read with {len(idx)} indices")
+        live = True
+        for i, n in zip(idx, shape[tensor]):
+            r = span(i, env)
+            if r is None:
+                live = False
+            elif r[1] >= n:
+                fail(f"{tensor}[{', '.join(core.pi(x) for x in idx)}] may read index {r[1]} of an axis of size {n}")
+        return live
+
+    def walk(x, env):
+        if isinstance(x, Const):
+            if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
+                fail(f"constant {x.value!r} is not a finite real")
+        elif isinstance(x, Read):
+            if kind.get(x.tensor, "real") != "real" or x.tensor not in shape:
+                fail(f"{x.tensor} is not a real tensor defined before it is read")
+            inside(x.tensor, x.idx, env)
+        elif isinstance(x, (Add, Mul)):
+            walk(x.a, env), walk(x.b, env)
+        elif isinstance(x, Neg):
+            walk(x.a, env)
+        elif isinstance(x, Fn):
+            if x.name not in FN_CODE:
+                fail(f"unknown function {x.name!r}")
+            walk(x.a, env)
+        elif type(x) in (Sum, core.Max):
+            # An empty maximum has no value: the interpreter and the model disagree on it.
+            size = natural(x.size, "reduction size", 1 if isinstance(x, core.Max) else 0)
+            walk(x.init, env)
+            walk(x.body, {**env, x.var: (0, size - 1) if size else None})
+        elif isinstance(x, Select):
+            span(x.i, env), span(x.j, env)
+            walk(x.a, env), walk(x.b, env)
+        else:
+            fail(f"{type(x).__name__} has no meaning in the kernel")
+
+    for d in p.defs:
+        if type(d.name) is not str or not _NAME.match(d.name) or d.name in shape:
+            fail(f"definition name {d.name!r}")
+        if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars) or len(d.shape) > 4:
+            fail(f"{d.name} needs one distinct index variable per axis, and at most 4 axes")
+        sizes = tuple(natural(n, f"axis of {d.name}") for n in d.shape)
+        walk(d.body, {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)})
+        shape[d.name] = sizes
+
+
 def _proof_programs(spec, cand):
     _validate_names(spec, "spec")
     _validate_names(cand, "candidate")
@@ -221,9 +377,34 @@ def _proof_programs(spec, cand):
         raise Unsupported("the candidate input declarations differ from the spec")
     if spec.outputs != cand.outputs:
         raise Unsupported("the candidate outputs differ from the spec")
+    _wellformed(spec, "spec")
+    _wellformed(cand, "candidate")
     # Keep the declared input interface, including unused inputs. Unreachable
     # intermediates have no bearing on the returned tensors.
     return tuple(Program(p.inputs, core.live(p).defs, p.outputs) for p in (spec, cand))
+
+
+def _hypotheses(em, spec):
+    """What a law may assume about the model: the axioms, and the facts about
+    this program's own sizes and index inputs that hold on every valid input."""
+    hyps = list(AXIOMS)
+    for i in spec.inputs:
+        if i.kind == "index" and i.bound is not None:
+            if i.bound <= 0:
+                # ix is a total function in Bend. A global bound ix(...) < 0
+                # cannot describe an empty index tensor.
+                raise Unsupported(f"cannot state a nonpositive index bound for {i.name}")
+            hyps.append((f"lt_{i.name}",
+                         f"@i0: Nat -> @i1: Nat -> {{Nat.is_lt(ix({_nat(em.xid[i.name])}, i0, i1), "
+                         f"n({_nat(em.sid[i.bound])})) == True{{}} : Bool}}"))
+    sizes = sorted(em.sid)
+    for a in sizes:
+        for b in sizes:
+            for c2 in sizes:
+                if 1 < b <= c2 and a == b * c2:
+                    hyps.append((f"sz_{a}_{b}_{c2}",
+                                 f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
+    return hyps
 
 
 def _laws(spec, cand, *, cuts=False):
@@ -265,23 +446,7 @@ def _laws(spec, cand, *, cuts=False):
         if d.name in em.temps or d.name in todo:
             out.append(em.define(d, "C"))
 
-    hyps = list(AXIOMS)
-    for i in spec.inputs:
-        if i.kind == "index" and i.bound is not None:
-            if i.bound <= 0:
-                # ix is a total function in Bend. A global bound ix(...) < 0
-                # cannot describe an empty index tensor.
-                raise Unsupported(f"cannot state a nonpositive index bound for {i.name}")
-            hyps.append((f"lt_{i.name}",
-                         f"@i0: Nat -> @i1: Nat -> {{Nat.is_lt(ix({_nat(em.xid[i.name])}, i0, i1), "
-                         f"n({_nat(em.sid[i.bound])})) == True{{}} : Bool}}"))
-    sizes = sorted(em.sid)
-    for a in sizes:
-        for b in sizes:
-            for c2 in sizes:
-                if 1 < b <= c2 and a == b * c2:
-                    hyps.append((f"sz_{a}_{b}_{c2}",
-                                 f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
+    hyps = _hypotheses(em, spec)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
 
     vars: dict[str, list[str]] = {}
@@ -296,6 +461,184 @@ def _laws(spec, cand, *, cuts=False):
         out.append("")
     return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
                 proof_header=_CUTS_MARK if cuts else "")
+
+
+# --------------------------------------------------------------------------
+# The claim
+# --------------------------------------------------------------------------
+#
+# Everything above states proof obligations: convenient intermediate
+# equations, chosen by Python. None of it is trusted. What the gate asserts
+# is below: the two programs, printed as `Kernel.bend` data, compute the same
+# outputs under the meaning `Kernel.value` gives them. A proof is accepted
+# only if Bend derives that statement from it.
+
+LOOK = "Nat -> Nat -> Nat -> Nat -> Nat -> R"
+MAX_LITERAL = 2 ** 31
+
+
+@dataclass
+class Claim:
+    text: str                           # CLAIM.bend: the whole trusted statement for this pair
+    names: list[str]                    # one law per output, same<k>
+    hyps: list[tuple[str, str]]         # what the model may be assumed to satisfy
+    place: dict[str, dict[str, int]]    # side -> tensor -> distance from the top of system()
+    vars: dict[str, list[str]]          # law -> its index variables
+    outputs: list[str]
+
+
+class _Reifier:
+    """Print a program as Kernel.bend data. This is the trusted translation:
+    one constructor per IR node, names resolved to positions, nothing else."""
+
+    def __init__(self, em: _Emitter, program: Program, base: int):
+        self.em, self.program, self.base = em, program, base
+        self.kind = {i.name: i.kind for i in program.inputs}
+        self.rank = {i.name: len(i.shape) for i in program.inputs}
+        self.at: dict[str, int] = {}    # definitions seen so far -> absolute position
+
+    def fail(self, d, why):
+        raise Unsupported(f"{d.name}: {why}")
+
+    def index(self, d, e, scope) -> str:
+        if isinstance(e, IVar):
+            if e.name not in scope:
+                self.fail(d, f"index variable {e.name} is not bound")
+            return f"K.IVar{{{_nat(scope.index(e.name))}}}"
+        if isinstance(e, IConst):
+            if type(e.value) is not int or not 0 <= e.value < MAX_LITERAL:
+                self.fail(d, f"index literal {e.value!r} is not a natural number below 2^31")
+            return "K.IZero{}" if e.value == 0 else f"K.ISize{{{_nat(self.em.sid[e.value])}}}"
+        if isinstance(e, IBin):
+            a, b = self.index(d, e.a, scope), self.index(d, e.b, scope)
+            if e.op == "+":
+                return f"K.IAdd{{{a}, {b}}}"
+            if e.op == "*":
+                return f"K.IMul{{{a}, {b}}}"
+            if e.op in ("//", "%"):
+                return f"K.IOp{{{'0n' if e.op == '//' else '1n'}, {a}, {b}}}"
+            self.fail(d, f"unknown index operator {e.op!r}")
+        if isinstance(e, IRead):
+            if self.kind.get(e.tensor) != "index":
+                self.fail(d, f"{e.tensor} is not an index input")
+            return f"K.IRead{{{_nat(self.em.xid[e.tensor])}, {self.indices(d, e.tensor, e.idx, scope, 2)}}}"
+        self.fail(d, f"unknown index expression {type(e).__name__}")
+
+    def indices(self, d, tensor, idx, scope, width) -> str:
+        if len(idx) != self.rank[tensor]:
+            self.fail(d, f"{tensor} has {self.rank[tensor]} axes, read with {len(idx)} indices")
+        if len(idx) > width:
+            self.fail(d, f"{tensor} has {len(idx)} axes; the claim supports up to {width}")
+        return ", ".join([self.index(d, i, scope) for i in idx] + ["K.IZero{}"] * (width - len(idx)))
+
+    def expr(self, d, x, scope, here) -> str:
+        if isinstance(x, Const):
+            if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
+                self.fail(d, f"constant {x.value!r} is not a finite real")
+            return f"K.Const{{{_nat(self.em.cid[x.value])}}}"
+        if isinstance(x, Read):
+            if x.tensor in self.at:
+                return f"K.Local{{{_nat(here - 1 - self.at[x.tensor])}, {self.indices(d, x.tensor, x.idx, scope, 4)}}}"
+            if self.kind.get(x.tensor) != "real":
+                self.fail(d, f"{x.tensor} is not a real tensor defined before this point")
+            return f"K.Input{{{_nat(self.em.tid[x.tensor])}, {self.indices(d, x.tensor, x.idx, scope, 4)}}}"
+        if isinstance(x, (Add, Mul)):
+            return f"K.{type(x).__name__}{{{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}"
+        if isinstance(x, Neg):
+            return f"K.Neg{{{self.expr(d, x.a, scope, here)}}}"
+        if isinstance(x, Fn):
+            if x.name not in FN_CODE:
+                self.fail(d, f"unknown function {x.name!r}")
+            return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here)}}}"
+        if isinstance(x, core.Reduction) and type(x) in (Sum, core.Max):
+            least = 1 if isinstance(x, core.Max) else 0     # an empty maximum has no value
+            if type(x.size) is not int or not least <= x.size < MAX_LITERAL:
+                self.fail(d, f"reduction over {x.size!r} elements")
+            return (f"K.{type(x).__name__}{{{self.index(d, IConst(x.size), scope)}, "
+                    f"{self.expr(d, x.init, scope, here)}, {self.expr(d, x.body, [x.var] + scope, here)}}}")
+        if isinstance(x, Select):
+            return (f"K.Sel{{{self.index(d, x.i, scope)}, {self.index(d, x.j, scope)}, "
+                    f"{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}")
+        self.fail(d, f"{type(x).__name__} cannot be stated in the claim")
+
+    def defs(self) -> list[str]:
+        out = []
+        for k, d in enumerate(self.program.defs):
+            if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars) or len(d.vars) > 4:
+                self.fail(d, "a definition needs one distinct index variable per axis, and at most 4 axes")
+            if d.name in self.at or d.name in self.kind:
+                self.fail(d, "defined twice")
+            out.append(self.expr(d, d.body, list(d.vars), self.base + k))
+            self.at[d.name] = self.base + k
+            self.rank[d.name] = len(d.shape)
+        return out
+
+
+def claim(spec: Program, cand: Program) -> Claim:
+    """The statement the flat gate proves for this pair, and nothing less.
+
+    system() holds the spec's definitions with the candidate's stacked on top,
+    all reading the same inputs. For every output and every index, the spec's
+    tensor and the candidate's tensor have the same Kernel.value, in every
+    model of the real numbers that satisfies the hypotheses. It depends on the
+    two programs only: not on the proof, the lemmas, or how the proof is found.
+    """
+    return _claim(*_proof_programs(spec, cand))
+
+
+def _claim(spec, cand):
+    em = _Emitter(spec, cand)
+    for i in spec.inputs:
+        if i.kind not in ("real", "index") or len(i.shape) > (4 if i.kind == "real" else 2):
+            raise Unsupported(f"input {i.name} cannot be stated in the claim")
+    bodies = _Reifier(em, spec, 0).defs()
+    second = _Reifier(em, cand, len(spec.defs))
+    bodies += second.defs()
+    total = len(bodies)
+    place = {"S": {d.name: total - 1 - k for k, d in enumerate(spec.defs)},
+             "C": {d.name: total - 1 - len(spec.defs) - k for k, d in enumerate(cand.defs)}}
+    hyps = _hypotheses(em, spec)
+
+    out = ["# Generated by lemma. This file is the claim. Nothing else is trusted about this pair.",
+           "import Base", "import ./Kernel.bend as K", ""]
+    out.append("# real inputs, as K.Input{id, ..}:    " +
+               ",  ".join(f"{k}n = {i.name}{list(i.shape)}" for i in spec.inputs if i.kind == "real"
+                          for k in [em.tid[i.name]]))
+    if em.xid:
+        out.append("# index inputs, as K.IRead{id, ..}:   " +
+                   ",  ".join(f"{k}n = {name}" for name, k in em.xid.items()))
+    out.append("# constants, as K.Const{id}:          " + ",  ".join(f"{k}n = {v!r}" for v, k in em.cid.items()))
+    out.append("# sizes, as K.ISize{id}:              " + ",  ".join(f"{k}n = {v}" for v, k in em.sid.items()))
+    out.append("# functions, as K.Fn{id, x}:          " + ",  ".join(f"{k}n = {name}" for name, k in FN_CODE.items()))
+    out.append("")
+    out.append("# The spec's definitions, then the candidate's on top. Newest first: K.Local{back, ..}")
+    out.append("# reads the definition `back` places below, and K.value(.., system(), back, ..) reads from the top.")
+    out.append("def system() -> K.Defs:")
+    labels = [f"spec {d.name}" for d in spec.defs] + [f"candidate {d.name}" for d in cand.defs]
+    for k in reversed(range(total)):
+        out.append(f"  # {total - 1 - k}n: {labels[k]}")
+        out.append(f"  K.Def{{{bodies[k]},")
+    out.append("  K.End{}" + "}" * total)
+    out.append("")
+
+    names, vars = [], {}
+    shapes = {d.name: d.shape for d in spec.defs}
+    for k, name in enumerate(spec.outputs):
+        if shapes[name] != cand.shape_of(name):
+            raise Unsupported(f"{name} has shape {cand.shape_of(name)}, the spec says {shapes[name]}")
+        vs = [f"v{j}" for j in range(len(shapes[name]))]
+        idx = ", ".join(vs + ["0n"] * (4 - len(vs)))
+        law = f"same{k}"
+        names.append(law)
+        vars[law] = vs
+        out.append(f"# output {name}")
+        out.append(f"law {law}:")
+        out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
+        out += [f"  for +{v}: Nat" for v in vs]
+        out.append(f"  {{K.value({PRE_ARGS}, system(), {_nat(place['S'][name])}, {idx}) == "
+                   f"K.value({PRE_ARGS}, system(), {_nat(place['C'][name])}, {idx}) : R}}")
+        out.append("")
+    return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs))
 
 
 def skeleton(l: Laws) -> str:
@@ -322,7 +665,9 @@ class Result:
     identical: list[str] = field(default_factory=list)
     output: str = ""
     certificate: str | None = None  # accepted, automatically generated proof
-    obligations: Laws | None = field(default=None, repr=False)  # actual claims checked
+    obligations: Laws | None = field(default=None, repr=False)  # the intermediate equations proved
+    claim: str | None = field(default=None, repr=False)  # CLAIM.bend Bend derived: the two programs' own values agree
+    auxiliary_files: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def bend_binary() -> str | None:
@@ -352,9 +697,10 @@ def check_generated(filename, source, dependencies, bend, timeout):
 _ALLOWED_IMPORTS = {"import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L"}
 
 
-def screen(proof: str) -> str | None:
+def screen(proof: str, allowed=None, needs="import ./LAWS.bend as L") -> str | None:
     """Refuse a proof file that could pass without proving: open goals,
     unchecked recursion, foreign code, or imports of anything but the laws."""
+    allowed = _ALLOWED_IMPORTS if allowed is None else allowed
     code = "\n".join(line.split("#", 1)[0] for line in proof.splitlines())
     if "?" in code:
         return "the proof has open goals or unchecked defs (`?`)"
@@ -366,12 +712,12 @@ def screen(proof: str) -> str | None:
         return "the proof defines a main or uses IO; a proof only proves"
     for line in code.splitlines():
         s = " ".join(line.split())
-        if s.startswith("import") and s not in _ALLOWED_IMPORTS:
+        if s.startswith("import") and s not in allowed:
             return f"the proof may not `{s}`"
         if re.match(r"\s*(law|type)\b", line):
             pass   # helper laws and types are fine: they are checked like everything else
-    if "import ./LAWS.bend as L" not in {" ".join(l.split()) for l in code.splitlines()}:
-        return "the proof does not import ./LAWS.bend as L"
+    if needs not in {" ".join(l.split()) for l in code.splitlines()}:
+        return f"the proof does not {needs}"
     return None
 
 
@@ -386,7 +732,7 @@ def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
     except (Unsupported, RecursionError) as e:
         return Result(False, str(e), obligations.names, obligations.identical, obligations=obligations)
     generated = obligations.proof_header + generated
-    result = _checked(obligations, generated, lemmas, timeout)
+    result = _checked(obligations, generated, lemmas, timeout, (spec, cand), cuts)
     if result.ok:
         result.certificate = generated
     elif result.reason == "bend rejected the proof":
@@ -396,11 +742,40 @@ def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
     return result
 
 
+def _finite(l, proof, lemmas, timeout):
+    """The fixed-shape route. Python evaluates both programs to one expression
+    DAG and Bend checks equations between its nodes, so the claim is not
+    derived: `Result.claim` stays None and LEMMA_STRICT refuses the accept."""
+    if not l.names:
+        return Result(False, "no output elements to compare", [], [])
+    return _checked(l, proof, lemmas, timeout)
+
+
 def check(spec: Program | control.Program | control.Graph,
           cand: Program | control.Program | control.Graph,
           proof: str | None = None, lemmas: str | None = None,
           timeout: float = 600, *, invariant=None) -> Result:
-    """Prove output equivalence, or replay a certificate against regenerated laws."""
+    """Prove output equivalence, or replay a certificate against regenerated laws.
+
+    `Result.claim` is set when Bend derived the pair's own claim: `claim` for
+    flat programs (the accept then rests on Kernel.bend, the printer in
+    `_Reifier` and Bend), `loop_claim.claim` for two row loops (Loop.bend, the
+    printer in `loop_claim` and Bend).
+    Other accepts rest on Python having translated the programs faithfully
+    into what Bend checked. LEMMA_STRICT=1 refuses those.
+    """
+    return strict(_check(spec, cand, proof, lemmas, timeout, invariant))
+
+
+def strict(result: Result) -> Result:
+    """Under LEMMA_STRICT=1, an accept that did not derive a claim is a refusal."""
+    if result.ok and result.claim is None and os.environ.get("LEMMA_STRICT", "0") not in ("", "0"):
+        return Result(False, f"LEMMA_STRICT: accepted only through a translated claim ({result.reason})",
+                      result.laws, result.identical, result.output, obligations=result.obligations)
+    return result
+
+
+def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
     from . import control_proof, pointwise
 
     if invariant is not None:
@@ -424,18 +799,18 @@ def check(spec: Program | control.Program | control.Graph,
         has_cuts = any(d.name in private for d in cand.defs)
         if proof is not None:
             if proof.startswith(pointwise.MARK):
-                return _checked(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
+                return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
             if proof.startswith(_CUTS_MARK):
-                return _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout)
-            replay = _checked(public, proof, lemmas, timeout)
+                return _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
+            replay = _checked(public, proof, lemmas, timeout, (spec, cand))
             if not replay.ok and has_cuts and replay.reason == "bend rejected the proof":
                 # Older modular certificates predate the proof-method header.
-                legacy = _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout)
+                legacy = _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
                 if legacy.ok:
                     return legacy
             return replay
         if not public.names:
-            return _checked(public, "", lemmas, timeout)
+            return _checked(public, "", lemmas, timeout, (spec, cand))
 
         deadline = time.monotonic() + timeout
 
@@ -457,7 +832,7 @@ def check(spec: Program | control.Program | control.Graph,
         except (Unsupported, RecursionError) as e:
             result.output = (result.output + "\n" + str(e)).strip()
             return result
-        checked = _checked(finite.laws, generated, lemmas, remaining())
+        checked = _finite(finite.laws, generated, lemmas, remaining())
         if checked.ok:
             checked.certificate = generated
         return checked
@@ -465,39 +840,124 @@ def check(spec: Program | control.Program | control.Graph,
         return Result(False, f"unsupported: {e}")
 
 
-def _checked(l: Laws, proof: str, lemmas, timeout) -> Result:
-    if not l.names:
-        return Result(True, "every output is the spec's equation verbatim", [], l.identical, obligations=l)
-    if not proof.strip():
-        return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
-    bad = screen(proof)
-    if bad:
-        return Result(False, bad, l.names, l.identical)
-    defined = set(re.findall(r"^def L\.(\w+)\(", proof, re.M))
-    missing = [n for n in l.names if n not in defined]
-    if missing:
-        return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical)
-    bend = bend_binary()
-    if bend is None:
+ROW_MARK = "# lemma: row-loop derivation\n"
+_ROW_IMPORTS = {"import Base", "import ./Loop.bend as L", "import ./LoopLemmas.bend as LL", "import ./CLAIM.bend as C"}
+_ROW_LIBRARIES = ("Loop.bend", "LoopLemmas.bend")
+
+
+def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600) -> Result | None:
+    """The structured gate that derives a claim, for two row loops.
+
+    `loop_claim.claim(spec, cand)` prints the two programs as Loop.bend data
+    and states that they return the same rows for every input length. The
+    accept is Bend's: it must derive that statement from the proof, which
+    `loop_glue` writes from the proposal's hints or the caller replays.
+    Returns None when the pair is outside the fragment or no derivation is
+    found, so that the caller can fall back; a replayed derivation that Bend
+    rejects is a refusal.
+    """
+    from . import loop_claim, loop_glue, source
+
+    replay = proof is not None
+    if replay and not proof.startswith(ROW_MARK):
+        return None
+    try:
+        stated = loop_claim.claim(spec, cand)
+    except source.Unsupported as e:
+        return Result(False, f"unsupported: {e}") if replay else None
+    if not replay:
+        try:
+            proof = ROW_MARK + loop_glue.derive(stated, hints)
+        except (source.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError):
+            return None
+    bad = screen(proof, _ROW_IMPORTS, "import ./CLAIM.bend as C")
+    if bad or bend_binary() is None:
+        return Result(False, bad or "bend is not installed") if replay else None
+    files = {"CLAIM.bend": stated.text, "GLUE.bend": proof}
+    for name in _ROW_LIBRARIES:
+        with open(os.path.join(HERE, "bend", name)) as f:
+            files[name] = f.read()
+    with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
+        for name, text in files.items():
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write(text)
+        try:
+            ok, text = _bend(tmp, "GLUE.bend", timeout)
+        except subprocess.TimeoutExpired:
+            return Result(False, "bend timed out") if replay else None
+        except OSError as e:
+            return Result(False, f"could not run Bend: {e}") if replay else None
+    if not ok:
+        return Result(False, "bend rejected the derivation of the claim", [stated.law], output=text) if replay else None
+    del files["GLUE.bend"]
+    return Result(True, "row-loop induction", [stated.law], output=text, certificate=proof, claim=stated.text,
+                  auxiliary_files=files)
+
+
+def _bend(tmp, entry, timeout):
+    r = subprocess.run([bend_binary(), entry, "--check-only"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+    text = (r.stdout + r.stderr).strip()
+    return r.returncode == 0 and "ALL PROOFS CHECK" in r.stdout and "SOME PROOFS FAIL" not in text, text
+
+
+_STUB = "import Base\nimport ./LAWS.bend as L\n"
+
+
+def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Result:
+    """Accept only on Bend's word.
+
+    With `pair`, the two programs: Bend must derive their claim (`claim`) from
+    the proof. The laws `l` are then only stepping stones, and the reasoning
+    that picked them (verbatim equations, cut points, dead code) is checked,
+    not trusted. Without `pair`, Bend checks the laws alone and the caller
+    answers for what they mean.
+    """
+    stated = _claim(*pair) if pair else None
+    if l.names:
+        if not proof.strip():
+            return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
+        bad = screen(proof)
+        if bad:
+            return Result(False, bad, l.names, l.identical)
+        defined = set(re.findall(r"^def L\.(\w+)\(", proof, re.M))
+        missing = [n for n in l.names if n not in defined]
+        if missing:
+            return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical)
+    elif not pair:
+        return Result(False, "nothing to check", [], l.identical)
+    files = {"LAWS.bend": l.text, "PROOF.bend": proof if l.names else _STUB}
+    entry = "PROOF.bend"
+    if pair:
+        from . import glue
+        files["CLAIM.bend"] = stated.text
+        files["GLUE.bend"] = glue.flat(*pair, l, stated, cuts=cuts)
+        entry = "GLUE.bend"
+    if bend_binary() is None:
         return Result(False, "bend is not installed", l.names, l.identical)
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
-        shutil.copy(os.path.join(HERE, "bend", "Prelude.bend"), tmp)
+        for name in ("Prelude.bend", "Kernel.bend"):
+            shutil.copy(os.path.join(HERE, "bend", name), tmp)
         if lemmas is None:
             shutil.copy(os.path.join(HERE, "bend", "Lemmas.bend"), tmp)
         else:
-            with open(os.path.join(tmp, "Lemmas.bend"), "w") as f:
-                f.write(lemmas)
-        with open(os.path.join(tmp, "LAWS.bend"), "w") as f:
-            f.write(l.text)
-        with open(os.path.join(tmp, "PROOF.bend"), "w") as f:
-            f.write(proof)
+            files["Lemmas.bend"] = lemmas
+        for name, text in files.items():
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write(text)
         try:
             # --check-only: check the file and its imports, run nothing
-            r = subprocess.run([bend, "PROOF.bend", "--check-only"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+            ok, text = _bend(tmp, entry, timeout)
+            if not ok and pair and l.names:
+                # Say which half failed: the proof of the laws, or the step from the laws to the claim.
+                proved, detail = _bend(tmp, "PROOF.bend", timeout)
+                if not proved:
+                    return Result(False, "bend rejected the proof", l.names, l.identical, detail, obligations=l)
         except subprocess.TimeoutExpired:
             return Result(False, "bend timed out", l.names, l.identical)
         except OSError as e:
             return Result(False, f"could not run Bend: {e}", l.names, l.identical)
-    text = (r.stdout + r.stderr).strip()
-    ok = r.returncode == 0 and "ALL PROOFS CHECK" in r.stdout and "SOME PROOFS FAIL" not in text
-    return Result(ok, "ALL PROOFS CHECK" if ok else "bend rejected the proof", l.names, l.identical, text, obligations=l)
+    if not ok:
+        reason = "bend rejected the derivation of the claim" if pair else "bend rejected the proof"
+        return Result(False, reason, l.names, l.identical, text, obligations=l)
+    reason = "ALL PROOFS CHECK" if l.names else "every output is the spec's equation verbatim"
+    return Result(True, reason, l.names, l.identical, text, obligations=l, claim=stated.text if pair else None)

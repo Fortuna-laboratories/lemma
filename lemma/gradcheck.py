@@ -47,6 +47,8 @@ def check_backward(root, parameters, gradients):
     discovery. Only numeric arrays are allocated, including during tracing.
     """
     rng = np.random.default_rng(42)
+    dtype = core.real_dtype()
+    rtol, atol = (1e-5, 1e-6) if dtype is np.float32 else (1e-8, 1e-10)
     for _ in range(2):
         tangents = {}
         projections = []
@@ -55,7 +57,7 @@ def check_backward(root, parameters, gradients):
             if value.name in tangents:
                 return tangents[value.name]
             if value.name in parameters:
-                delta = rng.standard_normal(value.shape)
+                delta = rng.standard_normal(value.shape, dtype=dtype)
                 grad = gradients.get(value.name)
                 if grad is not None:
                     projections.append(float(np.vdot(grad.data, delta)))
@@ -79,5 +81,5 @@ def check_backward(root, parameters, gradients):
         forward = 0.0 if direction is None else float(direction)
         reverse = sum(projections)
         if not (np.isfinite(forward) and np.isfinite(reverse)
-                and np.isclose(forward, reverse, rtol=1e-8, atol=1e-10)):
+                and np.isclose(forward, reverse, rtol=rtol, atol=atol)):
             raise ArithmeticError(f"gradient check failed: forward derivative {forward}, reverse projection {reverse}")

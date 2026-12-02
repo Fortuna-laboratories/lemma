@@ -16,6 +16,7 @@ used at two levels:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from typing import Iterable
 
 import numpy as np
@@ -502,6 +503,16 @@ def print_program(p: Program) -> str:
 _M64 = np.uint64(0xFFFFFFFFFFFFFFFF)
 
 
+def real_dtype():
+    """Storage and evaluation precision for real tensors in this process."""
+    name = os.environ.get("LEMMA_DTYPE", "float32")
+    if name == "float32":
+        return np.float32
+    if name == "float64":
+        return np.float64
+    raise ValueError(f"LEMMA_DTYPE must be float32 or float64, got {name!r}")
+
+
 def rand_uniform(stream: int, idx, *, xp=np) -> np.ndarray:
     """splitmix64 of (stream, index), mapped to [0, 1)."""
     with np.errstate(over="ignore"):
@@ -509,16 +520,18 @@ def rand_uniform(stream: int, idx, *, xp=np) -> np.ndarray:
         x = (x ^ (x >> xp.uint64(30))) * xp.uint64(0xBF58476D1CE4E5B9)
         x = (x ^ (x >> xp.uint64(27))) * xp.uint64(0x94D049BB133111EB)
         x = x ^ (x >> xp.uint64(31))
-    return (x >> xp.uint64(11)).astype(xp.float64) * (1.0 / (1 << 53))
+    dtype = real_dtype()
+    bits = 24 if dtype is np.float32 else 53
+    return (x >> xp.uint64(64 - bits)).astype(dtype) * (1.0 / (1 << bits))
 
 
-def _elementary(name, x, xp):
+def _elementary(name, x, xp, dtype):
     if name == "recip":
-        return xp.divide(1.0, xp.asarray(x, dtype=xp.float64))
+        return xp.divide(1.0, xp.asarray(x, dtype=dtype))
     if name == "relu":
         return xp.maximum(x, 0.0)
     if name == "step":
-        return (xp.asarray(x) > 0).astype(xp.float64)
+        return (xp.asarray(x) > 0).astype(dtype)
     if name in ("exp", "log", "sqrt"):
         return getattr(xp, name)(x)
     raise KeyError(name)
@@ -530,8 +543,12 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
     Index variable number `k` (in binding depth) lives on axis `-(k+1)`, so
     values broadcast against each other however many variables they mention.
     """
+    dtype = real_dtype()
+
     def read(name: str, idx, depth: int):
         arr = env[name]
+        if arr.dtype.kind == "f" and arr.dtype != dtype:
+            arr = arr.astype(dtype)
         if len(idx) != arr.ndim:
             raise ValueError(f"{name} has {arr.ndim} axes, read with {len(idx)} indices")
         vals = tuple(gi(x, depth) for x in idx)
@@ -562,7 +579,7 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
 
     def g(x: Expr, depth: int):
         if isinstance(x, Const):
-            return x.value
+            return dtype(x.value)
         if isinstance(x, Read):
             return read(x.tensor, x.idx, depth)
         if isinstance(x, Add):
@@ -573,12 +590,12 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
             return -g(x.a, depth)
         if isinstance(x, Fn):
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                return _elementary(x.name, g(x.a, depth), xp)
+                return _elementary(x.name, g(x.a, depth), xp, dtype)
         if isinstance(x, Reduction):
             init = g(x.init, depth)
             saved = ienv.get(x.var)
             ienv[x.var] = xp.arange(x.size, dtype=xp.intp).reshape((x.size,) + (1,) * depth)
-            r = xp.asarray(g(x.body, depth + 1), dtype=xp.float64)
+            r = xp.asarray(g(x.body, depth + 1), dtype=dtype)
             if saved is None:
                 del ienv[x.var]
             else:
@@ -603,9 +620,9 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
         v: xp.arange(n, dtype=xp.intp).reshape((n,) + (1,) * k)
         for k, (v, n) in enumerate(zip(d.vars, d.shape))
     }
-    r = xp.asarray(g(d.body, rank), dtype=xp.float64)
+    r = xp.asarray(g(d.body, rank), dtype=dtype)
     r = xp.broadcast_to(r, tuple(reversed(d.shape)))
-    return xp.array(r.transpose(tuple(reversed(range(rank)))), dtype=xp.float64, order="C")
+    return xp.array(r.transpose(tuple(reversed(range(rank)))), dtype=dtype, order="C")
 
 
 def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -613,11 +630,13 @@ def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     env: dict[str, np.ndarray] = {}
     for i in p.inputs:
         a = np.asarray(inputs[i.name])
-        a = a.astype(np.intp) if i.kind == "index" else a.astype(np.float64)
+        a = a.astype(np.intp if i.kind == "index" else real_dtype())
         if a.shape != i.shape:
             raise ValueError(f"input {i.name}: expected shape {i.shape}, got {a.shape}")
         if i.bound is not None and a.size and (a.min() < 0 or a.max() >= i.bound):
             raise IndexError(f"input {i.name}: values must be in [0, {i.bound})")
+        if i.kind == "index" and a.size and a.min() < 0:
+            raise IndexError(f"input {i.name}: index values are natural numbers")
         env[i.name] = a
     for d in p.defs:
         env[d.name] = evaluate(d, env)

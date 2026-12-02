@@ -24,6 +24,7 @@ class GpuProgram:
         import cupy as cp
         self.cp = cp
         self.prog = prog
+        self.source = src            # the text NVRTC compiles
         self.sigs = cuda.signatures(src)
         self.module = cp.RawModule(code='extern "C" {\n' + src + "\n}\n", options=("--std=c++14",))
         self.launches = []

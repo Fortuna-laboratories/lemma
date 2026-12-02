@@ -1137,7 +1137,11 @@ def test_llm_on_cache_miss(tmp_path, monkeypatch):
 
     prompts = []
 
-    def codex(args, *, input, **kwargs):
+    run = llm.subprocess.run
+
+    def codex(args, *, input=None, **kwargs):
+        if "--output-last-message" not in args:      # Bend, checking the candidate
+            return run(args, input=input, **kwargs)
         prompts.append(input)
         baseline = input.split("\nspec.cu:\n")[-1]
         Path(args[args.index("--output-last-message") + 1]).write_text(baseline)
