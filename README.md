@@ -77,12 +77,12 @@ The LLM compiles the whole `step` (forward, backward and the Adam update) into 4
 
 | | Lemma, verified (4 launches) | PyTorch eager | `torch.compile` |
 |---|---:|---:|---:|
-| Time per step | **0.100 ms** | 0.322 ms | 0.189 ms |
+| Time per step | **0.075 ms** | 0.249 ms | 0.236 ms (best run 0.185) |
 | Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
 | Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
 | First step, CUDA cached | 3.5 s | 0.1 s | 0.7 s |
 
-FP32 on the RTX 5090, TF32 off. Median time per step over 1000 steps, then the median of five runs, alternating the three. Every step reads the loss back with `.item()`, as the example does. The weights and the Adam moments a step returns stay on the GPU, and the next step reads them where they are; only the loss comes back. Per step the GPU spends 13 µs in Lemma's 4 kernels and 23 µs in the 17 of `torch.compile`; the rest is host time on both sides. The first step re-runs the Bend proof (about 3 s); with an empty cache it also waits for the LLM, about a minute. [Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
+FP32 on the RTX 5090, TF32 off. Median time per step over 1000 steps, then the median of ten runs, alternating the three; Lemma stayed within 0.074–0.076 ms, `torch.compile` varied between 0.18 and 0.27 ms from run to run. Every step reads the loss back with `.item()`, as the example does. The weights and the Adam moments a step returns stay on the GPU, and the next step reads them where they are; only the loss comes back. Per step the GPU spends 13 µs in Lemma's 4 kernels and 23 µs in the 17 of `torch.compile`; the rest is host time on both sides. Lemma reuses its walk of the Python state the step reads (`model`, `opt`, their settings) while every object it read is unchanged, so a changed `opt.lr` still makes a new trace. The first step re-runs the Bend proof (about 3 s); with an empty cache it also waits for the LLM, about a minute. [Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
 
 
 

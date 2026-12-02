@@ -10,8 +10,8 @@ in the core calculus: the spec.
 The spec is lowered naively to the flat IR and written next to your code
 (`.lemma/<name>-<hash>/`). If `candidate.cu` is present, the compiler lifts it
 to the same IR and derives a certificate for any changed equations. Bend
-checks the certificate before admission. An unproved candidate falls back to
-the reference implementation.
+checks the certificate before admission. An unproved candidate goes back to
+the LLM with the reason, and if none is proved the call raises.
 """
 from __future__ import annotations
 
@@ -120,10 +120,48 @@ def _method_dependencies(obj):
                 pending.extend(body.__code__.co_names)
 
 
-def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], tuple, str | None]:
-    """Collect tensor handles and snapshot the Python settings the trace specializes on."""
+def _identities(d) -> tuple:
+    return tuple(zip(d.keys(), map(id, d.values())))
+
+
+def _function_state(fn) -> tuple:
+    """What a walk reads of a user function: its code, defaults and captured values."""
+    return (fn.__code__, id(fn.__defaults__), id(fn.__kwdefaults__),
+            tuple(id(v) for _, v in _captures(fn)))
+
+
+def _class_state(cls) -> tuple:
+    """What `_method_dependencies` reads of a class: its MRO and their attributes."""
+    return cls.__mro__, tuple(_identities(c.__dict__) for c in cls.__mro__ if c is not object)
+
+
+def _holds(guards) -> bool:
+    """Is every object a walk read still as it was? Identity, not equality: a value
+    rebound to an equal one fails, which only costs a fresh walk."""
+    for kind, obj, saved in guards:
+        if kind == "vars":
+            now = (type(obj), _identities(vars(obj)))
+        elif kind == "dict":
+            now = _identities(obj)
+        elif kind == "list":
+            now = tuple(map(id, obj))
+        elif kind == "function":
+            now = _function_state(obj)
+        elif kind == "class":
+            now = _class_state(obj)
+        else:                            # "compiled"
+            now = obj.fn
+        if now != saved if kind != "compiled" else now is not saved:
+            return False
+    return True
+
+
+def discover(fn, bound: dict, guards: list | None = None) -> tuple[list[tuple[str, Tensor]], tuple, str | None]:
+    """Collect tensor handles and snapshot the Python settings the trace specializes on.
+    With `guards`, also list what the walk read, for `_holds` to check later."""
     from .nn import Module
     from .optim import Optimizer
+    guard = guards.append if guards is not None else lambda g: None
 
     cells: list[tuple[str, Tensor]] = []
     seen: dict[int, int] = {}
@@ -142,14 +180,22 @@ def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], tuple, str | No
             cells.append((path, obj))
             return Tensor, obj
         if type(obj) in (tuple, list):
+            if type(obj) is list:
+                guard(("list", obj, tuple(map(id, obj))))
             return type(obj), tuple(walk(x, f"{path}_{k}") for k, x in enumerate(obj))
         if type(obj) is dict or isinstance(obj, (Module, Optimizer)):
+            if type(obj) is dict:
+                guard(("dict", obj, _identities(obj)))
+            else:
+                guard(("vars", obj, (type(obj), _identities(vars(obj)))))
+                guard(("class", type(obj), _class_state(type(obj))))
             items = obj.items() if isinstance(obj, dict) else vars(obj).items()
             # Preserve insertion order: Python code may iterate through the entries.
             fields = tuple((walk(k, f"{path}_key"), walk(x, f"{path}_{k}")) for k, x in items)
             members = _method_dependencies(obj) if isinstance(obj, (Module, Optimizer)) else ()
             return type(obj), fields, tuple((n, walk(v, f"{path}_{n}")) for n, v in members)
         if isinstance(obj, Compiled):
+            guard(("compiled", obj, obj.fn))
             return walk(obj.fn, path)  # nested compiled calls are traced inline
         if inspect.isfunction(obj):
             # Lemma primitives implement the language. Only user Python functions
@@ -160,6 +206,7 @@ def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], tuple, str | No
                     return walk(obj.__wrapped__, path)
                 return obj
             env = _captures(obj)
+            guard(("function", obj, _function_state(obj)))
             env.extend((("defaults", obj.__defaults__), ("kwdefaults", obj.__kwdefaults__)))
             return obj, obj.__code__, tuple((n, walk(v, f"{path}_{n}")) for n, v in env)
         # Axis types and lemma's typed rearrange/einsum objects are language primitives.
@@ -174,6 +221,7 @@ def discover(fn, bound: dict) -> tuple[list[tuple[str, Tensor]], tuple, str | No
 
     roots = [(n, v) for n, v in bound.items() if not isinstance(v, Tensor)]
     roots.extend(_captures(fn))
+    guard(("function", fn, _function_state(fn)))
     roots.sort(key=lambda root: not isinstance(root[1], Module))  # prefer module paths for shared weights
     settings = tuple((name, walk(value, name)) for name, value in roots)
     return cells, settings, opaque
@@ -286,7 +334,7 @@ class Compiled:
             bound = dict(ba.arguments)
         from .nn import _refresh_list_parameters
         _refresh_list_parameters()
-        cells, settings, opaque = discover(self.fn, bound)
+        cells, settings, opaque = self._discover(bound)
         tensors = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)]
         # which handles hold the very same value: a trace would merge them into one input
         held = [id(v._v) for _, v in tensors] + [id(c._v) for _, c in cells]
@@ -318,6 +366,19 @@ class Compiled:
             return out
         self.last = k
         return k.run(bound)
+
+    def _discover(self, bound):
+        """`discover`, reusing the last walk when every object it read is unchanged. Only
+        for calls whose arguments are all tensors: other arguments are walked afresh."""
+        if any(not isinstance(v, Tensor) for v in bound.values()):
+            return discover(self.fn, bound)
+        cached = self.__dict__.get("_walk")
+        if cached is not None and _holds(cached[0]):
+            return cached[1]
+        guards = []
+        found = discover(self.fn, bound, guards)
+        self._walk = (guards, found) if found[2] is None else None
+        return found
 
     def _compile(self, args, kwargs, bound, cells):
         from . import control_compile, verify
