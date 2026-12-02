@@ -149,6 +149,46 @@ def test_the_digits_must_be_the_right_ones(monkeypatch):
     assert not check(spec, cand, monkeypatch).ok
 
 
+def digits(rows: int = 3, width: int = 4, by: int = 4, remainder_first: bool = False):
+    """ret[i] = x[i] * w[i] for i < 12, through a private tensor laid out (rows, width) and
+    read at the digits (i / by, i % by) of i."""
+    i, c, r = IVar("i"), IVar("c"), IVar("r")
+    inputs = [Input("x", (12,)), Input("w", (12,))]
+    spec = Program(inputs, [Def("ret", ("i",), (12,), Mul(Read("x", (i,)), Read("w", (i,))))], ["ret"])
+    position = plus(r, times(c, width)) if remainder_first else plus(times(c, width), r)
+    laid = Def("laid", ("c", "r"), (rows, width), Mul(Read("x", (position,)), Read("w", (position,))))
+    ret = Def("ret", ("i",), (12,), Read("laid", (IBin("//", i, IConst(by)), IBin("%", i, IConst(by)))))
+    return spec, Program(inputs, [laid, ret], ["ret"])
+
+
+def test_a_tensor_read_at_the_digits_of_an_index_is_joined_again(monkeypatch):
+    spec, cand = digits()
+    result = check(spec, cand, monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "qr_4" in result.certificate
+
+
+@pytest.mark.parametrize("near_miss", [
+    dict(rows=4, width=3),            # laid out three wide, read four wide
+    dict(by=3),                       # read at the digits of another base
+    dict(rows=6, width=2, by=2),      # the right digits of a layout that holds other elements
+])
+def test_digits_of_another_layout_are_refused(near_miss, monkeypatch):
+    if near_miss == dict(rows=6, width=2, by=2):
+        spec, cand = digits(**near_miss)
+        wrong = Def("laid", ("c", "r"), (6, 2), Read("x", (plus(times(IVar("c"), 2), IVar("r")),)))
+        cand = Program(cand.inputs, [wrong, cand.defs[1]], ["ret"])
+    else:
+        spec, cand = digits(**near_miss)
+    assert not check(spec, cand, monkeypatch).ok
+
+
+def test_division_with_remainder_is_stated_only_where_an_index_is_taken_apart():
+    spec, cand = digits()
+    assert "qr_4" in prove.claim(core.normalize(spec), core.normalize(cand)).text
+    assert "qr_" not in prove.claim(core.normalize(spec), core.normalize(spec)).text
+
+
 def test_the_block_facts_are_stated_only_for_candidates_that_sum_in_blocks():
     spec, cand = rows()
     assert "dm_4" in prove.claim(core.normalize(spec), core.normalize(cand)).text

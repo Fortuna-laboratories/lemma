@@ -13,6 +13,8 @@ bottom-up on its own, and every rewrite carries its Bend proof:
   * the same terms taken the other way, sum over r < b of sum over c < a of
     f(r + c * b), are first exchanged (`sum_swap`): that is a kernel whose
     b threads each take every b-th term, so that they read side by side;
+  * a read at (y / b) * b + y % b is a read at y (`qr_b`): what unfolding a
+    tensor laid out in the digits of an index leaves behind;
   * every sum, product and negation is flattened and sorted, treating whatever
     is not ring arithmetic (reads, sums, functions) as an atom (`algebra`).
 
@@ -59,8 +61,10 @@ class _Normalizer:
 
     def _norm(self, x, axes):
         em = self.em
-        if isinstance(x, (core.Const, core.Read)):
+        if isinstance(x, core.Const):
             return x, None
+        if isinstance(x, core.Read):
+            return self.rejoin(x)
         if isinstance(x, core.Fn):
             a, p = self.norm(x.a, axes)
             code = em.operation(x, "{}")
@@ -199,6 +203,39 @@ class _Normalizer:
             p = self.trans(outer, whole, final, p, again)
         return final, self.prover.named(outer, final, axes, p)
 
+    def rejoin(self, x):
+        """A read at (y / b) * b + y % b is a read at y, by division with remainder (`qr_b`).
+        Return the read with every such index joined, and the proof."""
+        em = self.em
+        known = {n for n, _ in self.prover.laws.declarations}
+        proof, current, u = None, x, "joined"
+        while True:
+            hit = None
+            for axis, i in enumerate(current.idx):
+                found = _joined(i)
+                if found is not None and f"qr_{found[2]}" in known:
+                    hit = axis, found
+                    break
+            if hit is None:
+                return current, proof
+            axis, (old, y, b, quotient_first) = hit
+
+            def at(new, current=current, axis=axis, old=old):
+                return core.Read(current.tensor, current.idx[:axis] + (_replace(current.idx[axis], old, new),)
+                                 + current.idx[axis + 1:])
+
+            times = IBin("*", IBin("//", y, IConst(b)), IConst(b))
+            rest = IBin("%", y, IConst(b))
+            equal = f"qr_{b}({em.i(y)})"
+            if not quotient_first:               # spelled y % b + (y / b) * b
+                standard = IBin("+", times, rest)
+                equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
+                         f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
+            step = (f"Equal.cong(Nat, R, {u} => {self.render(at(IVar(u)))}, {em.i(old)}, {em.i(y)}, {equal})")
+            after = at(y)
+            proof = self.trans(x, current, after, proof, step)
+            current = after
+
     def exchange(self, outer, axes):
         """`outer` is sum over r < b of (sum over c < a of e), with e read at r + c * b: each
         of b threads takes every b-th term. Exchanged, it is a sum taken in blocks, which
@@ -244,6 +281,25 @@ class _Normalizer:
         if steps is None:
             return y, p
         return z, self.trans(x, y, z, p, self.prover.named(y, z, axes, steps))
+
+
+def _joined(i):
+    """The first place in the index `i` where a number is written as its quotient by b
+    times b plus its remainder: (that expression, the number, b, whether the quotient
+    comes first)."""
+    if isinstance(i, IBin):
+        if i.op == "+":
+            for times, rest, first in ((i.a, i.b, True), (i.b, i.a, False)):
+                if (isinstance(rest, IBin) and rest.op == "%" and isinstance(rest.b, IConst)
+                        and times == IBin("*", IBin("//", rest.a, rest.b), rest.b)):
+                    return i, rest.a, rest.b.value, first
+        return _joined(i.a) or _joined(i.b)
+    if isinstance(i, core.IRead):
+        for x in i.idx:
+            found = _joined(x)
+            if found is not None:
+                return found
+    return None
 
 
 def _replace(i, old, new):

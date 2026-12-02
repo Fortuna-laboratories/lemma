@@ -24,9 +24,11 @@ The laws the gate obeys:
   G4  the model: every line of `AXIOMS` holds in the real numbers, and the
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
-      is the product of two others) and, only for a candidate that sums in
+      is the product of two others); only for a candidate that sums in
       blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
-      c and remainder r by b (`_hypotheses`, `_block_lengths`).
+      c and remainder r by b; and, only for programs that take an index
+      apart by b, `qr_b`: a number is its quotient by b times b plus its
+      remainder (`_hypotheses`, `_block_lengths`, `_digit_bases`).
 
 Trusted: Kernel.bend's definitions, Prelude.bend, `_Reifier`, `AXIOMS`, and
 Bend's checker (run with --check-only). Assumed of the caller: reads are in
@@ -416,7 +418,32 @@ def _hypotheses(em, spec):
         hyps.append((f"dm_{b}",
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
+    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
+        # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
+        # taken apart by b: it is what joins a tensor laid out in those digits back together.
+        size = f"n({_nat(em.sid[b])})"
+        hyps.append((f"qr_{b}",
+                     f"@k: Nat -> {{Nat.add(Nat.mul(io(0n, k, {size}), {size}), io(1n, k, {size})) == k : Nat}}"))
     return hyps
+
+
+def _digit_bases(p: Program) -> set[int]:
+    """The constants b by which `p` takes both a quotient and a remainder of an index."""
+    seen: dict[str, set[int]] = {"//": set(), "%": set()}
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op in seen and isinstance(i.b, IConst) and i.b.value > 1:
+                seen[i.op].add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return seen["//"] & seen["%"]
 
 
 def _block_lengths(p: Program) -> set[int]:
