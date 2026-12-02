@@ -310,6 +310,22 @@ class Tensor[*Axes]:
         groups = [[d] for d in range(s)] + [list(range(s, e + 1))] + [[d] for d in range(e + 1, self.ndim)]
         return regroup(self, groups)
 
+    def unflatten(self, dim, sizes) -> "Tensor":
+        """Split one axis into several, row-major: the inverse of `flatten` over those axes."""
+        self._real("unflatten")
+        axis = self._dim(dim)
+        sizes = tuple(int(s) for s in sizes)
+        if not sizes or any(s < 1 for s in sizes) or core._size(sizes) != self.shape[axis]:
+            raise ValueError(f"unflatten: sizes {list(sizes)} do not multiply to {self.shape[axis]}")
+        v = self._v
+        shape = self.shape[:axis] + sizes + self.shape[axis + 1:]
+
+        def element(*i):
+            merged = core.flat_index(i[axis:axis + len(sizes)], sizes)
+            return Read(v.name, i[:axis] + (merged,) + i[axis + len(sizes):])
+
+        return Tensor(build(shape, element, [v]))
+
     def pick(self, index: "Tensor") -> "Tensor":
         """out[*bs] = self[*bs, index[*bs]]: an in-bounds lookup along the last axis."""
         self._real("pick")

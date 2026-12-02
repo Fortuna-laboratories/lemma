@@ -15,8 +15,30 @@ def _affine[*Bs, I, O](x: Tensor[*Bs, I], weight: Tensor[O, I], bias: Tensor[O])
     return einsum[*Bs, O](x, weight) + bias
 
 
+def linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+    """x @ weight.T + bias, with the weight stored (out, in) as PyTorch stores it."""
+    return _linear(x, weight) if bias is None else _affine(x, weight, bias)
+
+
 def relu(x: Tensor) -> Tensor:
     return x.relu()
+
+
+def silu(x: Tensor) -> Tensor:
+    """x * sigmoid(x)."""
+    return x / (1.0 + (-x).exp())
+
+
+def embedding(weight: Tensor, index: Tensor) -> Tensor:
+    """out[*bs, j] = weight[index[*bs], j]: one row of the table per index."""
+    weight._real("embedding")
+    if index.kind != "index":
+        raise TypeError("embedding needs an index tensor")
+    if weight.ndim != 2:
+        raise ValueError("embedding: the table has two axes (rows, features)")
+    w, y = weight._v, index._v
+    return Tensor(build(index.shape + weight.shape[1:],
+                        lambda *i: core.Read(w.name, (core.IRead(y.name, i[:-1]), i[-1])), [w, y]))
 
 
 def _center_logits(x: Tensor, dim: int) -> Tensor:
