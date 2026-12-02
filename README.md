@@ -1,6 +1,20 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.svg">
+    <img src="docs/logo/flare-regular-light.svg" alt="Lemma" width="360">
+  </picture>
+</p>
+
 # Lemma: A stochastically-compiled ML-library
 
 **Lemma is a tiny PyTorch-style ML library. It uses an LLM as a stochastic compiler that writes optimized kernels and it formally verifies the correctness**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
+    <img src="docs/speedup-light.svg" alt="Bar chart: Lemma is 1.3× to 3.3× faster than torch.compile and PyTorch eager across ten benchmarks on an RTX 5090" width="640">
+  </picture>
+</p>
 
 
 > [!CAUTION]
@@ -30,7 +44,7 @@ But how do we trust the code they write? *Formal verification!*
 
 The literature calls this *translation validation*: proving that the optimized code is equivalent to the spec it was compiled from.
 
-In Lemma we use [Bend](https://github.com/bendlang/bend) as the programing language to formally verify the equivalence of two different scripts. Proofs are over real $ (\R) $ arithmetic, not float32; what stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
+In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming language to formally verify the equivalence of two different scripts. Proofs are over real ($\mathbb{R}$) arithmetic, not float32; what stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
 
 > [!NOTE]
 > There are other translation verifiers out there such as [Volta](https://arxiv.org/abs/2511.12638), [LARK](https://arxiv.org/abs/2611.02028) and [ProofWright](https://arxiv.org/abs/2511.12294), check them out! They verify GPU kernels one at a time, each against its own spec. Lemma instead is an ML library that compiles with an LLM and formally verifies the correctness. 
@@ -73,19 +87,22 @@ x, y = lm.rand(4, 1, 28, 28), lm.tensor([2, 4, 3, 7])
 for i in range(10):
     print(i, step(x, y).item())
 ```
-As you can see, you don't need to specify the device or how the tensors ought to de sharded accross multiple devices (although multi-device verification is not ready yet). That's because the Lemma code is just a spec-- a constraint that the efficient cuda code must follow, but all the hardware optimizations are left to the harness.
+That's because the Lemma code is just a spec-- a constraint that the efficient CUDA code must follow, but all the LLM optimizations are left to the harness.
+That's why for example you don't need to specify the device. The LLM figures that out.
 
-### Let's run it!
-Now let's run the training-run above and see how it compares against PyTorch 
+> [!NOTE]
+> I only have one GPU for now, but multi-GPU is where Lemma should shine: you write the Lemma code, the LLM picks the sharding, and the verifier proves it correct. Multi-GPU support isn't ready yet. 
+
+### But how fast is Lemma?
+Very fast! here is the training run above against PyTorch 
 |Test done on a 5090 | Lemma | PyTorch eager | `torch.compile` |
 |---|---:|---:|---:|
-| Time per step | **0.075 ms** | 0.249 ms | 0.185 |
+| Time per step | **0.075 ms** | 0.249 ms | 0.185 ms |
 | Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
 | Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
 
 [Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
 
-> [!NOTE]
 > You can also use types to statically analyze the code, this way your LSP can catch the errors before you even run the code! See [docs/typing.md](docs/typing.md) for the same example written strongly typed and mixed.
 
 ### Example Compiling a toy transformer inference loop
@@ -105,7 +122,7 @@ layer = TransformerLayer(features=16, head=8, hidden=32)
 outputs = replay(lm.rand(2, 8, 16), layer)
 ```
 
-The code above an $ O(N^3) $ complexity if compiled naiively. The Lemma compiler however finds the optimization (KV-caching) and the verifier correctly verifies that the new $ O(N^2) $ algorithm is a valid solution.
+The code above has an $O(N^3)$ complexity if compiled naively. The Lemma compiler however finds the optimization (KV-caching) and the verifier correctly verifies that the new $O(N^2)$ algorithm is a valid solution.
 
 | Test done on a 5090 | Time | Lemma speedup |
 |---|---:|---:|
