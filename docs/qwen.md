@@ -78,8 +78,8 @@ RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyT
 
 | | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|---:|
-| Decode, per token | 2.54 ms | 25.2 ms | **1.95 ms** | 5.17 ms | 5.01 ms |
-| 24-token prompt, one pass | 19.6 ms | 35.5 ms | **3.31 ms** | 5.20 ms | 6.10 ms |
+| Decode, per token | 2.54 ms | 24.9 ms | **1.95 ms** | 5.17 ms | 5.01 ms |
+| 24-token prompt, one pass | 19.6 ms | 35.1 ms | **3.31 ms** | 5.20 ms | 6.10 ms |
 
 `torch.compile` and PyTorch eager run the twin in `examples/torch_qwen.py`, with the same fixed-length cache as Lemma; the `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.04 and 1.95 ms per token, 3.35 and 3.31 ms for the prompt). Hugging Face is `transformers` with its own growing cache. The naive lowering is not proved against anything: it is the specification itself, one launch per tensor.
 
