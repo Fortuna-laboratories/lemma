@@ -128,6 +128,8 @@ def torch_backend(mode, runs, context, variants):
                                                 torch.tensor([position], device=device),
                                                 where.cos, where.sin, where.causal, where.slots, keys, values)
                     token = int(logits.argmax())
+                    if mark:             # CUDA graphs reuse their output memory: keep the cache
+                        keys, values = keys.clone(), values.clone()
                     if k:
                         samples.append((perf_counter() - start) * 1e3)
                     if position >= len(prompt) - 1:

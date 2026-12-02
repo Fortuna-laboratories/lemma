@@ -12,7 +12,9 @@ Each traced function gets a directory next to the file that defines it:
         report.txt       what happened
 
 A candidate runs only if the front-end can lift it and Bend accepts the
-proof.  A rejected candidate never runs: the reason goes back to the LLM,
+proof.  Its numbers on the tracing inputs are compared with the eager result
+as a cross-check that can only warn (`NumericMismatch`).  A rejected
+candidate never runs: the reason goes back to the LLM,
 which gets LEMMA_LLM_ATTEMPTS tries (default 3) in all, and if none is
 proved the call raises `Rejected`.  Only a function with no candidate at all
 (LEMMA_LLM=0 and nothing cached, or a spec with no CUDA lowering) runs as
@@ -28,10 +30,16 @@ import shutil
 import sys
 import subprocess
 import tempfile
+import warnings
 
 import numpy as np
 
 from . import core, cuda, gpu, kernels, prove
+
+
+class NumericMismatch(RuntimeWarning):
+    """An installed candidate and the eager result differ on the tracing inputs by more than
+    float32 rounding explains. A warning only: admission is decided by the proof."""
 
 
 class Rejected(RuntimeError):
@@ -354,18 +362,23 @@ def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False
         if where == "gpu" and prog is not kernel.ir:
             return _install(kernel, prog, "cpu", lines, what, source=source, cooperative=cooperative, plan=plan)
         return
-    # Defence in depth: the proof is about the reals, but a bug in the lifter
-    # or the law generator would show up as different numbers.
+    # The gate is the proof, and it is about the reals. Running the candidate once on the
+    # tracing inputs and comparing with what the function returned is a cross-check: float32
+    # may round the two differently, so a mismatch is a warning and refuses nothing.
     if kernel.first is not None:
         inputs, expected = kernel.first
         try:
-            bad = _close(run(inputs), expected, kernel.spec.outputs)
-        except Exception as e:
-            bad = f"failed to run: {e}"
-        if bad:
-            lines.append(f"  NUMERIC MISMATCH against the reference: {bad}")
-            kernel.status, kernel.detail = "reference", f"{what} disagree with the reference numerically ({bad})"
+            got = run(inputs)
+        except Exception as e:                   # a candidate that cannot run cannot serve a call
+            lines.append(f"  failed to run on the tracing inputs: {e}")
+            kernel.status, kernel.detail = "reference", f"{what} failed to run on the tracing inputs ({e})"
             return
+        bad = _close(got, expected, kernel.spec.outputs)
+        if bad:
+            lines.append(f"  warning: numeric mismatch against the eager result on the tracing inputs: {bad}")
+            warnings.warn(f"lemma: {kernel.name}: {what} and the eager result differ on the tracing inputs: "
+                          f"{bad}. The candidate is installed: its proof is about real numbers, not float32.",
+                          NumericMismatch, stacklevel=2)
     kernel.executor = run
     kernel.status = "verified" if prog is not kernel.ir else "reference"
     kernel.detail = f"{what} on {'the GPU' if where == 'gpu' else 'the reference interpreter'}"

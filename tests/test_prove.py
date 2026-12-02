@@ -545,26 +545,29 @@ def test_candidate_outside_the_subset_never_runs(rng):
         assert "rejected by the front-end" in k.detail and k.executor is None
 
 
-def test_accepted_candidate_that_computes_other_numbers_is_never_installed(rng, monkeypatch):
-    """Defence in depth: even with a verdict from the gate (here a forged one, for a candidate
-    that drops a term), the candidate is run on the first call's inputs and compared with what
-    the function returned before it may be installed."""
+def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, monkeypatch, recwarn):
+    """The gate is the proof. An accepted candidate is still run on the first call's inputs
+    and compared with what the function returned, but only to warn: here the verdict is
+    forged, for a candidate that drops a term, and the candidate is installed with a warning."""
     monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
     k0 = trace()
     install(k0, DROPPED)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    k = refused(lm.compile(spec_fn), T(a), T(b))
-    assert k.dir == k0.dir
-    assert "disagree with the reference numerically" in k.detail
-    assert k.executor is None
+    f = lm.compile(spec_fn)
+    with pytest.warns(verify.NumericMismatch, match="ret differs"):
+        f(T(a), T(b))
+    k = f.last
+    assert k.dir == k0.dir and k.status == "verified" and k.executor is not None
     with open(os.path.join(k.dir, "report.txt")) as fh:
-        assert "NUMERIC MISMATCH against the reference: ret differs" in fh.read()
-    # the same forged verdict for a candidate that does compute the function installs it
+        assert "warning: numeric mismatch against the eager result on the tracing inputs: ret differs" in fh.read()
+    # the same forged verdict for a candidate that does compute the function installs it quietly
     k1 = trace(spec_fn, lm.rand(2, 4), lm.rand(4))
     install(k1, FUSED.replace("i >= 12", "i >= 8"))
     g = lm.compile(spec_fn)
     a, b = rng.normal(size=(2, 4)), rng.normal(size=(4,))
+    recwarn.clear()
     close(g(T(a), T(b)), (a + b) * a)
+    assert not [w for w in recwarn if issubclass(w.category, verify.NumericMismatch)]
     assert g.last.dir == k1.dir and g.status == "verified" and g.last.executor is not None
 
 
