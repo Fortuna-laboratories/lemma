@@ -30,19 +30,33 @@ def fresh(prefix: str = "a") -> str:
 
 class Value:
     """An immutable tensor value: a definition plus its evaluated elements."""
-    __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "data", "stop_gradient", "__weakref__")
+    __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "_data", "device", "stop_gradient",
+                 "__weakref__")
 
-    def __init__(self, shape, kind, data, vars=None, body=None, parents=None, *, stop_gradient=False):
+    def __init__(self, shape, kind, data, vars=None, body=None, parents=None, *, stop_gradient=False,
+                 device=None):
         self.name = fresh("t")
         self.shape = tuple(shape)
         self.kind = kind
-        self.data = data
+        self._data = data
+        self.device = device        # a gpu.Resident, when a compiled call left the elements on the GPU
         self.vars = vars
         self.body = body
         self.stop_gradient = stop_gradient
         self.parents = parents or {}
         if _TRACE:
             (_TRACE[-1].values if body is not None else _TRACE[-1].literals).append(self)
+
+    @property
+    def data(self):
+        """The elements on the host, downloaded the first time they are asked for."""
+        if self._data is None and self.device is not None:
+            self._data = self.device.download(self.shape, core.real_dtype())
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        self._data = value
 
     def as_def(self) -> Def:
         return Def(self.name, self.vars, self.shape, self.body)
@@ -133,7 +147,8 @@ class Tensor[*Axes]:
         if _TRACE:
             self._v = other._v           # the tracer needs to see where the value came from
         else:
-            self._v = Value(other.shape, other.kind, other._v.data)   # a value of its own, no history
+            # a value of its own, no history; elements left on the GPU stay there
+            self._v = Value(other.shape, other.kind, other._v._data, device=other._v.device)
 
     def _with_axes(self, axes) -> "Tensor":
         return Tensor(self._v, axes)

@@ -211,6 +211,8 @@ class Kernel:
         return inputs
 
     def run(self, bound: dict):
+        if getattr(self.executor, "resident", None) is not None:
+            return self._run_resident(bound)
         inputs = self.inputs(bound)
         if self.executor is not None:
             out = self.executor(inputs)
@@ -224,11 +226,37 @@ class Kernel:
                 what._v = v
             else:
                 rets[what] = Tensor(v)
+        return self._returned(rets)
+
+    def _returned(self, rets):
         if self.ret is None:
             return None
         if self.ret == "one":
             return rets[0]
         return tuple(rets[k] for k in range(self.ret))
+
+    def _run_resident(self, bound: dict):
+        """Run on the GPU and leave the results there. A tensor whose elements an earlier
+        call left on the GPU is read in place, so state a step updates never leaves it."""
+        def given(v):
+            return v.device if v.device is not None else v.data
+        inputs = {}
+        for inp, (how, what) in zip(self.spec.inputs, self.sources):
+            inputs[inp.name] = (given(bound[what]._v) if how == "arg" else
+                                given(what._v) if how == "cell" else what)
+        out = self.executor.resident(inputs)
+        rets = {}
+        for name, (how, what) in zip(self.spec.outputs, self.sinks):
+            r, shape = out[name], self.spec.shape_of(name)
+            if isinstance(r, np.ndarray):
+                v = Value(shape, "real", np.asarray(r, dtype=core.real_dtype()).reshape(shape))
+            else:
+                v = Value(shape, "real", None, device=r)
+            if how == "cell":
+                what._v = v
+            else:
+                rets[what] = Tensor(v)
+        return self._returned(rets)
 
 
 class Compiled:
