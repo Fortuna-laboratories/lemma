@@ -21,59 +21,58 @@ __global__ void norm1(float* t6, const float* x, const float* layer_ln1) {
     t6[t * 896 + i] = x[t * 896 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln1[i];
 }
 
-// lemma: shape pq 896 24 28
-// lemma: shape pk 128 24 28
-// lemma: shape pv 128 24 28
+// lemma: shape pq 896 24 32
+// lemma: shape pk 128 24 32
+// lemma: shape pv 128 24 32
 // lemma: shape t20 24 2 7 64
 // lemma: shape t12 24 2 64
 // lemma: shape t9 24 2 64
 
 // Queries, keys and values. One block per output column, so its weight row is read from
-// memory once: 28 lanes each take 32 terms of the row for all 24 tokens, then 24 lanes
-// each add the 28 partial sums of one token and the bias.
+// memory once. Lane r takes every 32nd term of the row for each of the 24 tokens, so the
+// 32 lanes read 32 neighbouring weights at each step; then 24 lanes each add the 32
+// partial sums of one token and the bias.
 // lemma: launch project grid 896 block 32
 __global__ void project(float* t20, float* t12, float* t9, const float* t6,
                         const float* layer_q_weight, const float* layer_q_bias,
                         const float* layer_k_weight, const float* layer_k_bias,
                         const float* layer_v_weight, const float* layer_v_bias) {
-    __shared__ float pq[672];
-    __shared__ float pk[672];
-    __shared__ float pv[672];
+    __shared__ float pq[768];
+    __shared__ float pk[768];
+    __shared__ float pv[768];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
+    int r = threadIdx.x;
+    for (int t = 0; t < 24; t++) {
+        float s = 0.0f;
+        for (int c = 0; c < 28; c++) s += t6[t * 896 + c * 32 + r] * layer_q_weight[o * 896 + c * 32 + r];
+        pq[t * 32 + r] = s;
+    }
+    if (o < 128) {
         for (int t = 0; t < 24; t++) {
-            float s = 0.0f;
-            for (int r = 0; r < 32; r++) s += t6[t * 896 + c * 32 + r] * layer_q_weight[o * 896 + c * 32 + r];
-            pq[t * 28 + c] = s;
-        }
-        if (o < 128) {
-            for (int t = 0; t < 24; t++) {
-                float sk = 0.0f;
-                float sv = 0.0f;
-                for (int r = 0; r < 32; r++) {
-                    sk += t6[t * 896 + c * 32 + r] * layer_k_weight[o * 896 + c * 32 + r];
-                    sv += t6[t * 896 + c * 32 + r] * layer_v_weight[o * 896 + c * 32 + r];
-                }
-                pk[t * 28 + c] = sk;
-                pv[t * 28 + c] = sv;
+            float sk = 0.0f;
+            float sv = 0.0f;
+            for (int c = 0; c < 28; c++) {
+                sk += t6[t * 896 + c * 32 + r] * layer_k_weight[o * 896 + c * 32 + r];
+                sv += t6[t * 896 + c * 32 + r] * layer_v_weight[o * 896 + c * 32 + r];
             }
+            pk[t * 32 + r] = sk;
+            pv[t * 32 + r] = sv;
         }
     }
     __syncthreads();
-    if (c < 24) {
-        float s = layer_q_bias[o];
-        for (int p = 0; p < 28; p++) s += pq[c * 28 + p];
-        t20[c * 896 + o] = s;
+    if (r < 24) {
+        float q = layer_q_bias[o];
+        for (int p = 0; p < 32; p++) q += pq[r * 32 + p];
+        t20[r * 896 + o] = q;
         if (o < 128) {
             float sk = layer_k_bias[o];
             float sv = layer_v_bias[o];
-            for (int p = 0; p < 28; p++) {
-                sk += pk[c * 28 + p];
-                sv += pv[c * 28 + p];
+            for (int p = 0; p < 32; p++) {
+                sk += pk[r * 32 + p];
+                sv += pv[r * 32 + p];
             }
-            t12[c * 128 + o] = sk;
-            t9[c * 128 + o] = sv;
+            t12[r * 128 + o] = sk;
+            t9[r * 128 + o] = sv;
         }
     }
 }
@@ -167,27 +166,25 @@ __global__ void mix(float* t43, const float* t41, const float* t9) {
     t43[i] = v;
 }
 
-// lemma: shape po 896 24 28
+// lemma: shape po 896 24 32
 // lemma: shape t45 24 896
 
 // The attention output and its residual, one block per column as in project.
 // lemma: launch attention_out grid 896 block 32
 __global__ void attention_out(float* t45, const float* t43, const float* layer_o_weight, const float* x) {
-    __shared__ float po[672];
+    __shared__ float po[768];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
-        for (int t = 0; t < 24; t++) {
-            float s = 0.0f;
-            for (int r = 0; r < 32; r++) s += layer_o_weight[o * 896 + c * 32 + r] * t43[t * 896 + c * 32 + r];
-            po[t * 28 + c] = s;
-        }
+    int r = threadIdx.x;
+    for (int t = 0; t < 24; t++) {
+        float s = 0.0f;
+        for (int c = 0; c < 28; c++) s += layer_o_weight[o * 896 + c * 32 + r] * t43[t * 896 + c * 32 + r];
+        po[t * 32 + r] = s;
     }
     __syncthreads();
-    if (c < 24) {
-        float s = 0.0f;
-        for (int p = 0; p < 28; p++) s += po[c * 28 + p];
-        t45[c * 896 + o] = x[c * 896 + o] + s;
+    if (r < 24) {
+        float total = 0.0f;
+        for (int p = 0; p < 32; p++) total += po[r * 32 + p];
+        t45[r * 896 + o] = x[r * 896 + o] + total;
     }
 }
 
@@ -211,58 +208,56 @@ __global__ void norm2(float* t52, const float* t45, const float* layer_ln2) {
     t52[t * 896 + i] = t45[t * 896 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln2[i];
 }
 
-// lemma: shape pu 4864 24 28
-// lemma: shape pg 4864 24 28
+// lemma: shape pu 4864 24 32
+// lemma: shape pg 4864 24 32
 // lemma: shape t59 24 4864
 
 // The gated hidden layer: both projections of a column in one block, then SiLU and the product.
 // lemma: launch hidden grid 4864 block 32
 __global__ void hidden(float* t59, const float* t52, const float* layer_up_weight, const float* layer_gate_weight) {
-    __shared__ float pu[672];
-    __shared__ float pg[672];
+    __shared__ float pu[768];
+    __shared__ float pg[768];
     int o = blockIdx.x;
-    int c = threadIdx.x;
-    if (c < 28) {
-        for (int t = 0; t < 24; t++) {
-            float su = 0.0f;
-            float sg = 0.0f;
-            for (int r = 0; r < 32; r++) {
-                su += layer_up_weight[o * 896 + c * 32 + r] * t52[t * 896 + c * 32 + r];
-                sg += layer_gate_weight[o * 896 + c * 32 + r] * t52[t * 896 + c * 32 + r];
-            }
-            pu[t * 28 + c] = su;
-            pg[t * 28 + c] = sg;
+    int r = threadIdx.x;
+    for (int t = 0; t < 24; t++) {
+        float su = 0.0f;
+        float sg = 0.0f;
+        for (int c = 0; c < 28; c++) {
+            su += layer_up_weight[o * 896 + c * 32 + r] * t52[t * 896 + c * 32 + r];
+            sg += layer_gate_weight[o * 896 + c * 32 + r] * t52[t * 896 + c * 32 + r];
         }
+        pu[t * 32 + r] = su;
+        pg[t * 32 + r] = sg;
     }
     __syncthreads();
-    if (c < 24) {
+    if (r < 24) {
         float u = 0.0f;
         float g = 0.0f;
-        for (int p = 0; p < 28; p++) {
-            u += pu[c * 28 + p];
-            g += pg[c * 28 + p];
+        for (int p = 0; p < 32; p++) {
+            u += pu[r * 32 + p];
+            g += pg[r * 32 + p];
         }
-        t59[c * 4864 + o] = g / (1.0f + expf(-g)) * u;
+        t59[r * 4864 + o] = g / (1.0f + expf(-g)) * u;
     }
 }
 
-// lemma: shape pd 896 24 64
+// lemma: shape pd 896 24 76
 
-// Back to the model width, plus the residual: 64 lanes of 76 terms per column and token.
-// lemma: launch down grid 896 block 64
+// Back to the model width, plus the residual: 76 lanes, each taking every 76th term.
+// lemma: launch down grid 896 block 76
 __global__ void down(float* ret, const float* t59, const float* layer_down_weight, const float* t45) {
-    __shared__ float pd[1536];
+    __shared__ float pd[1824];
     int o = blockIdx.x;
-    int c = threadIdx.x;
+    int r = threadIdx.x;
     for (int t = 0; t < 24; t++) {
         float s = 0.0f;
-        for (int r = 0; r < 76; r++) s += layer_down_weight[o * 4864 + c * 76 + r] * t59[t * 4864 + c * 76 + r];
-        pd[t * 64 + c] = s;
+        for (int c = 0; c < 64; c++) s += layer_down_weight[o * 4864 + c * 76 + r] * t59[t * 4864 + c * 76 + r];
+        pd[t * 76 + r] = s;
     }
     __syncthreads();
-    if (c < 24) {
+    if (r < 24) {
         float total = 0.0f;
-        for (int p = 0; p < 64; p++) total += pd[c * 64 + p];
-        ret[c * 896 + o] = t45[c * 896 + o] + total;
+        for (int p = 0; p < 76; p++) total += pd[r * 76 + p];
+        ret[r * 896 + o] = t45[r * 896 + o] + total;
     }
 }
