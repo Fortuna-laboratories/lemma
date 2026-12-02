@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import control, core, gpu, prove
+from lemma import control, core, gpu, prove, verify
 from lemma.compiler import Compiled
 from examples import transformer as block
 from conftest import HAVE_BEND, close
-from proposal import compile_proposal, group_iterations
+from proposal import compile_proposal, group_iterations, refused_proposal
 
 
 def _inputs(n, rng, batch=1):
@@ -120,9 +120,9 @@ def test_stale_cache_is_rejected_even_when_outputs_match(which, rng, monkeypatch
             assert not np.allclose(result.numpy(), want)
         else:
             close(result, want)
-    compiled = compile_proposal(block.parallel, stale, (zeros, layer), monkeypatch)
-    assert compiled.status == "reference" and "candidate not proven" in compiled.last.detail
-    assert compiled.last.executor is None
+    k = refused_proposal(block.parallel, stale, (zeros, layer), monkeypatch)
+    assert "candidate not proven" in k.detail
+    assert k.executor is None
 
 
 def _projected_tokens(program, weight, width):
@@ -291,6 +291,7 @@ def test_saved_cuda_with_wrong_attention_value_is_rejected(rng):
     assert read_value in source
     wrong = source.replace(read_value, "(q / d) * t87[(i * 3)]", 1)
     x, layer = _inputs(3, rng)
-    f = _compile_saved_replay(wrong, lm.zeros(*x.shape), layer)
-    assert f.status == "reference" and "candidate not proven" in f.last.detail
-    assert f.last.candidate is None
+    with pytest.raises(verify.Rejected) as e:
+        _compile_saved_replay(wrong, lm.zeros(*x.shape), layer)
+    assert "candidate not proven" in e.value.kernel.detail
+    assert e.value.kernel.candidate is None

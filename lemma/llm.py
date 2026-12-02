@@ -9,7 +9,28 @@ import textwrap
 from . import clang, cuda, kernels
 
 
-def _propose_kernels_per_tensor(fn, ir, baseline):
+def _retry(rejected):
+    """The part of the prompt that hands back what the verifier refused. Each
+    request is a fresh conversation, so the last candidate is sent in full."""
+    if not rejected:
+        return ""
+    last, why = rejected[-1]
+    earlier = "".join(f"- {r.splitlines()[0]}\n" for _, r in rejected[:-1])
+    return f"""
+This is attempt {len(rejected) + 1}. The verifier refused your previous CUDA, so it did not run.
+{"Earlier attempts were refused for:" + chr(10) + earlier if earlier else ""}Your previous CUDA:
+
+{last}
+
+Why the verifier refused it:
+
+{why}
+
+Fix that and return the whole corrected translation unit.
+"""
+
+
+def _propose_kernels_per_tensor(fn, ir, baseline, rejected=()):
     try:
         source = textwrap.dedent(inspect.getsource(fn))
     except (OSError, TypeError):
@@ -36,14 +57,15 @@ spec.lm:
 
 spec.cu:
 {baseline}
-"""
+""" + _retry(rejected)
     return _request(prompt)
 
 
-def propose(fn, ir, baseline):
+def propose(fn, ir, baseline, rejected=()):
+    """CUDA for one specialization. `rejected` lists earlier (candidate, reason) pairs the verifier refused."""
     if clang.binary() is None:
         # Without clang only the older format can be read back: one kernel per tensor.
-        return _propose_kernels_per_tensor(fn, ir, baseline)
+        return _propose_kernels_per_tensor(fn, ir, baseline, rejected)
     try:
         source = textwrap.dedent(inspect.getsource(fn))
     except (OSError, TypeError):
@@ -54,7 +76,7 @@ Return only the full CUDA translation unit, without Markdown or commentary.
 spec.lm says what every tensor equals and is the correctness reference. spec.cu is its
 naive lowering, one launch per tensor. Your CUDA replaces all of spec.cu. It is read back
 into equations, proved equal to spec.lm, and then compiled and run on the GPU exactly as
-you wrote it. If it is not understood or not proved, the slow version runs instead.
+you wrote it. If it is not understood or not proved, nothing runs: you get the reason back.
 
 Per call the host uploads the inputs, runs your launches in order and downloads the
 outputs. At these sizes a launch costs several microseconds whatever it computes, and a
@@ -99,7 +121,7 @@ spec.lm:
 
 spec.cu:
 {baseline}
-"""
+""" + _retry(rejected)
     return _request(prompt)
 
 

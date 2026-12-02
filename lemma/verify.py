@@ -6,17 +6,24 @@ Each traced function gets a directory next to the file that defines it:
         spec.lm          the spec, in the core calculus
         spec.cu          its naive lowering to CUDA (what a candidate must beat)
         candidate.cu     CUDA written by an LLM            (optional)
+        rejected-N.cu    a refused attempt, kept to read   (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
 
 A candidate runs only if the front-end can lift it and Bend accepts the
-proof.  Anything else leaves the function running as written.
+proof.  A rejected candidate never runs: the reason goes back to the LLM,
+which gets LEMMA_LLM_ATTEMPTS tries (default 3) in all, and if none is
+proved the call raises `Rejected`.  Only a function with no candidate at all
+(LEMMA_LLM=0 and nothing cached, or a spec with no CUDA lowering) runs as
+written.
 """
 from __future__ import annotations
 
 from pathlib import Path
+import itertools
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -25,6 +32,15 @@ import tempfile
 import numpy as np
 
 from . import core, cuda, gpu, kernels, prove
+
+
+class Rejected(RuntimeError):
+    """No candidate for a compiled function was proved, and none will run in its place.
+    `kernel` is the specialization that was refused; its `detail` says why."""
+
+    def __init__(self, message, kernel=None):
+        super().__init__(message)
+        self.kernel = kernel
 
 
 def _cache_base(fn):
@@ -132,38 +148,61 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
+    ask = d is not None and os.environ.get("LEMMA_LLM", "1") != "0"
+    budget = int(os.environ.get("LEMMA_LLM_ATTEMPTS", 3))
+    rejected: list[tuple[str, str]] = []      # (candidate, why the verifier refused it)
+    asked = 0
     generated = False
-    generation_error = None
-    if src is None and d and os.environ.get("LEMMA_LLM", "1") != "0":
-        from . import llm
-        try:
-            src = llm.propose(fn, spec.text(), baseline)
-            if not src:
-                raise ValueError("empty model response")
-            generated = True
-            lines.append("proposed by Codex")
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            src = None
-            generation_error = f"LLM generation failed: {e}"
-            lines.append(generation_error)
     certificate = None
-    if src is None:
-        kernel.status, kernel.detail = "reference", generation_error or "no candidate"
-        if device == "gpu" and gpu.available():
-            _install(kernel, spec, "gpu", lines, "naive kernels")
-    else:
-        certificate = _candidate(kernel, d, src, device, lines, own=own)
-        if generated and kernel.status == "verified":
-            # Publish only a complete, verified file. Preserve concurrent proposals.
+    failure = None
+    while True:
+        if src is None:
+            if not ask or asked >= budget:
+                break
+            from . import llm
+            asked += 1
             try:
-                with tempfile.NamedTemporaryFile(mode="w", dir=d) as draft:
-                    draft.write(src)
-                    draft.flush()
-                    os.link(draft.name, os.path.join(d, "candidate.cu"))
-            except FileExistsError:
+                src = llm.propose(fn, spec.text(), baseline, rejected)
+                if not src:
+                    raise ValueError("empty model response")
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                failure = f"LLM generation failed: {e}"
+                lines.append(failure)
+                break
+            generated, own = True, False
+            lines.append(f"proposed by Codex (attempt {asked} of {budget})")
+        kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
+        certificate = _candidate(kernel, d, src, device, lines, own=own)
+        if kernel.status == "verified":
+            break
+        reason = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
+        rejected.append((src, reason))
+        lines.append(f"rejected: {kernel.detail}")
+        if d:                        # kept for diagnosis; never read back as a candidate
+            try:
+                _write(os.path.join(d, f"rejected-{len(rejected)}.cu"), src)
+            except OSError:
                 pass
+        src, generated, certificate = None, False, None
+    if kernel.status == "verified":
+        if generated:
+            # Publish only a complete, verified file. It replaces a cached candidate that was refused.
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
+                    draft.write(src)
+                os.replace(draft.name, os.path.join(d, "candidate.cu"))
             except OSError as e:
                 lines.append(f"could not cache generated candidate: {e}")
+    elif rejected or failure:
+        why = "; ".join(r.split("\n", 1)[0] for _, r in rejected) or failure
+        if failure and rejected:
+            why += f"; {failure}"
+        kernel.status, kernel.detail = "rejected", f"no candidate was proved ({why})"
+    elif device == "gpu" and gpu.available():
+        kernel.status, kernel.detail = "reference", "no candidate"
+        _install(kernel, spec, "gpu", lines, "naive kernels")
+    else:
+        kernel.status, kernel.detail = "reference", "no candidate"
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -179,6 +218,8 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         _write(os.path.join(d, "report.txt"), "\n".join(lines) + "\n")
     if not os.environ.get("LEMMA_QUIET"):
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
+    if kernel.status == "rejected":
+        raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
 
 
 def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
@@ -210,6 +251,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
+        kernel.rejection = _explain(spec, cand, r)
         lines.append(r.output)
         return
     lines.append(f"  bend: {r.reason}")
@@ -218,6 +260,61 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
              plan=plan)
     return r.certificate
+
+
+def _explain(spec, cand, r, limit=2000) -> str | None:
+    """What the LLM is told when Bend refuses: the tensor whose equation failed, as the spec
+    and as its CUDA define it, then the end of Bend's own message."""
+    parts = []
+    failed = re.search(r" of eq_(\w+)$", r.reason)
+    if failed:
+        name = failed[1]
+        given = set(spec.outputs) | ({d.name for d in spec.defs} & {d.name for d in cand.defs})
+        mine, theirs = _inlined(cand, name, given), _inlined(spec, name, given)
+        if mine is not None and theirs is not None:
+            parts.append(
+                f"Bend could not prove that your {name} equals the spec's. Inside this equation every other "
+                "output and every tensor you named after the spec is taken as given, so the right side must "
+                "reach the left by algebra alone (associativity, commutativity, distributivity, the usual "
+                "laws of exp, log, recip and relu): no inequalities, no floating-point reasoning.\n"
+                f"The spec:  {core.print_def(theirs)[:limit]}\n"
+                f"Your CUDA, as read back:  {core.print_def(mine)[:limit]}")
+    if r.output:
+        parts.append("Bend said (end of its message):\n" + r.output[-limit:])
+    return "\n\n".join(parts) or None
+
+
+def _inlined(p, name, given, depth=6):
+    """`name`'s definition with the tensors not in `given` written out, for reading only."""
+    defs = {d.name: d for d in p.defs}
+    if name not in defs:
+        return None
+    fresh = (f"u{k}" for k in itertools.count())
+
+    def expand(x, m, left):
+        """x with index variables renamed by m and private reads written out."""
+        idx = lambda e: core.subst_i(e, m)
+        if isinstance(x, core.Read):
+            at = tuple(map(idx, x.idx))
+            d = defs.get(x.tensor)
+            if d is None or x.tensor in given or left == 0:
+                return core.Read(x.tensor, at)
+            return expand(d.body, dict(zip(d.vars, at)), left - 1)
+        if isinstance(x, core.Reduction):
+            v = next(fresh)
+            return type(x)(v, x.size, expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(expand(x.a, m, left), expand(x.b, m, left))
+        if isinstance(x, core.Neg):
+            return core.Neg(expand(x.a, m, left))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, expand(x.a, m, left))
+        if isinstance(x, core.Select):
+            return core.Select(idx(x.i), idx(x.j), expand(x.a, m, left), expand(x.b, m, left))
+        return core.subst(x, m)
+
+    d = defs[name]
+    return core.Def(d.name, d.vars, d.shape, expand(d.body, {}, depth))
 
 
 def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False, plan=None) -> None:

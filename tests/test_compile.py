@@ -1159,11 +1159,13 @@ def test_llm_on_cache_miss(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("reply", ["invalid CUDA", None])
-def test_llm_fallback(monkeypatch, reply):
+def test_llm_failure_raises_instead_of_running_unverified(monkeypatch, reply):
     from pathlib import Path
-    from lemma import llm
+    from lemma import llm, verify
+    asked = []
 
-    def propose(*args):
+    def propose(fn, ir, baseline, rejected=()):
+        asked.append(len(rejected))
         if reply is None:
             raise FileNotFoundError("codex")
         return reply
@@ -1171,6 +1173,112 @@ def test_llm_fallback(monkeypatch, reply):
     monkeypatch.delenv("LEMMA_LLM")
     monkeypatch.setattr(llm, "propose", propose)
     compiled = lm.compile(lambda x: x * x)
+    with pytest.raises(verify.Rejected) as e:
+        compiled(T([2.]))
+    assert asked == ([0, 1, 2] if reply else [0])      # three attempts, each told about the ones before
+    assert e.value.kernel.executor is None and compiled.last is None
+    assert not Path(e.value.kernel.dir, "candidate.cu").exists()
+
+
+def test_rejection_goes_back_to_the_llm(monkeypatch):
+    """The verifier's reason reaches the next prompt, and the repaired candidate is installed and cached."""
+    from pathlib import Path
+    from lemma import llm, verify
+    prompts = []
+    run = llm.subprocess.run
+
+    def codex(args, *, input=None, **kwargs):
+        if "--output-last-message" not in args:      # Bend, checking the candidate
+            return run(args, input=input, **kwargs)
+        prompts.append(input)
+        baseline = input.split("\nspec.cu:\n")[1].split("\nThis is attempt")[0]
+        reply = "invalid CUDA" if len(prompts) == 1 else baseline
+        Path(args[args.index("--output-last-message") + 1]).write_text(reply)
+
+    def square(x):
+        return x * x
+
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(llm.subprocess, "run", codex)
+    compiled = lm.compile(square)
+    close(compiled(T([3.])), [9.])
+    assert compiled.status == "verified" and len(prompts) == 2
+    assert "This is attempt 2" in prompts[1] and "invalid CUDA" in prompts[1]
+    assert "rejected by the front-end" in prompts[1]
+    assert Path(compiled.last.dir, "candidate.cu").read_text() != "invalid CUDA"
+    report = Path(compiled.last.dir, "report.txt").read_text()
+    assert "attempt 1 of 3" in report and "attempt 2 of 3" in report
+
+
+def test_a_refused_cached_candidate_is_replaced_by_a_repaired_one(monkeypatch):
+    from pathlib import Path
+    from lemma import llm
+    def square(x):
+        return x * x
+
+    first = lm.compile(square)
+    first(T([1.]))
+    cached = Path(first.last.dir, "candidate.cu")
+    cached.write_text("invalid CUDA")
+    seen = []
+
+    def propose(fn, ir, baseline, rejected=()):
+        seen.append(rejected)
+        return baseline
+
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(llm, "propose", propose)
+    compiled = lm.compile(square)
     close(compiled(T([2.])), [4.])
-    assert compiled.status == "reference"
-    assert not Path(compiled.last.dir, "candidate.cu").exists()
+    assert compiled.status == "verified"
+    assert len(seen) == 1 and seen[0][0][0] == "invalid CUDA"
+    assert cached.read_text() != "invalid CUDA"
+
+
+SCALE = 2.0
+
+
+def test_a_reused_walk_still_sees_every_change(monkeypatch):
+    """The walk of the function's Python state is reused only while everything it read is
+    unchanged: a rebound global or closure value, a list that grew, a module attribute,
+    a method replaced on the class."""
+    from lemma import compiler
+    walks = []
+    real = compiler.discover
+    monkeypatch.setattr(compiler, "discover", lambda *a, **k: walks.append(1) or real(*a, **k))
+
+    class Scaled(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.factor = 3.0
+
+        def __call__(self, x):
+            return x * self.factor
+
+    model, extra, offset = Scaled(), [], 1.0
+
+    @lm.compile
+    def f(x):
+        y = model(x) * SCALE + offset
+        for t in extra:
+            y = y + t
+        return y
+
+    def check(expected):
+        close(f(T([1.0, 2.0])), expected)
+
+    check([7.0, 13.0])
+    check([7.0, 13.0])
+    assert len(walks) == 1                      # the second call reused the walk
+    global SCALE
+    SCALE = 1.0
+    check([4.0, 7.0])
+    offset = 0.0                                # a closure cell rebound
+    check([3.0, 6.0])
+    extra.append(T([10.0, 20.0]))
+    check([13.0, 26.0])
+    model.factor = 1.0
+    check([11.0, 22.0])
+    Scaled.__call__ = lambda self, x: x * 0.0   # the class changed
+    check([10.0, 20.0])
+    SCALE = 2.0

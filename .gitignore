@@ -11,3 +11,4 @@ __pycache__/
 **/.lemma/*/PROOF.skeleton.bend
 **/.lemma/*/candidate.lm
 **/.lemma/*/PROOF.auto.bend
+examples/.lemma/training_init.npz

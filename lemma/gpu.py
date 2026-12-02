@@ -9,6 +9,7 @@ from .core import Program
 BLOCK = 256
 _TO_DEVICE, _TO_HOST = 1, 2          # cudaMemcpyKind
 _CHUNK = 16384                       # elements staged before their upload is started
+_ABSENT = object()
 
 
 def available() -> bool:
@@ -17,6 +18,28 @@ def available() -> bool:
         return cp.cuda.runtime.getDeviceCount() > 0
     except Exception:
         return False
+
+
+class Resident:
+    """The elements of one tensor that a compiled call left on the device: `n` elements
+    of `alloc` from `offset` on. Nothing writes them again (each call's results get an
+    allocation of their own), so the next call can read them where they are."""
+    __slots__ = ("alloc", "offset", "n", "stream")
+
+    def __init__(self, alloc, offset: int, n: int, stream):
+        self.alloc, self.offset, self.n, self.stream = alloc, offset, n, stream
+
+    @property
+    def ptr(self) -> int:
+        return self.alloc.data.ptr + self.offset * 4
+
+    def download(self, shape, dtype) -> np.ndarray:
+        import cupy as cp
+        host = np.empty(max(self.n, 1), dtype=np.float32)
+        self.stream.synchronize()            # the launches that write it were queued there
+        if self.n:
+            cp.cuda.runtime.memcpy(host.ctypes.data, self.ptr, self.n * 4, _TO_HOST)
+        return host[:self.n].astype(dtype, copy=False).reshape(shape)
 
 
 class _Packed:
@@ -120,9 +143,20 @@ class GpuProgram:
         self.scratch = _Packed(cp, {name: n for name, n in produced.items() if name not in self.results.sizes},
                                np.float32)
         self.uploaded: dict[str, object] = {}     # input -> the array whose elements the device holds
+        self.pending = None          # an event after the last uploads `resident` queued from the host mirror
         buffers = {**self.reals.views, **self.indices.views, **self.scratch.views, **self.results.views}
         self.calls = [(kernel, (grid,), (block,), tuple(buffers[a] for a in args))
                       for _, args, kernel, grid, block in self.launches]
+        # For `resident`: where each launch argument lives, as (pack or None for the
+        # results, offset in elements). Inputs may instead be found where a call left them.
+        where = {}
+        for pack in (self.reals, self.indices, self.scratch):
+            for name, off in pack.offset.items():
+                where[name] = (pack, off)
+        for name, off in self.results.offset.items():
+            where[name] = (None, off)
+        self.arguments = [(kernel, (grid,), (block,), tuple((a, *where[a]) for a in args))
+                          for _, args, kernel, grid, block in self.launches]
 
     def __call__(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         stream = self.cp.cuda.get_current_stream()
@@ -134,6 +168,7 @@ class GpuProgram:
             raise
         for kernel, grid, block, args in self.calls:
             kernel(grid, block, args)
+        self.pending = None
         if stream.ptr:
             stream.synchronize()         # only the default stream makes the copy below wait
         self.results.copy(_TO_HOST)      # a blocking copy: every upload and every launch has finished
@@ -143,6 +178,34 @@ class GpuProgram:
                 kind = self.reals if name in self.reals.sizes else self.indices
                 out[name] = kind.slot(name).astype(np.float32)
         return out
+
+    def resident(self, inputs: dict) -> dict:
+        """Like a call, but the results stay on the device: each output is a `Resident`
+        in an allocation of this call's own, and is downloaded only if it is read. An
+        input may be a `Resident` from an earlier call: its kernels then read it in place."""
+        cp = self.cp
+        stream = cp.cuda.get_current_stream()
+        found = {n: g.ptr for n, g in inputs.items() if isinstance(g, Resident)}
+        try:
+            self._upload({n: g for n, g in inputs.items() if n not in found})
+        except BaseException:
+            stream.synchronize()
+            self.uploaded.clear()
+            raise
+        out = cp.empty(max(self.results.total, 1), dtype=np.float32)
+        base = out.data.ptr
+        for kernel, grid, block, args in self.arguments:
+            kernel(grid, block, tuple(np.uint64(found[a] if a in found else
+                                                 base + off * 4 if pack is None else
+                                                 pack.device.data.ptr + off * pack.dtype.itemsize)
+                                      for a, pack, off in args))
+        self.pending = stream.record()   # nothing waited for the uploads: the next one must
+        results = {name: Resident(out, off, self.results.sizes[name], stream)
+                   for name, off in self.results.offset.items()}
+        for name in self.prog.outputs:   # an output that is an input passed straight through
+            if name not in results:
+                results[name] = inputs[name]
+        return results
 
     def preload(self, inputs: dict[str, np.ndarray]) -> None:
         """Put these inputs on the device ahead of a call. With `immutable_inputs`, a
@@ -162,14 +225,18 @@ class GpuProgram:
         stream = self.cp.cuda.get_current_stream().ptr
         staged = {id(self.reals): None, id(self.indices): None}        # the span of each pack not yet queued
         for i in self.inputs:
-            given = inputs[i.name]
             pack = self.indices if i.kind == "index" else self.reals
             span = staged[id(pack)]
-            if self.immutable_inputs and self.uploaded.get(i.name) is given:
+            given = inputs.get(i.name, _ABSENT)
+            if given is _ABSENT or (self.immutable_inputs and self.uploaded.get(i.name) is given):
+                # Not uploaded: still on the device, or (`resident`) read where a call left it.
                 if span is not None:                                   # do not copy this one along
                     pack.copy(_TO_DEVICE, span, stream)
                     staged[id(pack)] = None
                 continue
+            if self.pending is not None:  # the host mirror may still be on its way to the device
+                self.pending.synchronize()
+                self.pending = None
             a = np.asarray(given)
             if i.kind == "index" and i.bound is not None and a.size and (a.min() < 0 or a.max() >= i.bound):
                 raise IndexError(f"input {i.name}: values must be in [0, {i.bound})")

@@ -66,6 +66,14 @@ def test_one_thread_per_element():
     assert plan.buffers == {"o": 4}
 
 
+def test_a_scalar_output_keeps_the_spec_shape():
+    """One element stored at position 0 is the 0-d output the spec asks for, not a [1] tensor."""
+    prog, _ = lifted(one("""    float s = 0.0f;
+    for (int k = 0; k < 128; k++) s += b[k];
+    o[0] = s;""", block=1), {"o": ()})
+    assert prog.defs[-1].shape == () and text(prog) == ["def o[] = sum[v0:128](b[v0])"]
+
+
 def test_the_older_prologue_reads_the_same_way():
     src = one("""    int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 4) return;

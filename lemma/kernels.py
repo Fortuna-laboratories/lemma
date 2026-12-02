@@ -602,7 +602,9 @@ class _Kernel:
                 self.fail(f"the output {buf.name} is written once, whole, by a single store")
             name = self.L.name(buf)
             d = Def(name, tuple(v for v, _ in order) or (self.L.fresh(),), shape, s.value)
-            want = self.L.out_shapes.get(buf.name) or self.L.unit.shapes.get(buf.name.split("@")[0])
+            # An output takes the spec's shape, even a 0-d one: () is a shape, not a missing one.
+            want = (self.L.out_shapes[buf.name] if buf.name in self.L.out_shapes
+                    else self.L.unit.shapes.get(buf.name.split("@")[0]))
             if want is None and len(d.vars) == 1:
                 want = _digits(d)       # private memory without a declared shape: the layout its value uses
             if want is not None and want != shape:

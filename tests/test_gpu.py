@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, cuda, gpu, nn, optim, prove
+from lemma import core, cuda, gpu, nn, optim, prove, verify
 import lemma.nn.functional as F
 
 from conftest import HAVE_BEND, T
@@ -186,7 +186,7 @@ def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
 
 def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch, rng):
     """`010` is 8 in C, so this kernel sums 8 of the 10 columns.  The front-end refuses
-    the literal, and a compiled call still returns the sum over all 10 columns."""
+    the literal, and the compiled call raises instead of running anything."""
     monkeypatch.setenv("LEMMA_DEVICE", "auto")
 
     def rowsum(a):
@@ -199,9 +199,60 @@ def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch
     with open(os.path.join(k0.dir, "candidate.cu"), "w") as fh:
         fh.write(candidate)
     f = lm.compile(rowsum)
-    for _ in range(3):
-        a = rng.uniform(1.0, 2.0, size=(3, 10))
-        np.testing.assert_allclose(f(T(a)).numpy(), a.sum(1), **F32)
-    assert f.last.dir == k0.dir
-    assert f.status == "reference" and "rejected by the front-end" in f.last.detail and "number '01'" in f.last.detail
-    assert f.last.executor is None
+    with pytest.raises(verify.Rejected) as e:
+        f(T(rng.uniform(1.0, 2.0, size=(3, 10))))
+    k = e.value.kernel
+    assert k.dir == k0.dir
+    assert "rejected by the front-end" in k.detail and "number '01'" in k.detail
+    assert k.executor is None
+
+
+def _adam_run(steps):
+    lm.manual_seed(0)
+    model = nn.Linear(6, 3)
+    opt = optim.Adam(model.parameters(), lr=0.01)
+
+    @lm.compile
+    def step(x, y):
+        opt.zero_grad()
+        loss = F.cross_entropy(model(x), y)
+        loss.backward()
+        opt.step()
+        return loss
+
+    x, y = lm.rand(4, 6), lm.tensor([0, 2, 1, 2])
+    losses = [step(x, y) for _ in range(steps)]
+    return step, model, opt, losses
+
+
+def test_training_state_stays_on_the_gpu_between_steps(monkeypatch):
+    """The weights and the moments a step returns are read in place by the next step and
+    come back to the host only when asked for, with the same values as the interpreter."""
+    monkeypatch.setenv("LEMMA_DEVICE", "cpu")
+    _, ref_model, ref_opt, ref_losses = _adam_run(5)
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    step, model, opt, losses = _adam_run(5)
+    assert step.last.executor is not None
+    for t in (model.weight, opt.m[0], opt.b1t, losses[-1]):
+        assert t._v.device is not None and t._v._data is None      # nothing downloaded yet
+    for got, want in zip(losses, ref_losses):
+        np.testing.assert_allclose(got.item(), want.item(), **F32)
+    for got, want in [(model.weight, ref_model.weight), (model.bias, ref_model.bias),
+                      (opt.m[0], ref_opt.m[0]), (opt.v[1], ref_opt.v[1]), (opt.b2t, ref_opt.b2t)]:
+        np.testing.assert_allclose(got.numpy(), want.numpy(), **F32)
+
+
+def test_an_earlier_result_is_not_overwritten_by_a_later_call(monkeypatch):
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+
+    @lm.compile
+    def double(a):
+        return a * 2.0
+
+    first = double(T(np.arange(8.0)))   # the tracing call: computed on the host
+    second = double(first)
+    third = double(second)              # reads the second result in place
+    assert second._v.device is not None and third._v.device is not None
+    np.testing.assert_allclose(first.numpy(), np.arange(8.0) * 2, **F32)
+    np.testing.assert_allclose(second.numpy(), np.arange(8.0) * 4, **F32)
+    np.testing.assert_allclose(third.numpy(), np.arange(8.0) * 8, **F32)

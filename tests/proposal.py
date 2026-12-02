@@ -1,8 +1,10 @@
 """Supply deterministic backend proposals and exercise the real compiler proof gates."""
 from dataclasses import replace
 
+import pytest
+
 import lemma as lm
-from lemma import control, control_compile, core, cuda, llm
+from lemma import control, control_compile, core, cuda, llm, verify
 
 
 def trace_program(fn, args):
@@ -34,8 +36,16 @@ def compile_proposal(reference, streaming, args, monkeypatch):
     source = candidate_source(streaming, args)
     with monkeypatch.context() as patch:
         patch.setenv("LEMMA_LLM", "1")
-        patch.setattr(llm, "propose", lambda fn, ir, baseline: source)
+        patch.setattr(llm, "propose", lambda fn, ir, baseline, rejected=(): source)
         return trace_program(reference, args)
+
+
+def refused_proposal(reference, streaming, args, monkeypatch):
+    """Like `compile_proposal` for a reply the verifier must refuse: every attempt
+    gets the same reply, the call raises, and the refused specialization is returned."""
+    with pytest.raises(verify.Rejected) as e:
+        compile_proposal(reference, streaming, args, monkeypatch)
+    return e.value.kernel
 
 
 def group_iterations(monkeypatch, factor):

@@ -10,7 +10,7 @@ import lemma as lm
 from lemma import core, cuda, gpu, prove
 from examples import causal_conv as conv
 from conftest import HAVE_BEND, close
-from proposal import candidate_source, compile_proposal, trace_program
+from proposal import candidate_source, compile_proposal, refused_proposal, trace_program
 
 
 needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
@@ -97,10 +97,10 @@ def test_correct_outputs_with_a_stale_continuation_are_rejected(monkeypatch):
     args = tuple(lm.zeros(2) for _ in tokens), decay, gain, lm.zeros(2)
     # Even the incorrect cache agrees on the tracing batch.
     _assert_outputs(_stale_cache(*args), _geometric_oracle(args))
-    f = compile_proposal(conv.geometric_parallel, _stale_cache, args, monkeypatch)
-    assert f.status == "reference" and "bend rejected the proof" in f.last.detail, f.last.detail
-    assert f.last.executor is None
-    assert not (Path(f.last.dir) / "candidate.cu").exists()
+    k = refused_proposal(conv.geometric_parallel, _stale_cache, args, monkeypatch)
+    assert "bend rejected the proof" in k.detail, k.detail
+    assert k.executor is None
+    assert not (Path(k.dir) / "candidate.cu").exists()
     # Nonzero data separates the continuations while every visible token agrees.
     other = tokens, decay, gain, seed
     *outputs, stale = _stale_cache(*other)

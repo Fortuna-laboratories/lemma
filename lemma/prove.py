@@ -452,6 +452,101 @@ def _block_lengths(p: Program) -> set[int]:
     return found
 
 
+@dataclass(frozen=True, slots=True)
+class Folded(Read):
+    """In a candidate definition, a copy of the definition of a tensor the candidate
+    claims, at an index: the CUDA stored a value and used it again. The obligations read
+    the tensor there; `term` is what the candidate wrote. Untrusted: the glue proves
+    `term` equal to the read, from the candidate's own equation for that tensor."""
+    term: Expr = Const(0.0)
+
+
+def fold(defs: list[Def], claimed) -> dict[str, Expr]:
+    """For each definition of `defs` (canonical, in order), its body with every copy of an
+    earlier claimed definition, instantiated at indices that are this definition's own
+    variables or constants inside the claimed tensor, replaced by a `Folded` read."""
+    claimed = set(claimed)
+    patterns: list[Def] = []
+    out = {}
+    for d in defs:
+        ranges = dict(zip(d.vars, d.shape))
+        out[d.name] = _fold(d.body, patterns, ranges) if patterns else d.body
+        if d.name in claimed and not isinstance(d.body, (Read, Const)):
+            patterns.append(d)
+    return out
+
+
+def _fold(x: Expr, patterns: list[Def], ranges: dict[str, int]) -> Expr:
+    for p in patterns:
+        sub: dict[str, IExpr] = {}
+        if _match(p.body, x, set(p.vars), sub, {}, ranges) and len(sub) == len(p.vars):
+            ok = all(sub[v].value < n if isinstance(sub[v], IConst) else ranges[sub[v].name] <= n
+                     for v, n in zip(p.vars, p.shape))
+            if ok:
+                return Folded(p.name, tuple(sub[v] for v in p.vars), x)
+    if isinstance(x, (Add, Mul)):
+        return type(x)(_fold(x.a, patterns, ranges), _fold(x.b, patterns, ranges))
+    if isinstance(x, Neg):
+        return Neg(_fold(x.a, patterns, ranges))
+    if isinstance(x, Fn):
+        return Fn(x.name, _fold(x.a, patterns, ranges))
+    if isinstance(x, Select):
+        return Select(x.i, x.j, _fold(x.a, patterns, ranges), _fold(x.b, patterns, ranges))
+    if isinstance(x, core.Reduction):
+        return type(x)(x.var, x.size, _fold(x.body, patterns, ranges), _fold(x.init, patterns, ranges))
+    return x
+
+
+def _match(p: Expr, x: Expr, holes: set, sub: dict, alpha: dict, ranges: dict) -> bool:
+    """Does `x` equal `p` with its free variables `holes` replaced by `sub`? Each hole takes
+    a free variable of the definition being folded (a key of `ranges`) or a constant."""
+    if type(p) is not type(x):
+        return False
+    if isinstance(p, Const):
+        return p.value == x.value
+    if isinstance(p, Read):
+        return (p.tensor == x.tensor and len(p.idx) == len(x.idx)
+                and all(_match_i(a, b, holes, sub, alpha, ranges) for a, b in zip(p.idx, x.idx)))
+    if isinstance(p, (Add, Mul)):
+        return _match(p.a, x.a, holes, sub, alpha, ranges) and _match(p.b, x.b, holes, sub, alpha, ranges)
+    if isinstance(p, Neg):
+        return _match(p.a, x.a, holes, sub, alpha, ranges)
+    if isinstance(p, Fn):
+        return p.name == x.name and _match(p.a, x.a, holes, sub, alpha, ranges)
+    if isinstance(p, Select):
+        return (_match_i(p.i, x.i, holes, sub, alpha, ranges) and _match_i(p.j, x.j, holes, sub, alpha, ranges)
+                and _match(p.a, x.a, holes, sub, alpha, ranges) and _match(p.b, x.b, holes, sub, alpha, ranges))
+    if isinstance(p, core.Reduction):
+        return (p.size == x.size and _match(p.init, x.init, holes, sub, alpha, ranges)
+                and _match(p.body, x.body, holes, sub, {**alpha, p.var: x.var}, ranges))
+    return False
+
+
+def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dict) -> bool:
+    if isinstance(p, IVar):
+        if p.name in alpha:
+            return x == IVar(alpha[p.name])
+        if p.name not in holes:
+            return False
+        if not (isinstance(x, IConst) or (isinstance(x, IVar) and x.name in ranges and x.name not in alpha.values())):
+            return False
+        if p.name in sub:
+            return sub[p.name] == x
+        sub[p.name] = x
+        return True
+    if type(p) is not type(x):
+        return False
+    if isinstance(p, IConst):
+        return p.value == x.value
+    if isinstance(p, IBin):
+        return (p.op == x.op and _match_i(p.a, x.a, holes, sub, alpha, ranges)
+                and _match_i(p.b, x.b, holes, sub, alpha, ranges))
+    if isinstance(p, IRead):
+        return (p.tensor == x.tensor and len(p.idx) == len(x.idx)
+                and all(_match_i(a, b, holes, sub, alpha, ranges) for a, b in zip(p.idx, x.idx)))
+    return False
+
+
 def _laws(spec, cand, *, cuts=False):
     em = _Emitter(spec, cand, cuts)
     sdefs = {d.name: d for d in spec.defs}
@@ -486,10 +581,13 @@ def _laws(spec, cand, *, cuts=False):
     for d in spec.defs:
         if d.name not in em.claimed or d.name in todo:
             out.append(em.define(d, "S"))
-    out.append("# The candidate's temporaries (C_) and the laws' right sides.")
-    for d in cand.defs:
+    out.append("# The candidate's temporaries (C_) and the laws' right sides. Where the candidate")
+    out.append("# recomputes a tensor it claims, the right side reads that tensor (`fold`).")
+    canonical = [core.canon(d) for d in cand.defs]
+    folded = fold(canonical, em.claimed)
+    for d in canonical:
         if d.name in em.temps or d.name in todo:
-            out.append(em.define(d, "C"))
+            out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
 
     hyps = _hypotheses(em, spec)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
