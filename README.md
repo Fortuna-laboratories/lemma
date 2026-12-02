@@ -140,10 +140,10 @@ Median ms per call on the RTX 5090, FP32, with the input and weights already on 
 
 | Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|
-| Generating, per token | 2.54 ms | **1.95 ms** | 5.17 ms | 5.01 ms |
-| Reading a 24-token prompt | 19.6 ms | **3.31 ms** | 5.20 ms | 6.10 ms |
+| Generating, per token | **1.87 ms** | 1.95 ms | 5.05 ms | 4.99 ms |
+| Reading a 24-token prompt | 3.66 ms | **3.11 ms** | 4.96 ms | 5.78 ms |
 
-Here `torch.compile` still wins. Generating a token is mostly reading 2 GB of weights, and the proved kernels read them at about 1 TB/s where cuBLAS reads at 1.6. Reading a whole prompt is a matrix product, and Lemma has no proved tiled one yet. Without the LLM's CUDA, Lemma's own naive lowering takes 25 ms per token.
+Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
 
 The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
 
