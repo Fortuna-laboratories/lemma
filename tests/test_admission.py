@@ -43,3 +43,11 @@ def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
 def test_matching_nonfinite_values_cannot_admit_a_candidate(value):
     outputs = {"loss": np.asarray(value)}
     assert "nonfinite" in verify._close(outputs, outputs, ["loss"])
+
+
+def test_rounding_is_allowed_for_at_the_scale_of_the_tensor():
+    """A float32 sum near zero carries the rounding of terms as large as its neighbours."""
+    reference = {"x": np.array([48.0, 0.0036, -3.0])}
+    assert verify._close({"x": np.array([48.0, 0.0036 + 2e-5, -3.0])}, reference, ["x"]) is None
+    assert "differs" in verify._close({"x": np.array([48.0, 0.0036 + 2e-3, -3.0])}, reference, ["x"])
+    assert "differs" in verify._close({"x": np.array([2e-3])}, {"x": np.array([1e-3])}, ["x"])

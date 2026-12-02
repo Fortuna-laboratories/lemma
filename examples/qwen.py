@@ -220,3 +220,24 @@ class Qwen:
             if position >= len(tokens) - 1:
                 out.append(int(np.argmax(logits.numpy())))
         return out[len(tokens):]
+
+
+if __name__ == "__main__":
+    import sys
+    from time import perf_counter
+
+    from examples.qwen_weights import CONTINUATION, CONTINUATION_TOKENS, PROMPT, PROMPT_TOKENS
+
+    start = perf_counter()
+    model = Qwen()
+    generated = model.greedy(list(PROMPT_TOKENS), len(CONTINUATION_TOKENS), context=128)
+    print(f"prompt:    {PROMPT!r}")
+    print(f"generated: {generated}")
+    if tuple(generated) == CONTINUATION_TOKENS:
+        print(f"the tokens Hugging Face generates: {CONTINUATION!r}")
+    else:
+        sys.exit("these are not the tokens Hugging Face generates")
+    units = {"arrive": model.arrive(128), "decode": model.blocks[0][1], "logits": model.logits}
+    for name, unit in units.items():
+        print(f"{name}: {unit.last.status} ({unit.last.detail})")
+    print(f"{perf_counter() - start:.0f} s in all, tracing and proofs included")

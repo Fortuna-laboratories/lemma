@@ -329,6 +329,24 @@ def test_every_block_has_its_own_shared_memory():
              "past the end of a buffer of 2", {"o": (2, 2)})
 
 
+def test_a_block_fills_rows_of_its_own_memory():
+    """A loop over rows around a store at `row * lanes + lane`: the lane and the block enter
+    the position separately, so it is read as those two variables without a condition asking."""
+    body = """    __shared__ float h[6];
+    int row = blockIdx.x;
+    int lane = threadIdx.x;
+    for (int t = 0; t < 3; t++) h[t * 2 + lane] = m[t * 5 + row * 2 + lane];
+    __syncthreads();
+    o[row * 2 + lane] = h[lane] + h[2 + lane] + h[4 + lane];"""
+    src = one(body, block=2, grid=2, params="float* o, const float* m", before="// lemma: shape h 2 3 2\n")
+    assert text(lifted(src, {"o": (2, 2)})[0]) == [
+        "def h[v0:2, v1:3, v2:2] = m[v1, v0 * 2 + v2]",
+        "def o[v0:2, v1:2] = h[v0, 0, v1] + h[v0, 1, v1] + h[v0, 2, v1]"]
+    # two lanes of a block writing one element is still refused
+    rejected(one(body.replace("h[t * 2 + lane]", "h[t * 2]"), block=2, grid=2, params="float* o, const float* m"),
+             "write the same element|row-major", {"o": (2, 2)})
+
+
 @pytest.mark.parametrize(("src", "why"), [
     ("#ifdef __clang__\n" + MATVEC + "#endif\n", "preprocessor"),
     ("#include <math.h>\n" + MATVEC, "preprocessor|string|digraph"),

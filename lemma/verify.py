@@ -110,7 +110,10 @@ def _close(a: dict, b: dict, names) -> str | None:
         x, y = np.asarray(a[n], dtype=np.float64).reshape(-1), np.asarray(b[n], dtype=np.float64).reshape(-1)
         if not np.isfinite(x).all() or not np.isfinite(y).all():
             return f"{n} has a nonfinite candidate or reference value"
-        if not np.allclose(x, y, rtol=2e-3, atol=1e-5):
+        # An element is a float32 sum whose terms can be as large as the tensor's largest
+        # element while it is itself near zero, so rounding is allowed for at that scale too.
+        scale = float(np.max(np.abs(y), initial=0.0))
+        if np.any(np.abs(x - y) > 1e-5 + 2e-3 * np.abs(y) + 1e-5 * scale):
             return f"{n} differs by up to {np.max(np.abs(x - y)):.3g}"
     return None
 
@@ -222,6 +225,12 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
 
 
+# Accepted (specification, candidate) pairs of this process, per prover. Functions that
+# trace to the same specification and read the same candidate, such as the layers of one
+# model, are the same proof obligation: Bend is asked once.
+_PROVED: dict = {}
+
+
 def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     spec = kernel.ir
     plan = None
@@ -241,7 +250,12 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     except prove.Unsupported as e:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
         return
-    r = prove.check(spec, cand)
+    pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
+    r = _PROVED.get(pair)
+    if r is None:
+        r = prove.check(spec, cand)
+        if r.ok:
+            _PROVED[pair] = r
     l = r.obligations or l
     for f in ("Prelude.bend", "Lemmas.bend"):
         shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))

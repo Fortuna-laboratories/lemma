@@ -12,3 +12,4 @@ __pycache__/
 **/.lemma/*/candidate.lm
 **/.lemma/*/PROOF.auto.bend
 examples/.lemma/training_init.npz
+**/.lemma/*/rejected-*.cu

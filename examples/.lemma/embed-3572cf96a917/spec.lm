@@ -1,0 +1,4 @@
+input head_embedding: real[151936,896]
+input tokens: index[24] < 151936
+def ret[v0:24, v1:896] = head_embedding[tokens[v0], v1]
+output ret
