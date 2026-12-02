@@ -26,6 +26,8 @@ The literature calls this *translation validation*: proving that the optimized c
 - **The Lemma code itself can run.** The same Lemma code runs directly (without the LLM), and is lowered to the inefficient IR that the verifier proves equal to the LLM's CUDA.
 - **The LLM can compile a whole training step, not just a single kernel.** The verifier then proves that the LLM's CUDA computes the same updated weights and optimizer state as the Lemma code.
 
+Setup, design notes, the compilation pipeline and the trust boundaries are in [docs/](docs/README.md).
+
 # Results
 
 ## What the Lemma code looks like

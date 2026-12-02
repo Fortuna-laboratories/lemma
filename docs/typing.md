@@ -1,6 +1,6 @@
 # Typed Lemma
 
-The MLP example from the [README](../README.md#what-the-lemma-code-looks-like), written with static types. Types are optional; see [Types: optional, and real](../README.md#types-optional-and-real) for the rules.
+The MLP example from the [README](../README.md#what-the-lemma-code-looks-like), written with static types. Types are optional; the [rules](#types-optional-and-real) are below the examples.
 
 ## Strongly typed
 
@@ -80,3 +80,37 @@ x, y = lm.rand(4, 1, 28, 28), lm.tensor([2, 4, 3, 7])
 for i in range(10):
     print(i, step(x, y).item())
 ```
+
+## Types: optional, and real
+
+Types are never required. The compiler infers every shape anyway, because the proofs need them. Annotations are therefore checked assertions, and untyped, typed and mixed code all work together.
+
+When you do write them, they are ordinary Python types that a static checker (ty, pyright, mypy) can read:
+
+- **Axes are inline type parameters** (PEP 695): `def f[B, T, D](x: Tensor[B, T, D])`. There are no global axis declarations and no shape strings. Inside the body, axes are distinct opaque types, so a mismatched add or a wrong return shape is a type error.
+- **Using the same axis twice is allowed.** A square weight is `Linear[I, O]` with `I` and `O` bound to the same axis; self-attention is `attention` called with `T == S`.
+- **Variadic batch dims** use `*Bs`: `def __call__[*Bs](self, x: Tensor[*Bs, I]) -> Tensor[*Bs, O]`. This replaces einops' `...`.
+- **Einops with types.** Typed tensors already carry their axes, so you only state the output. Untyped tensors use the ordinary einops string, which spells out every axis:
+
+  | untyped (einops string) | typed |
+  |---|---|
+  | `einsum('b t d, b s d -> b t s', q, k)` | `einsum[B, T, S](q, k)` |
+  | `rearrange(x, 'b t d -> b d t')` | `rearrange[B, D, T](x)` |
+  | `rearrange(x, 'b h w c -> b (h w) c')` | `rearrange[B, Mul[H, W], C](x)` |
+  | `reduce(x, 'b t d -> b d', 'mean')` | `x.mean(T)` |
+
+  The typed form needs annotated inputs. In mixed code, annotate the function signature and the typed form works inside it.
+
+- **Where vanished axes go.** Every way an axis can disappear has exactly one meaning:
+  - `einsum` sums over an axis only if it appears in **at least two inputs** (a real contraction, as in matmul or attention). `einsum[B, T](q, k)` above is an error, because `S` only appears in `k`, and the compiler asks you to reduce it explicitly.
+  - Reducing an axis that only one tensor has is always written out, with its op: `x.sum(T)`, `x.max(T)`, `x.mean(T)`.
+  - `rearrange` never loses an axis; it only reorders or merges them with `Mul[...]`.
+  - An axis repeated within one input (`'i i -> i'`, a diagonal) is rejected; use an explicit `.diagonal(...)`.
+
+  One mistake goes uncaught: leaving a *shared* axis out of the output (dropping `B` from attention sums over the batch). The einops string has the same weakness.
+
+- **Helper types:** `Mul[H, W]` (a merged axis), `Index[Cls, B]` (shape `[B]`, values in `[0, Cls)`), `Scalar` (no axes), `Any` (one axis, don't care which).
+
+A type checker sees *which* axes a tensor has, but Python's type system has no arithmetic on sizes. Sizes (`784 == 1 * 28 * 28`), concatenation and merged-axis arithmetic are checked by the `lemma` compiler before anything runs.
+
+Known gaps: no checker accepts `...` as a type (use `*Etc`), and ty does not yet report axis conflicts across arguments (it unions them instead).

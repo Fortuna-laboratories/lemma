@@ -1,0 +1,11 @@
+# Verification boundaries
+
+What a proof does and does not cover, and what remains trusted.
+
+For two normalized IR programs, `from lemma import prove` and `result = prove.check(spec_ir, candidate_ir)` run the same verification directly. Read `result.ok` for the verdict and `result.reason` for the explanation. Proof search is bounded. An open goal can also mean that an equivalent rewrite is outside the prover's rules.
+
+- **Traced Python.** Shape, aliasing and supported Python settings specialize a trace. Scalar settings in closures, nested containers and supported helpers are part of the cache key. Opaque dependencies use uncached execution. Pass external state such as file contents, clock readings or random choices as arguments. Tensor values must stay inside tensor operations while tracing.
+- **Autodiff.** For indexed selection (`pick`), a Bend theorem establishes that the generated gradient sends each upstream value to the selected column. Its regression test checks the actual forward and reverse equations. For a general loss, `loss.backward(check=True)` compares new reverse gradients with two forward-mode directional derivatives at the current inputs before accumulating them. Inside a compiled function this numerical audit runs on the tracing call. It is an audit, not a proof. [Indexed adjoint proof](../lemma/bend/PickAdjoint.bend) · [Forward-mode audit](../lemma/gradcheck.py)
+- **Algebra and arithmetic.** The proofs use real-algebra laws and float32-rounded constants. Generated CUDA uses float32. Admission checks finite outputs within tolerance on the compilation input. A proof gives no uniform floating-point error bound on future inputs.
+- **Checkers and code generation.** The MLP obligations use Bend's main checker. The reduction schedule, structured control-flow and native dependency-order certificates use `bend --verdict`. The interpreter, normalizer, translator to Bend, CUDA emitter, launch geometry, CUDA toolchain and hardware remain part of the trust assumptions.
+- **Supported GPU programs.** Candidate CUDA accepts one guarded store per thread and restricted accumulator loops. The backend also generates cooperative row reductions from checked schedules. General tiling, user-defined shared-memory programs and arbitrary barriers require further work.
