@@ -3,7 +3,8 @@
 `prove.claim` states what the gate asserts: the two programs, as Kernel.bend
 data, compute the same outputs. Proofs are written against friendlier
 obligations (`prove.laws`): inlined private tensors, opaque cut points,
-equations dropped because the candidate repeats them verbatim. This module
+equations dropped because the candidate repeats them verbatim, and reads of a
+claimed tensor where the candidate recomputes it (`prove.fold`). This module
 writes the Bend proof that those obligations imply the claim. Bend checks
 it, so a mistake here can only reject a candidate.
 
@@ -52,6 +53,12 @@ class _Sides(prove._Emitter):
     def read(self, name, idx, side):
         return self.readers[side](name, idx)
 
+    def e(self, x, side):
+        # The candidate's own reading of a folded copy is the copy it wrote.
+        if isinstance(x, prove.Folded) and side == "C":
+            return super().e(x.term, side)
+        return super().e(x, side)
+
 
 class _Glue:
     def __init__(self, spec, cand, laws, claim, cuts):
@@ -60,6 +67,9 @@ class _Glue:
         self.sdefs = {d.name: core.canon(d) for d in spec.defs}
         self.cdefs = {d.name: core.canon(d) for d in cand.defs}
         self.claimed = set(em.claimed)
+        # The same folding as the obligations' right sides: there the candidate's copy of a
+        # claimed tensor is a read of it, here a step proves the two equal.
+        self.folded = prove.fold(list(self.cdefs.values()), em.claimed)
         self.todo = set(laws.vars)
         if [a for a, _ in laws.declarations] != [a for a, _ in prove.PRE + claim.hyps]:
             raise prove.Unsupported("the obligations and the claim assume different hypotheses")
@@ -157,8 +167,17 @@ class _Glue:
         """This side's tensor equals the obligations' S_/C_ function for it."""
         d = (self.sdefs if side == "S" else self.cdefs)[name]
         defs = self.sdefs if side == "S" else self.cdefs
+        if side == "C":
+            d = core.Def(d.name, d.vars, d.shape, self.folded[name])
 
         def leaf(read):
+            if isinstance(read, prove.Folded):
+                # The candidate's copy equals its own tensor (its equation), which agrees with the spec's.
+                idx = self.indices(read)
+                copy, mine, theirs = self.em.e(read.term, "C"), self.d("C", read.tensor, idx), self.d("S", read.tensor, idx)
+                back = f"Equal.sym(R, {mine}, {copy}, {self.equation('C', read.tensor, idx)})"
+                over = f"Equal.sym(R, {theirs}, {mine}, {self.call(self.done['agree', read.tensor], idx)})"
+                return f"Equal.trans(R, {copy}, {mine}, {theirs}, {back}, {over})"
             if read.tensor in self.claimed:
                 if side == "S":
                     return None

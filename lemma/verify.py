@@ -21,7 +21,9 @@ written.
 from __future__ import annotations
 
 from pathlib import Path
+import itertools
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -249,7 +251,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
-        kernel.rejection = (r.output or "")[-4000:] or None
+        kernel.rejection = _explain(spec, cand, r)
         lines.append(r.output)
         return
     lines.append(f"  bend: {r.reason}")
@@ -258,6 +260,61 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
              plan=plan)
     return r.certificate
+
+
+def _explain(spec, cand, r, limit=2000) -> str | None:
+    """What the LLM is told when Bend refuses: the tensor whose equation failed, as the spec
+    and as its CUDA define it, then the end of Bend's own message."""
+    parts = []
+    failed = re.search(r" of eq_(\w+)$", r.reason)
+    if failed:
+        name = failed[1]
+        given = set(spec.outputs) | ({d.name for d in spec.defs} & {d.name for d in cand.defs})
+        mine, theirs = _inlined(cand, name, given), _inlined(spec, name, given)
+        if mine is not None and theirs is not None:
+            parts.append(
+                f"Bend could not prove that your {name} equals the spec's. Inside this equation every other "
+                "output and every tensor you named after the spec is taken as given, so the right side must "
+                "reach the left by algebra alone (associativity, commutativity, distributivity, the usual "
+                "laws of exp, log, recip and relu): no inequalities, no floating-point reasoning.\n"
+                f"The spec:  {core.print_def(theirs)[:limit]}\n"
+                f"Your CUDA, as read back:  {core.print_def(mine)[:limit]}")
+    if r.output:
+        parts.append("Bend said (end of its message):\n" + r.output[-limit:])
+    return "\n\n".join(parts) or None
+
+
+def _inlined(p, name, given, depth=6):
+    """`name`'s definition with the tensors not in `given` written out, for reading only."""
+    defs = {d.name: d for d in p.defs}
+    if name not in defs:
+        return None
+    fresh = (f"u{k}" for k in itertools.count())
+
+    def expand(x, m, left):
+        """x with index variables renamed by m and private reads written out."""
+        idx = lambda e: core.subst_i(e, m)
+        if isinstance(x, core.Read):
+            at = tuple(map(idx, x.idx))
+            d = defs.get(x.tensor)
+            if d is None or x.tensor in given or left == 0:
+                return core.Read(x.tensor, at)
+            return expand(d.body, dict(zip(d.vars, at)), left - 1)
+        if isinstance(x, core.Reduction):
+            v = next(fresh)
+            return type(x)(v, x.size, expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(expand(x.a, m, left), expand(x.b, m, left))
+        if isinstance(x, core.Neg):
+            return core.Neg(expand(x.a, m, left))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, expand(x.a, m, left))
+        if isinstance(x, core.Select):
+            return core.Select(idx(x.i), idx(x.j), expand(x.a, m, left), expand(x.b, m, left))
+        return core.subst(x, m)
+
+    d = defs[name]
+    return core.Def(d.name, d.vars, d.shape, expand(d.body, {}, depth))
 
 
 def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False, plan=None) -> None:

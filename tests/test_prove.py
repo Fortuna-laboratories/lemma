@@ -588,3 +588,56 @@ def test_a_proof_for_other_shapes_is_not_reused(rng):
     a, b = rng.normal(size=(2, 4)), rng.normal(size=(4,))
     close(f(T(a), T(b)), (a + b) * a)
     assert f.status == "reference" and f.last.detail == "no candidate"
+
+
+REUSE = """// lemma: launch f grid 1 block 1024
+__global__ void f(float* ret0, float* ret1, const float* g, const float* m) {
+    int i = threadIdx.x;
+    float n = m[i] * 0.899999976f + g[i] * g[i];
+    ret0[i] = n;
+    ret1[i] = sqrtf(%s + 1.0f) * g[i];
+}
+"""
+
+
+def moment(g, m):
+    new = m * 0.9 + g * g
+    return new, (new + 1.0).sqrt() * g
+
+
+@needs_bend
+@pytest.mark.skipif(__import__("lemma.clang", fromlist=["binary"]).binary() is None, reason="needs clang")
+@pytest.mark.parametrize("reused, ok", [("n", True), ("(m[i] * 0.899999976f + g[i] * 2.0f)", False)],
+                         ids=["the stored value", "another value"])
+def test_a_stored_output_may_be_used_again_by_the_thread_that_stored_it(monkeypatch, reused, ok):
+    """The CUDA stores n to ret0 and uses n again for ret1, so its equation for ret1 repeats
+    ret0's. The obligations read ret0 there, and the glue proves the two equal from the
+    candidate's own equation for ret0 (1024 elements each: too many for the finite proof).
+    Under LEMMA_STRICT the accept must derive the claim. Using any other value is refused."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    g, m = lm.rand(1024), lm.rand(1024)
+    install(trace(moment, g, m), REUSE % reused)
+    f = lm.compile(moment)
+    if ok:
+        f(g, m)
+        assert f.status == "verified", f.last.detail
+    else:
+        k = refused(f, g, m)
+        assert "bend rejected the proof of eq_ret1" in k.detail
+        # What goes back to the LLM: both equations, the spec's with its private tensors written out.
+        assert "The spec:  def ret1[v0:1024] = sqrt(ret0[v0] + 1.0) * g[v0]" in k.rejection
+        assert "Your CUDA, as read back:  def ret1[v0:1024] = sqrt(m[v0] * " in k.rejection
+
+
+def test_fold_only_names_copies_at_the_definitions_own_indices():
+    """A copy at a shifted index, or under a sum's own variable, is not folded."""
+    n = core.Def("n", ("v0",), (4,), core.Add(core.Read("m", (core.IVar("v0"),)), core.Const(1.0)))
+    same = core.Def("a", ("v0",), (4,), core.Mul(core.Add(core.Read("m", (core.IVar("v0"),)), core.Const(1.0)),
+                                                  core.Const(2.0)))
+    shifted = core.Def("b", ("v0",), (3,), core.Add(core.Read("m", (core.iadd(core.IVar("v0"), core.IConst(1)),)),
+                                                      core.Const(1.0)))
+    under_sum = core.Def("c", ("v0",), (4,), core.Sum("v1", 4, core.Add(core.Read("m", (core.IVar("v1"),)),
+                                                                          core.Const(1.0))))
+    folded = prove.fold([n, same, shifted, under_sum], ["n"])
+    assert folded["a"] == core.Mul(prove.Folded("n", (core.IVar("v0"),), n.body), core.Const(2.0))
+    assert folded["b"] == shifted.body and folded["c"] == under_sum.body
