@@ -1,0 +1,151 @@
+"""The mixture-of-experts model of examples/granite.py at toy size, against an independent NumPy model."""
+import numpy as np
+import pytest
+
+import lemma as lm
+import lemma.nn.functional as F
+from examples.granite import Granite, highest
+from examples.granite_weights import Config, random_weights
+
+CONFIG = Config(vocab=37, width=24, layers=2, heads=6, kv_heads=2, hidden=10, experts=7, chosen=3)
+TOKENS = [3, 14, 15, 9, 2, 6]
+
+
+def numpy_hidden(config, w, tokens):
+    """Hugging Face's GraniteMoe arithmetic: concatenated rotary halves, repeated key/value
+    heads, and for every token a loop over the experts with the highest router scores."""
+    def norm(x, weight):
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + config.rms_norm_eps) * weight
+
+    rows, dim, half = len(tokens), config.head_dim, config.head_dim // 2
+    angle = np.arange(rows)[:, None] * config.rope_theta ** -(np.arange(half) / half)[None, :]
+    cos, sin = np.cos(np.tile(angle, 2)), np.sin(np.tile(angle, 2))
+
+    def turn(x):                                     # (heads, rows, dim)
+        return x * cos + np.concatenate((-x[..., half:], x[..., :half]), -1) * sin
+
+    x = w["model.embed_tokens.weight"][tokens] * config.embedding_multiplier
+    states, routes = [x], []
+    for n in range(config.layers):
+        p = lambda name: w[f"model.layers.{n}.{name}"]
+        z = norm(x, p("input_layernorm.weight"))
+        heads = lambda name, count: (z @ p(f"self_attn.{name}_proj.weight").T).reshape(rows, count, dim).transpose(1, 0, 2)
+        q = turn(heads("q", config.heads))
+        k = np.repeat(turn(heads("k", config.kv_heads)), config.heads // config.kv_heads, axis=0)
+        v = np.repeat(heads("v", config.kv_heads), config.heads // config.kv_heads, axis=0)
+        scores = q @ k.transpose(0, 2, 1) * config.attention_multiplier
+        scores = np.where(np.tri(rows, dtype=bool), scores, -np.inf)
+        weights = np.exp(scores - scores.max(-1, keepdims=True))
+        weights /= weights.sum(-1, keepdims=True)
+        x = x + (weights @ v).transpose(1, 0, 2).reshape(rows, -1) @ p("self_attn.o_proj.weight").T * config.residual_multiplier
+        z = norm(x, p("post_attention_layernorm.weight"))
+        router = z @ p("block_sparse_moe.router.weight").T
+        out, chosen = np.zeros_like(x), []
+        for t in range(rows):
+            best = sorted(range(config.experts), key=lambda e: -router[t, e])[:config.chosen]
+            share = np.exp(router[t, best] - router[t, best].max())
+            share /= share.sum()
+            for e, s in zip(best, share):
+                both = p("block_sparse_moe.experts.gate_up_proj")[e] @ z[t]
+                gate, up = both[:config.hidden], both[config.hidden:]
+                out[t] += s * (p("block_sparse_moe.experts.down_proj")[e] @ (gate / (1 + np.exp(-gate)) * up))
+            chosen.append(best)
+        x = x + out * config.residual_multiplier
+        states.append(x)
+        routes.append(chosen)
+    return states, routes
+
+
+def numpy_logits(config, w, tokens):
+    last = numpy_hidden(config, w, tokens)[0][-1][-1]
+    last = last / np.sqrt((last * last).mean() + config.rms_norm_eps) * w["model.norm.weight"]
+    return last @ w["model.embed_tokens.weight"].T / config.logits_scaling
+
+
+@pytest.fixture(scope="module")
+def weights():
+    return random_weights(CONFIG, seed=5)
+
+
+def test_forward_matches_numpy(weights):
+    model = Granite(CONFIG, weights)
+    expected, routes = numpy_hidden(CONFIG, weights, TOKENS)
+    for _ in range(2):          # the tracing call, then the installed kernels
+        states = model.hidden(TOKENS)
+        for mine, theirs in zip(states, expected, strict=True):
+            np.testing.assert_allclose(mine.numpy(), theirs, rtol=2e-4, atol=2e-5)
+        assert [r.tolist() for r in model.routes] == routes
+        np.testing.assert_allclose(model(TOKENS).numpy(), numpy_logits(CONFIG, weights, TOKENS), rtol=2e-4, atol=2e-5)
+
+
+def test_layers_share_one_specification(weights):
+    model = Granite(CONFIG, weights)
+    model(TOKENS)
+    for unit in (0, 2):         # attention with the router, and the experts
+        assert len({block[unit].last.key for block in model.blocks}) == 1
+        assert len({id(block[unit].last) for block in model.blocks}) == CONFIG.layers
+
+
+def test_the_chosen_experts_are_an_index_input(weights):
+    """Their numbers stay below the number of experts, and the experts' weights are read at them."""
+    model = Granite(CONFIG, weights)
+    model(TOKENS)
+    ir = model.blocks[0][2].last.ir
+    chosen, = [i for i in ir.inputs if i.kind == "index"]
+    assert chosen.shape == (len(TOKENS), CONFIG.chosen) and chosen.bound == CONFIG.experts
+    assert "layer_gate_up[chosen[" in ir.text() and "layer_down[chosen[" in ir.text()
+    # no tensor of the specification holds a copy of the chosen experts' weights
+    assert max(np.prod(d.shape) for d in ir.defs) <= len(TOKENS) * CONFIG.chosen * max(CONFIG.width, 2 * CONFIG.hidden)
+
+
+def test_decode_with_cache_matches_forward(weights):
+    model = Granite(CONFIG, weights)
+    cache = model.empty_cache(len(TOKENS) + 3)
+    for position, token in enumerate(TOKENS):
+        logits, cache = model.decode(token, position, cache)
+        expected = numpy_logits(CONFIG, weights, TOKENS[:position + 1])
+        np.testing.assert_allclose(logits.numpy(), expected, rtol=2e-4, atol=2e-5)
+
+
+def test_greedy_follows_the_most_likely_token(weights):
+    model = Granite(CONFIG, weights)
+    generated = model.greedy(TOKENS, 3)
+    tokens = list(TOKENS)
+    for token in generated:
+        assert token == int(np.argmax(numpy_logits(CONFIG, weights, tokens)))
+        tokens.append(token)
+
+
+def test_highest_scores_first():
+    scores = np.array([[0.1, 0.9, -0.3, 0.9, 0.5], [2.0, -1.0, 3.0, 0.0, 1.0]], dtype=np.float32)
+    assert highest(scores, 3).tolist() == [[1, 3, 4], [2, 0, 4]]
+
+
+def test_a_linear_layer_picked_by_index(rng):
+    stack = rng.normal(size=(5, 3, 4)).astype(np.float32)
+    index = np.array([[0, 4, 2], [3, 3, 1]])
+    x = rng.normal(size=(2, 4)).astype(np.float32)
+    shared = F.routed_linear(lm.tensor(x), lm.tensor(stack), lm.tensor(index))
+    np.testing.assert_allclose(shared.numpy(), np.einsum("tjoi,ti->tjo", stack[index], x), rtol=1e-5, atol=1e-6)
+    each = rng.normal(size=(2, 3, 4)).astype(np.float32)
+    own = F.routed_linear(lm.tensor(each), lm.tensor(stack), lm.tensor(index))
+    np.testing.assert_allclose(own.numpy(), np.einsum("tjoi,tji->tjo", stack[index], each), rtol=1e-5, atol=1e-6)
+    with pytest.raises(TypeError, match="index tensor"):
+        F.routed_linear(lm.tensor(x), lm.tensor(stack), lm.tensor(x))
+    with pytest.raises(ValueError, match="does not go with"):
+        F.routed_linear(lm.tensor(each[:, :2]), lm.tensor(stack), lm.tensor(index))
+    with pytest.raises(ValueError, match="features"):
+        F.routed_linear(lm.tensor(x[:, :3]), lm.tensor(stack), lm.tensor(index))
+
+
+def test_lookups_in_tables_of_any_shape(rng):
+    stack = rng.normal(size=(5, 3, 4)).astype(np.float32)
+    index = np.array([[0, 4, 2], [3, 3, 1]])
+    np.testing.assert_array_equal(F.embedding(lm.tensor(stack), lm.tensor(index)).numpy(), stack[index])
+    np.testing.assert_array_equal(F.embedding(lm.tensor(stack[:, 0, 0]), lm.tensor(index)).numpy(), stack[:, 0, 0][index])
+    scores = rng.normal(size=(2, 5)).astype(np.float32)
+    np.testing.assert_array_equal(lm.tensor(scores).pick(lm.tensor(index)).numpy(),
+                                  np.take_along_axis(scores, index, 1))
+    np.testing.assert_array_equal(lm.tensor(scores).pick(lm.tensor(index[:, 0])).numpy(), scores[[0, 1], index[:, 0]])
+    with pytest.raises(ValueError, match="must begin with"):
+        lm.tensor(scores).pick(lm.tensor(index[:1]))

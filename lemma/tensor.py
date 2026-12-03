@@ -327,14 +327,16 @@ class Tensor[*Axes]:
         return Tensor(build(shape, element, [v]))
 
     def pick(self, index: "Tensor") -> "Tensor":
-        """out[*bs] = self[*bs, index[*bs]]: an in-bounds lookup along the last axis."""
+        """out[*bs, *js] = self[*bs, index[*bs, *js]]: in-bounds lookups along the last axis, one
+        for each element of `index`, whose leading axes are this tensor's other axes."""
         self._real("pick")
         if index.kind != "index":
             raise TypeError("pick needs an index tensor")
-        if index.shape != self.shape[:-1]:
-            raise ValueError(f"pick: index shape {index.shape} must be {self.shape[:-1]}")
+        n = self.ndim - 1
+        if index.shape[:n] != self.shape[:-1]:
+            raise ValueError(f"pick: index shape {index.shape} must begin with {self.shape[:-1]}")
         v, y = self._v, index._v
-        return Tensor(build(y.shape, lambda *i: Read(v.name, i + (IRead(y.name, i),)), [v, y]))
+        return Tensor(build(y.shape, lambda *i: Read(v.name, i[:n] + (IRead(y.name, i),)), [v, y]))
 
 
 def _broadcast(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:

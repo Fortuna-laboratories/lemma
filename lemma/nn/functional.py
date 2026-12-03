@@ -30,15 +30,48 @@ def silu(x: Tensor) -> Tensor:
 
 
 def embedding(weight: Tensor, index: Tensor) -> Tensor:
-    """out[*bs, j] = weight[index[*bs], j]: one row of the table per index."""
+    """out[*bs, *rest] = weight[index[*bs], *rest]: one entry of the table per index. The table's
+    entries are rows (a table of two axes), single numbers, or tensors of any shape."""
     weight._real("embedding")
     if index.kind != "index":
         raise TypeError("embedding needs an index tensor")
-    if weight.ndim != 2:
-        raise ValueError("embedding: the table has two axes (rows, features)")
+    if weight.ndim < 1:
+        raise ValueError("embedding: the table has an axis to look up along")
     w, y = weight._v, index._v
+    n = index.ndim
     return Tensor(build(index.shape + weight.shape[1:],
-                        lambda *i: core.Read(w.name, (core.IRead(y.name, i[:-1]), i[-1])), [w, y]))
+                        lambda *i: core.Read(w.name, (core.IRead(y.name, i[:n]), *i[n:])), [w, y]))
+
+
+def routed_linear(x: Tensor, weight: Tensor, index: Tensor) -> Tensor:
+    """A linear layer picked by index from a stack of them, without bias:
+
+        out[*bs, o] = sum over i of weight[index[*bs], o, i] * x[.., i]
+
+    `weight` is stored (layers, out, in). `x` has the axes of `index` and then the features;
+    or it lacks the last axis of `index`, and then every pick along that axis reads the same
+    row, as the experts chosen for one token all read that token."""
+    weight._real("routed_linear")
+    x._real("routed_linear")
+    if index.kind != "index":
+        raise TypeError("routed_linear needs an index tensor")
+    if weight.ndim != 3:
+        raise ValueError("routed_linear: the weights have three axes (layers, out, in)")
+    n = index.ndim
+    shared = x.ndim == n
+    if x.ndim not in (n, n + 1) or x.shape[:-1] != (index.shape[:-1] if shared else index.shape):
+        raise ValueError(f"routed_linear: x of shape {x.shape} does not go with an index of shape {index.shape}")
+    if x.shape[-1] != weight.shape[2]:
+        raise ValueError(f"routed_linear: x has {x.shape[-1]} features, the layers take {weight.shape[2]}")
+    w, y, v = weight._v, index._v, x._v
+    k = fresh("a")
+
+    def element(*i):
+        row = i[:n - 1] if shared else i[:n]
+        return core.Sum(k, weight.shape[2], core.Mul(core.Read(w.name, (core.IRead(y.name, i[:n]), i[n], core.IVar(k))),
+                                                     core.Read(v.name, (*row, core.IVar(k)))))
+
+    return Tensor(build(index.shape + (weight.shape[1],), element, [w, y, v]))
 
 
 def _center_logits(x: Tensor, dim: int) -> Tensor:
