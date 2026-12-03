@@ -93,6 +93,76 @@ def windows(x):
     return tuple(outputs)
 
 
+def clipped(x):
+    out = []
+    for end in range(1, x.shape[0] + 1):
+        rows = tuple(x[t] for t in range(end))
+        out.append(sum(rows[:2]))           # Python stops at one row while there is only one
+    return tuple(out)
+
+
+def past_the_end(x):
+    out = []
+    for end in range(1, x.shape[1] + 1):
+        out.append(x[:, :end + 1].sum(0)[0])
+    return tuple(out)
+
+
+def last_two(x):
+    out = []
+    for end in range(1, x.shape[0] + 1):
+        rows = tuple(x[t] for t in range(end))
+        out.append(rows[-2])                # there is no such row on the first iteration
+    return tuple(out)
+
+
+def first_two_of_three(x):
+    out = []
+    for end in range(3, x.shape[0] + 1):
+        rows = tuple(x[t] for t in range(end))
+        out.append(sum(rows[:2]) + rows[-3] + rows[2])
+    return tuple(out)
+
+
+def test_a_slice_or_a_position_has_to_fit_at_every_iteration(rng):
+    """Python cuts a slice short where its sequence ends; the equations give it the length
+    that is written. So a slice that is not shown to fit is refused, not read."""
+    x = lm.tensor(rng.normal(size=(4, 3)))
+    with pytest.raises(loops.Unsupported, match="not shown to fit its sequence"):
+        refused(clipped, x)
+    with pytest.raises(loops.Unsupported, match="not shown to fit its tensor"):
+        refused(past_the_end, x)
+    # shown to fit: every iteration has at least three rows
+    program, data, want = lowered(first_two_of_three, x)
+    for got, expected in zip(core.run(program, data)[program.outputs[0]], want, strict=True):
+        np.testing.assert_allclose(got, expected.numpy(), rtol=1e-6, atol=1e-8)
+
+
+def test_a_position_outside_its_sequence_is_an_error_as_in_python(rng):
+    with pytest.raises(IndexError):
+        lm.compile(last_two, model="test/model", effort="high")(lm.tensor(rng.normal(size=(4, 3))))
+
+
+def test_equations_that_do_not_give_what_the_loops_give_are_not_used(rng, monkeypatch, capsys):
+    """A second line of defence for the trusted reading: on each call it is run against the
+    loops it was read from."""
+    real = loops.Lowered.definition
+
+    def wrong(self, v, name):
+        d = real(self, v, name)
+        return core.Def(d.name, d.vars, d.shape, core.Add(d.body, core.Const(1.0))) if v is self.result else d
+
+    monkeypatch.setattr(loops.Lowered, "definition", wrong)
+    monkeypatch.delenv("LEMMA_QUIET", raising=False)
+    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
+    x, layer = lm.tensor(rng.normal(size=(2, 3, 16))), transformer.TransformerLayer(16, 8, 32)
+    rows = compiled(x, layer)
+    assert isinstance(compiled.last, ControlKernel) and "do not give what the loops give" in compiled.last.detail
+    assert "Please report" in capsys.readouterr().err
+    for end, row in enumerate(rows, 1):
+        np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
+
+
 def test_what_is_not_read_faithfully_is_refused(rng):
     x = lm.tensor(rng.normal(size=(2, 4, 16)))
     # a mean along the prefix would average rows the prefix does not have

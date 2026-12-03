@@ -30,6 +30,11 @@ the interpreter):
 A row past the length a sequence or a prefix has at some iteration is computed all
 the same, from rows that exist, and nothing reads it: a sum over the rows seen so
 far counts only those.
+
+Python cuts a slice short where its sequence ends, and here a slice has the length
+that is written. So every slice and every position is shown to fit, at every
+iteration, from the bounds of the counters in scope (`_Lower.fits`); one that is not
+shown to fit is refused.
 """
 from __future__ import annotations
 
@@ -117,10 +122,13 @@ def _index(x) -> core.IExpr:
 
 @dataclass(eq=False)
 class Scope:
-    """One loop being read: its counter and how many values the counter takes."""
+    """One loop being read: its counter, which takes the values 0 .. length - 1. The
+    length may depend on the counters of the loops around it; `extent` is its largest value,
+    and at least 1, since the tensors of the loop have the counter as an axis."""
     var: str
     extent: int
     parent: "Scope | None"
+    length: "int | Sym" = 0
 
     def chain(self) -> list["Scope"]:
         out, s = [], self
@@ -172,9 +180,38 @@ class _Lower:
     def ranges(self) -> dict[str, int]:
         return {s.var: s.extent for s in (self.scope.chain() if self.scope else [])}
 
-    def open(self, extent: int) -> Scope:
-        self.scope = Scope(fresh("l"), extent, self.scope)
+    def open(self, length) -> Scope:
+        """Start reading a loop of `length` iterations."""
+        self.scope = Scope(fresh("l"), max(self.extent(length), 1), self.scope, length)
         return self.scope
+
+    def fits(self, a, b) -> bool:
+        """Whether a <= b at every iteration of the loops in scope. Both are natural numbers
+        set by their counters. The least value of b - a is found by taking the counters out
+        one by one, innermost first, each at the end of its range where b - a is smallest:
+        a counter runs from 0 to its loop's length - 1, and that length depends only on the
+        counters of the loops around it."""
+        const, coef = 0, {}
+        for x, sign in ((b, 1), (a, -1)):
+            if isinstance(x, Sym):
+                const += sign * x.const
+                for v, c in x.terms:
+                    coef[v] = coef.get(v, 0) + sign * c
+            elif isinstance(x, int) and not isinstance(x, bool):
+                const += sign * x
+            else:
+                return False
+        for s in reversed(self.scope.chain() if self.scope else []):
+            c = coef.pop(s.var, 0)
+            if c >= 0:
+                continue                    # smallest where the counter is 0
+            if isinstance(s.length, Sym):   # smallest where the counter is length - 1
+                const += c * (s.length.const - 1)
+                for v, k in s.length.terms:
+                    coef[v] = coef.get(v, 0) + c * k
+            else:
+                const += c * (s.length - 1)
+        return not any(coef.values()) and const >= 0
 
     def close(self) -> None:
         self.scope = self.scope.parent
@@ -281,7 +318,7 @@ class _Lower:
             raise Unsupported("a loop that does not end by appending one value to a list that was empty before it")
         if s.target in assigned:
             raise Unsupported("a loop that assigns its own item")
-        scope = self.open(max(self.extent(rows.length), 1))
+        scope = self.open(rows.length)
         inner = dict(env)
         for name in assigned:
             if name in inner:
@@ -307,7 +344,7 @@ class _Lower:
         rows = self.rows_of(rows)
         if rows is None:
             raise Unsupported("a comprehension over something that is not a sequence of rows")
-        scope = self.open(max(self.extent(rows.length), 1))
+        scope = self.open(rows.length)
         inner = dict(env)
         self.bind(targets if isinstance(targets, str) else tuple(targets), rows.at(Sym(0, ((scope.var, 1),))), inner)
         value = self.expr(body, inner)
@@ -323,7 +360,7 @@ class _Lower:
             if start is None:
                 raise Unsupported("a sum over no rows")
             return start
-        scope = self.open(longest)
+        scope = self.open(rows.length)
         term = rows.at(Sym(0, ((scope.var, 1),)))
         self.close()
         if not isinstance(term, Ten) or term.lengths or (start is not None and start.lengths):
@@ -378,6 +415,8 @@ class _Lower:
             start, stop = (0, args[0]) if len(args) == 1 else args
             if not isinstance(start, int) or start < 0:
                 raise Unsupported("a range that starts at a number set by a loop")
+            if not self.fits(start, stop):
+                raise Unsupported("a range that is not shown to start before it stops")
             return Seq(_number(stop + (-start)), lambda position: _number(position + start))
         if op == "shape" and len(args) == 1 and isinstance(args[0], Ten):
             return args[0].shape
@@ -483,18 +522,23 @@ class _Lower:
                     raise Unsupported("a slice of a sequence that is not seq[a:] or seq[:b]")
                 start = key.start or 0
                 if key.stop is None:
-                    length = x.length + (-start)
+                    stop = x.length
                 elif isinstance(key.stop, (int, Sym)) and not (isinstance(key.stop, int) and key.stop < 0):
-                    # as in Python the slice stops where the sequence does; here it is taken to fit
-                    if isinstance(key.stop, int) and isinstance(x.length, int) and key.stop > x.length:
-                        raise Unsupported("a slice longer than its sequence")
-                    length = key.stop + (-start)
+                    stop = key.stop
                 else:
                     raise Unsupported("a slice of a sequence up to a negative position")
-                return Seq(_number(length), lambda position: x.at(_number(position + start)))
-            if isinstance(key, int) and not isinstance(key, bool):
-                return x.at(key if key >= 0 else _number(x.length + key))
-            if isinstance(key, Sym):
+                # Python stops a slice where the sequence does. Here it has the length written,
+                # so that length has to be one the sequence has at every iteration.
+                if not (self.fits(start, stop) and self.fits(stop, x.length)):
+                    raise Unsupported("a slice that is not shown to fit its sequence at every iteration")
+                return Seq(_number(stop + (-start)), lambda position: x.at(_number(position + start)))
+            if isinstance(key, int) and not isinstance(key, bool) and key < 0:
+                if not self.fits(-key, x.length):
+                    raise Unsupported("a position counted from the end of a sequence that may be shorter")
+                key = _number(x.length + key)
+            if isinstance(key, (int, Sym)) and not isinstance(key, bool):
+                if not self.fits(key + 1, x.length):
+                    raise Unsupported("a position that is not shown to be inside its sequence at every iteration")
                 return x.at(key)
             raise Unsupported("a sequence indexed by something that is not a position")
         if not isinstance(x, Ten):
@@ -521,13 +565,20 @@ class _Lower:
                 raise Unsupported("a prefix of a prefix")
             if isinstance(k.stop, int):
                 raise Unsupported("a constant slice of a prefix")
+            if not self.fits(k.stop, x.tensor.shape[axis]):
+                raise Unsupported("a prefix that is not shown to fit its tensor at every iteration")
             return Ten(x.tensor, {**x.lengths, axis: k.stop})
         if isinstance(k, int) and not isinstance(k, bool):
             if axis not in x.lengths:
                 raise Unsupported("a constant index next to a prefix")
-            k = _number(x.lengths[axis] + k) if k < 0 else k
-        if not isinstance(k, (int, Sym)):
+            if k < 0:
+                if not self.fits(-k, x.lengths[axis]):
+                    raise Unsupported("a position counted from the end of a prefix that may be shorter")
+                k = _number(x.lengths[axis] + k)
+        if not isinstance(k, (int, Sym)) or isinstance(k, bool):
             raise Unsupported("a tensor indexed by something that is not a position")
+        if not self.fits(k + 1, x.shape[axis]):
+            raise Unsupported("a position that is not shown to be inside its axis at every iteration")
         v, position = x.tensor._v, _index(k)
         shape = v.shape[:axis] + v.shape[axis + 1:]
         picked = self.new(shape, lambda *i: Read(v.name, i[:axis] + (position,) + i[axis:]), [v])
@@ -584,7 +635,7 @@ def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:
     if not isinstance(result, Seq) or result is _EMPTY or not isinstance(result.length, int) or result.length < 1:
         raise Unsupported("the function does not return a sequence of rows from its outermost loop")
     # The rows of the result: the value its outermost loop appended, for every counter.
-    scope = low.open(result.length)
+    scope = low.open(result.length)       # a whole number, checked above
     token = _equations_only.set(True)
     try:
         with low.trace:

@@ -33,6 +33,7 @@ from .tensor import Tensor, Trace, Value
 
 
 _TAKEN = re.compile(r"((t|ret|const)[0-9]*|[ask][0-9]+)\Z")
+_CROSS_CHECK = 2_000_000_000    # scalar operations: up to here a loop reading is run against its loops
 
 
 def _ident(path: str) -> str:
@@ -471,13 +472,29 @@ class Compiled:
         defs = [core.canon(low.definition(v, names.__getitem__)) for v in low.values if v.name not in low.leaves]
         if any(_has_rand(d.body) for d in defs):
             return None
+        program = Program(_bounds(inputs, defs), defs, ["ret"])
         out = interpreter.run(bound)            # the rows as Python computes them
-        k = Kernel(self.fn.__name__, Program(_bounds(inputs, defs), defs, ["ret"]), sources, [("ret", 0)], "one",
-                   rows=low.rows)
+        row = program.shape_of("ret")[1:]
+        if (type(out) is not tuple or len(out) != low.rows
+                or any(not isinstance(r, Tensor) or r.kind != "real" or r.shape != row for r in out)):
+            return None
+        data = {i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
+                for i, (how, w) in zip(inputs, sources)}
+        rows = np.stack([r._v.data for r in out])
+        if core.cost(program) <= _CROSS_CHECK:
+            # The equations are the trusted reading of the loops, and the loops have just run.
+            # Where the two disagree on this call the reading is wrong, and the loops stay
+            # loops. This catches a mistake in `loops.py`; it is never what admits a kernel.
+            got = core.run(program, data)["ret"]
+            if got.shape != rows.shape or not np.allclose(got, rows, rtol=1e-4, atol=1e-5, equal_nan=True):
+                interpreter.detail += " (the equations read from its loops do not give what the loops give)"
+                if not os.environ.get("LEMMA_QUIET"):
+                    print(f"lemma: {self.fn.__name__}: the equations read from its loops do not give what the "
+                          "loops give on this call, so they are not used. Please report this.", file=sys.stderr)
+                return None
+        k = Kernel(self.fn.__name__, program, sources, [("ret", 0)], "one", rows=low.rows)
         k.interpreter = interpreter
-        k.first = ({i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
-                    for i, (how, w) in zip(inputs, sources)},
-                   {"ret": np.stack([row._v.data for row in out])})
+        k.first = data, {"ret": rows}
         return out, k
 
     @property

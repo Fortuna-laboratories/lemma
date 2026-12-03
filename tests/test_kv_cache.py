@@ -10,6 +10,7 @@ length.
 The kernels here are written by hand and stand in for an LLM's reply. Everything runs on
 the CPU: the CUDA is read and proved, never launched.
 """
+import os
 from pathlib import Path
 import re
 
@@ -36,6 +37,8 @@ def spec_of(n, rng):
 
 
 def saved(n):
+    if os.environ.get("LEMMA_DEVICE") != "cpu":
+        raise RuntimeError("CUDA that no LLM wrote is for CPU tests only: it must not reach a GPU")
     return (SAVED / f"replay_{n}.cu").read_text()
 
 
@@ -123,6 +126,14 @@ def test_compile_accepts_the_cache_for_replay(rng, monkeypatch, strict):
     assert "K.IAdd{K.IVar{" in (Path(compiled.last.dir) / "CLAIM.bend").read_text()
     for end, row in enumerate(rows, 1):
         np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
+    # Later calls run what was proved: here its equations on the CPU, one buffer of rows that
+    # is handed back as the tuple the function returns.
+    y = lm.tensor(rng.normal(size=(2, 8, 16)))
+    again = compiled(y, layer)
+    assert compiled.last.executor is not None and type(again) is tuple and len(again) == 8
+    for end, row in enumerate(again, 1):
+        assert row.shape == (2, 16)
+        np.testing.assert_allclose(row.numpy(), layer(y[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
     # five tokens are other equations: the saved text for eight is not reused for them
     monkeypatch.setenv("LEMMA_LLM", "0")
     compiled(lm.tensor(rng.normal(size=(2, 5, 16))), layer)
