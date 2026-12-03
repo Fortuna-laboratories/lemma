@@ -84,7 +84,7 @@ $ lemma doctor
 
 Nothing missing is ever worked around with unproved code. Without pi or Bend no CUDA is written: your code runs on Lemma's own reference interpreter, and every call says so (`lemma: step: reference (no candidate; pi is not installed, ...)`). `lemma doctor` says how to install what is missing.
 
-Save the training run below as `train.py` and run `python train.py`. The first call asks the LLM for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
+Save the training run below as `train.py` and run `python train.py`. The first call asks the LLM for CUDA and proves it, which takes a minute or two (and another try if the first CUDA is refused). The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
