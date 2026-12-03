@@ -1,10 +1,29 @@
-"""Ask the configured Codex CLI for a proposal on a specialization miss."""
+"""Ask an LLM for a proposal on a specialization miss.
+
+Lemma does not depend on which model writes the proposal: every reply is
+lifted and proved before it runs, so a backend only has to turn a prompt into
+text. LEMMA_LLM chooses it:
+
+    codex            (default, also "1") the signed-in `codex exec` CLI
+    cmd:<command>    any command that reads the prompt on stdin and prints the
+                     reply, e.g. `cmd:pi -p`, `cmd:claude -p`, `cmd:ollama run qwen3`
+    openai:<model>   an OpenAI-compatible chat endpoint at LEMMA_LLM_BASE_URL
+                     (default https://api.openai.com/v1) with key LEMMA_LLM_KEY
+                     (or OPENAI_API_KEY); OpenRouter, vLLM, llama.cpp, Ollama...
+    0                no LLM: only cached candidates are checked
+
+`use(fn)` installs a Python function `fn(prompt) -> str` instead, and wins
+over LEMMA_LLM (except 0). LEMMA_LLM_TIMEOUT bounds one request in seconds.
+"""
 import inspect
+import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import textwrap
+import urllib.request
 
 from . import clang, cuda, kernels
 
@@ -174,16 +193,84 @@ Structured IR:
 """)
 
 
-def _request(prompt):
+def _timeout():
+    return float(os.environ.get("LEMMA_LLM_TIMEOUT", 300))      # seconds a proposal may take
+
+
+def _codex(prompt):
     with tempfile.TemporaryDirectory() as work:
         result = Path(work, "candidate.txt")
         subprocess.run(
             ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox",
              "read-only", "--output-last-message", str(result), "-"],
             input=prompt, text=True, cwd=work, capture_output=True, check=True,
-            timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
+            timeout=_timeout(),
         )
-        return result.read_text().strip()
+        return result.read_text()
+
+
+def _command(argv):
+    def complete(prompt):
+        # Run in an empty directory, so an agent CLI finds no project to wander into.
+        with tempfile.TemporaryDirectory() as work:
+            return subprocess.run(argv, input=prompt, text=True, cwd=work, capture_output=True,
+                                  check=True, timeout=_timeout()).stdout
+    return complete
+
+
+def _openai(model):
+    def complete(prompt):
+        base = os.environ.get("LEMMA_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        key = os.environ.get("LEMMA_LLM_KEY") or os.environ.get("OPENAI_API_KEY")
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]})
+        request = urllib.request.Request(f"{base}/chat/completions", body.encode(), headers)
+        with urllib.request.urlopen(request, timeout=_timeout()) as response:
+            reply = json.load(response)
+        try:
+            return reply["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            raise ValueError(f"unexpected reply from {base}: {str(reply)[:200]}")
+    return complete
+
+
+_custom = None
+
+
+def use(fn, name=None):
+    """Send every proposal request to `fn(prompt) -> str`. `use(None)` goes back to LEMMA_LLM."""
+    global _custom
+    _custom = None if fn is None else (fn, name or getattr(fn, "__name__", "custom"))
+
+
+def backend():
+    """(complete, name) for the backend in use; `name` goes in report.txt."""
+    if _custom:
+        return _custom
+    choice = os.environ.get("LEMMA_LLM", "codex").strip()
+    if choice in ("", "1", "codex"):
+        return _codex, "codex"
+    kind, _, arg = choice.partition(":")
+    if kind == "cmd" and arg.strip():
+        return _command(shlex.split(arg)), choice
+    if kind == "openai" and arg.strip():
+        return _openai(arg.strip()), choice
+    raise ValueError(f"LEMMA_LLM={choice!r}: expected codex, cmd:<command>, openai:<model> or 0")
+
+
+def _request(prompt):
+    complete, _ = backend()
+    return _strip_fence(complete(prompt).strip())
+
+
+def _strip_fence(text):
+    """Models asked for bare code often wrap it in one Markdown fence anyway."""
+    lines = text.splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return text
 
 
 def propose_native(stages):
