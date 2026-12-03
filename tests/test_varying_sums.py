@@ -151,10 +151,27 @@ def test_the_loop_from_cuda_derives_its_claim_and_one_term_short_does_not(monkey
 
 
 @needs_clang
+def test_a_loop_from_one_after_an_accumulator_that_starts_at_the_first_term(rng):
+    """`m = y[0]; for (j = 1; j <= t; j++) m = fmaxf(m, y[j]);` is how a maximum is usually
+    written. It has t terms, the first of them y[1]."""
+    spec = running_spec()
+    natural = PREFIX.replace("for (int j = 0; j < t; j++) m = fmaxf(m, y[j + 1]);",
+                             "for (int j = 1; j <= t; j++) m = fmaxf(m, y[j]);")
+    assert natural != PREFIX and kernels.lift(natural, spec)[0] == kernels.lift(PREFIX, spec)[0]
+    # a sum from 1 leaves the first row out
+    tail = kernels.lift(PREFIX.replace("int j = 0; j < t + 1", "int j = 1; j < t + 1"), spec)[0]
+    assert core.print_def(tail.get("total")) == "def total[v0:6] = sum[v1:v0](y[v1 + 1])"
+    data = {"x": rng.normal(size=(N, 3)), "w": rng.normal(size=3)}
+    y = data["x"] @ data["w"]
+    np.testing.assert_allclose(core.run(tail, data)["total"], np.cumsum(y) - y[0])
+
+
+@needs_clang
 @pytest.mark.parametrize(("change", "why"), [
     (("j < t + 1", "j < t + 2"), "index may reach 6"),                       # the last thread would read past y
-    (("int j = 0; j < t + 1", "int j = 1; j < t + 1"), "from 0 in steps of 1"),
-    (("j < t + 1; j++", "j < t + 1; j += 2"), "from 0 in steps of 1"),
+    (("j < t + 1; j++", "j < t + 1; j += 2"), "from a constant in steps of 1"),
+    # C runs no iteration where the bound is below the start, and a sum has no negative length
+    (("int j = 0; j < t; j++", "int j = 1; j < t; j++"), "which may be below 1"),
 ])
 def test_loops_with_a_varying_bound_that_are_refused(change, why):
     with pytest.raises(clang.Reject, match=why):

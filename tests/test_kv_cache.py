@@ -94,6 +94,15 @@ REWRITTEN = {
     for (int j = 0; j < t + 1; j++) s += expf(score(queries, keys, b, t, j) - peak) * values[(b * 8 + j) * 8 + h];
     mixed[i] = s / total;
 """),
+    "the maximum is taken from the second score on": attend("""\
+    float peak = score(queries, keys, b, t, 0);
+    for (int j = 1; j <= t; j++) peak = fmaxf(peak, score(queries, keys, b, t, j));
+    float total = 0.0f;
+    for (int j = 0; j <= t; j++) total += expf(score(queries, keys, b, t, j) - peak);
+    float s = 0.0f;
+    for (int j = 0; j <= t; j++) s += expf(score(queries, keys, b, t, j) - peak) * values[(b * 8 + j) * 8 + h];
+    mixed[i] = s / total;
+"""),
     "the scores are kept in an array of the thread": attend("""\
     float sc[8];
     for (int j = 0; j < 8; j++) sc[j] = score(queries, keys, b, t, j);

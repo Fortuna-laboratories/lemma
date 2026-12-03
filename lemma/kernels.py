@@ -53,10 +53,12 @@ The language:
 * Loops are `for (int k = start; k < stop; k += step)`, of five kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
-  between constant bounds. Such a loop may also run from 0, in steps of one,
-  up to a bound set by the thread's position or by the counters of the loops
-  around it (`for (int j = 0; j < t + 1; j++)`): every thread then adds its
-  own first terms, as a sum over the first t + 1 rows does. A loop around stores tells their executions
+  between constant bounds. Such a loop may also run from a constant, in steps
+  of one, up to a bound set by the thread's position or by the counters of the
+  loops around it (`for (int j = 0; j < t + 1; j++)`, or from 1 after an
+  accumulator that starts at the first term): every thread then adds its own
+  terms, as a sum over the first t + 1 rows does. The bound may not be below
+  the start for any thread. A loop around stores tells their executions
   apart: it runs between constants, or strides from the thread's own index
   (`for (int j = threadIdx.x; j < n; j += blockDim.x)`). A loop with
   `__syncthreads()` in its body is a loop over tiles: load a tile into
@@ -1239,21 +1241,26 @@ class _Kernel:
     def sum_loop(self, name, start, stride, trip, body, stop=None):
         """A loop that only accumulates is a sum, or a maximum.
 
-        Between constants it has a fixed number of terms. From 0, in steps of one, to a
-        bound set by the thread's position or by the counters of the loops around it
-        (`for (int j = 0; j < t + 1; j++)`), it has a varying number: every thread adds
-        its own first `stop` terms, and none where its bound is 0. The counter is read
-        once, as a variable below the largest bound any thread has, so every load a thread
-        could make is shown in bounds."""
+        Between constants it has a fixed number of terms. From a constant a, in steps of
+        one, to a bound set by the thread's position or by the counters of the loops around
+        it (`for (int j = 0; j < t + 1; j++)`), it has a varying number: every thread adds
+        its own `stop - a` terms, and none where its bound is a. C runs no iteration where
+        the bound is below the start, so the difference has to be a natural number for
+        every thread. The counter is read once, as a variable below the largest number of
+        terms any thread has, so every load a thread could make is shown in bounds."""
         size = trip
         if trip is None:
-            if stop is None or start != 0 or stride != 1:
-                self.fail("a loop that accumulates runs between constants, or from 0 in steps of 1 up to a "
-                          "bound set by the thread")
-            trip = self.upper(stop)             # the longest loop any thread runs
+            if stop is None or start is None or stride != 1:
+                self.fail("a loop that accumulates runs between constants, or from a constant in steps of 1 up "
+                          "to a bound set by the thread")
+            try:
+                count = _sub(stop, ipoly.const(start), self.who)
+            except Reject:
+                self.fail(f"a loop from {start} up to a bound set by the thread, which may be below {start}")
+            trip = self.upper(count)            # the longest loop any thread runs
             if trip < 1:
                 self.fail("a loop needs at least one iteration")
-            size = core.literal(ipoly.expr(stop))
+            size = core.literal(ipoly.expr(count))
         elif trip < 1:
             self.fail("a loop needs at least one iteration")
         elif trip == 1:
