@@ -230,3 +230,49 @@ def test_the_block_facts_are_stated_only_for_candidates_that_sum_in_blocks():
     spec, cand = rows()
     assert "dm_4" in prove.claim(core.normalize(spec), core.normalize(cand)).text
     assert "dm_" not in prove.claim(core.normalize(spec), core.normalize(spec)).text
+
+
+def padded(terms: int = 4, by: int = 4, also_four: bool = False):
+    """sum over k of x[k] * w[k], through a private row of five slots that holds x[s % by]: a row
+    with one slot of padding, which repeats the first element so that every slot is written.
+    With `also_four` a second sum, over four terms of the same row, is added on both sides."""
+    s, k, j = IVar("s"), IVar("k"), IVar("j")
+    inputs = [Input("x", (5,)), Input("w", (5,))]
+
+    def total(read):
+        first = Sum("k", terms, Mul(read(k), Read("w", (k,))))
+        return Add(first, Sum("j", 4, Mul(read(j), Read("w", (j,))))) if also_four else first
+
+    spec = Program(inputs, [Def("ret", (), (), total(lambda at: Read("x", (at,))))], ["ret"])
+    row = Def("row", ("s",), (5,), Read("x", (IBin("%", s, IConst(by)),)))
+    return spec, Program(inputs, [row, Def("ret", (), (), total(lambda at: Read("row", (at,))))], ["ret"])
+
+
+def test_under_a_sum_of_b_terms_a_remainder_by_b_is_the_term_itself(monkeypatch):
+    """Four terms read from a padded row: slot k holds x[k % 4], and k is below 4."""
+    result = check(*padded(), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "dm_4" in result.claim and "dm_4(0n" in result.certificate and "sum_cong_bounded" in result.certificate
+
+
+@pytest.mark.parametrize("near_miss", [
+    dict(terms=5, also_four=True),    # five terms: the fifth slot holds x[0], not x[4], though dm_4 is stated
+    dict(terms=5),                    # the same without the second sum
+    dict(by=3),                       # a remainder by another number: slot 3 holds x[0]
+    dict(by=3, also_four=True),
+])
+def test_a_remainder_is_the_term_only_below_the_divisor(near_miss, monkeypatch):
+    spec, cand = padded(**near_miss)
+    rng = __import__("numpy").random.default_rng(3)
+    inputs = {"x": rng.normal(size=5), "w": rng.normal(size=5)}
+    assert abs(core.run(core.normalize(cand), inputs)["ret"] - core.run(core.normalize(spec), inputs)["ret"]) > 1e-3
+    assert not check(spec, cand, monkeypatch).ok
+
+
+def test_the_block_facts_are_also_stated_for_a_remainder_by_the_length_of_a_sum():
+    spec, cand = padded()
+    assert "dm_4" in prove.claim(core.normalize(spec), core.normalize(cand)).text
+    for other in (padded(terms=5), padded(by=3)):       # no sum of that many terms takes that remainder
+        assert "dm_" not in prove.claim(core.normalize(other[0]), core.normalize(other[1])).text
+    stated = prove.claim(core.normalize(padded(terms=5, also_four=True)[0]), core.normalize(padded(terms=5, also_four=True)[1])).text
+    assert "dm_4" in stated and "dm_5" not in stated

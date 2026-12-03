@@ -25,10 +25,12 @@ The laws the gate obeys:
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
       is the product of two others); only for a candidate that sums in
-      blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
-      c and remainder r by b; and, only for programs that take an index
-      apart by b, `qr_b`: a number is its quotient by b times b plus its
-      remainder (`_hypotheses`, `_block_lengths`, `_digit_bases`). A gradient
+      blocks of b terms, or that takes a remainder by the length b of one
+      of its sums, `dm_b`: for r < b, position c * b + r has quotient c and
+      remainder r by b (so r % b is r, at c = 0); and, only for programs
+      that take an index apart by b, `qr_b`: a number is its quotient by b
+      times b plus its remainder (`_hypotheses`, `_block_lengths`,
+      `_remainder_lengths`, `_digit_bases`). A gradient
       claim (`gradproof`) also states `below_c_n`, that literal index c is
       inside an axis of literal size n, for the reads its programs make at a
       constant index (`_claim`).
@@ -417,9 +419,11 @@ def _hypotheses(em, spec):
                 if 1 < b <= c2 and a == b * c2:
                     hyps.append((f"sz_{a}_{b}_{c2}",
                                  f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
-    for b in sorted(_block_lengths(em.cand)):
+    for b in sorted(_block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)):
         # Position c * b + r of a sum taken b terms at a time: its quotient by b is the
-        # block c and its remainder is r. Stated only for a candidate that sums that way.
+        # block c and its remainder is r. Stated only for a candidate that sums that way,
+        # or that takes a remainder by the length of one of its sums (at c = 0 it says
+        # that r % b is r for r < b).
         size = f"n({_nat(em.sid[b])})"
         at = f"Nat.add(Nat.mul(c, {size}), r)"
         hyps.append((f"dm_{b}",
@@ -484,6 +488,38 @@ def _block_lengths(p: Program) -> set[int]:
     for d in p.defs:
         walk(d.body, [])
     return found
+
+
+def _remainder_lengths(p: Program, sizes) -> set[int]:
+    """The lengths b of the sums in `p` by which `p` also takes a remainder of an index,
+    b being one of the program's sizes."""
+    sums: set[int] = set()
+    taken: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
+                taken.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    def walk(x):
+        if isinstance(x, (Add, Mul, Select)):
+            walk(x.a), walk(x.b)
+        elif isinstance(x, (Neg, Fn)):
+            walk(x.a)
+        elif isinstance(x, core.Reduction):
+            if isinstance(x, Sum):
+                sums.add(x.size)
+            walk(x.init), walk(x.body)
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+        walk(d.body)
+    return {b for b in sums & taken if b in sizes}
 
 
 @dataclass(frozen=True, slots=True)

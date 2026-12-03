@@ -91,6 +91,11 @@ class _Normalizer:
 
     def _reduction(self, x, axes):
         em = self.em
+        if isinstance(x, core.Sum):
+            plain, pp = self.below(x, axes)
+            if pp is not None:
+                y, py = self.norm(plain, axes)
+                return y, self.trans(x, plain, y, pp, py)
         body, pb = self.norm(x.body, axes + [x.var])
         init, pi = self.norm(x.init, axes)
         size, combine = em.i(core.IConst(x.size)), em.combine(x)
@@ -131,6 +136,29 @@ class _Normalizer:
         y = core.Add(zero, init)
         p = self.trans(x, hoisted, y, p, self.cong(lambda u: f"add({self.render(zero)}, {u})", x.init, init, pi))
         return self.ring(x, y, p, axes)
+
+    def below(self, x, axes):
+        """Under a sum of b terms the sum's own variable r is below b, so a read at r % b
+        is a read at r: `dm_b` for block 0, where the position 0 * b + r is r itself.
+        That is what unfolding a tile whose rows carry a repeated term leaves behind."""
+        em, b, r = self.em, x.size, x.var
+        if f"dm_{b}" not in {n for n, _ in self.prover.laws.declarations}:
+            return x, None
+        remainder, u = IBin("%", IVar(r), IConst(b)), "small"
+        named = core.map_index(x.body, lambda i: _replace(i, remainder, IVar(u)))
+        if u not in _free(named):
+            return x, None
+        body = core.subst(named, {u: IVar(r)})
+        size, sid = em.i(IConst(b)), prove._nat(em.sid[b])
+        pair = f"{{io(0n, {r}, {size}) == 0n : Nat}} & {{{em.i(remainder)} == {r} : Nat}}"
+        step = (f"Equal.cong(Nat, R, u => {self.render(core.subst(named, {u: IVar('u')}))}, "
+                f"{em.i(remainder)}, {r}, lane)")
+        lemma = self.prover.named(x.body, body, axes + [r], f"(block, lane) = both\n  {step}",
+                                  ("both", pair, f"dm_{b}(0n, {r}, below)"))
+        p = (f"Lem.sum_cong_bounded(~R, ~add, ~({self.render(x.init)}), ~(+{r} => {self.render(x.body)}), "
+             f"~(+{r} => {self.render(body)}), ~({size}), ~(np({sid})), ~(n_succ({sid})), "
+             f"~(+{r} => below => {lemma}))")
+        return core.Sum(r, b, body, x.init), p
 
     def merge(self, outer, axes):
         """`outer` is sum over c < a of (sum over r < b of e), from zero. Its terms are the

@@ -618,6 +618,41 @@ __global__ void mm(float* C, const float* A, const float* B) {
 }
 """
 
+# The same tiles with rows of five floats for four terms. On a GPU the fifth is padding: with rows
+# 33 floats apart, a warp that loads 32 neighbours from memory stores them in 32 banks of shared
+# memory, and so does a warp that later reads one column. A slot that is never written is refused,
+# so the fifth repeats the first, and the sums stop before it.
+PADDED = """// lemma: shape zs 2 2 3 4 5
+// lemma: shape ws 2 2 3 4 5
+// lemma: launch mm grid 4 block 4
+__global__ void mm(float* C, const float* A, const float* B) {
+    __shared__ float zs[20];
+    __shared__ float ws[20];
+    int I = blockIdx.x / 2;
+    int J = blockIdx.x % 2;
+    int ti = threadIdx.x / 2;
+    int tj = threadIdx.x % 2;
+    float acc[4];
+    for (int r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (int tile = 0; tile < 3; tile++) {
+        for (int e = threadIdx.x; e < 20; e += 4) zs[e] = A[(I * 4 + e / 5) * 12 + tile * 4 + e % 5 % 4];
+        for (int e = threadIdx.x; e < 20; e += 4) ws[e] = B[(tile * 4 + e % 5 % 4) * 8 + J * 4 + e / 5];
+        __syncthreads();
+        for (int q = 0; q < 4; q++) {
+            float x[2];
+            float y[2];
+            for (int a = 0; a < 2; a++) x[a] = zs[(a * 2 + ti) * 5 + q];
+            for (int b = 0; b < 2; b++) y[b] = ws[(b * 2 + tj) * 5 + q];
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++) acc[a * 2 + b] += x[a] * y[b];
+        }
+        __syncthreads();
+    }
+    for (int a = 0; a < 2; a++)
+        for (int b = 0; b < 2; b++) C[(I * 4 + a * 2 + ti) * 8 + J * 4 + b * 2 + tj] = acc[a * 2 + b];
+}
+"""
+
 # The same with the 12 terms split over three blocks, each summing one part of four terms in two
 # tiles of two, and a second launch that adds the parts.
 PARTS = """// lemma: shape zs 3 2 2 2 4 2
@@ -744,6 +779,51 @@ def test_several_outputs_per_thread_derive_their_claim(source, monkeypatch):
     assert result.ok and result.claim, result.reason
     if source is PARTS:     # three levels of sums: parts, tiles, terms
         assert "add_assoc_nat" in result.certificate and result.certificate.count("sum_split") >= 2
+
+
+def test_tiles_with_a_slot_of_padding_in_every_row():
+    cand, plan = kernels.lift(PADDED, product_spec())
+    assert text(cand) == [
+        "def zs[v0:2, v1:2, v2:3, v3:4, v4:5] = A[v0 * 4 + v3, v2 * 4 + v4 % 4]",
+        "def ws[v0:2, v1:2, v2:3, v3:4, v4:5] = B[v2 * 4 + v4 % 4, v1 * 4 + v3]",
+        "def C[v0:8, v1:8] = sum[v2:3](sum[v3:4](zs[v0 // 4, v1 // 4, v2, v0 % 4, v3] * "
+        "ws[v0 // 4, v1 // 4, v2, v1 % 4, v3]))"]
+    bare = PADDED.replace("for (int e = threadIdx.x; e < 20; e += 4) zs[e] = A[(I * 4 + e / 5) * 12 + tile * 4 + e % 5 % 4];",
+                          "for (int e = threadIdx.x; e < 16; e += 4) zs[(e / 4) * 5 + e % 4] = A[(I * 4 + e / 4) * 12 + tile * 4 + e % 4];")
+    assert bare != PADDED
+    rejected_product(bare, "skips or repeats elements")      # a slot nobody writes is not a tensor
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+def test_padded_tiles_derive_their_claim(monkeypatch):
+    """Unfolding a padded tile leaves a read at q % 4 under a sum over q < 4."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = product_spec()
+    cand, _ = kernels.lift(PADDED, spec)
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    assert "dm_4(0n" in result.certificate
+
+
+WRONG_PADDED = {
+    "the sum runs into the padding": ("for (int q = 0; q < 4; q++)", "for (int q = 0; q < 5; q++)"),
+    "the padding repeats after three terms, not four": ("tile * 4 + e % 5 % 4];", "tile * 4 + e % 5 % 3];"),
+    "a row of the tile starts one term late": ("B[(tile * 4 + e % 5 % 4) * 8", "B[(tile * 4 + (e % 5 + 1) % 4) * 8"),
+    "the columns of the padded tile read from the plain layout": ("y[b] = ws[(b * 2 + tj) * 5 + q];", "y[b] = ws[q * 4 + b * 2 + tj];"),
+}
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+@pytest.mark.parametrize("why", WRONG_PADDED)
+def test_a_wrong_padded_tile_has_no_proof(why):
+    old, new = WRONG_PADDED[why]
+    assert PADDED.count(old) == 1
+    spec = product_spec()
+    wrong, _ = kernels.lift(PADDED.replace(old, new), spec)
+    rng = np.random.default_rng(8)
+    A, B = rng.normal(size=(8, 12)), rng.normal(size=(12, 8))
+    assert not np.allclose(core.run(wrong, {"A": A, "B": B})["C"], A @ B)
+    assert not prove.check(spec, wrong).ok
 
 
 WRONG_REGISTERS = {
@@ -1018,8 +1098,8 @@ def test_the_gpu_runs_five_axes_as_they_were_read(monkeypatch):
     np.testing.assert_allclose(got, inputs["x"] * inputs["w"] + inputs["x"], rtol=2e-5, atol=2e-6)
 
 
-@pytest.mark.parametrize("source", [TILED, TILED_2D, TWO_COLUMNS, REGISTERS, PARTS],
-                         ids=["strips", "grid", "columns", "registers", "parts"])
+@pytest.mark.parametrize("source", [TILED, TILED_2D, TWO_COLUMNS, REGISTERS, PARTS, PADDED],
+                         ids=["strips", "grid", "columns", "registers", "parts", "padded"])
 def test_the_gpu_runs_the_tiled_product_as_it_was_read(source, monkeypatch):
     from lemma import gpu
 
