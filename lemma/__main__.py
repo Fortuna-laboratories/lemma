@@ -1,0 +1,125 @@
+"""`lemma doctor` (or `python -m lemma`): say which of Lemma's outside tools are found and work.
+
+Lemma itself needs only numpy. Each tool below adds one stage of the pipeline, and
+without it that stage is skipped and the code still runs, on the reference interpreter:
+
+  cupy + a GPU   compiles the CUDA with NVRTC and runs it
+  clang          reads the LLM's CUDA back into equations (only its syntax tree is used)
+  bend           proves those equations equal to the spec
+  codex          the LLM that writes the CUDA
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+
+OK, MISSING = "ok", "missing"
+
+HINTS = {
+    "cupy": 'pip install "lemma[cuda]"   (or "lemma[cuda12]" for a CUDA 12 driver)',
+    "clang": "install a recent clang, e.g. `sudo apt install clang`, or set LEMMA_CLANG",
+    "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
+    "codex": "npm install -g @openai/codex && codex login",
+}
+
+
+def _run(*argv, timeout=20) -> str:
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return (r.stdout or r.stderr).strip().splitlines()[0] if r.returncode == 0 else ""
+
+
+def check_numpy():
+    import numpy
+    return OK, f"numpy {numpy.__version__}"
+
+
+def check_cupy():
+    try:
+        import cupy as cp
+    except Exception as e:                                  # noqa: BLE001 (any import failure)
+        return MISSING, f"cupy not importable ({type(e).__name__}); kernels run on the CPU interpreter"
+    try:
+        n = cp.cuda.runtime.getDeviceCount()
+        if n == 0:
+            return MISSING, "cupy found no GPU"
+        name = cp.cuda.runtime.getDeviceProperties(0)["name"].decode()
+        k = cp.RawKernel(r'extern "C" __global__ void k(float* o) { o[threadIdx.x] = 2.0f * threadIdx.x; }', "k")
+        out = cp.zeros(4, dtype=cp.float32)
+        k((1,), (4,), (out,))
+        if out.get().tolist() != [0.0, 2.0, 4.0, 6.0]:
+            return MISSING, f"{name}: a test kernel gave a wrong result"
+        return OK, f"cupy {cp.__version__}, {name}, NVRTC compiled and ran a test kernel"
+    except Exception as e:                                  # noqa: BLE001
+        return MISSING, f"cupy is installed but cannot run a kernel: {e}"
+
+
+def check_clang():
+    from . import clang
+    path = clang.binary()
+    if path is None:
+        return MISSING, "not found; the LLM is asked for the older one-kernel-per-tensor format"
+    try:
+        clang._tree("__global__ void k(float* o) { o[threadIdx.x] = 1.0f; }")
+    except clang.Reject as e:
+        hint = "" if "could not run" in str(e) else "; it needs the NVPTX target"
+        return MISSING, f"{path} cannot read CUDA ({e}){hint}"
+    return OK, f"{_run(path, '--version') or path}"
+
+
+def check_bend():
+    from . import prove
+    path = prove.bend_binary()
+    if path is None:
+        return MISSING, "not found; only kernels whose equations are identical to the spec are accepted"
+    version = _run(path, "version")
+    return (OK, f"{version} ({path})") if version else (MISSING, f"{path} does not run")
+
+
+def check_codex():
+    if os.environ.get("LEMMA_LLM", "1") == "0":
+        return OK, "LEMMA_LLM=0: only CUDA already cached in .lemma/ is used"
+    path = shutil.which("codex")
+    if path is None:
+        return MISSING, "not found; no new CUDA is written, cached CUDA in .lemma/ is still used"
+    status = _run(path, "login", "status")
+    if not status:
+        return MISSING, f"{path} is installed but not logged in: run `codex login`"
+    return OK, f"{_run(path, '--version') or path}, {status}"
+
+
+CHECKS = [("numpy", check_numpy), ("cupy", check_cupy), ("clang", check_clang),
+          ("bend", check_bend), ("codex", check_codex)]
+
+
+def doctor() -> int:
+    print(f"lemma doctor (Python {sys.version.split()[0]})\n")
+    missing = []
+    for name, check in CHECKS:
+        try:
+            state, detail = check()
+        except Exception as e:                              # noqa: BLE001
+            state, detail = MISSING, f"check failed: {e}"
+        print(f"  {'✓' if state == OK else '✗'} {name:<6} {detail}")
+        if state != OK:
+            missing.append(name)
+    if missing:
+        print("\nTo add what is missing:")
+        for name in missing:
+            print(f"  {name:<6} {HINTS.get(name, '')}")
+    else:
+        print("\nEverything is in place: CUDA is written, proved and run on the GPU.")
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in ([], ["doctor"]):
+        return doctor()
+    print("usage: lemma doctor", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
