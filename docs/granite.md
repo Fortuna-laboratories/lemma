@@ -70,6 +70,6 @@ PYTHONPATH=. .venv-torch/bin/python -m examples.torch_granite --reference /tmp/g
 
 Before the weights were there, the same was checked with random ones: at toy size the model equals Hugging Face's `GraniteMoeForCausalLM` loaded with the same weights (logits within 5e-8) and an independent NumPy model in the tests; at the real widths the proved kernels are within 6e-7 (one token) and 1.5e-5 (a 24-token prompt) of that NumPy model, with the same experts chosen in every block.
 
-Starting up is slow for a prompt: the first call traces each of the 24 blocks on the reference interpreter, and for 24 rows that takes about two minutes and 14 GB of host memory in all. Decoding starts in 16 seconds. The prompt-pass kernels are written for exactly 24 tokens.
+Starting up is slow for a prompt: the first call traces each of the 24 blocks on the reference interpreter, which for 24 rows takes about a minute. Decoding starts in 12 seconds. Either takes 8 GB of host memory: the model's 5.3 GB once, since a large input now goes to the GPU straight from its array instead of through a page-locked copy. The prompt-pass kernels are written for exactly 24 tokens.
 
 Nothing has been timed yet.
