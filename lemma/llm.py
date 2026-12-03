@@ -103,7 +103,8 @@ What the proof can follow, and what it cannot yet:
   tile of each operand into `__shared__` memory, `__syncthreads()`, accumulates the tile's
   terms from that memory into a float declared before the loop, and `__syncthreads()` again
   as the last statement of its body. Read the tile position exactly as `tile * b + q`. Give
-  each such array a shape of at most four axes: the block, the tile, then its own two.
+  each such array a shape with an axis for each part of the block number the kernel uses,
+  then the tile, then its own two.
 - A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
   `threadIdx.x % 4` as a column) and store at the index those parts give.
 - Keep every other sum a loop over the same range as in spec.lm, with nested loops in

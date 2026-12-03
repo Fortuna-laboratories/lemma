@@ -30,6 +30,11 @@ The laws the gate obeys:
       apart by b, `qr_b`: a number is its quotient by b times b plus its
       remainder (`_hypotheses`, `_block_lengths`, `_digit_bases`).
 
+In Kernel.bend an input is read at up to four indices and a tensor a program
+defines at a list of them, one for each axis, so definitions may have any
+number of axes. The obligations name inputs and cut tensors with four
+indices (`t`), which is why outputs still have at most four.
+
 Trusted: Kernel.bend's definitions, Prelude.bend, `_Reifier`, `AXIOMS`, and
 Bend's checker (run with --check-only). Assumed of the caller: reads are in
 bounds and index arithmetic fits a machine integer, which the tracer and the
@@ -369,8 +374,8 @@ def _wellformed(p: Program, side: str) -> None:
     for d in p.defs:
         if type(d.name) is not str or not _NAME.match(d.name) or d.name in shape:
             fail(f"definition name {d.name!r}")
-        if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars) or len(d.shape) > 4:
-            fail(f"{d.name} needs one distinct index variable per axis, and at most 4 axes")
+        if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
+            fail(f"{d.name} needs one distinct index variable per axis")
         sizes = tuple(natural(n, f"axis of {d.name}") for n in d.shape)
         walk(d.body, {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)})
         shape[d.name] = sizes
@@ -643,7 +648,8 @@ def _laws(spec, cand, *, cuts=False):
 # outputs under the meaning `Kernel.value` gives them. A proof is accepted
 # only if Bend derives that statement from it.
 
-LOOK = "Nat -> Nat -> Nat -> Nat -> Nat -> R"
+LOOK = "Nat -> Nat -> Nat -> Nat -> Nat -> R"       # an input or a cut tensor of the obligations: t(id, i0..i3)
+FAMILY = "Nat -> +List<Nat> -> R"                    # the tensors a program defines: d(place, [indices])
 MAX_LITERAL = 2 ** 31
 
 
@@ -701,6 +707,15 @@ class _Reifier:
             self.fail(d, f"{tensor} has {len(idx)} axes; the claim supports up to {width}")
         return ", ".join([self.index(d, i, scope) for i in idx] + ["K.IZero{}"] * (width - len(idx)))
 
+    def listed(self, d, tensor, idx, scope) -> str:
+        """The indices a definition is read at: one for each of its axes, as a K.IList."""
+        if len(idx) != self.rank[tensor]:
+            self.fail(d, f"{tensor} has {self.rank[tensor]} axes, read with {len(idx)} indices")
+        out = "K.INil{}"
+        for i in reversed(idx):
+            out = f"K.ICons{{{self.index(d, i, scope)}, {out}}}"
+        return out
+
     def expr(self, d, x, scope, here) -> str:
         if isinstance(x, Const):
             if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
@@ -708,7 +723,7 @@ class _Reifier:
             return f"K.Const{{{_nat(self.em.cid[x.value])}}}"
         if isinstance(x, Read):
             if x.tensor in self.at:
-                return f"K.Local{{{_nat(here - 1 - self.at[x.tensor])}, {self.indices(d, x.tensor, x.idx, scope, 4)}}}"
+                return f"K.Local{{{_nat(here - 1 - self.at[x.tensor])}, {self.listed(d, x.tensor, x.idx, scope)}}}"
             if self.kind.get(x.tensor) != "real":
                 self.fail(d, f"{x.tensor} is not a real tensor defined before this point")
             return f"K.Input{{{_nat(self.em.tid[x.tensor])}, {self.indices(d, x.tensor, x.idx, scope, 4)}}}"
@@ -734,8 +749,8 @@ class _Reifier:
     def defs(self) -> list[str]:
         out = []
         for k, d in enumerate(self.program.defs):
-            if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars) or len(d.vars) > 4:
-                self.fail(d, "a definition needs one distinct index variable per axis, and at most 4 axes")
+            if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
+                self.fail(d, "a definition needs one distinct index variable per axis")
             if d.name in self.at or d.name in self.kind:
                 self.fail(d, "defined twice")
             out.append(self.expr(d, d.body, list(d.vars), self.base + k))
@@ -781,8 +796,9 @@ def _claim(spec, cand):
     out.append("# sizes, as K.ISize{id}:              " + ",  ".join(f"{k}n = {v}" for v, k in em.sid.items()))
     out.append("# functions, as K.Fn{id, x}:          " + ",  ".join(f"{k}n = {name}" for name, k in FN_CODE.items()))
     out.append("")
-    out.append("# The spec's definitions, then the candidate's on top. Newest first: K.Local{back, ..}")
-    out.append("# reads the definition `back` places below, and K.value(.., system(), back, ..) reads from the top.")
+    out.append("# The spec's definitions, then the candidate's on top. Newest first: K.Local{back, at}")
+    out.append("# reads the definition `back` places below at the indices `at`, and")
+    out.append("# K.value(.., system(), back, [indices]) reads from the top.")
     out.append("def system() -> K.Defs:")
     labels = [f"spec {d.name}" for d in spec.defs] + [f"candidate {d.name}" for d in cand.defs]
     for k in reversed(range(total)):
@@ -797,7 +813,7 @@ def _claim(spec, cand):
         if shapes[name] != cand.shape_of(name):
             raise Unsupported(f"{name} has shape {cand.shape_of(name)}, the spec says {shapes[name]}")
         vs = [f"v{j}" for j in range(len(shapes[name]))]
-        idx = ", ".join(vs + ["0n"] * (4 - len(vs)))
+        idx = "[" + ", ".join(vs) + "]"
         law = f"same{k}"
         names.append(law)
         vars[law] = vs

@@ -64,8 +64,8 @@ def test_the_claim_is_the_two_programs_and_nothing_else():
     # the spec's two definitions, then the candidate's one, newest first
     assert c.place == {"S": {"s": 2, "y": 1}, "C": {"y": 0}}
     assert c.text.count("K.Def{") == 3 and c.names == ["same0"]
-    assert "K.value(~R, ~add, ~mul, ~neg, ~fn, ~c, ~t, ~ix, ~io, ~n, system(), 1n, v0, 0n, 0n, 0n) == " \
-           "K.value(~R, ~add, ~mul, ~neg, ~fn, ~c, ~t, ~ix, ~io, ~n, system(), 0n, v0, 0n, 0n, 0n)" in c.text
+    assert "K.value(~R, ~add, ~mul, ~neg, ~fn, ~c, ~t, ~ix, ~io, ~n, system(), 1n, [v0]) == " \
+           "K.value(~R, ~add, ~mul, ~neg, ~fn, ~c, ~t, ~ix, ~io, ~n, system(), 0n, [v0])" in c.text
     # it imports the kernel only: no proof, lemma or obligation can reach into it
     imports = [line for line in c.text.splitlines() if line.startswith("import")]
     assert imports == ["import Base", "import ./Kernel.bend as K"]
@@ -120,6 +120,48 @@ def test_no_accept_without_bend(monkeypatch):
         assert not prove.check(SPEC, CAND).ok
 
 
+# -- a defined tensor has as many axes as it needs ---------------------------------------------------
+
+def five_axes(tile=2, by=2):
+    """y[i, j, c] = x[i, c] * w[j], directly and through a private tensor with five axes: the
+    digits of i and of j, and c between them, as a tile in a two-dimensional grid of tiles has."""
+    i, j, c = IVar("i"), IVar("j"), IVar("c")
+    a, b, d, e = IVar("a"), IVar("b"), IVar("d"), IVar("e")
+    inputs = (Input("x", (4, 3)), Input("w", (4,)))
+    spec = program(Def("y", ("i", "j", "c"), (4, 4, 3), Mul(Read("x", (i, c)), Read("w", (j,)))), inputs=inputs)
+    row, col = IBin("+", IBin("*", a, IConst(tile)), d), IBin("+", IBin("*", b, IConst(tile)), e)
+    five = Def("five", ("a", "b", "c", "d", "e"), (2, 2, 3, 2, 2), Mul(Read("x", (row, c)), Read("w", (col,))))
+    y = Def("y", ("i", "j", "c"), (4, 4, 3),
+            Read("five", (IBin("//", i, IConst(by)), IBin("//", j, IConst(by)), c,
+                          IBin("%", i, IConst(by)), IBin("%", j, IConst(by)))))
+    return spec, program(five, y, inputs=inputs)
+
+
+@needs_bend
+def test_a_private_tensor_with_five_axes_derives_its_claim(monkeypatch):
+    """A definition is read at a list of indices, one for each axis, so it may have any number of
+    them. Inputs and outputs still have at most four: the obligations name them with four."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec, cand = five_axes()
+    assert same_outputs(spec, cand, x=np.arange(12.0).reshape(4, 3), w=np.arange(4.0) + 1)
+    stated = prove.claim(spec, cand)
+    assert "K.ICons{" in stated.text and "[v0, v1, v2])" in stated.text
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    # the same five axes holding other elements are no proof
+    wrong_spec, wrong = five_axes(tile=1)
+    assert not same_outputs(wrong_spec, wrong, x=np.arange(12.0).reshape(4, 3), w=np.arange(4.0) + 1)
+    assert not prove.check(wrong_spec, wrong).ok
+
+
+def test_an_output_with_five_axes_is_refused():
+    wide = Def("y", ("a", "b", "c", "d", "e"), (2, 2, 2, 2, 2), Read("x", (IVar("a"), IVar("b"))))
+    p = Program([Input("x", (2, 2))], [wide], ["y"])
+    with pytest.raises(prove.Unsupported, match="5 axes"):
+        prove.laws(p, p)
+    assert not prove.check(p, p).ok
+
+
 # -- what the claim cannot say is refused ----------------------------------------------------------
 
 def unary(body, *, inputs=(Input("a", (3,)), Input("b", (3,)))):
@@ -133,6 +175,12 @@ REFUSED = {
     "True is not the number 1": unary(Read("a", (IBin("+", I, IConst(True)),))),
     "an unbound index variable": unary(Read("a", (IVar("v0"),))),
     "a read with too few indices": program(Def("y", ("i",), (3,), Read("x", (I,)))),
+    "a definition read with too few indices": program(Def("s", ("i", "j"), (3, 4), X),
+                                                      Def("y", ("i",), (3,), Read("s", (I,)))),
+    "a definition read with too many indices": program(Def("s", ("i",), (3,), row_sum(X)),
+                                                       Def("y", ("i",), (3,), Read("s", (I, I)))),
+    "an input with five axes": program(Def("y", ("i",), (3,), Read("x", (I, I, I, I, I))),
+                                       inputs=(Input("x", (3, 3, 3, 3, 3)),)),
     "a maximum over nothing": unary(Max("j", 0, A, B)),
     "a sum over a negative range": unary(Sum("j", -1, A)),
     "a constant that is not a real number": unary(Mul(A, Const(float("nan")))),

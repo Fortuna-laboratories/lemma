@@ -500,6 +500,31 @@ __global__ void mm(float* C, const float* A, const float* B) {
 """
 
 
+# The same product over a two-dimensional grid of tiles: a block is the tile (I, J) of the output and
+# its lanes the elements (row, column) of that tile. The shared tiles then have five axes.
+TILED_2D = """// lemma: shape a 2 2 3 4 4
+// lemma: shape b 2 2 3 4 4
+// lemma: launch mm grid 4 block 16
+__global__ void mm(float* C, const float* A, const float* B) {
+    __shared__ float a[16];
+    __shared__ float b[16];
+    int I = blockIdx.x / 2;
+    int J = blockIdx.x % 2;
+    int row = threadIdx.x / 4;
+    int col = threadIdx.x % 4;
+    float acc = 0.0f;
+    for (int tile = 0; tile < 3; tile++) {
+        a[threadIdx.x] = A[(I * 4 + row) * 12 + tile * 4 + col];
+        b[threadIdx.x] = B[(tile * 4 + row) * 8 + J * 4 + col];
+        __syncthreads();
+        for (int q = 0; q < 4; q++) acc += a[row * 4 + q] * b[q * 4 + col];
+        __syncthreads();
+    }
+    C[(I * 4 + row) * 8 + J * 4 + col] = acc;
+}
+"""
+
+
 def product_spec():
     from lemma.core import IVar, Mul, Read, Sum
     i, j, k = IVar("i"), IVar("j"), IVar("k")
@@ -537,16 +562,38 @@ def test_the_tiled_matrix_product_derives_its_claim(monkeypatch):
     assert not prove.check(spec, wrong).ok
 
 
-def test_the_gpu_runs_the_tiled_product_as_it_was_read(monkeypatch):
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+def test_a_product_tiled_in_both_directions_derives_its_claim(monkeypatch):
+    """The textbook form. Block and lane are both taken apart into digits, and a shared tile is a
+    tensor of five axes: tile row, tile column, tile, and its own two."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = product_spec()
+    cand, plan = kernels.lift(TILED_2D, spec)
+    assert text(cand) == [
+        "def a[v0:2, v1:2, v2:3, v3:4, v4:4] = A[v0 * 4 + v3, v2 * 4 + v4]",
+        "def b[v0:2, v1:2, v2:3, v3:4, v4:4] = B[v2 * 4 + v3, v1 * 4 + v4]",
+        "def C[v0:8, v1:8] = sum[v2:3](sum[v3:4](a[v0 // 4, v1 // 4, v2, v0 % 4, v3] * "
+        "b[v0 // 4, v1 // 4, v2, v3, v1 % 4]))"]
+    assert [(launch.grid, launch.block) for launch in plan.launches] == [(4, 16)]
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    # a tile of B taken from the wrong tile column reads as another program, and has no proof
+    wrong, _ = kernels.lift(TILED_2D.replace("B[(tile * 4 + row) * 8 + J * 4 + col]",
+                                             "B[(tile * 4 + row) * 8 + I * 4 + col]"), spec)
+    assert not prove.check(spec, wrong).ok
+
+
+@pytest.mark.parametrize("source", [TILED, TILED_2D], ids=["strips", "grid"])
+def test_the_gpu_runs_the_tiled_product_as_it_was_read(source, monkeypatch):
     from lemma import gpu
 
     if not gpu.available():
         pytest.skip("no CUDA device")
     monkeypatch.setenv("LEMMA_DTYPE", "float32")
-    cand, plan = kernels.lift(TILED, product_spec())
+    cand, plan = kernels.lift(source, product_spec())
     rng = np.random.default_rng(4)
     inputs = {"A": rng.normal(size=(8, 12)).astype(np.float32), "B": rng.normal(size=(12, 8)).astype(np.float32)}
-    got = gpu.GpuProgram(TILED, cand, plan=plan)(inputs)["C"].reshape(8, 8)
+    got = gpu.GpuProgram(source, cand, plan=plan)(inputs)["C"].reshape(8, 8)
     np.testing.assert_allclose(got, inputs["A"] @ inputs["B"], rtol=2e-5, atol=2e-6)
     np.testing.assert_allclose(got, core.run(cand, inputs)["C"], rtol=2e-5, atol=2e-6)
 
