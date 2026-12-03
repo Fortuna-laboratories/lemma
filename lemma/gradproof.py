@@ -15,21 +15,38 @@ scalars have the same `Kernel.value` for every value of every input, the
 directions included. Since the directions are arbitrary, this fixes every
 element of every gradient.
 
-Trusted here: `pair`, which builds the two programs, and the forward rules.
-They are the definition of "derivative"; nothing over an abstract ring can
-prove that exp' = exp. relu'(0) = 0 is part of that definition. A tensor made
-with stop_gradient is held fixed by definition. Everything the flat claim
-already trusts stays trusted (`prove`).
+Trusted here: `pair`, `pairing`, `constant_reads` and `_has_rand` (about 130
+lines), which build the two programs and name the bounds the claim states,
+and the forward rules in `gradcheck._tangent` (about 30). They are the
+definition of "derivative"; nothing over an abstract ring can prove that
+exp' = exp. relu'(0) = 0 is part of that definition. A tensor made with
+stop_gradient is held fixed by definition. Everything the flat claim already
+trusts stays trusted (`prove`): Kernel.bend, the printer, the range check
+`prove._wellformed`, the index bounds of `compiler._bounds`, Bend.
+
+One kind of model fact is new: `below_c_n`, that the literal index c is
+inside an axis of literal size n, stated for the reads the two programs make
+at a constant index (`x[:, 2]`, `taps[1]`) and checked by `prove._claim`
+before it is stated. A read at a constant index sends its gradient to one
+element, and the proof needs that element to exist.
+
+The claim is about the gradients this call computed. Adding them into
+`.grad` and what an optimizer does next are outside it.
 
 Not trusted: `grad.adjoints`, `grad._contribution`, the accumulation in
-`grad.backward`, and everything below `pair` in this file. `_Derivation`
-writes the proof by replaying the reverse rules one definition at a time; a
-mistake there, or in grad.py, can only make Bend refuse.
+`grad.backward`, and everything below `constant_reads` in this file.
+`_Derivation` writes the proof by replaying the reverse rules one definition
+at a time; a mistake there, or in grad.py, can only make Bend refuse.
 
-What is refused today, never checked some other way: a parameter or an
-intermediate read at an index that is neither a plain loop variable, a label
-lookup, nor zero (a slice, a shift, a reshape). Collapsing such a read needs
-"the read is in bounds" as a fact in Bend, which the model does not state yet.
+What is refused today, never checked some other way:
+  * a tensor on the way to a parameter read at an index that is not a loop
+    variable over the whole axis, a label lookup or a constant: `flatten` and
+    `rearrange` (quotient and remainder), a slice with a range (`w[:, 1:3]`).
+    Collapsing such a read needs "the read is in bounds" under a condition on
+    the loop variables, which the model does not state yet;
+  * a random tensor computed from other tensors (dropout), and a computed
+    index tensor: the claim has no words for them;
+  * a maximum on the way to a parameter: there is no forward rule for it.
 """
 from __future__ import annotations
 
@@ -164,6 +181,26 @@ def pair(root, cells, updates) -> tuple[Program, Program] | None:
     return Program(declared, spec_defs, ["ret"]), Program(list(declared), cand_defs, ["ret"])
 
 
+def constant_reads(spec: Program, cand: Program) -> set[tuple[int, int]]:
+    """(c, n) for every read either program makes at a literal index c > 0 of an axis of
+    size n. The claim states c < n for each (`prove._claim` checks it first): a read at a
+    constant index scatters its gradient to that one element, which must exist."""
+    shape = {i.name: i.shape for i in spec.inputs}
+    found: set[tuple[int, int]] = set()
+
+    def note(read):
+        for e, n in zip(read.idx, shape.get(read.tensor, ())):
+            if isinstance(e, IConst) and e.value > 0:
+                found.add((e.value, n))
+        return read
+
+    for program in (spec, cand):
+        for d in program.defs:
+            core.map_reads(d.body, note, lambda r: r)
+            shape[d.name] = d.shape
+    return found
+
+
 # --------------------------------------------------------------------------
 # The derivation (not trusted)
 # --------------------------------------------------------------------------
@@ -187,6 +224,12 @@ class _Box(Expr):
 @dataclass(frozen=True, slots=True)
 class _Hole(Expr):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Var(Expr):
+    """A scalar parameter of a lemma, standing for an atom of a ring identity."""
+    name: str
 
 
 _HOLE = _Hole()
@@ -270,6 +313,8 @@ class _Reader(prove._Emitter):
             return self.e(x.x, side)
         if isinstance(x, _Hole):
             return "u"
+        if isinstance(x, _Var):
+            return x.name
         key = (x, side)
         text = self.texts.get(key)
         if text is None:
@@ -356,10 +401,31 @@ class _Derivation:
         """Equal by the commutative ring laws, the boxed subterms being atoms."""
         if self.r(lhs) == self.r(rhs):
             return None
-        body = algebra.proof(lhs, rhs, self.r)
+        # Proved once over scalar parameters and then applied to the atoms, so that the
+        # size of the atoms does not multiply the length of the proof.
+        atoms: dict[Expr, _Var] = {}
+
+        def abstract(x):
+            if isinstance(x, _Box):
+                x = x.x
+            elif x in (ZERO, ONE):
+                return x
+            elif isinstance(x, (Add, Mul)):
+                return type(x)(abstract(x.a), abstract(x.b))
+            elif isinstance(x, Neg):
+                return Neg(abstract(x.a))
+            if x not in atoms:
+                atoms[x] = _Var(f"x{len(atoms)}")
+            return atoms[x]
+
+        left, right = abstract(lhs), abstract(rhs)
+        body = algebra.proof(left, right, self.r)
         if body is None:
             raise Unsupported("a ring identity of the derivation was not found")
-        return self.lemma(lhs, rhs, body)
+        name = f"ring{len(self.out)}"
+        binders = "".join(f", +{v.name}: R" for v in atoms.values())
+        self.out.append(f"def {name}({self.decl}{binders}) -> {{{self.r(left)} == {self.r(right)} : R}}:\n  {body}\n")
+        return f"{name}({', '.join([self.args] + [self.r(x) for x in atoms])})"
 
     def sum_cong(self, var, n, f, g, p):
         """Sum(var, f) == Sum(var, g) from f == g."""
@@ -608,6 +674,8 @@ class _Derivation:
         if e == IConst(0) and n > 0:
             k = self.em.sid[n]
             return f"GL.zero_lt(~(n({k}n)), ~(np({k}n)), ~(n_succ({k}n)))"
+        if isinstance(e, IConst) and f"below_{e.value}_{n}" in self.hyps:
+            return f"below_{e.value}_{n}"
         raise Unsupported(f"the read at index {core.pi(e)} of an axis of size {n} needs an in-bounds fact "
                           "the model does not state yet")
 
@@ -980,7 +1048,7 @@ def check(root, cells, updates, trace, timeout: float = 600) -> prove.Result:
         for program, side in ((spec, "spec"), (cand, "candidate")):
             prove._validate_names(program, side)
             prove._wellformed(program, side)
-        claim = prove._claim(spec, cand)
+        claim = prove._claim(spec, cand, constant_reads(spec, cand))
     except (Unsupported, RecursionError) as e:
         return prove.Result(False, f"unsupported: {e}")
     try:

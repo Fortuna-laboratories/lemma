@@ -5,6 +5,7 @@ point: break any reverse rule, any row of the derivative table, the scatter,
 or the statement itself, and nothing is committed.
 """
 from dataclasses import replace
+import re
 
 import numpy as np
 import pytest
@@ -116,6 +117,76 @@ def test_proved_while_tracing(results):
     expected = x.numpy() * (model(x).numpy()[0, 0] > 0)
     np.testing.assert_allclose(derivative(x).numpy(), expected)
     assert len(results) == 1 and derived(results[0])
+
+
+def test_the_statement_for_a_small_loss(monkeypatch):
+    """Pins `gradproof.pair`, the trusted part: the two programs the claim equates."""
+    h = nn.Module()
+    h.w = T([0.5, -1.0, 2.0])
+    x = T([[1.0, 2.0, 3.0], [0.0, 1.0, -1.0]])
+    loss = (x * h.w).sum(-1).exp().sum()
+    stated = []
+    pair = gradproof.pair
+    monkeypatch.setattr(gradproof, "pair", lambda *a: stated.append(pair(*a)) or stated[-1])
+    loss.backward(prove=True)
+    names: dict[str, str] = {}
+
+    def stable(program):
+        return re.sub(r"t\d+", lambda m: names.setdefault(m[0], "xwabcdefghijk"[len(names)]), program.text())
+
+    spec, cand = stated[0]
+    assert stable(spec) == """\
+input x: real[2,3]
+input w: real[3]
+input d_w: real[3]
+def a[v0:2, v1:3] = x[v0, v1] * w[v1]
+def b[v0:2] = sum[v1:3](a[v0, v1])
+def c[v0:2] = exp(b[v0])
+def d[] = sum[v0:2](c[v0])
+def d_a[v0:2, v1:3] = x[v0, v1] * d_w[v1]
+def d_b[v0:2] = sum[v1:3](d_a[v0, v1])
+def d_c[v0:2] = exp(b[v0]) * d_b[v0]
+def d_d[] = sum[v0:2](d_c[v0])
+def ret[] = d_d[]
+output ret
+"""
+    # the candidate: what the gradient needs of the loss, the reverse pass, gradient times direction
+    assert stable(cand) == """\
+input x: real[2,3]
+input w: real[3]
+input d_w: real[3]
+def a[v0:2, v1:3] = x[v0, v1] * w[v1]
+def b[v0:2] = sum[v1:3](a[v0, v1])
+def c[v0:2] = exp(b[v0])
+def e[v0:2] = 1.0
+def f[v0:2] = e[v0] * exp(b[v0])
+def g[v0:2, v1:3] = f[v0]
+def h[v0:3] = sum[v1:2](g[v1, v0] * x[v1, v0])
+def ret[] = sum[v0:3](h[v0] * d_w[v0])
+output ret
+"""
+
+
+def test_a_read_at_a_constant_index_is_proved_from_a_stated_bound(results):
+    h = nn.Module()
+    h.taps = T([[0.5, -1.0], [2.0, 0.25], [1.5, 0.75]])
+    x = T(np.arange(20.0).reshape(2, 5, 2))
+    (x[:, :-2] * h.taps[0] + x[:, 1:-1] * h.taps[1] + x[:, 2:] * h.taps[2]).sum().backward(prove=True)
+    assert derived(results[0])
+    # index 1 and index 2 of the three taps: stated, and nothing else of the kind
+    stated = sorted(set(re.findall(r"~(below_\d+_\d+):", results[0].claim)))
+    assert stated == ["below_1_3", "below_2_3"]
+
+
+def test_a_transformer_layer_is_proved(results):
+    """Attention over a growing prefix, normalization and the MLP, with every weight shared across positions."""
+    from examples.transformer import TransformerLayer
+
+    layer = TransformerLayer(4, 2, 6)
+    first, second = layer(T(np.linspace(-1.0, 1.0, 16).reshape(2, 2, 4)))
+    ((first * first).sum() + (second * second).sum()).backward(prove=True)
+    assert derived(results[0])
+    assert all(p.grad is not None for p in layer.parameters())
 
 
 def test_a_read_that_needs_a_bound_is_refused_not_checked_otherwise():
