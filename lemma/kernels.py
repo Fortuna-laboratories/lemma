@@ -53,7 +53,10 @@ The language:
 * Loops are `for (int k = start; k < stop; k += step)`, of five kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
-  between constant bounds. A loop around stores tells their executions
+  between constant bounds. Such a loop may also run from 0, in steps of one,
+  up to a bound set by the thread's position or by the counters of the loops
+  around it (`for (int j = 0; j < t + 1; j++)`): every thread then adds its
+  own first terms, as a sum over the first t + 1 rows does. A loop around stores tells their executions
   apart: it runs between constants, or strides from the thread's own index
   (`for (int j = threadIdx.x; j < n; j += blockDim.x)`). A loop with
   `__syncthreads()` in its body is a loop over tiles: load a tile into
@@ -254,10 +257,12 @@ def _tidy(x: Expr, ranges: dict, bounds: dict, who: str) -> Expr:
             return Fn(x.name, g(x.a))
         if isinstance(x, core.Reduction):
             init = g(x.init)
-            ranges[x.var] = x.size
+            size = core.map_size(x.size, canon)
+            # over a varying number of terms the variable stays below the largest size
+            ranges[x.var] = size if isinstance(size, int) else max(1, cuda._hi(size, ranges, bounds, who))
             body = g(x.body)
             del ranges[x.var]
-            return type(x)(x.var, x.size, body, init)
+            return type(x)(x.var, size, body, init)
         if isinstance(x, Select):
             return Select(canon(x.i), canon(x.j), g(x.a), g(x.b))
         raise TypeError(x)
@@ -720,7 +725,7 @@ class _Kernel:
             array[:] = [self.at(array, ipoly.const(k)) for k in range(len(array))]
             array.at = array.each = None
 
-    def accumulate(self, inner: _Frame, k: str, trip: int):
+    def accumulate(self, inner: _Frame, k: str, trip):
         """A sum has been read: add what it collected for the thread's arrays.
 
         If the array was declared just outside the loop, every element named gets the sum
@@ -1001,7 +1006,7 @@ class _Kernel:
                     # reading goes. Iteration by iteration it is read as it runs.
                     raise _Unroll(str(reason)) from None
             else:
-                self.sum_loop(name, a, stride, trip, body)
+                self.sum_loop(name, a, stride, trip, body, stop)
         except _Unroll as reason:
             if trip is None or trip > UNROLL:
                 raise Reject(f"{reason} (and the loop is too long to execute iteration by iteration)") from None
@@ -1231,13 +1236,27 @@ class _Kernel:
             self.frames.pop()
         self.env, self.ranges, self.domain = outer_env, outer_ranges, outer_domain
 
-    def sum_loop(self, name, start, stride, trip, body):
-        """A loop that only accumulates is a sum, or a maximum."""
+    def sum_loop(self, name, start, stride, trip, body, stop=None):
+        """A loop that only accumulates is a sum, or a maximum.
+
+        Between constants it has a fixed number of terms. From 0, in steps of one, to a
+        bound set by the thread's position or by the counters of the loops around it
+        (`for (int j = 0; j < t + 1; j++)`), it has a varying number: every thread adds
+        its own first `stop` terms, and none where its bound is 0. The counter is read
+        once, as a variable below the largest bound any thread has, so every load a thread
+        could make is shown in bounds."""
+        size = trip
         if trip is None:
-            self.fail("a loop that accumulates runs between constants")
-        if trip < 1:
+            if stop is None or start != 0 or stride != 1:
+                self.fail("a loop that accumulates runs between constants, or from 0 in steps of 1 up to a "
+                          "bound set by the thread")
+            trip = self.upper(stop)             # the longest loop any thread runs
+            if trip < 1:
+                self.fail("a loop needs at least one iteration")
+            size = core.literal(ipoly.expr(stop))
+        elif trip < 1:
             self.fail("a loop needs at least one iteration")
-        if trip == 1:
+        elif trip == 1:
             raise _Unroll(f"{self.who}: a loop of one iteration")
         targets = sorted(self._targets(body))
         frame = self.frames[-1]
@@ -1273,7 +1292,7 @@ class _Kernel:
             self.summing -= 1
             self.nested -= 1
             self.frames.pop()
-        self.accumulate(inner, k, trip)     # while the counter still has its range: the terms mention it
+        self.accumulate(inner, k, size)     # while the counter still has its range: the terms mention it
         del self.ranges[k]
         self.env.pop(name, None)
         for t in targets:
@@ -1281,7 +1300,7 @@ class _Kernel:
             if maximum is not None:
                 if t not in frame.local:
                     self.fail("a max accumulator is initialized in the scope around its loop")
-                self.env[t] = core.Max(k, trip, term, before)
+                self.env[t] = core.Max(k, size, term, before)
                 continue
             terms = inner.deltas.get(t)
             if not terms:
@@ -1290,9 +1309,9 @@ class _Kernel:
             for x in terms[1:]:
                 total = Add(total, x)
             if t in frame.local:
-                self.env[t] = Sum(k, trip, total, before)
+                self.env[t] = Sum(k, size, total, before)
             elif frame.kind == "sum":
-                frame.deltas.setdefault(t, []).append(Sum(k, trip, total))
+                frame.deltas.setdefault(t, []).append(Sum(k, size, total))
             else:
                 self.fail(f"{t} accumulates across a loop around stores")
 

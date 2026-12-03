@@ -587,10 +587,11 @@ def _layout(d: Def, shapes, bounds) -> Def:
             return Fn(x.name, g(x.a))
         if isinstance(x, core.Reduction):
             init = g(x.init)
-            ranges[x.var] = x.size
+            size = core.map_size(x.size, gi)
+            ranges[x.var] = size if isinstance(size, int) else max(1, hi(size))
             body = g(x.body)
             del ranges[x.var]
-            return type(x)(x.var, x.size, body, init)
+            return type(x)(x.var, size, body, init)
         if isinstance(x, Select):
             i, j = gi(x.i), gi(x.j)
             hi(i), hi(j)
@@ -611,7 +612,7 @@ def _map_index(e: Expr, f) -> Expr:
     if isinstance(e, Fn):
         return Fn(e.name, _map_index(e.a, f))
     if isinstance(e, core.Reduction):
-        return type(e)(e.var, e.size, _map_index(e.body, f), _map_index(e.init, f))
+        return type(e)(e.var, core.map_size(e.size, f), _map_index(e.body, f), _map_index(e.init, f))
     if isinstance(e, Select):
         return Select(f(e.i), f(e.j), _map_index(e.a, f), _map_index(e.b, f))
     raise TypeError(e)

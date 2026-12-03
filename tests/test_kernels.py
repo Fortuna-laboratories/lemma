@@ -240,13 +240,19 @@ READ = "    int t = threadIdx.x;\n"
      "changed inside the loop"),
     (READ + "    int n = 100;\n    float s = 0.0f;\n    for (int k = 0; k < n; k++) { s += b[k]; n = 50; }\n    o[t] = s;",
      "changed inside the loop"),
-    (READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k++) s += b[k];\n    o[t] = s;", "runs between constants"),
+    (READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k += 2) s += b[k];\n    o[t] = s;", "runs between constants"),
     (READ + "    o[t] = b[t] > a[t] ? 1.0f : 2.0f;", "maximum, a minimum, relu or step"),
     (READ + "    o[t] = b[t] >= 0.0f ? 1.0f : 0.0f;", "maximum, a minimum, relu or step"),
     (READ + "    while (t < 4) { o[t] = b[t]; }", "unsupported statement"),
 ])
 def test_refused_single_phase(body, why):
     rejected(one(body), why)
+
+
+def test_a_loop_up_to_the_thread_is_a_sum_of_as_many_terms():
+    """Thread t adds its first t terms, thread 0 none (tests/test_varying_sums.py has the rest)."""
+    prog, _ = lifted(one(READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k++) s += b[k];\n    o[t] = s;"))
+    assert text(prog) == ["def o[v0:4] = sum[v1:v0](b[v1])"]
 
 
 @pytest.mark.parametrize(("body", "why"), [

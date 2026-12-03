@@ -85,3 +85,77 @@ def test_one_term_short_is_refused(monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     spec, cand = pair(T)
     assert not prove.check(spec, cand).ok
+
+
+# -- the same from CUDA: a loop whose bound the thread sets ------------------------------------
+
+from lemma import clang, kernels          # noqa: E402
+
+needs_clang = pytest.mark.skipif(not clang.available(), reason="the launch-line front-end reads CUDA with clang")
+
+PREFIX = """// lemma: shape y 6
+// lemma: launch rows grid 1 block 6
+// lemma: launch prefix grid 1 block 6
+__global__ void rows(float* y, const float* x, const float* w) {
+    int t = threadIdx.x;
+    float s = 0.0f;
+    for (int c = 0; c < 3; c++) s += w[c] * x[t * 3 + c];
+    y[t] = s;
+}
+__global__ void prefix(float* total, float* top, const float* y) {
+    int t = threadIdx.x;
+    float acc = 0.0f;
+    for (int j = 0; j < t + 1; j++) acc += y[j];
+    total[t] = acc;
+    float m = y[0];
+    for (int j = 0; j < t; j++) m = fmaxf(m, y[j + 1]);
+    top[t] = m;
+}
+"""
+
+
+def running_spec():
+    x, w = Input("x", (N, 3)), Input("w", (3,))
+    return core.normalize(Program([x, w], [
+        Def("y", ("j",), (N,), Sum("c", 3, Mul(Read("x", (J, C)), Read("w", (C,))))),
+        Def("total", ("t",), (N,), Sum("j", FIRST, Read("y", (J,)))),
+        Def("top", ("t",), (N,), Max("j", T, Read("y", (IBin("+", J, IConst(1)),)), Read("y", (IConst(0),)))),
+    ], ["total", "top"]))
+
+
+@needs_clang
+def test_a_loop_up_to_the_threads_own_bound_is_a_sum_of_that_many_terms(rng):
+    spec = running_spec()
+    cand, plan = kernels.lift(PREFIX, spec)
+    assert [core.print_def(d) for d in cand.defs][1:] == [
+        "def total[v0:6] = sum[v1:v0 + 1](y[v1])",
+        "def top[v0:6] = max[v1:v0](init=y[0], y[v1 + 1])",          # thread 0 runs no iteration and keeps y[0]
+    ]
+    data = {"x": rng.normal(size=(N, 3)), "w": rng.normal(size=3)}
+    want, got = core.run(spec, data), core.run(cand, data)
+    for name in spec.outputs:
+        np.testing.assert_allclose(got[name], want[name])
+    # `j <= t` is the same loop
+    assert kernels.lift(PREFIX.replace("j < t + 1", "j <= t"), spec)[0] == cand
+
+
+@needs_clang
+@pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
+def test_the_loop_from_cuda_derives_its_claim_and_one_term_short_does_not(monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = running_spec()
+    good = prove.check(spec, kernels.lift(PREFIX, spec)[0])
+    assert good.ok and good.claim, good.reason
+    short = kernels.lift(PREFIX.replace("j < t + 1", "j < t"), spec)[0]
+    assert not prove.check(spec, short).ok
+
+
+@needs_clang
+@pytest.mark.parametrize(("change", "why"), [
+    (("j < t + 1", "j < t + 2"), "index may reach 6"),                       # the last thread would read past y
+    (("int j = 0; j < t + 1", "int j = 1; j < t + 1"), "from 0 in steps of 1"),
+    (("j < t + 1; j++", "j < t + 1; j += 2"), "from 0 in steps of 1"),
+])
+def test_loops_with_a_varying_bound_that_are_refused(change, why):
+    with pytest.raises(clang.Reject, match=why):
+        kernels.lift(PREFIX.replace(*change), running_spec())
