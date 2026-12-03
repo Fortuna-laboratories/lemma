@@ -73,7 +73,7 @@ def check_bend():
     from . import prove
     path = prove.bend_binary()
     if path is None:
-        return MISSING, "not found; the LLM is not asked, since nothing it writes could be proved"
+        return MISSING, "not found; nothing can be proved, so a function without cached CUDA raises"
     version = _run(path, "version")
     return (OK, f"{version} ({path})") if version else (MISSING, f"{path} does not run")
 
@@ -83,7 +83,7 @@ def check_pi():
         return OK, "LEMMA_LLM=0: only CUDA already cached in .lemma/ is used"
     path = shutil.which("pi")
     if path is None:
-        return MISSING, "not found; no new CUDA is written, cached CUDA in .lemma/ is still used"
+        return MISSING, "not found; a function without cached CUDA in .lemma/ raises"
     version = _run(path, "--version")
     if not version:
         return MISSING, f"{path} does not run"

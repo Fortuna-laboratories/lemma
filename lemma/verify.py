@@ -117,7 +117,7 @@ def _close(a: dict, b: dict, names) -> str | None:
 
 def llm_missing() -> str | None:
     """What keeps the LLM from being asked: the pi CLI, or Bend, without which nothing it writes
-    could be proved. Then, as with LEMMA_LLM=0, cached CUDA or the reference runs, and says why."""
+    could be proved. Then only cached CUDA can run; without it the call raises `Rejected`."""
     bend = prove.bend_binary()
     if shutil.which("pi") is None:
         return "pi is not installed"
@@ -216,10 +216,11 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     elif device == "gpu" and gpu.available():
         kernel.status, kernel.detail = "reference", "no candidate"
         _install(kernel, spec, "gpu", lines, "naive kernels")
+    elif os.environ.get("LEMMA_LLM", "1") != "0" and not llm_ready():
+        kernel.status, kernel.detail = "rejected", (
+            f"no CUDA was written: {llm_missing()} (see `lemma doctor`; LEMMA_LLM=0 runs the reference instead)")
     else:
         kernel.status, kernel.detail = "reference", "no candidate"
-        if os.environ.get("LEMMA_LLM", "1") != "0" and not llm_ready():
-            kernel.detail += f"; {llm_missing()}, so no CUDA was written: see `lemma doctor`"
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
