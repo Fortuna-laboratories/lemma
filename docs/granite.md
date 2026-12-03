@@ -54,7 +54,7 @@ As for Qwen, Claude wrote CUDA for each whole function in an interactive session
 | `experts`: the 8 chosen experts of one token | 18 | 18 → 3 |
 | `logits`: final norm and the output layer | 10 | 10 → 2 |
 | `attend`: attention, the router and the choice over a 24-token prompt | 73 | 73 → 9 |
-| `experts`: the chosen experts of 24 tokens | 18 | 18 → 4 |
+| `experts`: the chosen experts of 24 tokens | 18 | 18 → 5 |
 
 A decode step is 267 launches of proved kernels and 24 casts; the naive lowering would take 2,418 launches.
 
@@ -68,9 +68,18 @@ for (int j = 0; j < 8; j++) total += t14[t * 8 + j] * ed[(t * 32 + chosen[t * 8 
 
 That is four times the arithmetic, for a sixth of the weights read (32 matrices in place of 192). Which of the two forms is faster has not been timed. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `ed` at `chosen[t, j]` and arrives at the specification's sum.
 
-The way back to the model width is a tiled product, the form [Qwen's page](qwen.md) describes: a block computes a 24 by 32 tile of one expert's outputs, with tiles of both operands in shared memory, and every thread keeps 24 sums of its own. The hidden layer is sums spread over lanes.
+Both products are tiled, the form [Qwen's page](qwen.md) describes: a block computes a 24 by 64 tile of one expert's outputs from half of the terms, with tiles of both operands in shared memory, and every thread keeps 24 sums of its own. For the hidden layer a second launch adds the two halves and applies SiLU. For the way back the mixture adds them, for the chosen experts only.
 
-Each candidate lifts in a few hundredths of a second and is proved in 0.1 to 5.4 seconds with `LEMMA_STRICT=1`.
+What decides the speed is how a tile of weights gets into shared memory. Laid out term by term, as in the Qwen kernels, each thread of a warp reads a different row of the matrix, and the launch moves about 0.5 TB of weights a second whatever the tile size. Here the rows of a tile are 33 floats apart: 32 terms and one float of padding. A warp then loads 32 neighbours from memory and stores them in 32 different banks of shared memory, and later reads a column of the tile from 32 different banks. Timed alone, with the weights of 8 blocks in rotation:
+
+| One block, microseconds | Sums over lanes | Tiled, term by term | Tiled, padded rows | cuBLAS, the product alone |
+|---|---:|---:|---:|---:|
+| Hidden layers: 24 × 32,768 outputs of 1,024 terms | 196 | 262 | 125 | 107 |
+| Way back: 24 × 32,768 outputs of 512 terms | 320 | 126 | 64 | 184 |
+
+A slot of shared memory that is never written is not a tensor, and the reader refuses it. So the padding float is written too, with a second copy of the row's first term: slot s holds term `s % 32`. Unfolding the tile under the sum over 32 terms leaves a read at `q % 32` with q below 32. Seeing that this is q needed one more fact in the claim, that a number below b is its own remainder by b; [Verification boundaries](verification-boundaries.md) says where it is stated.
+
+Each candidate lifts in a few hundredths of a second and is proved in 0.1 to 5.5 seconds with `LEMMA_STRICT=1`.
 
 ## Checking it
 
@@ -92,19 +101,17 @@ Starting up is slow for a prompt: the first call traces each of the 24 blocks on
 
 ## Timings
 
-Not yet re-measured together since the experts are chosen on the GPU and the way back is tiled: Lemma alone now measures 2.04 ms a token and 9.5 ms for the prompt pass. The table and the two paragraphs under it are from before those changes.
-
-RTX 5090, FP32, TF32 off. Each entry is the median of three run medians. Lemma and PyTorch ran in alternating processes, and JAX 0.10.1 ran separately on the same GPU. Each timed call ends when the next token ID reaches the host. Decode generates 24 tokens after the 24-token prompt using a 128-row cache (47 steps per sequence, 141 timed steps per run). The prompt pass uses 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
+RTX 5090, FP32, TF32 off. Each entry is the median of three run medians. Lemma and PyTorch ran in alternating processes. Hugging Face ran in the earlier rounds of the same benchmark, and JAX 0.10.1 ran separately on the same GPU. Each timed call ends when the next token ID reaches the host. Decode generates 24 tokens after the 24-token prompt using a 128-row cache (47 steps per sequence, 141 timed steps per run). The prompt pass uses 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
 
 | | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face | `jax.jit` |
 |---|---:|---:|---:|---:|---:|---:|
-| Decode, per token | 2.74 ms | 17.4 ms | 2.31 ms | 6.31 ms | 11.7 ms | **2.12 ms** |
-| 24-token prompt, one pass | 13.7 ms | 32.5 ms | **5.37 ms** | 6.89 ms | 19.1 ms | 5.52 ms |
+| Decode, per token | **2.04 ms** | 17.0 ms | 2.31 ms | 6.32 ms | 11.7 ms | 2.12 ms |
+| 24-token prompt, one pass | 6.16 ms | 32.9 ms | **5.36 ms** | 6.91 ms | 19.1 ms | 5.52 ms |
 
 The JAX baseline compiles routing, expert evaluation and greedy token selection together. Decode gathers the eight selected experts and updates one row of the KV cache. The prompt pass evaluates all 32 experts. [JAX implementation](../examples/jax_decoder.py)
 
-`torch.compile` and PyTorch eager run the twin in `examples/torch_granite.py`, with the same fixed-length cache as Lemma. The `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.44 and 2.31 ms per token, 5.50 and 5.37 ms for the prompt). For one token the twin gathers the 8 chosen experts' matrices; applying all 32 instead is slower there (4.04 ms compiled, 6.79 eager). For a prompt it applies all 32. Hugging Face is `transformers`' own implementation, which loops over the experts that some token chose.
+`torch.compile` and PyTorch eager run the twin in `examples/torch_granite.py`, with the same fixed-length cache as Lemma. The `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.44 and 2.31 ms per token, 5.52 and 5.36 ms for the prompt). For one token the twin gathers the 8 chosen experts' matrices; applying all 32 instead is slower there (4.04 ms compiled, 6.79 eager). For a prompt it applies all 32. Hugging Face is `transformers`' own implementation, which loops over the experts that some token chose.
 
-**Decode.** Lemma is 19% behind `torch.compile` and ahead of eager PyTorch (2.3 times) and of Hugging Face (4.3 times). A token is 243 launches and 24 choices on the host. Timed one launch at a time, the experts take the most: 28 microseconds for the hidden layers of the 8 chosen experts and 17 for the mixture, per block, then 14 for the three projections of attention. A choice costs 12 microseconds once its scores are ready, 0.3 ms a token; it also makes the host wait for the GPU 24 times a token, where Qwen's decode waits once. A way to choose inside the compiled function would need the calculus to compute an index from numbers, which it cannot do.
+**Decode.** Lemma takes 12% less time than `torch.compile` and 4% less than `jax.jit`, and is ahead of eager PyTorch (3.1 times) and of Hugging Face (5.7 times). A token is 267 launches of proved kernels and 24 casts, and the host waits for the GPU once, for the token. It was 2.74 ms with the experts chosen on the host: the 24 choices cost 0.3 ms of NumPy a token, and each made the host wait for the GPU. With fixed experts a token takes 1.89 ms, so choosing on the GPU costs 0.15 ms, a launch and a cast per block. Timed one launch at a time before that change, the experts take the most: 28 microseconds for the hidden layers of the 8 chosen experts and 17 for the mixture, per block, then 14 for the three projections of attention.
 
-**Prompt pass.** Here Lemma is 2.5 times behind `torch.compile`. Of 13.9 ms, 10.9 are the two launches that apply all 32 experts to all 24 tokens (`hidden` 201 microseconds a block, `widen` 254): 1.2 billion multiply-adds a block, written as sums spread over lanes. That is the form a tiled product with several outputs per thread ([Qwen's page](qwen.md)) is faster for, and these kernels have not been rewritten that way yet. Whether reading only the chosen experts, a matrix per (token, expert) pair, would be faster than applying all 32 has not been timed.
+**Prompt pass.** Lemma is 15% behind `torch.compile` and 12% behind `jax.jit`, and ahead of eager PyTorch. It was 13.7 ms with sums spread over lanes and the choice on the host: 12.5 with the choice on the GPU, 9.5 with the way back tiled term by term, 6.2 with padded tiles for both products. Those two products are still about 190 microseconds a block, 4.5 of the 6.2 ms. What the timings above leave to gain: the padded loads straddle rows, because the padding float is loaded like the others (left unwritten, which the reader refuses, the hidden layers measure 114 microseconds), and cuBLAS takes 107. Whether reading only the chosen experts, a matrix per (token, expert) pair, would be faster than applying all 32 has not been timed.

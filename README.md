@@ -209,8 +209,8 @@ Five smaller models and layers are left out: the MNIST MLP, a linear readout, a 
 | Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 | 0.097 |
 | Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 | 2.13 |
 | | 24-token prompt | 3.29 | 3.10 | 4.87 | **2.78** |
-| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.74 | 2.31 | 6.31 | **2.12** |
-| | 24-token prompt | 13.7 | **5.37** | 6.89 | 5.52 |
+| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | **2.04** | 2.31 | 6.32 | 2.12 |
+| | 24-token prompt | 6.16 | **5.36** | 6.91 | 5.52 |
 
 The JAX figures are the median of three separate runs of JAX 0.10.1 with the highest matmul precision. [Reproduce the benchmarks](docs/README.md#running)
 

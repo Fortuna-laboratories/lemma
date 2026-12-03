@@ -1,47 +1,68 @@
-// The mixture of experts of one Granite block over a 24-token prompt, in 4 launches.
+// The mixture of experts of one Granite block over a 24-token prompt, in 5 launches.
 // `chosen` holds, for every token, the numbers of the 8 experts the router picked.
 //
 // A token and an expert it chose read that expert alone, so 192 such pairs would read 192
 // matrices. Instead every expert is applied to every token, which reads each of the 32
 // matrices once, and the mixture then reads the results at the chosen experts only.
 //
-// The way back is tiled: a block holds a tile of each operand in shared memory, and every
-// thread keeps a tile of 24 outputs of its own.
+// Both products are tiled: a block holds a tile of each operand in shared memory, and every
+// thread keeps a tile of 24 outputs of its own. A row of a tile is 32 terms and one
+// float more, a second copy of the first. With rows 33 floats apart, a warp loads 32
+// neighbours from memory into 32 different banks of shared memory, and later reads a
+// column of the tile from 32 different banks as well.
 
-// lemma: shape pg 32 512 24 128
-// lemma: shape pu 32 512 24 128
+// lemma: shape zg 2 32 16 16 24 33
+// lemma: shape wg 2 32 16 16 64 33
+// lemma: shape pg 2 24 32 1024
+
+// Both halves of the hidden layer of every expert for every token: a block sums one part of the 1,024 terms
+// for a tile of 24 x 64 outputs of one expert.
+// lemma: launch hidden_parts grid 1024 block 64
+__global__ void hidden_parts(float* pg, const float* z, const float* layer_gate_up) {
+    __shared__ float zg[792];
+    __shared__ float wg[2112];
+    int P = blockIdx.x / 512;
+    int X = blockIdx.x / 16 % 32;
+    int J = blockIdx.x % 16;
+    int ti = threadIdx.x / 16;
+    int tj = threadIdx.x % 16;
+    float c[24];
+    for (int r = 0; r < 24; r++) c[r] = 0.0f;
+    for (int tile = 0; tile < 16; tile++) {
+        for (int e = threadIdx.x; e < 792; e += 64) zg[e] = z[(e / 33) * 1024 + P * 512 + tile * 32 + e % 33 % 32];
+        for (int e = threadIdx.x; e < 2112; e += 64) wg[e] = layer_gate_up[(X * 1024 + J * 64 + e / 33) * 1024 + P * 512 + tile * 32 + e % 33 % 32];
+        __syncthreads();
+        for (int q = 0; q < 32; q++) {
+            float x[6];
+            float y[4];
+            for (int a = 0; a < 6; a++) x[a] = zg[(a * 4 + ti) * 33 + q];
+            for (int b = 0; b < 4; b++) y[b] = wg[(b * 16 + tj) * 33 + q];
+            for (int a = 0; a < 6; a++)
+                for (int b = 0; b < 4; b++) c[a * 4 + b] += y[b] * x[a];
+        }
+        __syncthreads();
+    }
+    for (int a = 0; a < 6; a++)
+        for (int b = 0; b < 4; b++)
+            pg[((P * 24 + a * 4 + ti) * 32 + X) * 1024 + J * 64 + b * 16 + tj] = c[a * 4 + b];
+}
+
 // lemma: shape hd 24 32 512
 
-// The hidden layer of every expert for every token. One block per (expert, hidden unit),
-// whose gate row and up row are read from memory once: lane r takes every 128th term of
-// both for each of the 24 tokens, then 24 lanes each add the partial sums of one token.
-// lemma: launch hidden grid 16384 block 128
-__global__ void hidden(float* hd, const float* z, const float* layer_gate_up) {
-    __shared__ float pg[3072];
-    __shared__ float pu[3072];
-    int e = blockIdx.x / 512;
-    int h = blockIdx.x % 512;
-    int r = threadIdx.x;
-    for (int t = 0; t < 24; t++) {
-        float sg = 0.0f;
-        float su = 0.0f;
-        for (int c = 0; c < 8; c++) {
-            sg += layer_gate_up[(e * 1024 + h) * 1024 + c * 128 + r] * z[t * 1024 + c * 128 + r];
-            su += layer_gate_up[(e * 1024 + h + 512) * 1024 + c * 128 + r] * z[t * 1024 + c * 128 + r];
-        }
-        pg[t * 128 + r] = sg;
-        pu[t * 128 + r] = su;
+// Add the parts, then SiLU of the gate half times the up half, which is 512 rows further on.
+// lemma: launch hidden grid 1536 block 256
+__global__ void hidden(float* hd, const float* pg) {
+    int o = blockIdx.x * 256 + threadIdx.x;
+    int t = o / 16384;
+    int e = o / 512 % 32;
+    int h = o % 512;
+    float g = 0.0f;
+    float u = 0.0f;
+    for (int p = 0; p < 2; p++) {
+        g += pg[p * 786432 + (t * 32 + e) * 1024 + h];
+        u += pg[p * 786432 + (t * 32 + e) * 1024 + h + 512];
     }
-    __syncthreads();
-    if (r < 24) {
-        float g = 0.0f;
-        float u = 0.0f;
-        for (int p = 0; p < 128; p++) {
-            g += pg[r * 128 + p];
-            u += pu[r * 128 + p];
-        }
-        hd[(r * 32 + e) * 512 + h] = g / (1.0f + expf(-g)) * u;
-    }
+    hd[o] = g / (1.0f + expf(-g)) * u;
 }
 
 // lemma: shape t9 24 8
@@ -78,30 +99,31 @@ __global__ void weigh(float* t14, const float* scores, const int* chosen) {
     t14[t * 8 + j] = t12[j] / t13[0];
 }
 
-// lemma: shape zd 32 32 16 24 32
-// lemma: shape wd 32 32 16 32 32
-// lemma: shape ed 24 32 1024
+// lemma: shape zd 2 32 16 8 24 33
+// lemma: shape wd 2 32 16 8 64 33
+// lemma: shape pd 2 24 32 1024
 
-// Back to the model width, for every expert and every token, the same way.
-// lemma: launch widen grid 1024 block 32
-__global__ void widen(float* ed, const float* hd, const float* layer_down) {
-    __shared__ float zd[768];
-    __shared__ float wd[1024];
-    int X = blockIdx.x / 32 % 32;
-    int J = blockIdx.x % 32;
-    int ti = threadIdx.x / 8;
-    int tj = threadIdx.x % 8;
+// Back to the model width, for every expert and every token, the same way: parts of the 512 terms.
+// lemma: launch widen_parts grid 1024 block 64
+__global__ void widen_parts(float* pd, const float* hd, const float* layer_down) {
+    __shared__ float zd[792];
+    __shared__ float wd[2112];
+    int P = blockIdx.x / 512;
+    int X = blockIdx.x / 16 % 32;
+    int J = blockIdx.x % 16;
+    int ti = threadIdx.x / 16;
+    int tj = threadIdx.x % 16;
     float c[24];
     for (int r = 0; r < 24; r++) c[r] = 0.0f;
-    for (int tile = 0; tile < 16; tile++) {
-        for (int e = threadIdx.x; e < 768; e += 32) zd[e] = hd[((e / 32) * 32 + X) * 512 + tile * 32 + e % 32];
-        for (int e = threadIdx.x; e < 1024; e += 32) wd[e] = layer_down[(X * 1024 + J * 32 + e % 32) * 512 + tile * 32 + e / 32];
+    for (int tile = 0; tile < 8; tile++) {
+        for (int e = threadIdx.x; e < 792; e += 64) zd[e] = hd[((e / 33) * 32 + X) * 512 + P * 256 + tile * 32 + e % 33 % 32];
+        for (int e = threadIdx.x; e < 2112; e += 64) wd[e] = layer_down[(X * 1024 + J * 64 + e / 33) * 512 + P * 256 + tile * 32 + e % 33 % 32];
         __syncthreads();
         for (int q = 0; q < 32; q++) {
             float x[6];
             float y[4];
-            for (int a = 0; a < 6; a++) x[a] = zd[(a * 4 + ti) * 32 + q];
-            for (int b = 0; b < 4; b++) y[b] = wd[q * 32 + b * 8 + tj];
+            for (int a = 0; a < 6; a++) x[a] = zd[(a * 4 + ti) * 33 + q];
+            for (int b = 0; b < 4; b++) y[b] = wd[(b * 16 + tj) * 33 + q];
             for (int a = 0; a < 6; a++)
                 for (int b = 0; b < 4; b++) c[a * 4 + b] += y[b] * x[a];
         }
@@ -109,16 +131,21 @@ __global__ void widen(float* ed, const float* hd, const float* layer_down) {
     }
     for (int a = 0; a < 6; a++)
         for (int b = 0; b < 4; b++)
-            ed[((a * 4 + ti) * 32 + X) * 1024 + J * 32 + b * 8 + tj] = c[a * 4 + b];
+            pd[((P * 24 + a * 4 + ti) * 32 + X) * 1024 + J * 64 + b * 16 + tj] = c[a * 4 + b];
 }
 
-// The mixture: every output adds the results of the 8 experts chosen for its token.
+// The mixture: every output adds the results of the 8 experts chosen for its token, each the
+// sum of its 2 parts.
 // lemma: launch mixture grid 96 block 256
-__global__ void mixture(float* ret, const float* ed, const float* t14, const int* chosen, const float* x) {
+__global__ void mixture(float* ret, const float* pd, const float* t14, const int* chosen, const float* x) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int t = i / 1024;
     int n = i % 1024;
     float total = 0.0f;
-    for (int j = 0; j < 8; j++) total += t14[t * 8 + j] * ed[(t * 32 + chosen[t * 8 + j]) * 1024 + n];
+    for (int j = 0; j < 8; j++) {
+        float s = 0.0f;
+        for (int p = 0; p < 2; p++) s += pd[p * 786432 + (t * 32 + chosen[t * 8 + j]) * 1024 + n];
+        total += t14[t * 8 + j] * s;
+    }
     ret[i] = x[i] + total * 0.219999999f;
 }
