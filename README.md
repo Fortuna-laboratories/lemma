@@ -53,28 +53,36 @@ Setup, design notes, the compilation pipeline and the trust boundaries are in [d
 
 # Get started
 
-You need Python 3.12 or newer, and an NVIDIA driver to run on a GPU.
+One script installs what Lemma needs outside Python and checks it:
 
 ```bash
-pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+curl -fsSL https://raw.githubusercontent.com/Francesco215/lemma/main/install.sh | sh
 ```
 
-`[cuda]` brings cupy, NVRTC and the CUDA runtime from pip (about 400 MB), so no CUDA toolkit is needed. Use `[cuda12]` if your driver only supports CUDA 12, or leave it out for a CPU-only install.
+Then add Lemma to a project with [uv](https://docs.astral.sh/uv/):
 
-Lemma itself is plain Python on numpy. The rest of the pipeline is three programs outside Python:
+```bash
+uv init my-project && cd my-project
+uv add "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+```
 
-| Tool | What Lemma uses it for | Install |
+`[cuda]` brings cupy, NVRTC and the CUDA runtime from pip (about 400 MB), so only an NVIDIA driver is needed. Use `[cuda12]` for a driver that only supports CUDA 12, or leave it out on a machine without a GPU. Lemma needs Python 3.12 or newer, which uv fetches if needed.
+
+What the script installs, if it is not there already:
+
+| Tool | What Lemma uses it for | Installed by the script |
 |---|---|---|
-| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | `sudo apt install clang` |
-| [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | `curl -fsSL https://bend-lang.com/install.sh \| sh` |
-| [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` (Node 22.19+) |
+| [uv](https://docs.astral.sh/uv/) | Python, the environment, Lemma itself | yes |
+| [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | yes |
+| [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | yes, with npm, if Node 22.19+ is there |
+| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | no, it prints the command (e.g. `sudo apt install clang`) |
 
 pi works with most providers. Set an API key such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or run `pi` once and `/login` with a Claude, ChatGPT or Copilot subscription. `LEMMA_LLM_MODEL` picks the model, otherwise pi's default is used.
 
-Then ask Lemma what it found:
+The script ends with `lemma doctor`, which you can run again any time (`uv run lemma doctor`):
 
 ```console
-$ lemma doctor
+$ uv run lemma doctor
   ✓ numpy  numpy 2.5.5
   ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
   ✓ clang  clang version 22.1.4
@@ -82,9 +90,9 @@ $ lemma doctor
   ✓ pi     pi 1.7.0, asking its default model
 ```
 
-Nothing missing is ever worked around with unproved code. Without pi or Bend no CUDA is written: your code runs on Lemma's own reference interpreter, and every call says so (`lemma: step: reference (no candidate; pi is not installed, ...)`). `lemma doctor` says how to install what is missing.
+Nothing missing is ever worked around. Without pi or Bend no CUDA can be written and proved, so compiling a function raises an error that says which one is missing. `LEMMA_LLM=0` runs your code on Lemma's own reference interpreter instead.
 
-Save the training run below as `train.py` and run `python train.py`. The first call asks the LLM for CUDA and proves it, which takes a minute or two (and another try if the first CUDA is refused). The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
+Save the training run below as `train.py` and run `uv run train.py`. The first call asks the LLM for CUDA and proves it, which takes a minute or two (and another try if the first CUDA is refused). The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)

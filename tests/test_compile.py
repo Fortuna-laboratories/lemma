@@ -1282,3 +1282,16 @@ def test_a_reused_walk_still_sees_every_change(monkeypatch):
     Scaled.__call__ = lambda self, x: x * 0.0   # the class changed
     check([10.0, 20.0])
     SCALE = 2.0
+
+
+def test_a_missing_pi_or_bend_raises(monkeypatch):
+    """Without the LLM or the prover nothing can be written and proved: the call says which is missing."""
+    from lemma import verify
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(verify, "llm_ready", lambda: False)
+    monkeypatch.setattr(verify, "llm_missing", lambda: "pi is not installed")
+    compiled = lm.compile(lambda x: x * x)
+    with pytest.raises(verify.Rejected, match="pi is not installed"):
+        compiled(T([2.]))
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    close(lm.compile(lambda x: x + x)(T([2.])), [4.])
