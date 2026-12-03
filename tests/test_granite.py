@@ -158,7 +158,7 @@ def test_lookups_in_tables_of_any_shape(rng):
         lm.tensor(scores).pick(lm.tensor(index[:1]))
 
 
-@pytest.mark.skipif(not HAVE_BEND or clang.binary() is None, reason="admission needs Bend and clang")
+@pytest.mark.skipif(not HAVE_BEND or not clang.available(), reason="admission needs Bend and clang")
 def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
     """The CUDA next to examples/granite.py, for the real widths and vocabulary: every unit of the
     decode path and of the 24-token prompt pass finds its candidate (so the traced specifications
