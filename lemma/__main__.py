@@ -18,7 +18,7 @@ import sys
 OK, MISSING = "ok", "missing"
 
 HINTS = {
-    "cupy": 'pip install "lemma[cuda]"   (or "lemma[cuda12]" for a CUDA 12 driver)',
+    "cupy": 'pip install "cupy-cuda13x[ctk]"   (or "cupy-cuda12x[ctk]" for a CUDA 12 driver)',
     "clang": "install a recent clang, e.g. `sudo apt install clang`, or set LEMMA_CLANG",
     "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
     "codex": "npm install -g @openai/codex && codex login",
