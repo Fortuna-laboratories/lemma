@@ -7,8 +7,9 @@ a polynomial back in one fixed order, so two index expressions that are the
 same polynomial become the same text.
 
 Every rewrite here holds for all natural numbers (among them: a quotient
-times its divisor plus the remainder is the number), with the exceptions that
-need `hi`, an upper bound for each atom: a remainder below the divisor is
+times its divisor plus the remainder is the number, and two neighbouring
+digits of a number are one digit of the larger base), with the exceptions
+that need `hi`, an upper bound for each atom: a remainder below the divisor is
 its own remainder, and its quotient is zero; and in a mixed-radix number the
 digits below a unit do not reach the next one, so floor((S * d + T) / (c * d))
 is floor(S / c) when T stays below d. Those are only used where the values are
@@ -109,10 +110,26 @@ def _quotient(y: IExpr, m: int) -> IExpr:
     return IBin("//", y, IConst(m))
 
 
+def _digit_above(p: Poly, quotient: IExpr, rest: tuple, weight: int):
+    """The monomial of `p` that holds `quotient % n`, for some n, beside the factors `rest`
+    with the coefficient `weight`, and that n."""
+    for mono, c in p.items():
+        if c != weight or len(mono) != len(rest) + 1:
+            continue
+        for k, atom in enumerate(mono):
+            if (isinstance(atom, IBin) and atom.op == "%" and isinstance(atom.b, IConst) and atom.a == quotient
+                    and mono[:k] + mono[k + 1:] == rest):
+                return mono, atom.b.value
+    return None
+
+
 def recompose(p: Poly) -> Poly:
     """A number from its quotient and remainder: floor(y / m) * m + y % m is y.
     Where a remainder `y % m` and the matching quotient appear with
-    coefficients c and c * m beside the same factors, they become c * y."""
+    coefficients c and c * m beside the same factors, they become c * y.
+
+    Two neighbouring digits likewise: (floor(y / m) % n) * m + y % m is y % (m * n),
+    because y = (q' * n + s) * m + r with s < n and r < m, and s * m + r < m * n."""
     changed = True
     while changed:
         changed = False
@@ -122,12 +139,17 @@ def recompose(p: Poly) -> Poly:
                     continue
                 m, rest = atom.b.value, mono[:k] + mono[k + 1:]
                 twin = _mono(rest + (_quotient(atom.a, m),))
-                if p.get(twin) != c * m:         # only whole: a part of a digit is better left alone
-                    continue
-                out = {key: value for key, value in p.items() if key not in (mono, twin)}
-                p = add(out, mul(poly(atom.a), {rest: c}))
-                changed = True
-                break
+                if p.get(twin) == c * m:         # only whole: a part of a digit is better left alone
+                    out = {key: value for key, value in p.items() if key not in (mono, twin)}
+                    p = add(out, mul(poly(atom.a), {rest: c}))
+                    changed = True
+                    break
+                above = _digit_above(p, _quotient(atom.a, m), rest, c * m)
+                if above is not None and above[0] != mono:
+                    out = {key: value for key, value in p.items() if key not in (mono, above[0])}
+                    p = add(out, mul(poly(IBin("%", atom.a, IConst(m * above[1]))), {rest: c}))
+                    changed = True
+                    break
             if changed:
                 break
     return p

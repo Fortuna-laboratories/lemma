@@ -44,12 +44,13 @@ The language:
 * Values. `int`, `unsigned` and `float` locals; float literals with an `f`
   suffix; `+ - * /`, `expf logf sqrtf fabsf fmaxf fminf fmaf`; integer
   `+ * / % << >>` and a `-` that cannot go below zero; a thread's own
-  `float a[n]`, used at constant positions; `__device__` functions, which are
-  read in place of their calls and return in their last statement.
+  `float a[n]`, used at constant positions or at the counters of loops (below);
+  `__device__` functions, which are read in place of their calls and return in
+  their last statement.
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
-* Loops are `for (int k = start; k < stop; k += step)`, of four kinds. A
+* Loops are `for (int k = start; k < stop; k += step)`, of five kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
   between constant bounds. A loop around stores tells their executions
@@ -59,8 +60,14 @@ The language:
   `__shared__` memory, barrier, use it, barrier. It stands at the top level
   of the kernel, runs between constants, and its body ends with a barrier.
   The `__shared__` memory it stores has the counter as one more axis, and a
-  float it accumulates is a sum over the counter. Any other loop is executed
-  iteration by iteration if it has at most 64 of them.
+  float it accumulates is a sum over the counter. A loop that writes a
+  thread's own array at its counter (`for (int a = 0; a < 4; a++) x[a] = e;`,
+  or two nested loops and `c[a * 4 + b]`) writes every element once, and the
+  array is then one expression of the position: it can be read at any index,
+  the counters of the loops around a store among them, which is how a thread
+  keeps several outputs. Inside a sum or a loop over tiles, `c[...] += e`
+  adds a term to each element, as `s += e` does to a float. Any other loop is
+  executed iteration by iteration if it has at most 64 of them.
 * Branches. `if (index < constant)` splits the threads; the index is the
   thread's position (`blockIdx.x * blockDim.x + threadIdx.x`), or its lane
   `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
@@ -88,6 +95,12 @@ What makes the reading sound:
   nothing orders a launch's stores, so with more than one block a launch
   does not read what it writes, except in `__shared__` memory, which no
   other block can reach.
+* A loop read once for any value of its counter stands for iterations that
+  do not depend on each other. For a loop over a thread's own array that
+  means: the counters of the loops name every element exactly once, the loop
+  reads no array that it writes, and it assigns nothing else declared
+  outside it. A loop that does not meet this is executed iteration by
+  iteration, or refused if it is long.
 * Every load is shown in bounds by interval arithmetic, for every thread,
   whether or not its value is used, and no index arithmetic overflows.
 * Integers are natural numbers throughout, which is also why unsigned
@@ -163,13 +176,26 @@ class _Store:
 
 @dataclass
 class _Frame:
-    kind: str                      # 'top', 'sum' or 'domain'
+    kind: str                      # 'top', 'sum', 'domain' or 'each'
     local: set = field(default_factory=set)
     deltas: dict = field(default_factory=dict)
+    counter: str | None = None     # 'each': the variable that stands for the loop's counter
+    adds: dict = field(default_factory=dict)     # 'sum': array -> what the loop adds to its elements
 
 
 class _Array(list):
-    """A thread's own array: elements are read and written at constant positions."""
+    """A thread's own array. Its elements are held one by one, as written at constant
+    positions; or, once a loop has written every element at its counter, as the single
+    expression `each` for the element at position `at`.
+
+    `uid` names the array whichever object holds its elements at the moment (a change of
+    variables copies what the thread holds). `home` is the number of loops, branches and
+    calls that were open where it was declared: the ones opened since are those that can
+    run a statement on it more than once."""
+
+    def __init__(self, elements, uid: int, home: int, at: str | None = None, each: Expr | None = None):
+        super().__init__(elements)
+        self.uid, self.home, self.at, self.each = uid, home, at, each
 
 
 class _Unroll(Reject):
@@ -340,7 +366,8 @@ class _Kernel:
         self.calls = 0
         self.summing = 0            # loops being read as sums around the current statement
         self.phased: str | None = None      # the counter of the loop with barriers being read
-        self.arrays: list[_Array] = []      # every array the thread has declared
+        self.arrays: list[_Array] = []      # every array the thread has declared, and every copy of one
+        self.busy: dict[int, int] = {}      # arrays a loop being read writes: not to be read meanwhile
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -475,7 +502,7 @@ class _Kernel:
                 self.shared.append(unique)
                 self.env[name] = _Pointer(unique, {}, False)
             else:
-                self.env[name] = _Array([None] * n)
+                self.env[name] = _Array([None] * n, len(self.arrays), len(self.frames))
                 self.arrays.append(self.env[name])
         elif st.kids:
             self.env[name] = self.value(st.kids[0])
@@ -552,16 +579,7 @@ class _Kernel:
     def store(self, target: Node, op: str, source: Node):
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
         if isinstance(base, _Array):
-            value = self.value(source)
-            k = _constant(index)
-            if k is None or not 0 <= k < len(base):
-                self.fail("a thread's own array is written at a constant position inside it")
-            if self.summing or self.phased is not None or any(f.kind == "domain" for f in self.frames):
-                # A loop read once for all its iterations cannot follow a write that every
-                # iteration repeats: not a sum, not a loop around stores, not a loop over tiles.
-                self.fail("a thread's own array is written in straight-line code or in a loop short enough to unroll")
-            base[k] = value if op == "=" else self.combine(op, self.element(base, k), value)
-            return
+            return self.write(base, index, op, self.value(source))
         if op != "=":
             self.fail("a store is `buffer[index] = value`")
         if base.const:
@@ -584,6 +602,141 @@ class _Kernel:
             flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+
+    def write(self, array: _Array, index: dict, op: str, value: Expr):
+        """`array[index] op value` for a thread's own array.
+
+        What matters is which loops were opened since the array was declared, because a
+        loop is read once for all its iterations. With none, the statement runs once for
+        the array and is a plain write at a constant position. Inside loops that are read
+        for any value of their counter (`each`), it writes one element for every
+        combination of the counters, and the index must name every element exactly once:
+        the array is then one expression of the position. Inside loops that are sums, and
+        those further in read for any counter, `+=` adds a term to every element named,
+        once for every iteration of the sums: the loops collect those terms and add their
+        sum when they end. Anything else is not read this way."""
+        n = len(array)
+        k = _constant(index)
+        if k is not None and not 0 <= k < n:
+            self.fail("a thread's own array is written at a position inside it")
+        if self.upper(index) >= n:
+            self.fail(f"a thread's own array of {n} elements is written at a position that may reach {self.upper(index)}")
+        above = self.frames[array.home:]
+        if all(f.kind == "top" for f in above):         # nothing repeats it: straight-line code, or a call
+            if k is None:
+                self.fail("a thread's own array is written at a constant position, or at the counters of loops "
+                          "that write every element")
+            self.settle(array)
+            array[k] = value if op == "=" else self.combine(op, self.element(array, k), value)
+            return
+        sums = 0
+        while sums < len(above) and above[sums].kind == "sum":
+            sums += 1
+        counters = [f.counter for f in above[sums:]]
+        if any(f.kind != "each" for f in above[sums:]):
+            # A loop around stores, a branch on the thread or a call, between the array and
+            # the statement: a loop read once cannot follow a write that every iteration repeats.
+            raise _Unroll(f"{self.who}: a thread's own array is written in straight-line code, in a loop short "
+                          "enough to unroll, or at the counters of loops that write every element")
+        if counters:
+            at, digits = self.spread(index, counters, n)
+            value = self.tidy(core.subst(value, digits))
+        elif k is None:
+            raise _Unroll(f"{self.who}: a thread's own array is written at a position that changes in a loop")
+        if sums:
+            if op not in ("+=", "-="):
+                raise _Unroll(f"{self.who}: a thread's own array is overwritten inside a loop; a loop may only "
+                              "accumulate into it with += or -=")
+            term = value if op == "+=" else Neg(value)
+            above[sums - 1].adds.setdefault(array.uid, []).append((at, term) if counters else (k, term))
+            return
+        if op != "=":
+            value = self.combine(op, self.at(array, {(IVar(at),): 1}), value)
+        array[:] = [None] * n
+        array.at, array.each = at, value
+
+    def spread(self, index: dict, counters: list[str], n: int) -> tuple[str, dict]:
+        """For an index that names each of n elements once as the counters run: a new
+        variable for the position, and every counter as a digit of it."""
+        coefficient = {}
+        for m, c in index.items():
+            if len(m) == 1 and isinstance(m[0], IVar) and m[0].name in counters:
+                coefficient[m[0].name] = c
+            else:
+                raise _Unroll(f"{self.who}: a thread's own array is written at {core.pi(ipoly.expr(index))}, which is "
+                              "not a row-major position of the counters of the loops around the statement")
+        if set(coefficient) != set(counters):
+            raise _Unroll(f"{self.who}: several iterations write the same element of a thread's own array")
+        order = sorted(counters, key=lambda v: coefficient[v])
+        unit, units = 1, {}
+        for v in order:
+            if coefficient[v] != unit:
+                raise _Unroll(f"{self.who}: a thread's own array is written at {core.pi(ipoly.expr(index))}, which "
+                              "skips or repeats elements")
+            units[v] = unit
+            unit *= self.ranges[v]
+        if unit != n:
+            raise _Unroll(f"{self.who}: a loop writes {unit} of the {n} elements of a thread's own array")
+        at = self.L.fresh()
+        self.ranges[at] = n
+        digits = {v: ipoly.canon(IBin("%", IBin("//", IVar(at), IConst(units[v])), IConst(self.ranges[v])), self.hi)
+                  for v in order}
+        return at, digits
+
+    def at(self, array: _Array, index: dict) -> Expr:
+        """The element of a thread's own array at `index`, which is inside it."""
+        k = _constant(index)
+        if array.each is None:
+            if k is None:
+                raise _Unroll(f"{self.who}: a thread's own array is read at a position that changes in a loop, and "
+                              "no loop has written every element of it at its counter")
+            return self.element(array, k)
+        return self.tidy(core.subst(array.each, {array.at: ipoly.expr(index)}))
+
+    def settle(self, array: _Array):
+        """Hold the elements one by one again, for a write at a constant position."""
+        if array.each is not None:
+            array[:] = [self.at(array, ipoly.const(k)) for k in range(len(array))]
+            array.at = array.each = None
+
+    def accumulate(self, inner: _Frame, k: str, trip: int):
+        """A sum has been read: add what it collected for the thread's arrays.
+
+        If the array was declared just outside the loop, every element named gets the sum
+        of its terms over the loop. If a sum encloses this one too, the sums of the terms
+        are terms of that one."""
+        outer = self.frames[-1]
+        for uid, terms in inner.adds.items():
+            holders = {id(v): v for v in self.env.values() if isinstance(v, _Array) and v.uid == uid}
+            if len(holders) != 1:
+                self.fail("an array accumulated in a loop is not in scope where the loop ends")
+            array, = holders.values()
+            if len(self.frames) > array.home:
+                if outer.kind != "sum":
+                    self.fail("a thread's own array accumulates across a loop that is not a sum")
+                outer.adds.setdefault(uid, []).extend((where, Sum(k, trip, term)) for where, term in terms)
+                continue
+            if all(isinstance(where, int) for where, _ in terms):
+                self.settle(array)
+                for where in sorted({where for where, _ in terms}):
+                    total = None
+                    for w, term in terms:
+                        if w == where:
+                            total = term if total is None else Add(total, term)
+                    array[where] = Sum(k, trip, total, self.element(array, where))
+                continue
+            if any(isinstance(where, int) for where, _ in terms) or array.each is None:
+                # some elements by their own, some by the counter; or added to elements held one by one
+                raise _Unroll(f"{self.who}: a loop accumulates into a thread's own array at its counter, and the "
+                              "array was not written whole at a counter before it")
+            at = terms[0][0]
+            total = None
+            for where, term in terms:
+                term = term if where == at else self.tidy(core.subst(term, {where: IVar(at)}))
+                total = term if total is None else Add(total, term)
+            before = self.at(array, {(IVar(at),): 1})
+            array[:] = [None] * len(array)
+            array.at, array.each = at, Sum(k, trip, total, before)
 
     def positional(self, flat: dict) -> bool:
         """Is the index a constant plus multiples of the variables that tell the executions apart?"""
@@ -682,6 +835,8 @@ class _Kernel:
         return self.checked(self.rejoin(ipoly.add(ipoly.mul(block, ipoly.const(buf.per_block)), flat)))
 
     def element(self, array: _Array, k: int):
+        if array.each is not None:
+            return self.at(array, ipoly.const(k))
         if array[k] is None:
             self.fail("an array element is read before it is written")
         return array[k]
@@ -805,6 +960,13 @@ class _Kernel:
         try:
             if stores:
                 self.domain_loop(name, start, stop, stride, trip, body)
+            elif self._indexes_an_array(body, name):
+                try:
+                    self.each_loop(name, a, stride, trip, body)
+                except Reject as reason:
+                    # Not a loop that writes every element at its counter, as far as this
+                    # reading goes. Iteration by iteration it is read as it runs.
+                    raise _Unroll(str(reason)) from None
             else:
                 self.sum_loop(name, a, stride, trip, body)
         except _Unroll as reason:
@@ -863,9 +1025,11 @@ class _Kernel:
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         self.domain.append(k)
         inner = _Frame("sum", {name})
+        written = self._array_targets(body)
         self.frames.append(inner)
         self.phased = k
         self.nested += 1
+        self.hold(written, 1)
         declared: list = []
         try:
             for st in statements:
@@ -876,6 +1040,7 @@ class _Kernel:
         except _Unroll as reason:
             raise Reject(f"{reason} (in a loop with __syncthreads() inside)") from None
         finally:
+            self.hold(written, -1)
             self.nested -= 1
             self.phased = None
             self.frames.pop()
@@ -891,24 +1056,39 @@ class _Kernel:
             for x in terms[1:]:
                 total = Add(total, x)
             self.env[t] = Sum(k, trip, total, self.env.pop(f"%start#{t}"))
+        try:
+            self.accumulate(inner, k, trip)
+        except _Unroll as reason:
+            raise Reject(f"{reason} (in a loop with __syncthreads() inside)") from None
+
+    def hold(self, arrays: set, by: int):
+        """While a loop that writes these arrays is being read, they are not to be read:
+        the reading stands for every iteration, and an element holds what the iterations
+        before left in it."""
+        for uid in arrays:
+            self.busy[uid] = self.busy.get(uid, 0) + by
 
     def snapshot(self):
         # An array may be reachable under several names (a pointer to it, a helper's
         # parameter), here and in the functions that called this one. Its elements are
         # saved by object and put back in place, so every name still means the same array.
-        arrays = {id(a): (a, list(a)) for a in self.arrays}
+        arrays = {id(a): (a, list(a), a.at, a.each) for a in self.arrays}
         return (dict(self.env), arrays, dict(self.ranges), list(self.domain), len(self.stores), len(self.loads),
-                [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}) for f in self.frames],
-                self.nested, self.uniform, self.exited)
+                [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}, f.counter,
+                  {k: list(v) for k, v in f.adds.items()}) for f in self.frames],
+                self.nested, self.uniform, self.exited, dict(self.busy))
 
     def restore(self, saved):
-        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited = saved
+        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, busy = saved
         self.env = dict(env)
-        for array, elements in arrays.values():
+        for array, elements, at, each in arrays.values():
             array[:] = elements
-        self.ranges, self.domain = dict(ranges), list(domain)
+            array.at, array.each = at, each
+        self.ranges, self.domain, self.busy = dict(ranges), list(domain), dict(busy)
         del self.stores[stores:], self.loads[loads:]
-        self.frames = [_Frame(kind, set(local), {k: list(v) for k, v in deltas.items()}) for kind, local, deltas in frames]
+        self.frames = [_Frame(kind, set(local), {k: list(v) for k, v in deltas.items()}, counter,
+                              {k: list(v) for k, v in adds.items()})
+                       for kind, local, deltas, counter, adds in frames]
 
     def _effects(self, body: Node) -> tuple[bool, bool]:
         """Whether a statement may store into a buffer, and whether it holds a barrier."""
@@ -970,6 +1150,8 @@ class _Kernel:
         def poly(p):
             return self.checked(ipoly.poly(core.subst_i(ipoly.expr(p), m), self.hi))
 
+        copies: dict[int, _Array] = {}
+
         def one(v):
             if isinstance(v, dict):
                 return poly(v)
@@ -978,12 +1160,17 @@ class _Kernel:
             if isinstance(v, _Pointer):
                 return _Pointer(v.buffer, poly(v.offset), v.const)
             if isinstance(v, _Array):
-                return _Array(None if x is None else one(x) for x in v)
+                if id(v) not in copies:     # one copy, whichever names reach the array
+                    copies[id(v)] = _Array((None if x is None else one(x) for x in v), v.uid, v.home, v.at,
+                                           None if v.each is None else one(v.each))
+                    self.arrays.append(copies[id(v)])
+                return copies[id(v)]
             return v
 
         self.env = {k: one(v) for k, v in self.env.items()}
         for frame in self.frames:           # terms already collected for the sums being read
             frame.deltas = {k: [one(x) for x in terms] for k, terms in frame.deltas.items()}
+            frame.adds = {k: [(where, one(x)) for where, x in terms] for k, terms in frame.adds.items()}
 
     def domain_loop(self, name, start, stop, stride, trip, body):
         """A loop around stores: its counter tells the executions apart."""
@@ -1046,9 +1233,13 @@ class _Kernel:
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         inner = _Frame("sum", {name})
         maximum = self._maximum(body, targets)
+        written = self._array_targets(body)
+        if maximum is not None and written:
+            raise _Unroll(f"{self.who}: a loop that takes a maximum writes a thread's own array")
         self.frames.append(inner)
         self.nested += 1
         self.summing += 1
+        self.hold(written, 1)
         try:
             if maximum is not None:
                 declared = []
@@ -1060,11 +1251,13 @@ class _Kernel:
             else:
                 self.block_(body)
         finally:
+            self.hold(written, -1)
             self.summing -= 1
             self.nested -= 1
             self.frames.pop()
         del self.ranges[k]
         self.env.pop(name, None)
+        self.accumulate(inner, k, trip)
         for t in targets:
             before = self.env[t] = self.env.pop(start_of[t])
             if maximum is not None:
@@ -1094,14 +1287,68 @@ class _Kernel:
                 continue
             if n.op == "assign" and n.kids[0].op == "var":
                 assigned.add(n.kids[0].value)
-            elif n.op == "assign" and n.kids[0].op == "index":
-                base = n.kids[0].kids[0]
-                if base.op == "var" and isinstance(self.env.get(base.value), _Array):
-                    raise _Unroll(f"{self.who}: a thread's own array is written inside a loop")
             elif n.op == "decl":
                 declared.add(n.value[0])
             stack.extend(n.kids)
         return assigned - declared
+
+    def _array_targets(self, body: Node) -> set:
+        """The thread's own arrays, declared before a loop, that its body writes."""
+        out, stack = set(), [body]
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            if n.op == "assign" and n.kids[0].op == "index":
+                base = n.kids[0].kids[0]
+                held = self.env.get(base.value) if base.op == "var" else None
+                if isinstance(held, _Array) and base.value not in self._arrays(body):
+                    out.add(held.uid)
+            stack.extend(n.kids)
+        return out
+
+    def _indexes_an_array(self, body: Node, counter: str) -> bool:
+        """Whether a statement of the loop writes a thread's own array at an index that
+        mentions the loop's counter."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            if n.op == "assign" and n.kids[0].op == "index":
+                base, index = n.kids[0].kids
+                if (base.op == "var" and (isinstance(self.env.get(base.value), _Array) or base.value in self._arrays(body))
+                        and counter in self._names(index)):
+                    return True
+            stack.extend(n.kids)
+        return False
+
+    def each_loop(self, name, start, stride, trip, body):
+        """A loop that writes a thread's own array at its counter: `for (int a = 0; a < 4;
+        a++) x[a] = ...`. It is read once, for any value of the counter, and the array is
+        then one expression of the position. That is sound when the iterations do not
+        depend on each other, which `write` and `load` see to: every element is written by
+        exactly one combination of the counters, the loop reads no array it writes, and it
+        assigns no float or integer declared outside it."""
+        if trip is None:
+            self.fail("a loop that writes a thread's own array runs between constants")
+        if trip < 2:
+            raise _Unroll(f"{self.who}: a loop of at most one iteration")
+        counter = self.variable(trip)
+        k = next(iter(counter))[0].name
+        self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
+        written = self._array_targets(body)
+        self.frames.append(_Frame("each", {name}, counter=k))
+        self.nested += 1
+        self.hold(written, 1)
+        try:
+            self.block_(body)
+        finally:
+            self.hold(written, -1)
+            self.nested -= 1
+            self.frames.pop()
+        del self.ranges[k]
+        self.env.pop(name, None)
 
     @staticmethod
     def _maximum(body: Node, targets):
@@ -1409,12 +1656,18 @@ class _Kernel:
     def load(self, e: Node):
         base, index = self.value(e.kids[0]), self.value(e.kids[1])
         if isinstance(base, _Array):
+            if self.busy.get(base.uid):
+                raise _Unroll(f"{self.who}: a thread's own array is read inside a loop that writes it")
+            if self.upper(index) >= len(base):
+                self.fail(f"a thread's own array of {len(base)} elements is read at a position that may reach "
+                          f"{self.upper(index)}")
             k = _constant(index)
-            if k is None and self.summing:
-                raise _Unroll(f"{self.who}: a thread's own array is read at a position that changes in a loop")
-            if k is None or not 0 <= k < len(base):
-                self.fail("a thread's own array is read at a constant position inside it")
-            return self.element(base, k)
+            if k is None and base.each is None:
+                if self.summing or any(f.kind == "each" for f in self.frames):
+                    raise _Unroll(f"{self.who}: a thread's own array is read at a position that changes in a loop")
+                self.fail("a thread's own array is read at a constant position inside it, or at any position once "
+                          "a loop has written every element at its counter")
+            return self.at(base, index)
         if not isinstance(base, _Pointer):
             self.fail("unsupported subscript")
         flat = self.position(base, index, "reading")

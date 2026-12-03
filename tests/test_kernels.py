@@ -583,6 +583,312 @@ def test_a_product_tiled_in_both_directions_derives_its_claim(monkeypatch):
     assert not prove.check(spec, wrong).ok
 
 
+# -- several outputs per thread ----------------------------------------------------------------------
+
+# C = A B again. A block is the tile (I, J) of 4 x 4 outputs and has four lanes (ti, tj); each lane
+# keeps a 2 x 2 tile of outputs in its own array: rows a * 2 + ti, columns b * 2 + tj.
+REGISTERS = """// lemma: shape zs 2 2 3 4 4
+// lemma: shape ws 2 2 3 4 4
+// lemma: launch mm grid 4 block 4
+__global__ void mm(float* C, const float* A, const float* B) {
+    __shared__ float zs[16];
+    __shared__ float ws[16];
+    int I = blockIdx.x / 2;
+    int J = blockIdx.x % 2;
+    int ti = threadIdx.x / 2;
+    int tj = threadIdx.x % 2;
+    float acc[4];
+    for (int r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (int tile = 0; tile < 3; tile++) {
+        for (int e = threadIdx.x; e < 16; e += 4) zs[e] = A[(I * 4 + e / 4) * 12 + tile * 4 + e % 4];
+        for (int e = threadIdx.x; e < 16; e += 4) ws[e] = B[(tile * 4 + e / 4) * 8 + J * 4 + e % 4];
+        __syncthreads();
+        for (int q = 0; q < 4; q++) {
+            float x[2];
+            float y[2];
+            for (int a = 0; a < 2; a++) x[a] = zs[(a * 2 + ti) * 4 + q];
+            for (int b = 0; b < 2; b++) y[b] = ws[q * 4 + b * 2 + tj];
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++) acc[a * 2 + b] += x[a] * y[b];
+        }
+        __syncthreads();
+    }
+    for (int a = 0; a < 2; a++)
+        for (int b = 0; b < 2; b++) C[(I * 4 + a * 2 + ti) * 8 + J * 4 + b * 2 + tj] = acc[a * 2 + b];
+}
+"""
+
+# The same with the 12 terms split over three blocks, each summing one part of four terms in two
+# tiles of two, and a second launch that adds the parts.
+PARTS = """// lemma: shape zs 3 2 2 2 4 2
+// lemma: shape ws 3 2 2 2 2 4
+// lemma: shape part 3 8 8
+// lemma: launch mm grid 12 block 4
+// lemma: launch mm_add grid 1 block 64
+__global__ void mm(float* part, const float* A, const float* B) {
+    __shared__ float zs[8];
+    __shared__ float ws[8];
+    int P = blockIdx.x / 4;
+    int IJ = blockIdx.x % 4;
+    int I = IJ / 2;
+    int J = IJ % 2;
+    int ti = threadIdx.x / 2;
+    int tj = threadIdx.x % 2;
+    float acc[4];
+    for (int r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (int tile = 0; tile < 2; tile++) {
+        for (int e = threadIdx.x; e < 8; e += 4) zs[e] = A[(I * 4 + e / 2) * 12 + P * 4 + tile * 2 + e % 2];
+        for (int e = threadIdx.x; e < 8; e += 4) ws[e] = B[(P * 4 + tile * 2 + e / 4) * 8 + J * 4 + e % 4];
+        __syncthreads();
+        for (int q = 0; q < 2; q++) {
+            float x[2];
+            float y[2];
+            for (int a = 0; a < 2; a++) x[a] = zs[(a * 2 + ti) * 2 + q];
+            for (int b = 0; b < 2; b++) y[b] = ws[q * 4 + b * 2 + tj];
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++) acc[a * 2 + b] += x[a] * y[b];
+        }
+        __syncthreads();
+    }
+    for (int a = 0; a < 2; a++)
+        for (int b = 0; b < 2; b++) part[(P * 8 + I * 4 + a * 2 + ti) * 8 + J * 4 + b * 2 + tj] = acc[a * 2 + b];
+}
+__global__ void mm_add(float* C, const float* part) {
+    int o = threadIdx.x;
+    float s = 0.0f;
+    for (int p = 0; p < 3; p++) s += part[p * 64 + o];
+    C[o] = s;
+}
+"""
+
+
+def product_kernel(body, grid=8, block=4, first="    int i = blockIdx.x;\n    int jj = threadIdx.x;\n"):
+    return (f"// lemma: launch mm grid {grid} block {block}\n"
+            f"__global__ void mm(float* C, const float* A, const float* B) {{\n{first}{body}}}\n")
+
+
+# two columns of the output in each thread, with nothing in shared memory
+TWO_COLUMNS = product_kernel("""    float acc[2];
+    for (int b = 0; b < 2; b++) acc[b] = 0.0f;
+    for (int k = 0; k < 12; k++) {
+        float a = A[i * 12 + k];
+        for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = acc[b];
+""")
+
+
+def test_a_loop_that_writes_an_array_at_its_counter_is_read_for_any_element():
+    """`acc[b] += ...` for every b, inside the loop over the terms: the array is one sum with b free,
+    and the store at `... + b` has b as the last digit of the column."""
+    cand, plan = kernels.lift(TWO_COLUMNS, product_spec())
+    assert text(cand) == ["def C[v0:8, v1:8] = sum[v2:12](A[v0, v2] * B[v2, v1])"]
+    assert [(launch.grid, launch.block) for launch in plan.launches] == [(8, 4)]
+
+
+def test_sums_kept_in_an_array_at_fixed_positions_are_sums():
+    """The array's elements accumulate as floats do. Read back with a choice, the equation says which
+    element each column takes."""
+    src = TWO_COLUMNS.replace("for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];",
+                              "acc[0] += a * B[k * 8 + jj * 2];\n        acc[1] += a * B[k * 8 + jj * 2 + 1];")
+    src = src.replace("= acc[b];", "= b == 0 ? acc[0] : acc[1];").replace(
+        "for (int b = 0; b < 2; b++) acc[b] = 0.0f;", "acc[0] = 0.0f;\n    acc[1] = 0.0f;")
+    cand, _ = kernels.lift(src, product_spec())
+    assert text(cand) == ["def C[v0:8, v1:8] = select(v1 % 2 == 0, sum[v2:12](A[v0, v2] * B[v2, v1 // 2 * 2]), "
+                          "sum[v3:12](A[v0, v3] * B[v3, v1 // 2 * 2 + 1]))"]
+    rng = np.random.default_rng(6)
+    A, B = rng.normal(size=(8, 12)), rng.normal(size=(12, 8))
+    np.testing.assert_allclose(core.run(cand, {"A": A, "B": B})["C"], A @ B, rtol=1e-6, atol=1e-6)
+
+
+def test_tiles_in_shared_memory_and_a_tile_of_outputs_in_each_thread():
+    """The form fast matrix products take. It reads as the product tiled in both directions: the
+    array's index and the lane are digits of the output's row and column."""
+    cand, plan = kernels.lift(REGISTERS, product_spec())
+    assert text(cand) == [
+        "def zs[v0:2, v1:2, v2:3, v3:4, v4:4] = A[v0 * 4 + v3, v2 * 4 + v4]",
+        "def ws[v0:2, v1:2, v2:3, v3:4, v4:4] = B[v2 * 4 + v3, v1 * 4 + v4]",
+        "def C[v0:8, v1:8] = sum[v2:3](sum[v3:4](zs[v0 // 4, v1 // 4, v2, v0 % 4, v3] * "
+        "ws[v0 // 4, v1 // 4, v2, v3, v1 % 4]))"]
+    assert [(launch.grid, launch.block) for launch in plan.launches] == [(4, 4)]
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+@pytest.mark.parametrize("source", [TWO_COLUMNS, REGISTERS, PARTS], ids=["columns", "tiles", "parts"])
+def test_several_outputs_per_thread_derive_their_claim(source, monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = product_spec()
+    cand, _ = kernels.lift(source, spec)
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    if source is PARTS:     # three levels of sums: parts, tiles, terms
+        assert "add_assoc_nat" in result.certificate and result.certificate.count("sum_split") >= 2
+
+
+WRONG_REGISTERS = {
+    "the second column of a thread read from the first": ("acc[a * 2 + b] += x[a] * y[b];", "acc[a * 2 + b] += x[a] * y[0];"),
+    "rows and columns of the array exchanged at the store": ("= acc[a * 2 + b];", "= acc[b * 2 + a];"),
+    "the lane's column used for its row": ("x[a] = zs[(a * 2 + ti) * 4 + q];", "x[a] = zs[(a * 2 + tj) * 4 + q];"),
+    "a tile of B from the wrong tile column": ("J * 4 + e % 4];", "I * 4 + e % 4];"),
+}
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+@pytest.mark.parametrize("why", WRONG_REGISTERS)
+def test_a_wrong_tile_of_outputs_is_read_and_has_no_proof(why):
+    old, new = WRONG_REGISTERS[why]
+    assert REGISTERS.count(old) == 1
+    spec = product_spec()
+    wrong, _ = kernels.lift(REGISTERS.replace(old, new), spec)
+    rng = np.random.default_rng(8)
+    A, B = rng.normal(size=(8, 12)), rng.normal(size=(12, 8))
+    assert not np.allclose(core.run(wrong, {"A": A, "B": B})["C"], A @ B)
+    assert not prove.check(spec, wrong).ok
+
+
+# What the reading for any element must not be used for. Each kernel is valid CUDA, and the reader
+# reads its loop over the array iteration by iteration. (Such an array is then held element by element,
+# so the store picks its elements with a choice.)
+DEPENDENT = {
+    # an element that depends on the one before it: iterations are not independent
+    "a running sum along the array": ("""    float c[4];
+    c[0] = A[i * 12];
+    for (int a = 1; a < 4; a++) c[a] = c[a - 1] + A[i * 12 + a];
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = b == 0 ? c[2] : c[3];
+""", lambda A, B: np.repeat(np.stack([A[:, :3].sum(1), A[:, :4].sum(1)], 1)[:, None, :], 4, 1).reshape(8, 8)),
+    # read before it is written, at the element the next iteration overwrites
+    "an element read ahead of its write": ("""    float c[4];
+    for (int a = 0; a < 4; a++) c[a] = A[i * 12 + a];
+    for (int a = 0; a < 3; a++) c[a] = c[a + 1];
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = b == 0 ? c[0] : c[1];
+""", lambda A, B: np.repeat(A[:, 1:3][:, None, :], 4, 1).reshape(8, 8)),
+    # a float carried from one iteration to the next
+    "a float that changes with the counter": ("""    float c[2];
+    float t = 1.0f;
+    for (int a = 0; a < 2; a++) {
+        c[a] = t * A[i * 12 + a];
+        t = t + 1.0f;
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = b == 0 ? c[0] : c[1];
+""", lambda A, B: np.repeat((A[:, :2] * np.array([1.0, 2.0]))[:, None, :], 4, 1).reshape(8, 8)),
+    # every iteration writes the same element: the last one stays
+    "one element written by every iteration": ("""    float c[2];
+    for (int a = 0; a < 2; a++) c[a] = 0.0f;
+    for (int a = 0; a < 3; a++) c[0] = A[i * 12 + a];
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = (b == 0 ? c[0] : c[1]) + B[jj * 2 + b];
+""", lambda A, B: (np.stack([A[:, 2], 0 * A[:, 2]], 1)[:, None, :] + B[0].reshape(4, 2)[None]).reshape(8, 8)),
+    # a loop that writes half of the array
+    "half of the array written at the counter": ("""    float c[4];
+    for (int a = 0; a < 4; a++) c[a] = 1.0f;
+    for (int a = 0; a < 2; a++) c[a] = A[i * 12 + a];
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = (b == 0 ? c[0] : c[1]) + (b == 0 ? c[2] : c[3]);
+""", lambda A, B: np.repeat((A[:, :2] + 1.0)[:, None, :], 4, 1).reshape(8, 8)),
+    # an array overwritten, not accumulated, inside the loop over the terms
+    "an array overwritten in a loop that sums": ("""    float c[2];
+    float s = 0.0f;
+    for (int a = 0; a < 2; a++) c[a] = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        for (int a = 0; a < 2; a++) c[a] = A[i * 12 + k + a];
+        s += c[0];
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = c[b] + s;
+""", lambda A, B: np.repeat((A[:, 2:4] + A[:, :3].sum(1, keepdims=True))[:, None, :], 4, 1).reshape(8, 8)),
+}
+
+
+@pytest.mark.parametrize("why", DEPENDENT)
+def test_iterations_that_depend_on_each_other_are_read_one_by_one(why):
+    body, expected = DEPENDENT[why]
+    src = product_kernel(body)
+    cand, plan = kernels.lift(src, product_spec())
+    rng = np.random.default_rng(9)
+    inputs = {"A": rng.normal(size=(8, 12)).astype(np.float32), "B": rng.normal(size=(12, 8)).astype(np.float32)}
+    want = expected(inputs["A"], inputs["B"])
+    np.testing.assert_allclose(core.run(cand, inputs)["C"], want, rtol=1e-5, atol=1e-6)
+    from lemma import gpu
+    if gpu.available():         # and the GPU agrees with the reading
+        got = gpu.GpuProgram(src, cand, plan=plan)(inputs)["C"].reshape(8, 8)
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
+
+
+def test_what_a_loop_over_an_array_cannot_be_read_as_is_refused():
+    acc = TWO_COLUMNS
+    # the array is read inside the loop with barriers that accumulates into it
+    barrier = REGISTERS.replace("        __syncthreads();\n    }\n    for (int a = 0; a < 2; a++)\n        for (int b = 0; b < 2; b++) C",
+                                "        float seen = acc[0];\n        __syncthreads();\n    }\n    for (int a = 0; a < 2; a++)\n        for (int b = 0; b < 2; b++) C")
+    assert barrier != REGISTERS
+    rejected_product(barrier, "read inside a loop that writes it")
+    # a write at the counter of a loop too long to run iteration by iteration, which is not a write of every element
+    long = acc.replace("float acc[2];", "float acc[2];\n    float big[128];").replace(
+        "for (int b = 0; b < 2; b++) acc[b] = 0.0f;",
+        "for (int b = 0; b < 2; b++) acc[b] = 0.0f;\n    for (int b = 0; b < 100; b++) big[b] = 0.0f;")
+    rejected_product(long, "100 of the 128 elements")
+    # past the end of the array
+    rejected_product(acc.replace("for (int b = 0; b < 2; b++) acc[b] = 0.0f;", "for (int b = 0; b < 3; b++) acc[b] = 0.0f;"),
+                     "position inside it")
+    # read at a counter, but only ever written element by element
+    rejected_product(acc.replace("for (int b = 0; b < 2; b++) acc[b] = 0.0f;", "acc[0] = 0.0f;\n    acc[1] = 0.0f;")
+                     .replace("for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];",
+                              "acc[0] += a * B[k * 8 + jj * 2];\n        acc[1] += a * B[k * 8 + jj * 2 + 1];"),
+                     "no loop has written every element|constant position")
+
+
+def rejected_product(src, why):
+    with pytest.raises(cuda.Reject, match=why):
+        kernels.lift(src, product_spec())
+
+
+def test_neighbouring_digits_are_one_digit_of_the_larger_base():
+    """`ipoly.recompose`: (y / m % n) * m + y % m is y % (m * n), for every natural number y. Checked at
+    every point of small ranges, with other terms and factors beside the digits."""
+    import itertools
+    import random
+
+    from lemma import ipoly
+    from lemma.core import IBin, IConst, IVar
+
+    def value(e, env):
+        if isinstance(e, IVar):
+            return env[e.name]
+        if isinstance(e, IConst):
+            return e.value
+        a, b = value(e.a, env), value(e.b, env)
+        return a + b if e.op == "+" else a * b if e.op == "*" else a // b if e.op == "//" else a % b
+
+    def digit(v, unit, size):
+        return IBin("%", IBin("//", v, IConst(unit)), IConst(size))
+
+    rng = random.Random(11)
+    joined = 0
+    for _ in range(300):
+        x, y = IVar("x"), IVar("y")
+        bases = [rng.choice([2, 3, 4]) for _ in range(rng.randint(2, 4))]
+        units = [1]
+        for b in bases[:-1]:
+            units.append(units[-1] * b)
+        lo = rng.randint(0, len(bases) - 2)
+        hi = rng.randint(lo + 1, len(bases) - 1)
+        factor = rng.choice([None, y])
+        scale = rng.choice([1, 1, 2, 5])
+        e = None
+        for k in range(lo, hi + 1):         # the digits lo..hi of x, each at its weight relative to digit lo
+            weight = scale * units[k] // units[lo]
+            if rng.random() < 0.15:
+                weight += 1                 # not the digit's weight: nothing may be joined across it
+            term = IBin("*", digit(x, units[k], bases[k]), IConst(weight))
+            if factor is not None:
+                term = IBin("*", term, factor)
+            e = term if e is None else IBin("+", e, term)
+        if rng.random() < 0.5:
+            e = IBin("+", e, IBin("*", y, IConst(rng.randint(1, 4))))
+        canon = ipoly.canon(e)
+        joined += canon != e and "%" in core.pi(canon)
+        for point in itertools.product(range(units[-1] * bases[-1] * 2), range(3)):
+            env = dict(zip(("x", "y"), point))
+            assert value(canon, env) == value(e, env), (core.pi(e), core.pi(canon), env)
+    assert joined > 50              # the rule was used
+
+
 # y = x * w + x for an input and an output of five axes, w along the last. The kernel reads x
 # at its flat position and takes the index of w from that position.
 WIDE = """// lemma: launch f grid 3 block 16
@@ -628,7 +934,8 @@ def test_the_gpu_runs_five_axes_as_they_were_read(monkeypatch):
     np.testing.assert_allclose(got, inputs["x"] * inputs["w"] + inputs["x"], rtol=2e-5, atol=2e-6)
 
 
-@pytest.mark.parametrize("source", [TILED, TILED_2D], ids=["strips", "grid"])
+@pytest.mark.parametrize("source", [TILED, TILED_2D, TWO_COLUMNS, REGISTERS, PARTS],
+                         ids=["strips", "grid", "columns", "registers", "parts"])
 def test_the_gpu_runs_the_tiled_product_as_it_was_read(source, monkeypatch):
     from lemma import gpu
 

@@ -153,7 +153,16 @@ class _Normalizer:
         # e with the position named: T(c, r, k), read at k = position
         named = core.map_index(inner.body, lambda i: _replace(i, position, IVar(k)))
         if k not in _free(named):
-            return outer, None                      # no term is read at the block position
+            # No term is read at the block position as it stands. After an offset it is
+            # spelled (x + c * b) + r: grouped as x + (c * b + r) it stands on its own.
+            checkpoint = len(self.prover.helpers)
+            grouped = self.regroup(outer, axes)
+            if grouped is not None:
+                whole, pw = self.merge(grouped[0], axes)
+                if pw is not None:
+                    return whole, self.trans(outer, grouped[0], whole, grouped[1], pw)
+            del self.prover.helpers[checkpoint:]
+            return outer, None
         digits = {c, r} & _free(named)
         if digits and f"dm_{b}" not in known:
             return outer, None
@@ -202,6 +211,39 @@ class _Normalizer:
                      f"~(+{whole.var} => {pb}), {size})")
             p = self.trans(outer, whole, final, p, again)
         return final, self.prover.named(outer, final, axes, p)
+
+    def regroup(self, outer, axes):
+        """`outer` is sum over c < a of (sum over r < b of e), with e read at (x + c * b) + r:
+        the block position after an offset x, as a sum split in three levels spells it.
+        Addition is associative, so that is x + (c * b + r). Return the sum with every
+        such index grouped that way and the proof, or None when there is none."""
+        inner = outer.body
+        a, b, c, r = outer.size, inner.size, outer.var, inner.var
+        em = self.em
+        stride = IBin("*", IVar(c), IConst(b))
+        u = "grouped"
+        body, p = inner.body, None
+        while True:
+            old = _after_offset(body, stride, IVar(r))
+            if old is None:
+                break
+            offset = old.a.a
+            new = IBin("+", offset, IBin("+", stride, IVar(r)))
+            named = core.map_index(body, lambda i, old=old: _replace(i, old, IVar(u)))
+            step = (f"Equal.cong(Nat, R, {u} => {self.render(named)}, {em.i(old)}, {em.i(new)}, "
+                    f"Lem.add_assoc_nat({em.i(offset)}, {em.i(stride)}, {r}))")
+            after = core.subst(named, {u: new})
+            p = self.trans(inner.body, body, after, p, step)
+            body = after
+        if p is None:
+            return None
+        mid = core.Sum(c, a, core.Sum(r, b, body))
+        na, nb = em.i(IConst(a)), em.i(IConst(b))
+        row = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{r} => {self.render(inner.body)}), "
+               f"~(+{r} => {self.render(body)}), ~(+{r} => {p}), {nb})")
+        rows = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{c} => {self.render(inner)}), "
+                f"~(+{c} => {self.render(mid.body)}), ~(+{c} => {row}), {na})")
+        return mid, self.prover.named(outer, mid, axes, rows)
 
     def rejoin(self, x):
         """A read at (y / b) * b + y % b is a read at y, by division with remainder (`qr_b`).
@@ -300,6 +342,26 @@ def _joined(i):
             if found is not None:
                 return found
     return None
+
+
+def _after_offset(x, stride, r):
+    """The first index in the expression `x` of the form (offset + stride) + r."""
+    found = []
+
+    def gi(i):
+        if found:
+            return
+        if isinstance(i, IBin):
+            if i.op == "+" and i.b == r and isinstance(i.a, IBin) and i.a.op == "+" and i.a.b == stride:
+                found.append(i)
+                return
+            gi(i.a), gi(i.b)
+        elif isinstance(i, core.IRead):
+            for y in i.idx:
+                gi(y)
+
+    core.map_index(x, lambda i: (gi(i), i)[1])
+    return found[0] if found else None
 
 
 def _replace(i, old, new):

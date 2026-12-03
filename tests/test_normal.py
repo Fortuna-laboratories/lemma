@@ -79,6 +79,43 @@ def test_blocks_that_do_not_tile_the_sum_are_refused(near_miss, monkeypatch):
     assert not check(dot(None), dot(**near_miss), monkeypatch).ok
 
 
+def levels(slips: bool = False):
+    """sum over k < 24 of a[k] * b[k, i] in three levels: 3 parts of 8 terms, each taken in 2 tiles of
+    4 terms, as blocks that each sum one part of a product do. The position is spelled as index
+    arithmetic leaves it, (p * 8 + t * 4) + q."""
+    i, p, t, q = IVar("i"), IVar("p"), IVar("t"), IVar("q")
+    inputs = [Input("a", (24,)), Input("b", (24, 5))]
+    position = plus(plus(times(p, 8), times(t, 4)), q)
+    other = plus(plus(times(p, 8), times(t, 4)), IConst(0) if slips else q)
+    term = Mul(Read("a", (position,)), Read("b", (other, i)))
+    return Program(inputs, [Def("ret", ("i",), (5,), Sum("p", 3, Sum("t", 2, Sum("q", 4, term))))], ["ret"])
+
+
+def whole_sum():
+    i, k = IVar("i"), IVar("k")
+    return Program([Input("a", (24,)), Input("b", (24, 5))],
+                   [Def("ret", ("i",), (5,), Sum("k", 24, Mul(Read("a", (k,)), Read("b", (k, i)))))], ["ret"])
+
+
+def test_a_sum_taken_in_three_levels_is_the_whole_sum(monkeypatch):
+    """Parts, tiles of a part, terms of a tile. The two inner levels merge once the position is
+    grouped p * 8 + (t * 4 + q), which is associativity of addition; then the outer two merge."""
+    result = check(whole_sum(), levels(), monkeypatch)
+    assert result.ok and result.claim, result.reason
+    assert "add_assoc_nat" in result.certificate and result.certificate.count("sum_split") >= 2
+
+
+def test_three_levels_that_do_not_tile_the_sum_are_refused(monkeypatch):
+    assert not check(whole_sum(), levels(slips=True), monkeypatch).ok
+    # two tiles of three terms in a part of eight leave terms out
+    short = levels()
+    d = short.defs[0]
+    inner = d.body.body.body
+    short = Program(short.inputs, [Def(d.name, d.vars, d.shape, Sum("p", 3, Sum("t", 2, Sum("q", 3, inner.body))))],
+                    short.outputs)
+    assert not check(whole_sum(), short, monkeypatch).ok
+
+
 def lanes(threads: int, steps: int = 3, stride: int | None = None, shift: int = 0):
     """The same sum as `threads` partial sums, thread r taking the terms at c * threads + r:
     every `threads`-th term, so that neighbouring threads read neighbouring terms."""
