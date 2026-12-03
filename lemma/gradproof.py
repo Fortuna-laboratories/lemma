@@ -317,6 +317,7 @@ class _Derivation:
         self.out: list[str] = []
         self.agreed: dict[str, str] = {}
         self.unfolded: dict[str, str] = {}
+        self.zero: dict[str, str] = {}      # tensors whose derivative is zero -> the lemma that says so
 
     # -- terms ---------------------------------------------------------------------------
 
@@ -706,12 +707,30 @@ class _Derivation:
 
     # -- one definition ----------------------------------------------------------------------
 
-    def step(self, v, vars, body, gout, found):
-        """sum over v's elements of  upstream * derivative(v)
-               == the sum of the pairings of the contributions v makes."""
-        order = list(zip(vars, v.shape, strict=True))
-        idx = tuple(IVar(x) for x in vars)
-        dv = Read("d_" + v.name, idx)
+    def zeros(self, order):
+        """nest(order, 0) == 0."""
+        order = list(order)
+        ch = _Chain(self, _nest(order, ZERO))
+        for k in reversed(range(len(order))):
+            v, n = order[k]
+            p = f"Lem.sum_zero(~R, ~add, ~(c(0n)), ~add_zero, {self.size(n)})"
+            ch.to(_nest(order[:k], ZERO), self.under(order[:k], Sum(v, n, ZERO), ZERO, p))
+        return ch.proof
+
+    def vanish(self, order, weight, read):
+        """nest(order, weight * derivative of the read) == 0, for a read whose derivative is zero."""
+        direction = Read("d_" + read.tensor, read.idx)
+        known = f"{self.zero[read.tensor]}({', '.join([self.args] + [self.em.i(i) for i in read.idx])})"
+        point = _Chain(self, Mul(weight, direction))
+        point.within(lambda u: Mul(weight, u), direction, ZERO, known)
+        point.to(ZERO, self.ring(Mul(_box(weight), ZERO), ZERO))
+        ch = _Chain(self, _nest(order, Mul(weight, direction)))
+        ch.to(_nest(order, ZERO), self.under(order, Mul(weight, direction), ZERO, point.proof))
+        return ch.to(ZERO, self.zeros(order)).proof
+
+    def derivative(self, v, vars, body, found):
+        """derivative(v)[vars] == the list `grad.adjoints` finds, as a chain from the left side."""
+        dv = Read("d_" + v.name, tuple(IVar(x) for x in vars))
         T = self.tangent(body)
         items, p = self.push(body, ONE)
         for (read, adj, binders, _), x in zip(found, items, strict=True):
@@ -722,6 +741,28 @@ class _Derivation:
         point.to(Mul(ONE, T), self.sym(Mul(ONE, T), T,
                                        f"Lem.zero_add(~R, ~mul, ~(c(1n)), ~mul_comm, ~mul_one, {self.r(T)})"))
         point.to(_lst(items), p)
+        return dv, items, point
+
+    def still(self, v, vars, body, found):
+        """A definition all of whose reads have zero derivative: its own derivative is zero."""
+        dv, items, point = self.derivative(v, vars, body, found)
+        proofs = [self.vanish(list(binders), adj, read) for read, adj, binders, _ in found]
+        nothing = [ZERO] * len(items)
+        point.to(_lst(nothing), self.each(items, nothing, proofs))
+        point.to(ZERO, self.ring(_lst(nothing), ZERO))
+        name = f"still{len(self.zero)}"
+        binders = "".join(f", +{x}: Nat" for x in vars)
+        self.out.append(f"def {name}({self.decl}{binders}) -> {{{self.r(dv)} == c(0n) : R}}:\n"
+                        f"  {point.proof or '{==}'}\n")
+        self.zero[v.name] = name
+
+    def step(self, v, vars, body, gout, found):
+        """sum over v's elements of  upstream * derivative(v)
+               == the sum of the pairings of the contributions v makes,
+        leaving out the reads whose derivative is zero."""
+        order = list(zip(vars, v.shape, strict=True))
+        idx = tuple(IVar(x) for x in vars)
+        dv, items, point = self.derivative(v, vars, body, found)
         if gout is None:
             start, weighted, whole = dv, items, point
         else:
@@ -741,16 +782,25 @@ class _Derivation:
         ch.to(_nest(order, _lst(weighted)), self.under(order, start, _lst(weighted), whole.proof))
         split, p = self.nest_list(order, weighted)
         ch.to(_lst(split), p)
-        pairs, proofs = [], []
+        reached, pairs, proofs = [], [], []
         for (read, adj, binders, c), z in zip(found, split):
             upstream = None if gout is None else Read(gout.name, idx)
-            pairing_, reached, q = self.contribution(order + list(binders), upstream, read, adj, c)
-            if reached != z:
+            everything = order + list(binders)
+            if read.tensor in self.zero:
+                weight = adj if upstream is None else core.mul(upstream, adj)
+                reached.append(ZERO)
+                proofs.append(self.vanish(everything, weight, read))
+                continue
+            pairing_, term, q = self.contribution(everything, upstream, read, adj, c)
+            if term != z:
                 raise Unsupported("a contribution does not match its term")
-            pairs.append(self.paired(c, read.tensor))
+            reached.append(self.paired(c, read.tensor))
+            pairs.append((read.tensor, c, self.paired(c, read.tensor)))
             proofs.append(self.sym(pairing_, z, q))
-        ch.to(_lst(pairs), self.each(split, pairs, proofs))
-        return _nest(order, start), pairs, self.lemma(_nest(order, start), _lst(pairs), ch.proof or "{==}")
+        ch.to(_lst(reached), self.each(split, reached, proofs))
+        kept = [x for _, _, x in pairs]
+        ch.to(_lst(kept), self.ring(_lst([x if x == ZERO else _Box(x) for x in reached]), _lst([_Box(x) for x in kept])))
+        return pairs, self.lemma(_nest(order, start), _lst(kept), ch.proof or "{==}")
 
     def scale(self, G, adj, direction, binders):
         """G * nest(binders, adj * direction) == nest(binders, (G * adj) * direction)."""
@@ -799,6 +849,11 @@ class _Derivation:
                 self.unfold(d)
         self.unfold(self.cdefs["ret"])
         loss = Read("d_" + root.name, ()) if root.name in self.active else ZERO
+        # A definition none of whose reads leads to a parameter has derivative zero, and the
+        # reverse pass's work on it is dead: no gradient reads it. Inputs side first.
+        for v, vars, body, _, found in reversed(trace.steps):
+            if all(read.tensor in self.zero for read, _, _, _ in found):
+                self.still(v, vars, body, found)
         ch = _Chain(self, Read("ret", ()))
         ch.to(loss, self.equation("S", "ret", []))
         gathered = self.cdefs["ret"].body
@@ -812,6 +867,10 @@ class _Derivation:
                                            f"Lem.zero_add(~R, ~mul, ~(c(1n)), ~mul_comm, ~mul_one, {self.r(loss)})"))
             ch.within(lambda u: Mul(u, loss), ONE, Read(one.name, ()),
                       self.sym(Read(one.name, ()), ONE, self.unfolding(one.name, ())))
+        elif root.name in self.zero:
+            ch.to(ZERO, f"{self.zero[root.name]}({self.args})")
+            if gathered != ZERO:
+                raise Unsupported("gradients for a loss whose derivative is zero")
         elif root.name in self.active:
             frontier: list[tuple[str, Expr]] = []   # (the tensor read, the contribution's pairing)
 
@@ -838,21 +897,24 @@ class _Derivation:
 
             contributions: dict[str, list] = {}
             for v, vars, body, gout, found in trace.steps:
+                if v.name in self.zero:
+                    continue
                 if v is root:
                     if gout is not None or frontier:
                         raise Unsupported("the loss is not the first definition of the reverse pass")
-                    _, pairs, p = self.step(v, vars, body, None, found)
-                    ch.to(_lst(pairs), p)
+                    made, p = self.step(v, vars, body, None, found)
+                    ch.to(_lst([x for _, _, x in made]), p)
                 else:
                     rest, whole = consume(v.name, contributions.get(v.name, []), gout)
-                    _, pairs, p = self.step(v, vars, body, gout, found)
+                    made, p = self.step(v, vars, body, gout, found)
+                    pairs = [x for _, _, x in made]
                     ch.within(lambda u: Add(_lst(rest), u), whole, _lst(pairs), p)
                     frontier[:] = [(t, x) for t, x in frontier if t != v.name]
                     boxed = lambda xs: _lst([_Box(x) for x in xs])
                     ch.to(_lst(rest + pairs), self.ring(Add(boxed(rest), boxed(pairs)), boxed(rest + pairs)))
-                for (read, _, _, c), x in zip(found, pairs, strict=True):
-                    frontier.append((read.tensor, x))
-                    contributions.setdefault(read.tensor, []).append(c)
+                for target, c, x in made:
+                    frontier.append((target, x))
+                    contributions.setdefault(target, []).append(c)
 
             # what is left reads parameters: group it by parameter, in the candidate's order
             groups, wholes = [], []
