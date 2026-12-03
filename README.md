@@ -12,7 +12,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
-    <img src="docs/speedup-light.svg" alt="Bar chart: Lemma is 1.3× to 3.3× faster than torch.compile and PyTorch eager across ten benchmarks on an RTX 5090" width="640">
+    <img src="docs/speedup-light.svg" alt="Bar chart of ten benchmarks on an RTX 5090: Lemma is 1.5× to 3.1× faster than torch.compile, and faster than PyTorch eager on nine of them, by up to 4.2×; on the smallest, a single linear layer, eager is faster" width="640">
   </picture>
 </p>
 
@@ -97,7 +97,7 @@ That's why for example you don't need to specify the device. The LLM figures tha
 Very fast! here is the training run above against PyTorch 
 |Test done on a 5090 | Lemma | PyTorch eager | `torch.compile` |
 |---|---:|---:|---:|
-| Time per step | **0.075 ms** | 0.249 ms | 0.185 ms |
+| Time per step | **0.060 ms** | 0.252 ms | 0.188 ms |
 | Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
 | Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
 
@@ -126,9 +126,9 @@ The code above has an $O(N^3)$ complexity if compiled naively. The Lemma compile
 
 | Test done on a 5090 | Time | Lemma speedup |
 |---|---:|---:|
-| Lemma | **0.153 ms** | — |
-| `torch.compile` | 0.392 ms | 2.6× |
-| PyTorch eager | 0.507 ms | 3.3× |
+| Lemma | **0.172 ms** | — |
+| `torch.compile` | 0.382 ms | 2.2× |
+| PyTorch eager | 0.500 ms | 2.9× |
 
 [Benchmark](examples/benchmark_transformer.py) code
 
@@ -136,18 +136,18 @@ The code above has an $O(N^3)$ complexity if compiled naively. The Lemma compile
 
 Four classifiers and four single layers, batch 1. The LLM writes CUDA for each whole function, Bend proves it equal to the Lemma code, and that CUDA is what runs. [The LLM's CUDA](examples/proposals/codex/) · [Benchmark](examples/benchmark_torch_compile.py)
 
-| Model | Lemma | `torch.compile` |
-|---|---:|---:|
-| MNIST MLP | **0.026** | 0.053 |
-| LeNet-style CNN | **0.070** | 0.114 |
-| Small ResNet | **0.051** | 0.118 |
-| Transformer encoder | **0.130** | 0.174 |
-| Linear readout | **0.018** | 0.025 |
-| Residual MLP | **0.020** | 0.047 |
-| Attention pool | **0.021** | 0.038 |
-| Temporal conv | **0.020** | 0.028 |
+| Model | Lemma | `torch.compile` | PyTorch eager |
+|---|---:|---:|---:|
+| MNIST MLP | **0.023** | 0.052 | 0.026 |
+| LeNet-style CNN | **0.049** | 0.112 | 0.082 |
+| Small ResNet | **0.039** | 0.116 | 0.086 |
+| Transformer encoder | **0.055** | 0.154 | 0.116 |
+| Linear readout | 0.016 | 0.025 | **0.011** |
+| Residual MLP | **0.018** | 0.047 | 0.023 |
+| Attention pool | **0.018** | 0.040 | 0.021 |
+| Temporal conv | **0.018** | 0.028 | 0.023 |
 
-Median ms per call on the RTX 5090, FP32, with the input and weights already on the GPU. Lemma still copies the output back to the host; PyTorch doesn't.
+Median ms per call on the RTX 5090, FP32, with the input and weights already on the GPU. Lemma still copies the output back to the host; PyTorch doesn't. On models this small plain PyTorch is faster than `torch.compile`, and on the single linear layer it is faster than Lemma too.
 
 
 
@@ -157,12 +157,23 @@ Median ms per call on the RTX 5090, FP32, with the input and weights already on 
 
 | Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|
-| Generating, per token | **1.89 ms** | 1.95 ms | 5.08 ms | 5.06 ms |
-| Reading a 24-token prompt | 3.36 ms | **3.11 ms** | 4.91 ms | 5.75 ms |
+| Generating, per token | **1.88 ms** | 1.95 ms | 5.05 ms | 4.97 ms |
+| Reading a 24-token prompt | 3.29 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
 
 Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
 
 The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
+
+### Example: a pretrained mixture of experts
+
+[Granite 3.1 1B-A400M](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-base) from IBM, 1.33B parameters: every block has 32 experts and a router that picks 8 of them for each token. Picking the 8 highest scores happens in Python between two compiled functions, and the experts are read by their numbers like rows of an embedding. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
+
+| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|
+| Generating, per token | 2.74 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
+| Reading a 24-token prompt | 13.7 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
+
+Here `torch.compile` is ahead. Reading a prompt applies all 32 experts to every token, in two kernels that are not yet written as tiled matrix products. [The model](examples/granite.py) · [The LLM's CUDA](examples/.lemma/experts-c3a836ce4929/candidate.cu) · [Benchmark](examples/benchmark_granite.py) · [How it works and where the time goes](docs/granite.md)
 
 ## Open problems
 

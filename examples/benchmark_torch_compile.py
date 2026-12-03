@@ -172,11 +172,13 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
     return results, details
 
 
-def torch_run(case, data, device, warmups, suite="historical"):
+def torch_run(case, data, device, warmups, suite="historical", eager=False):
     import torch
 
     gpu = device == "gpu"
-    compiled = torch.compile(torch_models(suite)[case.name], backend="inductor", fullgraph=True, dynamic=False)
+    compiled = torch_models(suite)[case.name]
+    if not eager:
+        compiled = torch.compile(compiled, backend="inductor", fullgraph=True, dynamic=False)
 
     def transfer(*host):
         output = compiled(*(arg.to("cuda", non_blocking=True) for arg in host))
@@ -220,6 +222,8 @@ def main():
     parser.add_argument("--case", choices=[case.name for suite in SUITES for case in cases(suite)],
                         action="append",
                         help="run a selected architecture (repeatable)")
+    parser.add_argument("--torch", choices=("compile", "eager"), default="compile", dest="torch_mode",
+                        help="torch backend: time torch.compile (the default) or plain eager PyTorch")
     parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu")
     parser.add_argument("--warmups", type=int, default=10)
     parser.add_argument("--samples", type=int, default=51)
@@ -241,7 +245,8 @@ def main():
             torch.backends.cudnn.allow_tf32 = False
             if args.device == "gpu" and not torch.cuda.is_available():
                 parser.error("PyTorch cannot access CUDA")
-            print(f"PyTorch {torch.__version__}, backend=inductor, mode=default, fullgraph=True")
+            print(f"PyTorch {torch.__version__}, " + ("eager" if args.torch_mode == "eager" else
+                                                         "backend=inductor, mode=default, fullgraph=True"))
             if args.device == "gpu":
                 print(torch.cuda.get_device_name())
         else:
@@ -268,7 +273,8 @@ def main():
                     results, details = lemma_run(case, data, args.device, args.warmups,
                                                  args.variant, args.candidate_dir, args.suite)
                 else:
-                    results, details = torch_run(case, data, args.device, args.warmups, args.suite)
+                    results, details = torch_run(case, data, args.device, args.warmups, args.suite,
+                                                 eager=args.torch_mode == "eager")
             except (OSError, ValueError, RuntimeError, AssertionError) as error:
                 print(f"{case.name:20} FAILED: {error}", flush=True)
                 failures.append(case.name)

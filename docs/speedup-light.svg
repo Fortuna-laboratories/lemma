@@ -1,18 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="150" viewBox="0 0 640 150" role="img">
-<title>Lemma is faster than PyTorch</title>
-<desc>Median time per call on an RTX 5090 in FP32. Training step, MLP on MNIST: Lemma 0.075 ms, torch.compile 0.185 ms, PyTorch eager 0.249 ms; Transformer inference loop: Lemma 0.153 ms, torch.compile 0.392 ms, PyTorch eager 0.507 ms; MNIST MLP: Lemma 0.026 ms, torch.compile 0.053 ms; LeNet-style CNN: Lemma 0.070 ms, torch.compile 0.114 ms; Small ResNet: Lemma 0.051 ms, torch.compile 0.118 ms; Transformer encoder: Lemma 0.130 ms, torch.compile 0.174 ms; Linear readout: Lemma 0.018 ms, torch.compile 0.025 ms; Residual MLP: Lemma 0.020 ms, torch.compile 0.047 ms; Attention pool: Lemma 0.021 ms, torch.compile 0.038 ms; Temporal conv: Lemma 0.020 ms, torch.compile 0.028 ms.</desc>
+<title>Lemma against PyTorch</title>
+<desc>Median time per call on an RTX 5090 in FP32. Training step, MLP on MNIST: Lemma 0.060 ms, torch.compile 0.188 ms, PyTorch eager 0.252 ms; Transformer inference loop: Lemma 0.172 ms, torch.compile 0.382 ms, PyTorch eager 0.500 ms; MNIST MLP: Lemma 0.023 ms, torch.compile 0.052 ms, PyTorch eager 0.026 ms; LeNet-style CNN: Lemma 0.049 ms, torch.compile 0.112 ms, PyTorch eager 0.082 ms; Small ResNet: Lemma 0.039 ms, torch.compile 0.116 ms, PyTorch eager 0.086 ms; Transformer encoder: Lemma 0.055 ms, torch.compile 0.154 ms, PyTorch eager 0.116 ms; Linear readout: Lemma 0.016 ms, torch.compile 0.025 ms, PyTorch eager 0.011 ms; Residual MLP: Lemma 0.018 ms, torch.compile 0.047 ms, PyTorch eager 0.023 ms; Attention pool: Lemma 0.018 ms, torch.compile 0.040 ms, PyTorch eager 0.021 ms; Temporal conv: Lemma 0.018 ms, torch.compile 0.028 ms, PyTorch eager 0.023 ms.</desc>
 <style>
 * { animation-duration: 30.0s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
 .bar { transform-box: fill-box; transform-origin: 0 50%; }
 .s { opacity: 0; }
 text { font-family: ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace; font-size: 14px; white-space: pre; }
-@keyframes b0 { 0.000% { transform: scaleX(0.7143) } 2.000% { transform: scaleX(0.3012) } 10.000% { transform: scaleX(0.3012) } 12.000% { transform: scaleX(0.3018) } 20.000% { transform: scaleX(0.3018) } 22.000% { transform: scaleX(0.4906) } 30.000% { transform: scaleX(0.4906) } 32.000% { transform: scaleX(0.6140) } 40.000% { transform: scaleX(0.6140) } 42.000% { transform: scaleX(0.4322) } 50.000% { transform: scaleX(0.4322) } 52.000% { transform: scaleX(0.7471) } 60.000% { transform: scaleX(0.7471) } 62.000% { transform: scaleX(0.7200) } 70.000% { transform: scaleX(0.7200) } 72.000% { transform: scaleX(0.4255) } 80.000% { transform: scaleX(0.4255) } 82.000% { transform: scaleX(0.5526) } 90.000% { transform: scaleX(0.5526) } 92.000% { transform: scaleX(0.7143) } 100.000% { transform: scaleX(0.7143) } }
-@keyframes b1 { 0.000% { transform: scaleX(1.0000) } 2.000% { transform: scaleX(0.7430) } 10.000% { transform: scaleX(0.7430) } 12.000% { transform: scaleX(0.7732) } 20.000% { transform: scaleX(0.7732) } 22.000% { transform: scaleX(1.0000) } 30.000% { transform: scaleX(1.0000) } 32.000% { transform: scaleX(1.0000) } 40.000% { transform: scaleX(1.0000) } 42.000% { transform: scaleX(1.0000) } 50.000% { transform: scaleX(1.0000) } 52.000% { transform: scaleX(1.0000) } 60.000% { transform: scaleX(1.0000) } 62.000% { transform: scaleX(1.0000) } 70.000% { transform: scaleX(1.0000) } 72.000% { transform: scaleX(1.0000) } 80.000% { transform: scaleX(1.0000) } 82.000% { transform: scaleX(1.0000) } 90.000% { transform: scaleX(1.0000) } 92.000% { transform: scaleX(1.0000) } 100.000% { transform: scaleX(1.0000) } }
-@keyframes b2 { 0.000% { transform: scaleX(0.0000) } 2.000% { transform: scaleX(1.0000) } 10.000% { transform: scaleX(1.0000) } 12.000% { transform: scaleX(1.0000) } 20.000% { transform: scaleX(1.0000) } 22.000% { transform: scaleX(0.0000) } 30.000% { transform: scaleX(0.0000) } 32.000% { transform: scaleX(0.0000) } 40.000% { transform: scaleX(0.0000) } 42.000% { transform: scaleX(0.0000) } 50.000% { transform: scaleX(0.0000) } 52.000% { transform: scaleX(0.0000) } 60.000% { transform: scaleX(0.0000) } 62.000% { transform: scaleX(0.0000) } 70.000% { transform: scaleX(0.0000) } 72.000% { transform: scaleX(0.0000) } 80.000% { transform: scaleX(0.0000) } 82.000% { transform: scaleX(0.0000) } 90.000% { transform: scaleX(0.0000) } 92.000% { transform: scaleX(0.0000) } 100.000% { transform: scaleX(0.0000) } }
+@keyframes b0 { 0.000% { transform: scaleX(0.6429) } 2.000% { transform: scaleX(0.2381) } 10.000% { transform: scaleX(0.2381) } 12.000% { transform: scaleX(0.3440) } 20.000% { transform: scaleX(0.3440) } 22.000% { transform: scaleX(0.4423) } 30.000% { transform: scaleX(0.4423) } 32.000% { transform: scaleX(0.4375) } 40.000% { transform: scaleX(0.4375) } 42.000% { transform: scaleX(0.3362) } 50.000% { transform: scaleX(0.3362) } 52.000% { transform: scaleX(0.3571) } 60.000% { transform: scaleX(0.3571) } 62.000% { transform: scaleX(0.6400) } 70.000% { transform: scaleX(0.6400) } 72.000% { transform: scaleX(0.3830) } 80.000% { transform: scaleX(0.3830) } 82.000% { transform: scaleX(0.4500) } 90.000% { transform: scaleX(0.4500) } 92.000% { transform: scaleX(0.6429) } 100.000% { transform: scaleX(0.6429) } }
+@keyframes b1 { 0.000% { transform: scaleX(1.0000) } 2.000% { transform: scaleX(0.7460) } 10.000% { transform: scaleX(0.7460) } 12.000% { transform: scaleX(0.7640) } 20.000% { transform: scaleX(0.7640) } 22.000% { transform: scaleX(1.0000) } 30.000% { transform: scaleX(1.0000) } 32.000% { transform: scaleX(1.0000) } 40.000% { transform: scaleX(1.0000) } 42.000% { transform: scaleX(1.0000) } 50.000% { transform: scaleX(1.0000) } 52.000% { transform: scaleX(1.0000) } 60.000% { transform: scaleX(1.0000) } 62.000% { transform: scaleX(1.0000) } 70.000% { transform: scaleX(1.0000) } 72.000% { transform: scaleX(1.0000) } 80.000% { transform: scaleX(1.0000) } 82.000% { transform: scaleX(1.0000) } 90.000% { transform: scaleX(1.0000) } 92.000% { transform: scaleX(1.0000) } 100.000% { transform: scaleX(1.0000) } }
+@keyframes b2 { 0.000% { transform: scaleX(0.8214) } 2.000% { transform: scaleX(1.0000) } 10.000% { transform: scaleX(1.0000) } 12.000% { transform: scaleX(1.0000) } 20.000% { transform: scaleX(1.0000) } 22.000% { transform: scaleX(0.5000) } 30.000% { transform: scaleX(0.5000) } 32.000% { transform: scaleX(0.7321) } 40.000% { transform: scaleX(0.7321) } 42.000% { transform: scaleX(0.7414) } 50.000% { transform: scaleX(0.7414) } 52.000% { transform: scaleX(0.7532) } 60.000% { transform: scaleX(0.7532) } 62.000% { transform: scaleX(0.4400) } 70.000% { transform: scaleX(0.4400) } 72.000% { transform: scaleX(0.4894) } 80.000% { transform: scaleX(0.4894) } 82.000% { transform: scaleX(0.5250) } 90.000% { transform: scaleX(0.5250) } 92.000% { transform: scaleX(0.8214) } 100.000% { transform: scaleX(0.8214) } }
 #b0 { animation-name: b0; }
 #b1 { animation-name: b1; }
 #b2 { animation-name: b2; }
-@keyframes e { 0.000% { opacity: 0.4 } 2.000% { opacity: 1 } 10.000% { opacity: 1 } 12.000% { opacity: 1 } 20.000% { opacity: 1 } 22.000% { opacity: 0.4 } 30.000% { opacity: 0.4 } 32.000% { opacity: 0.4 } 40.000% { opacity: 0.4 } 42.000% { opacity: 0.4 } 50.000% { opacity: 0.4 } 52.000% { opacity: 0.4 } 60.000% { opacity: 0.4 } 62.000% { opacity: 0.4 } 70.000% { opacity: 0.4 } 72.000% { opacity: 0.4 } 80.000% { opacity: 0.4 } 82.000% { opacity: 0.4 } 90.000% { opacity: 0.4 } 92.000% { opacity: 0.4 } 100.000% { opacity: 0.4 } }
+@keyframes e { 0.000% { opacity: 1 } 2.000% { opacity: 1 } 10.000% { opacity: 1 } 12.000% { opacity: 1 } 20.000% { opacity: 1 } 22.000% { opacity: 1 } 30.000% { opacity: 1 } 32.000% { opacity: 1 } 40.000% { opacity: 1 } 42.000% { opacity: 1 } 50.000% { opacity: 1 } 52.000% { opacity: 1 } 60.000% { opacity: 1 } 62.000% { opacity: 1 } 70.000% { opacity: 1 } 72.000% { opacity: 1 } 80.000% { opacity: 1 } 82.000% { opacity: 1 } 90.000% { opacity: 1 } 92.000% { opacity: 1 } 100.000% { opacity: 1 } }
 #e { animation-name: e; }
 @keyframes t0 { 0.000% { opacity: 1 } 9.333% { opacity: 1 } 10.000% { opacity: 0 } 99.333% { opacity: 0 } 100.000% { opacity: 1 } }
 @keyframes v0 { 0.000% { opacity: 0 } 1.667% { opacity: 0 } 2.333% { opacity: 1 } 9.333% { opacity: 1 } 10.000% { opacity: 0 } 100.000% { opacity: 0 } }
@@ -47,45 +47,45 @@ text { font-family: ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consol
 </style>
 <rect x="0.5" y="0.5" width="639" height="149" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text class="s t0" x="24" y="38" fill="#59636e"># Training step, MLP on MNIST</text>
-<text class="s v0" x="255.3" y="72" fill="#1f2328">0.075 ms</text>
-<text class="s v0" x="356.9" y="96" fill="#1f2328">0.185 ms<tspan fill="#59636e">   (2.5× slower)</tspan></text>
-<text class="s v0" x="416.0" y="120" fill="#1f2328">0.249 ms<tspan fill="#59636e">   (3.3× slower)</tspan></text>
+<text class="s v0" x="240.8" y="72" fill="#1f2328">0.060 ms</text>
+<text class="s v0" x="357.6" y="96" fill="#1f2328">0.188 ms<tspan fill="#59636e">   (3.1× slower)</tspan></text>
+<text class="s v0" x="416.0" y="120" fill="#1f2328">0.252 ms<tspan fill="#59636e">   (4.2× slower)</tspan></text>
 <text class="s t1" x="24" y="38" fill="#59636e"># Transformer inference loop</text>
-<text class="s v1" x="255.4" y="72" fill="#1f2328">0.153 ms</text>
-<text class="s v1" x="363.8" y="96" fill="#1f2328">0.392 ms<tspan fill="#59636e">   (2.6× slower)</tspan></text>
-<text class="s v1" x="416.0" y="120" fill="#1f2328">0.507 ms<tspan fill="#59636e">   (3.3× slower)</tspan></text>
+<text class="s v1" x="265.1" y="72" fill="#1f2328">0.172 ms</text>
+<text class="s v1" x="361.7" y="96" fill="#1f2328">0.382 ms<tspan fill="#59636e">   (2.2× slower)</tspan></text>
+<text class="s v1" x="416.0" y="120" fill="#1f2328">0.500 ms<tspan fill="#59636e">   (2.9× slower)</tspan></text>
 <text class="s t2" x="24" y="38" fill="#59636e"># MNIST MLP</text>
-<text class="s v2" x="298.8" y="72" fill="#1f2328">0.026 ms</text>
-<text class="s v2" x="416.0" y="96" fill="#1f2328">0.053 ms<tspan fill="#59636e">   (2.0× slower)</tspan></text>
-<text class="s v2" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v2" x="287.7" y="72" fill="#1f2328">0.023 ms</text>
+<text class="s v2" x="416.0" y="96" fill="#1f2328">0.052 ms<tspan fill="#59636e">   (2.3× slower)</tspan></text>
+<text class="s v2" x="301.0" y="120" fill="#1f2328">0.026 ms<tspan fill="#59636e">   (1.1× slower)</tspan></text>
 <text class="s t3" x="24" y="38" fill="#59636e"># LeNet-style CNN</text>
-<text class="s v3" x="327.2" y="72" fill="#1f2328">0.070 ms</text>
-<text class="s v3" x="416.0" y="96" fill="#1f2328">0.114 ms<tspan fill="#59636e">   (1.6× slower)</tspan></text>
-<text class="s v3" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v3" x="286.6" y="72" fill="#1f2328">0.049 ms</text>
+<text class="s v3" x="416.0" y="96" fill="#1f2328">0.112 ms<tspan fill="#59636e">   (2.3× slower)</tspan></text>
+<text class="s v3" x="354.4" y="120" fill="#1f2328">0.082 ms<tspan fill="#59636e">   (1.7× slower)</tspan></text>
 <text class="s t4" x="24" y="38" fill="#59636e"># Small ResNet</text>
-<text class="s v4" x="285.4" y="72" fill="#1f2328">0.051 ms</text>
-<text class="s v4" x="416.0" y="96" fill="#1f2328">0.118 ms<tspan fill="#59636e">   (2.3× slower)</tspan></text>
-<text class="s v4" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v4" x="263.3" y="72" fill="#1f2328">0.039 ms</text>
+<text class="s v4" x="416.0" y="96" fill="#1f2328">0.116 ms<tspan fill="#59636e">   (3.0× slower)</tspan></text>
+<text class="s v4" x="356.5" y="120" fill="#1f2328">0.086 ms<tspan fill="#59636e">   (2.2× slower)</tspan></text>
 <text class="s t5" x="24" y="38" fill="#59636e"># Transformer encoder</text>
-<text class="s v5" x="357.8" y="72" fill="#1f2328">0.130 ms</text>
-<text class="s v5" x="416.0" y="96" fill="#1f2328">0.174 ms<tspan fill="#59636e">   (1.3× slower)</tspan></text>
-<text class="s v5" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v5" x="268.1" y="72" fill="#1f2328">0.055 ms</text>
+<text class="s v5" x="416.0" y="96" fill="#1f2328">0.154 ms<tspan fill="#59636e">   (2.8× slower)</tspan></text>
+<text class="s v5" x="359.2" y="120" fill="#1f2328">0.116 ms<tspan fill="#59636e">   (2.1× slower)</tspan></text>
 <text class="s t6" x="24" y="38" fill="#59636e"># Linear readout</text>
-<text class="s v6" x="351.6" y="72" fill="#1f2328">0.018 ms</text>
-<text class="s v6" x="416.0" y="96" fill="#1f2328">0.025 ms<tspan fill="#59636e">   (1.4× slower)</tspan></text>
-<text class="s v6" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v6" x="333.2" y="72" fill="#1f2328">0.016 ms</text>
+<text class="s v6" x="416.0" y="96" fill="#1f2328">0.025 ms<tspan fill="#59636e">   (1.6× slower)</tspan></text>
+<text class="s v6" x="287.2" y="120" fill="#1f2328">0.011 ms<tspan fill="#59636e">   (1.5× faster)</tspan></text>
 <text class="s t7" x="24" y="38" fill="#59636e"># Residual MLP</text>
-<text class="s v7" x="283.9" y="72" fill="#1f2328">0.020 ms</text>
-<text class="s v7" x="416.0" y="96" fill="#1f2328">0.047 ms<tspan fill="#59636e">   (2.4× slower)</tspan></text>
-<text class="s v7" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v7" x="274.1" y="72" fill="#1f2328">0.018 ms</text>
+<text class="s v7" x="416.0" y="96" fill="#1f2328">0.047 ms<tspan fill="#59636e">   (2.6× slower)</tspan></text>
+<text class="s v7" x="298.6" y="120" fill="#1f2328">0.023 ms<tspan fill="#59636e">   (1.3× slower)</tspan></text>
 <text class="s t8" x="24" y="38" fill="#59636e"># Attention pool</text>
-<text class="s v8" x="313.1" y="72" fill="#1f2328">0.021 ms</text>
-<text class="s v8" x="416.0" y="96" fill="#1f2328">0.038 ms<tspan fill="#59636e">   (1.8× slower)</tspan></text>
-<text class="s v8" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v8" x="289.5" y="72" fill="#1f2328">0.018 ms</text>
+<text class="s v8" x="416.0" y="96" fill="#1f2328">0.040 ms<tspan fill="#59636e">   (2.2× slower)</tspan></text>
+<text class="s v8" x="306.8" y="120" fill="#1f2328">0.021 ms<tspan fill="#59636e">   (1.2× slower)</tspan></text>
 <text class="s t9" x="24" y="38" fill="#59636e"># Temporal conv</text>
-<text class="s v9" x="350.3" y="72" fill="#1f2328">0.020 ms</text>
-<text class="s v9" x="416.0" y="96" fill="#1f2328">0.028 ms<tspan fill="#59636e">   (1.4× slower)</tspan></text>
-<text class="s v9" x="176" y="120" fill="#59636e">not measured</text>
+<text class="s v9" x="333.9" y="72" fill="#1f2328">0.018 ms</text>
+<text class="s v9" x="416.0" y="96" fill="#1f2328">0.028 ms<tspan fill="#59636e">   (1.6× slower)</tspan></text>
+<text class="s v9" x="374.9" y="120" fill="#1f2328">0.023 ms<tspan fill="#59636e">   (1.3× slower)</tspan></text>
 <text x="24" y="72" fill="#1f2328">Lemma</text>
 <rect id="b0" class="bar" x="176" y="59" width="230" height="17" fill="#1f2328"/>
 <text x="24" y="96" fill="#1f2328">torch.compile</text>

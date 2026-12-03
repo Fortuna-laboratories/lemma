@@ -1,7 +1,7 @@
 """Draw docs/speedup-{light,dark}.svg: an animated bar chart of Lemma against PyTorch.
 
 It looks like terminal output in a GitHub code block: monospace text, solid bars
-in the text colour, the time after each bar and how much slower PyTorch is.
+in the text colour, the time after each bar and how much slower, or faster, PyTorch is.
 Each slide is one benchmark from the README: the title on top changes and the
 bars slide to the new times. Pure SVG + CSS keyframes, so it animates inside a
 GitHub README <img>. Run: python docs/speedup.py
@@ -11,16 +11,16 @@ from pathlib import Path
 # Median ms per call on the RTX 5090, FP32 (the README's tables).
 # (title, lemma, torch.compile, eager or None)
 SLIDES = [
-    ("Training step, MLP on MNIST", 0.075, 0.185, 0.249),
-    ("Transformer inference loop", 0.153, 0.392, 0.507),
-    ("MNIST MLP", 0.026, 0.053, None),
-    ("LeNet-style CNN", 0.070, 0.114, None),
-    ("Small ResNet", 0.051, 0.118, None),
-    ("Transformer encoder", 0.130, 0.174, None),
-    ("Linear readout", 0.018, 0.025, None),
-    ("Residual MLP", 0.020, 0.047, None),
-    ("Attention pool", 0.021, 0.038, None),
-    ("Temporal conv", 0.020, 0.028, None),
+    ("Training step, MLP on MNIST", 0.060, 0.188, 0.252),
+    ("Transformer inference loop", 0.172, 0.382, 0.500),
+    ("MNIST MLP", 0.023, 0.052, 0.026),
+    ("LeNet-style CNN", 0.049, 0.112, 0.082),
+    ("Small ResNet", 0.039, 0.116, 0.086),
+    ("Transformer encoder", 0.055, 0.154, 0.116),
+    ("Linear readout", 0.016, 0.025, 0.011),
+    ("Residual MLP", 0.018, 0.047, 0.023),
+    ("Attention pool", 0.018, 0.040, 0.021),
+    ("Temporal conv", 0.018, 0.028, 0.023),
 ]
 ROWS = ["Lemma", "torch.compile", "PyTorch eager"]
 
@@ -75,6 +75,13 @@ def ms(v):
     return f"{v:.3f} ms"
 
 
+def against(v, lemma):
+    """How a PyTorch time compares with Lemma's, in words."""
+    if v >= lemma:
+        return f"{v / lemma:.1f}× slower"
+    return f"{lemma / v:.1f}× faster"
+
+
 def svg(c, freeze=None):
     css = [f"* {{ animation-duration: {T}s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }}",
            ".bar { transform-box: fill-box; transform-origin: 0 50%; }",
@@ -99,7 +106,7 @@ def svg(c, freeze=None):
                 body.append(f'<text class="s v{i}" x="{X0}" y="{y}" fill="{c["dim"]}">not measured</text>')
                 continue
             x = X0 + scale(i, r) * BAR_W + 10
-            slower = f'<tspan fill="{c["dim"]}">   ({v[r] / v[0]:.1f}× slower)</tspan>' if r else ""
+            slower = f'<tspan fill="{c["dim"]}">   ({against(v[r], v[0])})</tspan>' if r else ""
             body.append(f'<text class="s v{i}" x="{x:.1f}" y="{y}" fill="{c["ink"]}">{ms(v[r])}{slower}</text>')
 
     rows = []
@@ -112,7 +119,7 @@ def svg(c, freeze=None):
     desc = "; ".join(f"{s[0]}: Lemma {ms(s[1])}, torch.compile {ms(s[2])}"
                      + (f", PyTorch eager {ms(s[3])}" if s[3] else "") for s in SLIDES)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img">\n'
-            f'<title>Lemma is faster than PyTorch</title>\n'
+            f'<title>Lemma against PyTorch</title>\n'
             f'<desc>Median time per call on an RTX 5090 in FP32. {desc}.</desc>\n'
             f'<style>\n' + "\n".join(css) + '\n</style>\n'
             f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="6" fill="{c["bg"]}" stroke="{c["border"]}"/>\n'

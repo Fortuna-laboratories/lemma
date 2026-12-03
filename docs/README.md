@@ -31,7 +31,7 @@ The PyTorch side of the benchmarks runs in its own environment, because installi
 
 ```bash
 uv venv --python 3.14 .venv-torch && uv pip install --python .venv-torch/bin/python torch numpy
-PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_torch_compile --backend torch
+PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_torch_compile --backend torch                  # torch.compile; add --torch eager for plain PyTorch
 PYTHONPATH=. .venv/bin/python -m examples.benchmark_torch_compile --backend lemma --variant model --candidate-dir examples/proposals/codex
 ```
 
