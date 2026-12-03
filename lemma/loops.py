@@ -1,0 +1,616 @@
+"""Lower a function that keeps its loops to tensor equations, once for all iterations.
+
+The flat tracer runs a function and writes one equation per tensor, so a loop of n
+iterations becomes n copies of its body. Here the body of a loop is read once, for an
+iteration that stands for all of them, and every tensor it computes gets the loop's
+counter as one more axis. `for end in range(1, n + 1): outputs.append(f(x[:, :end]))`
+becomes tensors with a leading axis `end`, whatever n is, and a sum over the rows seen
+so far becomes a sum of `end` terms (`core.Reduction` with a size that is an index
+expression). The number of equations no longer depends on the length.
+
+This is the trusted lowering of loops, so it is kept naive. The tensor operations
+are the library's own, applied to the tensors of one iteration; nothing is hoisted
+out of a loop, shared between iterations or simplified, even where the result does
+not depend on the counter. What is added to each tensor is only the index of the
+iteration it belongs to.
+
+What it reads (anything else raises `Unsupported`, and the caller keeps the loop on
+the interpreter):
+
+* a loop or comprehension over `range(...)` or over a sequence of rows, whose body
+  computes tensors and appends one value to a list that was empty before the loop;
+* a loop whose whole body is `acc = maximum(acc, item)` or `acc = acc + item`, and
+  `sum(...)` of a sequence: a maximum or a sum over as many terms as the sequence has;
+* sequences of rows: `tuple(...)`/`list(...)` of a comprehension, `zip(..., strict=True)`,
+  `seq[k]`, `seq[-1]`, `seq[1:]`, `seq[:k]`;
+* a prefix `x[:, :end]` of a tensor, whose length along that axis is `end`: the
+  operations that act on each row on its own see the rows of x, and its shape says `end`;
+* `x[:, t]` at a loop counter.
+
+A row past the length a sequence or a prefix has at some iteration is computed all
+the same, from rows that exist, and nothing reads it: a sum over the rows seen so
+far counts only those.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from . import control, core
+from .core import IBin, IConst, IVar, Max, Read, Sum
+from .tensor import Tensor, Trace, Value, _equations_only, build, fresh
+
+
+class Unsupported(Exception):
+    """This function is outside what is lowered here. Its loops stay loops on the interpreter."""
+
+
+# -- numbers that depend on loop counters ----------------------------------------------------
+
+
+class Sym:
+    """A natural number that depends on the counters of the loops in scope:
+    const + coefficient * counter + ..., all of them natural numbers."""
+    __slots__ = ("const", "terms")
+
+    def __init__(self, const: int = 0, terms: tuple = ()):
+        self.const = const
+        self.terms = tuple(sorted((v, c) for v, c in terms if c))
+
+    def __add__(self, other):
+        if isinstance(other, int) and not isinstance(other, bool):
+            if self.const + other < 0:
+                raise Unsupported("a number that may go below zero")
+            return _number(Sym(self.const + other, self.terms))
+        if isinstance(other, Sym):
+            merged = dict(self.terms)
+            for v, c in other.terms:
+                merged[v] = merged.get(v, 0) + c
+            return _number(Sym(self.const + other.const, tuple(merged.items())))
+        return NotImplemented
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        if isinstance(other, int) and not isinstance(other, bool):
+            return self + (-other)
+        return NotImplemented
+
+    def __eq__(self, other):
+        return isinstance(other, Sym) and (self.const, self.terms) == (other.const, other.terms)
+
+    def __hash__(self):
+        return hash((self.const, self.terms))
+
+    def replace(self, var: str, value) -> "int | Sym":
+        """This number with one counter given a value."""
+        out = Sym(self.const, tuple((v, c) for v, c in self.terms if v != var))
+        for v, c in self.terms:
+            if v == var:
+                for _ in range(c):
+                    out = out + value
+        return _number(out)
+
+    def expr(self) -> core.IExpr:
+        e = None
+        for v, c in self.terms:
+            term = IVar(v) if c == 1 else IBin("*", IVar(v), IConst(c))
+            e = term if e is None else IBin("+", e, term)
+        if e is None:
+            return IConst(self.const)
+        return IBin("+", e, IConst(self.const)) if self.const else e
+
+    def upper(self, ranges: dict[str, int]) -> int:
+        """Its largest value when every counter v stays below ranges[v]."""
+        return self.const + sum(c * max(ranges[v] - 1, 0) for v, c in self.terms)
+
+
+def _number(x):
+    return x.const if isinstance(x, Sym) and not x.terms else x
+
+
+def _index(x) -> core.IExpr:
+    return IConst(x) if isinstance(x, int) else x.expr()
+
+
+# -- values ----------------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class Scope:
+    """One loop being read: its counter and how many values the counter takes."""
+    var: str
+    extent: int
+    parent: "Scope | None"
+
+    def chain(self) -> list["Scope"]:
+        out, s = [], self
+        while s is not None:
+            out.append(s)
+            s = s.parent
+        return out[::-1]
+
+
+@dataclass(eq=False)
+class Ten:
+    """A tensor of the iteration being read. `lengths` says how many rows of an axis
+    exist, where that is fewer than the axis holds: a prefix `x[:, :end]` is x itself
+    with length `end` along axis 1."""
+    tensor: Tensor
+    lengths: dict = field(default_factory=dict)
+
+    @property
+    def shape(self):
+        return tuple(self.lengths.get(axis, n) for axis, n in enumerate(self.tensor.shape))
+
+
+@dataclass(eq=False)
+class Seq:
+    """A sequence of rows: how many it has, and the row at a position."""
+    length: "int | Sym"
+    at: object          # position (int or Sym) -> value
+
+
+_EMPTY = Seq(0, None)           # `[]`, before a loop appends to it
+_GONE = object()                # a name whose value belonged to one iteration of a loop that has ended
+
+
+# -- the lowering ----------------------------------------------------------------------------
+
+
+class _Lower:
+    def __init__(self, program: control.Program, captures: dict):
+        self.program = program
+        self.captures = captures
+        self.scope: Scope | None = None
+        self.trace = Trace()
+        self.home: dict[str, Scope | None] = {}        # value -> the loop it was computed in
+        self.explicit: dict[tuple[str, str], tuple] = {}   # (reader, read) -> the positions in loops that have ended
+        self.cache: dict = {}
+
+    # .. scopes ..
+
+    def ranges(self) -> dict[str, int]:
+        return {s.var: s.extent for s in (self.scope.chain() if self.scope else [])}
+
+    def open(self, extent: int) -> Scope:
+        self.scope = Scope(fresh("l"), extent, self.scope)
+        return self.scope
+
+    def close(self) -> None:
+        self.scope = self.scope.parent
+
+    def made(self, since: int) -> None:
+        """Every tensor defined since then belongs to the loop being read."""
+        for v in self.trace.values[since:]:
+            self.home.setdefault(v.name, self.scope)
+
+    def new(self, shape, fn, parents) -> Tensor:
+        since = len(self.trace.values)
+        v = build(shape, fn, parents)
+        self.made(since)
+        return Tensor(v)
+
+    # .. the row of a loop that has ended, at a position ..
+
+    def row(self, value, scope: Scope, position):
+        """`value` was computed in `scope`, for its counter. The same at `position`."""
+        if isinstance(value, tuple):
+            return tuple(self.row(v, scope, position) for v in value)
+        if isinstance(value, Sym):
+            return value.replace(scope.var, position)
+        if isinstance(value, (int, float)) or value is None:
+            return value
+        if not isinstance(value, Ten):
+            raise Unsupported("a sequence whose rows are not tensors")
+        home = self.home.get(value.tensor._v.name)
+        if home is not scope:
+            if home is not None and scope in home.chain():
+                raise Unsupported("a row computed in a loop inside the loop that made the sequence")
+            return value                    # computed outside the loop: the same at every position
+        key = (value.tensor._v.name, position, id(self.scope))
+        if key not in self.cache:
+            parent = value.tensor._v
+            picked = self.new(parent.shape, lambda *i: Read(parent.name, i), [parent])
+            self.explicit[(picked._v.name, parent.name)] = (_index(position),)
+            lengths = {axis: n.replace(scope.var, position) if isinstance(n, Sym) else n
+                       for axis, n in value.lengths.items()}
+            self.cache[key] = Ten(picked, {a: n for a, n in lengths.items() if isinstance(n, Sym)})
+        return self.cache[key]
+
+    def built(self, length, scope: Scope, value) -> Seq:
+        return Seq(length, lambda position: self.row(value, scope, position))
+
+    def extent(self, length) -> int:
+        return length if isinstance(length, int) else length.upper(self.ranges())
+
+    # .. functions and statements ..
+
+    def call(self, fn: control.Function, args: list):
+        if len(args) != len(fn.params):
+            raise Unsupported(f"{fn.name} is called with {len(args)} arguments")
+        result = self.block(fn.body, dict(zip(fn.params, args)))
+        return result[0] if result is not None else None
+
+    def block(self, stmts, env: dict):
+        for s in stmts:
+            if isinstance(s, control.Bind):
+                self.bind(s.target, self.expr(s.value, env), env)
+            elif isinstance(s, control.Return):
+                return (self.expr(s.value, env),)
+            elif isinstance(s, control.Fold):
+                self.fold(s, env)
+            else:
+                raise Unsupported(f"a {type(s).__name__.lower()} statement")
+        return None
+
+    def bind(self, target, value, env: dict) -> None:
+        if isinstance(target, str):
+            env[target] = value
+            return
+        if not isinstance(value, tuple) or len(value) != len(target):
+            raise Unsupported("unpacking something that is not a tuple of that many values")
+        for t, v in zip(target, value):
+            self.bind(t, v, env)
+
+    def fold(self, s: control.Fold, env: dict) -> None:
+        if s.otherwise:
+            raise Unsupported("a loop with an else clause")
+        rows = self.rows_of(self.expr(s.iterable, env))
+        if rows is None:
+            raise Unsupported("a loop over something that is not a sequence of rows")
+        if not isinstance(s.target, str):
+            raise Unsupported("a loop that unpacks its item")
+        body = s.body
+        # `acc = maximum(acc, item)` or `acc = add(acc, item)`: a maximum or a sum over the rows
+        if len(body) == 1 and isinstance(body[0], control.Bind) and isinstance(body[0].target, str):
+            acc, e = body[0].target, body[0].value
+            operands = [(a.op, a.arg) for a in e.args]
+            if (e.op in ("maximum", "add") and sorted(operands) == sorted([("local", acc), ("local", s.target)])
+                    and acc != s.target and isinstance(env.get(acc), Ten)):
+                env[acc] = self.reduce("max" if e.op == "maximum" else "sum", rows, env[acc])
+                env[s.target] = _GONE
+                return
+        # one `seq = append(seq, value)` after temporaries: a sequence with a row for each iteration
+        assigned = [b.target for b in body if isinstance(b, control.Bind)]
+        if len(assigned) != len(body) or not all(isinstance(t, str) for t in assigned):
+            raise Unsupported("a loop body that is not a list of plain assignments")
+        last = body[-1]
+        e = last.value
+        if not (e.op == "append" and len(e.args) == 2 and e.args[0].op == "local" and e.args[0].arg == last.target
+                and assigned.count(last.target) == 1 and env.get(last.target) is _EMPTY):
+            raise Unsupported("a loop that does not end by appending one value to a list that was empty before it")
+        if s.target in assigned:
+            raise Unsupported("a loop that assigns its own item")
+        scope = self.open(max(self.extent(rows.length), 1))
+        inner = dict(env)
+        for name in assigned:
+            if name in inner:
+                inner[name] = _GONE          # a value carried from one iteration to the next is not read here
+        inner[s.target] = rows.at(Sym(0, ((scope.var, 1),)))
+        for b in body[:-1]:
+            self.bind(b.target, self.expr(b.value, inner), inner)
+        value = self.expr(e.args[1], inner)
+        self.close()
+        for name in assigned + [s.target]:
+            env[name] = _GONE
+        env[last.target] = self.built(rows.length, scope, value)
+
+    def rows_of(self, x) -> "Seq | None":
+        """What a loop runs over: a sequence, or the rows of a tensor along its first axis."""
+        if isinstance(x, Seq) and x is not _EMPTY:
+            return x
+        if isinstance(x, Ten) and x.tensor.ndim >= 1:
+            return Seq(x.shape[0], lambda position: self.index(x, position))
+        return None
+
+    def mapped(self, targets, rows, body: control.Expr, env: dict) -> Seq:
+        rows = self.rows_of(rows)
+        if rows is None:
+            raise Unsupported("a comprehension over something that is not a sequence of rows")
+        scope = self.open(max(self.extent(rows.length), 1))
+        inner = dict(env)
+        self.bind(targets if isinstance(targets, str) else tuple(targets), rows.at(Sym(0, ((scope.var, 1),))), inner)
+        value = self.expr(body, inner)
+        self.close()
+        return self.built(rows.length, scope, value)
+
+    def reduce(self, kind: str, rows: Seq, start: "Ten | None" = None) -> Ten:
+        """The sum of the rows, or the maximum of `start` and the rows."""
+        if rows is _EMPTY:
+            raise Unsupported("a reduction over a list")
+        longest = self.extent(rows.length)
+        if longest == 0:
+            if start is None:
+                raise Unsupported("a sum over no rows")
+            return start
+        scope = self.open(longest)
+        term = rows.at(Sym(0, ((scope.var, 1),)))
+        self.close()
+        if not isinstance(term, Ten) or term.lengths or (start is not None and start.lengths):
+            raise Unsupported("a reduction over rows that are not plain tensors")
+        if self.home.get(term.tensor._v.name) is not scope:
+            raise Unsupported("a reduction whose rows do not depend on their position")
+        if start is not None and start.tensor.shape != term.tensor.shape:
+            raise Unsupported("a maximum of tensors of different shapes")
+        size = rows.length if isinstance(rows.length, int) else rows.length.expr()
+        t, j = term.tensor._v, scope.var
+        if kind == "sum" and start is None:
+            total = self.new(t.shape, lambda *i: Sum(j, size, Read(t.name, i)), [t])
+        else:
+            s = start.tensor._v
+            node = Max if kind == "max" else Sum
+            total = self.new(t.shape, lambda *i: node(j, size, Read(t.name, i), Read(s.name, i)), [t, s])
+        self.explicit[(total._v.name, t.name)] = (IVar(j),)
+        return Ten(total)
+
+    # .. expressions ..
+
+    def expr(self, e: control.Expr, env: dict):
+        if e.op == "local":
+            if e.arg not in env:
+                raise Unsupported(f"{e.arg} is read before it is assigned")
+            value = env[e.arg]
+            if value is _GONE:
+                raise Unsupported(f"{e.arg} is carried from one iteration of a loop to the next, or read after its loop")
+            return value
+        if e.op == "literal":
+            return e.arg
+        if e.op == "capture":
+            return Ten(self.captures[e.arg])
+        if e.op == "call":
+            return self.call(self.program.functions[e.arg], [self.expr(a, env) for a in e.args])
+        if e.op == "map":
+            return self.mapped(e.arg, self.expr(e.args[0], env), e.args[1], env)
+        return self.apply(e.op, [self.expr(a, env) for a in e.args], e.arg)
+
+    def apply(self, op: str, args: list, kw):
+        if op == "pack":
+            return tuple(args)
+        if op in ("tuple", "list") and len(args) == 1:
+            x = args[0]
+            if isinstance(x, Seq):
+                return x
+            if isinstance(x, tuple):
+                return _EMPTY if op == "list" and not x else x
+        if op == "range":
+            if not 1 <= len(args) <= 2 or not all(isinstance(a, (int, Sym)) for a in args):
+                raise Unsupported("a range that is not range(n) or range(a, n)")
+            start, stop = (0, args[0]) if len(args) == 1 else args
+            if not isinstance(start, int) or start < 0:
+                raise Unsupported("a range that starts at a number set by a loop")
+            return Seq(_number(stop + (-start)), lambda position: _number(position + start))
+        if op == "shape" and len(args) == 1 and isinstance(args[0], Ten):
+            return args[0].shape
+        if op == "len" and len(args) == 1 and isinstance(args[0], (Seq, tuple)):
+            return args[0].length if isinstance(args[0], Seq) else len(args[0])
+        if op == "slice":
+            return slice(*args)
+        if op == "index" and len(args) == 2:
+            return self.index(args[0], args[1])
+        if op == "zip_strict":
+            *rows, strict = args
+            if strict is not True or not rows or not all(isinstance(r, Seq) and r is not _EMPTY for r in rows):
+                raise Unsupported("a zip that is not zip(sequences..., strict=True)")
+            if any(r.length != rows[0].length for r in rows):
+                raise Unsupported("a zip of sequences whose lengths are not written the same way")
+            return Seq(rows[0].length, lambda position: tuple(r.at(position) for r in rows))
+        if op == "builtin_sum" and len(args) == 1 and isinstance(args[0], Seq):
+            return self.reduce("sum", args[0])
+        if any(isinstance(a, (Seq, tuple, slice)) for a in args):
+            raise Unsupported(f"{op} of a sequence")
+        if not any(isinstance(a, Ten) for a in args):
+            if any(isinstance(a, Sym) for a in args):
+                if op == "add" and len(args) == 2:
+                    return args[0] + args[1]
+                if op == "sub" and len(args) == 2 and isinstance(args[1], int):
+                    return args[0] - args[1]
+                raise Unsupported(f"{op} of a number set by a loop")
+            if kw:
+                raise Unsupported(f"{op} of plain numbers")
+            return control._apply(op, args, ())         # Python numbers: shapes, scales
+        return self.tensors(op, args, kw or ())
+
+    def tensors(self, op: str, args: list, kw: tuple) -> Ten:
+        """One of the library's operations on the tensors of this iteration."""
+        if any(isinstance(a, Sym) for a in args):
+            raise Unsupported(f"{op} of a tensor and a number set by a loop")
+        plain = [a.tensor if isinstance(a, Ten) else a for a in args]
+        since = len(self.trace.values)
+        result = control._apply(op, plain, kw)
+        self.made(since)
+        if not isinstance(result, Tensor):
+            raise Unsupported(f"{op} does not give a tensor")
+        return Ten(result, self.lengths(op, args, kw, result))
+
+    def lengths(self, op: str, args: list, kw: tuple, result: Tensor) -> dict:
+        """Where a prefix goes through an operation that acts on each of its rows on its
+        own, the result is a prefix of the same length. Any other use of one is refused."""
+        tagged = [a for a in args if isinstance(a, Ten) and a.lengths]
+        if not tagged:
+            return {}
+        out: dict = {}
+
+        def put(axis, n):
+            if out.setdefault(axis, n) != n:
+                raise Unsupported("an operation on prefixes of different lengths")
+
+        if op in ("add", "sub", "mul", "div", "maximum"):
+            for a in tagged:
+                shift = result.ndim - a.tensor.ndim
+                for axis, n in a.lengths.items():
+                    put(axis + shift, n)
+            for a in args:              # the other operand may not hold rows the prefix lacks
+                if isinstance(a, Ten):
+                    shift = result.ndim - a.tensor.ndim
+                    for axis in out:
+                        if axis - shift >= 0 and a.tensor.shape[axis - shift] != 1 and (axis - shift) not in a.lengths:
+                            raise Unsupported("an operation between a prefix and a whole tensor along the same axis")
+            return out
+        x = args[0]
+        if not isinstance(x, Ten) or len(tagged) != 1 or tagged[0] is not x:
+            raise Unsupported(f"{op} with a prefix as an operand")
+        if op in ("neg", "sqrt", "exp", "log", "relu"):
+            return dict(x.lengths)
+        if op in ("linear", "affine"):
+            if x.tensor.ndim - 1 in x.lengths:
+                raise Unsupported(f"{op} along a prefix")
+            return dict(x.lengths)
+        if op in ("sum", "mean"):
+            n = len(args) - 1 - len(kw)
+            named = dict(zip(kw, args[1 + n:]))
+            dim = args[1] if n >= 1 else named.get("dim")
+            keepdim = args[2] if n >= 2 else named.get("keepdim", False)
+            if not isinstance(dim, int) or isinstance(dim, bool):
+                raise Unsupported(f"{op} over every axis of a prefix")
+            dim %= x.tensor.ndim
+            if dim in x.lengths:
+                raise Unsupported(f"{op} along a prefix")
+            return {axis if keepdim or axis < dim else axis - 1: n for axis, n in x.lengths.items()}
+        raise Unsupported(f"{op} of a prefix")
+
+    # .. indexing ..
+
+    def index(self, x, key):
+        if isinstance(x, tuple):
+            if isinstance(key, int) and not isinstance(key, bool):
+                return x[key]
+            raise Unsupported("a tuple indexed by something that is not a constant")
+        if isinstance(x, Seq):
+            if x is _EMPTY:
+                raise Unsupported("an empty list is indexed")
+            if isinstance(key, slice):
+                if key.step is not None or not (key.start is None or (isinstance(key.start, int) and key.start >= 0)):
+                    raise Unsupported("a slice of a sequence that is not seq[a:] or seq[:b]")
+                start = key.start or 0
+                if key.stop is None:
+                    length = x.length + (-start)
+                elif isinstance(key.stop, (int, Sym)) and not (isinstance(key.stop, int) and key.stop < 0):
+                    # as in Python the slice stops where the sequence does; here it is taken to fit
+                    if isinstance(key.stop, int) and isinstance(x.length, int) and key.stop > x.length:
+                        raise Unsupported("a slice longer than its sequence")
+                    length = key.stop + (-start)
+                else:
+                    raise Unsupported("a slice of a sequence up to a negative position")
+                return Seq(_number(length), lambda position: x.at(_number(position + start)))
+            if isinstance(key, int) and not isinstance(key, bool):
+                return x.at(key if key >= 0 else _number(x.length + key))
+            if isinstance(key, Sym):
+                return x.at(key)
+            raise Unsupported("a sequence indexed by something that is not a position")
+        if not isinstance(x, Ten):
+            raise Unsupported("an index into something that is not a tensor, a tuple or a sequence")
+        keys = key if isinstance(key, tuple) else (key,)
+        if not any(isinstance(k, Sym) or (isinstance(k, slice) and isinstance(k.stop, Sym)) for k in keys) \
+                and not x.lengths:
+            since = len(self.trace.values)
+            result = x.tensor[key]
+            self.made(since)
+            return Ten(result)
+        # One position or one prefix along one axis, the other axes whole.
+        whole = slice(None, None, None)
+        special = [(axis, k) for axis, k in enumerate(keys) if k != whole]
+        if len(special) != 1:
+            raise Unsupported("an index that picks along more than one axis of a prefix or at a loop counter")
+        axis, k = special[0]
+        if axis >= x.tensor.ndim:
+            raise Unsupported("too many indices for a tensor")
+        if isinstance(k, slice):
+            if k.start is not None or k.step is not None or not isinstance(k.stop, (int, Sym)):
+                raise Unsupported("a slice of a tensor that is not x[..., :end]")
+            if axis in x.lengths:
+                raise Unsupported("a prefix of a prefix")
+            if isinstance(k.stop, int):
+                raise Unsupported("a constant slice of a prefix")
+            return Ten(x.tensor, {**x.lengths, axis: k.stop})
+        if isinstance(k, int) and not isinstance(k, bool):
+            if axis not in x.lengths:
+                raise Unsupported("a constant index next to a prefix")
+            k = _number(x.lengths[axis] + k) if k < 0 else k
+        if not isinstance(k, (int, Sym)):
+            raise Unsupported("a tensor indexed by something that is not a position")
+        v, position = x.tensor._v, _index(k)
+        shape = v.shape[:axis] + v.shape[axis + 1:]
+        picked = self.new(shape, lambda *i: Read(v.name, i[:axis] + (position,) + i[axis:]), [v])
+        return Ten(picked, {a if a < axis else a - 1: n for a, n in x.lengths.items() if a != axis})
+
+
+# -- from the values to a program ------------------------------------------------------------
+
+
+@dataclass
+class Lowered:
+    values: list            # every tensor the result depends on, each after the ones it reads
+    home: dict              # tensor -> the loop it was computed in (None: outside every loop)
+    explicit: dict
+    result: Value           # the rows of the result: one tensor, the loop's counter first
+    rows: int               # how many tensors the function returns
+    leaves: set = field(default_factory=set)    # the tensors that are inputs: defined outside this reading
+
+    def definition(self, v: Value, name) -> core.Def:
+        """The equation of one tensor, with the counters of its loops as leading axes."""
+        mine = self.home[v.name].chain() if self.home.get(v.name) else []
+
+        def read(r):
+            parent = self.home.get(r.tensor)
+            theirs = parent.chain() if parent else []
+            shared = 0
+            while shared < min(len(mine), len(theirs)) and mine[shared] is theirs[shared]:
+                shared += 1
+            ended = self.explicit.get((v.name, r.tensor), ())
+            if shared + len(ended) != len(theirs):
+                raise Unsupported("a tensor of one loop is read from another")
+            return type(r)(name(r.tensor), tuple(IVar(s.var) for s in theirs[:shared]) + tuple(ended) + r.idx)
+
+        body = core.map_reads(v.body, read, read)
+        return core.Def(name(v.name), tuple(s.var for s in mine) + tuple(v.vars),
+                        tuple(s.extent for s in mine) + tuple(v.shape), body)
+
+
+def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:
+    """Read the first function of `program` once for all iterations of its loops.
+    `args` are the call's arguments (a module argument is None), `captures` the tensors
+    its modules hold. Raises `Unsupported` for what is not read here."""
+    fn = program.functions[0]
+    low = _Lower(program, captures)
+    token = _equations_only.set(True)
+    try:
+        with low.trace:
+            result = low.call(fn, [Ten(a) if isinstance(a, Tensor) else a for a in args])
+    except (RecursionError, TypeError, ValueError, IndexError, KeyError, AttributeError, NotImplementedError) as e:
+        raise Unsupported(f"{type(e).__name__}: {e}") from e
+    finally:
+        _equations_only.reset(token)
+    if not isinstance(result, Seq) or result is _EMPTY or not isinstance(result.length, int) or result.length < 1:
+        raise Unsupported("the function does not return a sequence of rows from its outermost loop")
+    # The rows of the result: the value its outermost loop appended, for every counter.
+    scope = low.open(result.length)
+    token = _equations_only.set(True)
+    try:
+        with low.trace:
+            row = result.at(Sym(0, ((scope.var, 1),)))
+    finally:
+        _equations_only.reset(token)
+        low.close()
+    if not isinstance(row, Ten) or row.lengths or row.tensor.kind != "real":
+        raise Unsupported("the rows the function returns are not plain real tensors")
+    # Everything the rows depend on, back to the tensors this reading did not define:
+    # the arguments, the tensors the modules hold and literals. Those are the inputs.
+    defined = {v.name for v in low.trace.values}
+    order, seen, leaves = [], set(), set()
+    stack = [(row.tensor._v, False)]
+    while stack:
+        v, done = stack.pop()
+        if done:
+            order.append(v)
+            continue
+        if v.name in seen:
+            continue
+        seen.add(v.name)
+        if v.name not in defined:
+            leaves.add(v.name)
+            order.append(v)
+            continue
+        stack.append((v, True))
+        for name in dict.fromkeys(core.reads_of(v.body)):
+            stack.append((v.parents[name], False))
+    return Lowered(order, low.home, low.explicit, row.tensor._v, result.length, leaves)
