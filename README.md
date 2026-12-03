@@ -51,6 +51,12 @@ In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming lang
 
 Setup, design notes, the compilation pipeline and the trust boundaries are in [docs/](docs/README.md).
 
+# Get started
+
+```bash
+pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+```
+
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
 

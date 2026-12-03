@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lemma"
+version = "0.1.0"
+description = "A tiny PyTorch-style ML library: an LLM writes the CUDA, Bend proves it equal to your code."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Francesco Sacco" }]
+# libclang: clang as a library, which reads the LLM's CUDA into a syntax tree.
+dependencies = ["numpy>=2", "libclang>=18"]
+
+[project.optional-dependencies]
+# cupy compiles and runs the kernels. Lemma needs only NVRTC and the CUDA runtime from the
+# toolkit, both from pip, so only an NVIDIA driver is needed on the machine.
+cuda = ["cupy-cuda13x>=14", "nvidia-cuda-nvrtc>=13,<14", "nvidia-cuda-runtime>=13,<14"]
+# The same for drivers that only support CUDA 12.
+cuda12 = ["cupy-cuda12x>=13", "nvidia-cuda-nvrtc-cu12", "nvidia-cuda-runtime-cu12"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+lemma = "lemma.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/Francesco215/lemma"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lemma"]
+
+[tool.hatch.build.targets.sdist]
+include = ["lemma", "tests", "examples/*.py", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

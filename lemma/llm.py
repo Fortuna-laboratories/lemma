@@ -1,7 +1,6 @@
-"""Ask the configured Codex CLI for a proposal on a specialization miss."""
+"""Ask an LLM, through the pi CLI, for a proposal on a specialization miss."""
 import inspect
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
@@ -63,7 +62,7 @@ spec.cu:
 
 def propose(fn, ir, baseline, rejected=()):
     """CUDA for one specialization. `rejected` lists earlier (candidate, reason) pairs the verifier refused."""
-    if clang.binary() is None:
+    if not clang.available():
         # Without clang only the older format can be read back: one kernel per tensor.
         return _propose_kernels_per_tensor(fn, ir, baseline, rejected)
     try:
@@ -174,16 +173,42 @@ Structured IR:
 """)
 
 
+def command() -> list[str]:
+    """The pi command a proposal is asked with: print mode, no tools, nothing saved.
+    pi picks the provider and model it is set up with; LEMMA_LLM_MODEL overrides the model."""
+    # No context files, extensions or skills either: the model sees only the prompt.
+    argv = ["pi", "-p", "--no-tools", "--no-session", "--no-context-files", "--no-extensions", "--no-skills"]
+    if os.environ.get("LEMMA_LLM_MODEL"):
+        argv += ["--model", os.environ["LEMMA_LLM_MODEL"]]
+    # pi puts piped input before its first prompt, so the long prompt goes on stdin.
+    return argv + ["--", "Answer the request above exactly as it asks."]
+
+
+def name() -> str:
+    """Who wrote a proposal, for report.txt."""
+    model = os.environ.get("LEMMA_LLM_MODEL")
+    return f"pi ({model})" if model else "pi"
+
+
 def _request(prompt):
+    # Run in an empty directory, so the agent finds no project to read.
     with tempfile.TemporaryDirectory() as work:
-        result = Path(work, "candidate.txt")
-        subprocess.run(
-            ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox",
-             "read-only", "--output-last-message", str(result), "-"],
-            input=prompt, text=True, cwd=work, capture_output=True, check=True,
+        r = subprocess.run(
+            command(), input=prompt, text=True, cwd=work, capture_output=True,
             timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
         )
-        return result.read_text().strip()
+    if r.returncode != 0:
+        why = next((line for line in r.stderr.splitlines() if line.strip() and not line.startswith(" ")), "")
+        why = why.removeprefix("Warning: ").removesuffix(" See:")
+        if "No models available" in r.stderr or "No API key" in r.stderr:
+            raise OSError("pi has no model to ask: run `pi` and /login, or set an API key such as ANTHROPIC_API_KEY")
+        raise OSError(f"pi failed: {why or f'exit status {r.returncode}'}")
+    reply = r.stdout.strip()
+    # Models asked for bare code often wrap it in one Markdown fence anyway.
+    lines = reply.splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        reply = "\n".join(lines[1:-1]).strip()
+    return reply
 
 
 def propose_native(stages):

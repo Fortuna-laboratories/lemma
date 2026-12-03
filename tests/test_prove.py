@@ -622,7 +622,7 @@ def moment(g, m):
 
 
 @needs_bend
-@pytest.mark.skipif(__import__("lemma.clang", fromlist=["binary"]).binary() is None, reason="needs clang")
+@pytest.mark.skipif(not __import__("lemma.clang", fromlist=["available"]).available(), reason="needs clang")
 @pytest.mark.parametrize("reused, ok", [("n", True), ("(m[i] * 0.899999976f + g[i] * 2.0f)", False)],
                          ids=["the stored value", "another value"])
 def test_a_stored_output_may_be_used_again_by_the_thread_that_stored_it(monkeypatch, reused, ok):

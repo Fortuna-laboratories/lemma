@@ -1139,15 +1139,15 @@ def test_llm_on_cache_miss(tmp_path, monkeypatch):
 
     run = llm.subprocess.run
 
-    def codex(args, *, input=None, **kwargs):
-        if "--output-last-message" not in args:      # Bend, checking the candidate
+    def pi(args, *, input=None, **kwargs):
+        if args[0] != "pi":                          # Bend, checking the candidate
             return run(args, input=input, **kwargs)
         prompts.append(input)
         baseline = input.split("\nspec.cu:\n")[-1]
-        Path(args[args.index("--output-last-message") + 1]).write_text(baseline)
+        return llm.subprocess.CompletedProcess(args, 0, stdout=baseline, stderr="")
 
     monkeypatch.delenv("LEMMA_LLM")
-    monkeypatch.setattr(llm.subprocess, "run", codex)
+    monkeypatch.setattr(llm.subprocess, "run", pi)
     for _ in range(2):
         compiled = lm.compile(square)
         close(compiled(T([2.])), [4.])
@@ -1167,7 +1167,7 @@ def test_llm_failure_raises_instead_of_running_unverified(monkeypatch, reply):
     def propose(fn, ir, baseline, rejected=()):
         asked.append(len(rejected))
         if reply is None:
-            raise FileNotFoundError("codex")
+            raise FileNotFoundError("pi")
         return reply
 
     monkeypatch.delenv("LEMMA_LLM")
@@ -1187,19 +1187,19 @@ def test_rejection_goes_back_to_the_llm(monkeypatch):
     prompts = []
     run = llm.subprocess.run
 
-    def codex(args, *, input=None, **kwargs):
-        if "--output-last-message" not in args:      # Bend, checking the candidate
+    def pi(args, *, input=None, **kwargs):
+        if args[0] != "pi":                          # Bend, checking the candidate
             return run(args, input=input, **kwargs)
         prompts.append(input)
         baseline = input.split("\nspec.cu:\n")[1].split("\nThis is attempt")[0]
         reply = "invalid CUDA" if len(prompts) == 1 else baseline
-        Path(args[args.index("--output-last-message") + 1]).write_text(reply)
+        return llm.subprocess.CompletedProcess(args, 0, stdout=reply, stderr="")
 
     def square(x):
         return x * x
 
     monkeypatch.delenv("LEMMA_LLM")
-    monkeypatch.setattr(llm.subprocess, "run", codex)
+    monkeypatch.setattr(llm.subprocess, "run", pi)
     compiled = lm.compile(square)
     close(compiled(T([3.])), [9.])
     assert compiled.status == "verified" and len(prompts) == 2
@@ -1282,3 +1282,17 @@ def test_a_reused_walk_still_sees_every_change(monkeypatch):
     Scaled.__call__ = lambda self, x: x * 0.0   # the class changed
     check([10.0, 20.0])
     SCALE = 2.0
+
+
+def test_a_missing_pi_or_bend_raises(monkeypatch):
+    """Without the LLM or the prover nothing can be written and proved: the call says which is missing."""
+    from lemma import verify
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(verify, "llm_ready", lambda: verify.llm_missing() is None)
+    monkeypatch.setattr(verify.shutil, "which", lambda name: None if name == "pi" else "/bin/" + name)
+    compiled = lm.compile(lambda x: x * x)
+    with pytest.raises(verify.Rejected, match="pi is not installed") as e:
+        compiled(T([2.]))
+    assert "curl -fsSL https://pi.dev/install.sh | sh" in str(e.value)
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    close(lm.compile(lambda x: x + x)(T([2.])), [4.])

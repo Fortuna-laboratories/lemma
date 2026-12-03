@@ -15,7 +15,7 @@ from lemma.core import Const, Def, Input, Program
 
 from conftest import HAVE_BEND
 
-pytestmark = pytest.mark.skipif(clang.binary() is None, reason="the launch-line front-end reads CUDA with clang")
+pytestmark = pytest.mark.skipif(not clang.available(), reason="the launch-line front-end reads CUDA with clang")
 
 PROPOSALS = Path(__file__).resolve().parents[1] / "examples/proposals"
 FUSED = PROPOSALS / "fused"          # written by hand, to find out what the front-end and the prover needed
