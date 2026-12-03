@@ -165,10 +165,15 @@ def command() -> list[str]:
 def _request(prompt):
     # Run in an empty directory, so the agent finds no project to read.
     with tempfile.TemporaryDirectory() as work:
-        reply = subprocess.run(
-            command(), input=prompt, text=True, cwd=work, capture_output=True, check=True,
+        r = subprocess.run(
+            command(), input=prompt, text=True, cwd=work, capture_output=True,
             timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
-        ).stdout.strip()
+        )
+    if r.returncode != 0:
+        why = next((line for line in r.stderr.splitlines() if line.strip() and not line.startswith(" ")), "")
+        why = why.removeprefix("Warning: ").removesuffix(" See:")
+        raise OSError(f"pi failed: {why or f'exit status {r.returncode}'}")
+    reply = r.stdout.strip()
     # Models asked for bare code often wrap it in one Markdown fence anyway.
     lines = reply.splitlines()
     if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":

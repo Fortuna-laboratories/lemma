@@ -1187,19 +1187,19 @@ def test_rejection_goes_back_to_the_llm(monkeypatch):
     prompts = []
     run = llm.subprocess.run
 
-    def codex(args, *, input=None, **kwargs):
-        if "--output-last-message" not in args:      # Bend, checking the candidate
+    def pi(args, *, input=None, **kwargs):
+        if args[0] != "pi":                          # Bend, checking the candidate
             return run(args, input=input, **kwargs)
         prompts.append(input)
         baseline = input.split("\nspec.cu:\n")[1].split("\nThis is attempt")[0]
         reply = "invalid CUDA" if len(prompts) == 1 else baseline
-        Path(args[args.index("--output-last-message") + 1]).write_text(reply)
+        return llm.subprocess.CompletedProcess(args, 0, stdout=reply, stderr="")
 
     def square(x):
         return x * x
 
     monkeypatch.delenv("LEMMA_LLM")
-    monkeypatch.setattr(llm.subprocess, "run", codex)
+    monkeypatch.setattr(llm.subprocess, "run", pi)
     compiled = lm.compile(square)
     close(compiled(T([3.])), [9.])
     assert compiled.status == "verified" and len(prompts) == 2

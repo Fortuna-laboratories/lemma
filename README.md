@@ -79,7 +79,7 @@ $ lemma doctor
   ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
   ✓ clang  clang version 22.1.4
   ✓ bend   bend 2.0.40 (/home/you/.bend/bin/bend)
-  ✓ pi     pi 1.7.0, asking pi's default model (its sign-in is checked on the first request)
+  ✓ pi     pi 1.7.0, asking its default model
 ```
 
 Nothing missing is ever worked around with unproved code. Without pi or Bend no CUDA is written: your code runs on Lemma's own reference interpreter, and every call says so (`lemma: step: reference (no candidate; pi is not installed, ...)`). `lemma doctor` says how to install what is missing.

@@ -21,8 +21,8 @@ HINTS = {
     "cupy": 'pip install cupy-cuda13x nvidia-cuda-nvrtc nvidia-cuda-runtime   (CUDA 12: the -cu12 ones)',
     "clang": "install a recent clang, e.g. `sudo apt install clang`, or set LEMMA_CLANG",
     "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
-    "pi": "npm install -g --ignore-scripts @earendil-works/pi-coding-agent, then set an API key "
-          "(e.g. ANTHROPIC_API_KEY) or run `pi` and /login",
+    "pi": "npm install -g --ignore-scripts @earendil-works/pi-coding-agent, then set an API key\n"
+          "         (e.g. ANTHROPIC_API_KEY) or run `pi` and /login with a subscription",
 }
 
 
@@ -87,8 +87,11 @@ def check_pi():
     version = _run(path, "--version")
     if not version:
         return MISSING, f"{path} does not run"
-    model = os.environ.get("LEMMA_LLM_MODEL", "pi's default model")
-    return OK, f"pi {version.removeprefix('pi ')}, asking {model} (its sign-in is checked on the first request)"
+    models = subprocess.run([path, "--list-models"], capture_output=True, text=True, timeout=60)
+    if "No models available" in models.stdout + models.stderr:
+        return MISSING, f"pi {version} has no model: set an API key or run `pi` and /login"
+    model = os.environ.get("LEMMA_LLM_MODEL", "its default model")
+    return OK, f"pi {version}, asking {model}"
 
 
 CHECKS = [("numpy", check_numpy), ("cupy", check_cupy), ("clang", check_clang),
