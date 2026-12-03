@@ -22,38 +22,22 @@ scalars have the same `Kernel.value` for every value of every input, the
 directions included. Since the directions are arbitrary, this fixes every
 element of every gradient.
 
-Trusted here: `pair`, `pairing`, `constant_reads` and `_has_rand` (about 130
-lines), which build the two programs and name the bounds the claim states,
-and the forward rules in `gradcheck._tangent` (about 30). They are the
-definition of "derivative"; nothing over an abstract ring can prove that
-exp' = exp. relu'(0) = 0 is part of that definition. A tensor made with
-stop_gradient is held fixed by definition. Everything the flat claim already
-trusts stays trusted (`prove`): Kernel.bend, the printer, the range check
-`prove._wellformed`, the index bounds of `compiler._bounds`, Bend.
+The left side is the definition of the derivative, so what an accept means
+rests on `pair` and `gradcheck._tangent` being that definition, as it does on
+everything a flat claim rests on (`prove`). One kind of model fact is stated
+by these claims only: `below_c_n`, that the literal index c is inside an axis
+of literal size n, for the reads the two programs make at a constant index
+(`prove._claim` checks it before stating it).
 
-One kind of model fact is new: `below_c_n`, that the literal index c is
-inside an axis of literal size n, stated for the reads the two programs make
-at a constant index (`x[:, 2]`, `taps[1]`) and checked by `prove._claim`
-before it is stated. A read at a constant index sends its gradient to one
-element, and the proof needs that element to exist.
-
-The claim is about the gradients this call computed. Adding them into
-`.grad` and what an optimizer does next are outside it.
-
-Not trusted: `grad.adjoints`, `grad._contribution`, the accumulation in
-`grad.backward`, and everything below `constant_reads` in this file.
 `_Derivation` writes the proof by replaying the reverse rules one definition
-at a time; a mistake there, or in grad.py, can only make Bend refuse.
+at a time, from a record `grad.backward` keeps for it (`Trace`). It gives up,
+and the test fails, on a tensor between a parameter and the loss that is read
+at a computed index (`flatten`, `rearrange`, a slice with a range), on a
+random tensor computed from other tensors, and on a maximum.
 
-What is refused today, never checked some other way:
-  * a tensor on the way to a parameter read at an index that is not a loop
-    variable over the whole axis, a label lookup or a constant: `flatten` and
-    `rearrange` (quotient and remainder), a slice with a range (`w[:, 1:3]`).
-    Collapsing such a read needs "the read is in bounds" under a condition on
-    the loop variables, which the model does not state yet;
-  * a random tensor computed from other tensors (dropout), and a computed
-    index tensor: the claim has no words for them;
-  * a maximum on the way to a parameter: there is no forward rule for it.
+`conformance` is the second test: on sample expressions, what `grad.adjoints`
+and `gradcheck._tangent` return is, by computation alone, what `back` and
+`tangent` of Grad.bend give.
 """
 from __future__ import annotations
 
@@ -1110,3 +1094,100 @@ def backward(loss) -> prove.Result:
 
     grad.backward(loss, _gate=gate)
     return verdict[-1]
+
+
+# --------------------------------------------------------------------------
+# grad.py against bend/Grad.bend
+# --------------------------------------------------------------------------
+#
+# Grad.bend proves the rules as Bend writes them (`back`). This prints what the
+# Python rules do on sample expressions and has Bend check, by computation alone,
+# that it is what `back` and `tangent` give: the seed each read receives from
+# `grad.adjoints`, and the derivative `gradcheck._tangent` builds.
+
+def samples() -> list[Def]:
+    """Expressions that between them use every node and every row of the table. No 0 or
+    1 constants and no double negation: the Python constructors drop those, `back` does not."""
+    i, j, k = IVar("v0"), IVar("v1"), IVar("k")
+    x, y = Read("x", (i, j)), Read("y", (i, j))
+    lab = IRead("lab", (i,))
+    dot = Sum("k", 4, Mul(Read("x", (i, k)), Read("w", (k,))))
+    bodies = [Add(x, y), Mul(x, y), Neg(Mul(x, y)), dot, Select(i, j, x, y),
+              Mul(Read("x", (i, lab)), Read("w", (lab,))),
+              Add(Mul(Fn("exp", dot), Neg(y)), Select(lab, j, Mul(x, x), Fn("relu", y)))]
+    # step is left out: its slope is the constant 0, which the Python product drops.
+    bodies += [Fn(name, Mul(x, y)) for name in core.FNS if name != "step"]
+    return [Def(f"e{n}", ("v0", "v1"), (3, 4), body) for n, body in enumerate(bodies)]
+
+
+def conformance(defs=None) -> str:
+    """CONFORM.bend: for each sample, `G.back` equals what `grad.adjoints` returns, and
+    `G.tangent` equals `gradcheck._tangent`. Every proof is `{==}`."""
+    from . import grad
+    defs = samples() if defs is None else defs
+    real = ["x", "y", "w", "seed"]
+    shapes = {"x": (3, 4), "y": (3, 4), "w": (4,), "seed": ()}
+    inputs = ([Input(n, shapes[n]) for n in real] + [Input("d_" + n, shapes[n]) for n in real]
+              + [Input("lab", (3,), "index", 4)])
+    half = Def("half", (), (), Const(0.5))
+    program = Program(inputs, defs + [half], [d.name for d in defs])
+    em = prove._Emitter(program, Program(inputs, [], []))
+    reify = prove._Reifier(em, program, 0)
+    direction = f"~(+k => +a => t(Nat.add({len(real)}n, k), a))"
+    model = f"{prove.PRE_ARGS}, ~(c({em.cid[0.5]}n)), ~t, {direction}, {direction}"
+    seed = Read("seed", ())
+    want = set(real)
+
+    def expected(e, found):
+        """`back`'s shape, with the seeds taken from what `grad.adjoints` found, in its order."""
+        if isinstance(e, Const):
+            return "c(0n)"
+        if isinstance(e, Read):
+            read, adj, _ = found.pop(0)
+            if read != e:
+                raise Unsupported("grad.adjoints visits the reads in another order")
+            return f"mul({em.e(adj, 'S')}, {em.e(Read('d_' + e.tensor, e.idx), 'S')})"
+        if isinstance(e, (Neg, Fn)):
+            return expected(e.a, found)
+        if isinstance(e, (Add, Mul, Select)):
+            a = expected(e.a, found)
+            return f"add({a}, {expected(e.b, found)})"
+        if type(e) is Sum:
+            init = expected(e.init, found)
+            return (f"add({init}, P.sum(~R, ~add, ~(c(0n)), ~(+{e.var} => {expected(e.body, found)}), "
+                    f"{em.i(IConst(e.size))}))")
+        raise Unsupported(f"no sample rule for {type(e).__name__}")
+
+    out = ["# Generated by lemma: what grad.py computes on sample expressions, against bend/Grad.bend.",
+           "import Base", "import ./Prelude.bend as P", "import ./Kernel.bend as K", "import ./Grad.bend as G", ""]
+    for d in defs:
+        found: list = []
+        grad.adjoints(d.body, seed, (), want, found)
+        tree = reify.expr(d, d.body, list(d.vars), 0)
+        rules = expected(d.body, found)
+        if found:
+            raise Unsupported("grad.adjoints found a read the expression does not have")
+        forward = em.e(gradcheck._tangent(d.body, want), "S")
+        binders = f"{prove.PRE_DECL}, +v0: Nat, +v1: Nat"
+        out.append(f"# {core.pe(d.body)}")
+        out.append(f"def reverse_{d.name}({binders}) -> {{G.back({model}, {tree}, {em.e(seed, 'S')}, [v0, v1]) == {rules} : R}}:\n"
+                   f"  {{==}}\n")
+        out.append(f"def forward_{d.name}({binders}) -> {{G.tangent({model}, {tree}, [v0, v1]) == {forward} : R}}:\n"
+                   f"  {{==}}\n")
+    return "\n".join(out)
+
+
+def conforms(timeout: float = 600) -> prove.Result:
+    """Does Bend accept `conformance()`?"""
+    try:
+        text = conformance()
+    except (Unsupported, KeyError) as e:        # a rule that does something the samples have no words for
+        return prove.Result(False, f"unsupported: {e}")
+    with tempfile.TemporaryDirectory(prefix="lemma-grad-") as tmp:
+        for name in LIBRARIES + ("Grad.bend",):
+            shutil.copy(os.path.join(prove.HERE, "bend", name), tmp)
+        with open(os.path.join(tmp, "CONFORM.bend"), "w") as f:
+            f.write(text)
+        ok, output = prove._bend(tmp, "CONFORM.bend", timeout)
+    return prove.Result(ok, "ALL PROOFS CHECK" if ok else "grad.py does not compute what Grad.bend proves", output=output,
+                        certificate=text)

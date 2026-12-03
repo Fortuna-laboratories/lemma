@@ -59,9 +59,30 @@ def test_a_wrong_reverse_rule_does_not_check(tmp_path, rule):
     assert not checks(tmp_path, text[:start] + text[start:end].replace(before, after, 1) + text[end:])
 
 
-def test_the_scatter_needs_the_read_to_be_in_bounds(tmp_path):
-    """Without "e(s) is inside the axis" the rule is false, and the proof has nothing to use."""
-    text = (BEND / "Grad.bend").read_text()
-    assert "inside(s)" in text
-    assert not checks(tmp_path, text.replace("for ~inside: @+s: Nat -> {Nat.is_lt(e(s), n) == True{} : Bool}\n", "")
-                      .replace(", n, inside, m):", ", n, m):"))
+def test_grad_py_computes_what_the_theorem_is_about():
+    """On sample expressions using every node and table row, the seeds `grad.adjoints` hands
+    to the reads and the derivative `gradcheck._tangent` builds are, by computation alone,
+    `back` and `tangent` of Grad.bend."""
+    from lemma import gradproof
+
+    result = gradproof.conforms()
+    assert result.ok, result.output
+    assert result.certificate.count("{==}") == 2 * len(gradproof.samples())
+
+
+@pytest.mark.parametrize("kind", ["add", "mul", "neg", "fn", "sum", "select"])
+def test_a_python_rule_that_differs_from_the_theorem_is_caught(monkeypatch, kind):
+    from lemma import grad, gradproof
+    from test_gradproof import mutant
+
+    monkeypatch.setattr(grad, "adjoints", mutant(kind))
+    assert not gradproof.conforms().ok
+
+
+@pytest.mark.parametrize("name", ["exp", "log", "recip", "sqrt", "relu"])
+def test_a_python_table_row_that_differs_from_the_theorem_is_caught(monkeypatch, name):
+    from lemma import core, grad, gradproof
+
+    table = grad._dfn
+    monkeypatch.setattr(grad, "_dfn", lambda n, x: core.Fn("exp", core.Neg(x)) if n == name else table(n, x))
+    assert not gradproof.conforms().ok

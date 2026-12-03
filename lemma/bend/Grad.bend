@@ -18,12 +18,21 @@
 # `reverse` is the theorem: for every expression, seed and index values,
 #     seed * tangent(e)  ==  back(e, seed).
 # Each case of its proof is one rule of `adjoints`. It is proved by induction
-# on the expression, so it covers every program the IR can express, and it
-# uses nothing but the commutative ring laws.
+# on the expression, and it uses nothing but the commutative ring laws. It is
+# about expressions without a maximum: lemma does not differentiate one
+# (grad.py raises), and both `tangent` and `back` are zero there by fiat.
 #
 # `scatter` is the rule of `grad._contribution` for one axis: the gradient a
 # read at index e(s) sends to element a is the sum over s of [e(s) == a] f(s),
-# and pairing that with any tensor d gives the sum over s of f(s) d(e(s)).
+# and pairing that with any tensor d gives the sum over s of f(s) d(e(s)). Its
+# premise is that e(s) is inside the axis for every s, which a label lookup
+# and a constant index satisfy.
+#
+# Not proved here, once for all: a read over several axes at a time, an index
+# in bounds only while the loop variable is in range, and the composition
+# over a program's definitions (the walk from the loss to the parameters and
+# the adding up of several reads). `lemma/gradproof.py` derives those per
+# loss, in the test suite.
 import Base
 import ./Prelude.bend as P
 import ./Kernel.bend as K
