@@ -108,7 +108,7 @@ def test_degenerate_losses(results):
 def test_proved_while_tracing(results):
     model = nn.Linear(2, 1)
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def derivative(x):
         gradproof.backward(model(x).relu().sum())
         return model.weight.grad

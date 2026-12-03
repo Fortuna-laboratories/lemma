@@ -20,6 +20,8 @@ def describe(flat):
 
 
 def decode(source, count):
+    if source.startswith('// Pi session: '):
+        source = source.partition('\n')[2]
     if len(source) > 65536 or not source.isascii():
         raise cuda.Reject('invalid native schedule text')
     header = re.fullmatch(r'\s*__launch_bounds__\(\s*([0-9]+)\s*\)\s*'

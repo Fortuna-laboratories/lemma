@@ -156,7 +156,7 @@ def test_compiled_function_runs_naive_kernels_on_the_gpu(monkeypatch, rng):
     x, y = T(rng.normal(size=(5, 2, 3))), lm.tensor([0, 1, 2, 1, 0])
     m1, plain = build_step()
     m2, traced = build_step()
-    step = lm.compile(traced)
+    step = lm.compile(traced, model="test/model", effort="high")
     for _ in range(4):
         np.testing.assert_allclose(step(x, y).item(), plain(x, y).item(), rtol=2e-3)
         for p, q in zip(m1.parameters(), m2.parameters()):
@@ -167,7 +167,7 @@ def test_compiled_function_runs_naive_kernels_on_the_gpu(monkeypatch, rng):
 
 def test_cpu_device_keeps_the_interpreter(rng):
     _, traced = build_step()
-    step = lm.compile(traced)
+    step = lm.compile(traced, model="test/model", effort="high")
     step(T(rng.normal(size=(5, 2, 3))), lm.tensor([0, 1, 2, 1, 0]))
     assert step.last.executor is None and step.last.detail == "no candidate"
 
@@ -198,7 +198,7 @@ def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch
                  "    out[i] = s0;\n}\n")
     with open(os.path.join(k0.dir, "candidate.cu"), "w") as fh:
         fh.write(candidate)
-    f = lm.compile(rowsum)
+    f = lm.compile(rowsum, model="test/model", effort="high")
     with pytest.raises(verify.Rejected) as e:
         f(T(rng.uniform(1.0, 2.0, size=(3, 10))))
     k = e.value.kernel
@@ -212,7 +212,7 @@ def _adam_run(steps):
     model = nn.Linear(6, 3)
     opt = optim.Adam(model.parameters(), lr=0.01)
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def step(x, y):
         opt.zero_grad()
         loss = F.cross_entropy(model(x), y)
@@ -245,7 +245,7 @@ def test_training_state_stays_on_the_gpu_between_steps(monkeypatch):
 def test_an_earlier_result_is_not_overwritten_by_a_later_call(monkeypatch):
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def double(a):
         return a * 2.0
 

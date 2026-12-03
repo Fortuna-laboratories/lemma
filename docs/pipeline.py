@@ -76,7 +76,7 @@ def draw(c):
         f'<marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
         f'<path d="M2 1L8 5L2 9" fill="none" stroke="{c["llm"]}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>',
         card(c, lx, top, lw, th, "Lemma code", "you", "py",
-             ["import lemma as lm", "", "@lm.compile", "def row_energy(x):", "    return (x * x).sum(1)"]),
+             ["import lemma as lm", "", "@lm.compile(", '    model="ai-lab/model", effort="high"', ")", "def row_energy(x):", "    return (x * x).sum(1)"]),
         card(c, rx, top, rw, th, "CUDA kernel", "LLM", "cuda",
              ["__global__ void ret(float* out, const float* x) {", "    int i = blockIdx.x * blockDim.x + threadIdx.x;",
               "    if (i >= 2048) return;", "    float s = 0.0f;", "    for (int k = 0; k < 256; k++)",

@@ -6,9 +6,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from proposal import supply_agent
 import lemma as lm
 from examples import transformer
-from lemma import control, llm, structured_proposal
+from lemma import control, structured_proposal, verify
 from conftest import HAVE_BEND, close
 
 
@@ -21,8 +22,7 @@ def supply(monkeypatch, raw):
     def propose(ir):
         calls.append(ir)
         return raw
-    monkeypatch.setattr(llm, "_request", lambda *args: pytest.fail("unexpected external optimizer call"))
-    monkeypatch.setattr(llm, "propose_control", propose)
+    supply_agent(monkeypatch, propose)
     monkeypatch.setenv("LEMMA_LLM", "1")
     return calls
 
@@ -35,7 +35,7 @@ def compare_rows(actual, expected):
 def test_transformer_proposal_executes_cached_graph_at_every_length(monkeypatch, rng):
     calls = supply(monkeypatch, PROPOSAL.read_text())
     model = transformer.TransformerLayer(4, 3, 6)
-    replay = lm.compile(transformer.replay)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
     kernels = []
     for n in (0, 3, 8):
         x = lm.tensor(rng.normal(size=(2, n, 4)))
@@ -70,22 +70,22 @@ def test_repeated_first_key_fails_on_an_all_zero_example(monkeypatch, rng):
     raw = json.dumps(payload)
     supply(monkeypatch, raw)
     model = transformer.TransformerLayer(4, 3, 6)
-    replay = lm.compile(transformer.replay)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
     zero = lm.zeros(2, 4, 4)
-    compare_rows(replay(zero, model), transformer.replay(zero, model))
-    assert replay.status == 'reference', replay.last.detail
-    assert replay.last.relational_candidate is None
+    with pytest.raises(verify.Rejected, match="without submitting") as error:
+        replay(zero, model)
+    rejected = error.value.kernel
+    assert rejected.relational_candidate is None and replay.last is None
 
     # Execute the known-wrong graph here to show why the sample cannot detect it.
-    bad, _ = structured_proposal.decode(replay.spec, raw)
+    bad, _ = structured_proposal.decode(rejected.spec, raw)
     graph = control.lower(bad)
     def wrong(x):
-        return control.run(graph, (x, model), replay.last.cells)
+        return control.run(graph, (x, model), rejected.cells)
     compare_rows(wrong(zero), transformer.replay(zero, model))
     fresh = lm.tensor(rng.normal(size=zero.shape))
     expected = transformer.replay(fresh, model)
     assert any(not np.allclose(a.numpy(), b.numpy()) for a, b in zip(wrong(fresh), expected, strict=True))
-    compare_rows(replay(fresh, model), expected)
 
 
 def test_incorrect_invariant_on_uncorrupted_candidate_is_rejected(monkeypatch):
@@ -94,9 +94,10 @@ def test_incorrect_invariant_on_uncorrupted_candidate_is_rejected(monkeypatch):
     supply(monkeypatch, json.dumps(payload))
     layer = transformer.TransformerLayer(4, 3, 6)
     x = lm.zeros(1, 3, 4)
-    replay = lm.compile(transformer.replay)
-    compare_rows(replay(x, layer), transformer.replay(x, layer))
-    assert replay.status == 'reference' and replay.last.relational_candidate is None
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    with pytest.raises(verify.Rejected, match="without submitting"):
+        replay(x, layer)
+    assert replay.last is None
 
 
 
@@ -119,7 +120,7 @@ def test_same_invariant_language_proves_an_independent_row_map(monkeypatch, rng)
         "invariant": {"result": {"map": "double_rows(row)"}},
     }
     calls = supply(monkeypatch, json.dumps(proposal))
-    compiled = lm.compile(replay_doubles)
+    compiled = lm.compile(replay_doubles, model="test/model", effort="high")
     x = lm.tensor(rng.normal(size=(2, 5, 3)))
     compare_rows(compiled(x), replay_doubles(x))
     assert len(calls) == 1 and compiled.last.relational_candidate is not None, compiled.last.detail

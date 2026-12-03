@@ -49,7 +49,7 @@ def test_pick_backward_is_the_transpose_of_pick():
     params = nn.Module()
     params.x = lm.rand(3, 5)
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def products(labels, upstream, direction):
         picked = params.x.pick(labels)
         (picked * upstream).sum().backward()

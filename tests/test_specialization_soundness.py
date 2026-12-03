@@ -17,7 +17,7 @@ def test_transformer_specialization_replays_independently_on_shapes(monkeypatch,
     model = transformer.TransformerLayer(4, 3, 5)
     x = lm.tensor(rng.normal(size=(1, 3, 4)))
     bound = {'x': x, 'layer': model}
-    ref = lm.compile(transformer.replay)
+    ref = lm.compile(transformer.replay, model="test/model", effort="high")
     ref(x, model)
     proposal = Path(transformer.__file__).with_name('proposals') / 'transformer_replay_loop.json'
     program, _ = structured_proposal.decode(ref.spec, proposal.read_text())

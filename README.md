@@ -37,13 +37,13 @@ But how do we trust the code they write? *Formal verification!*
 2. It gets compiled twice:
     - An inefficient intermediate representation (IR)
     - A CUDA kernel (written by the LLM)
-3. A proof checker makes sure that the two algorithms are equivalent
-4. If they are provably equivalent the code is sent to the gpu
+3. Pi calls `check_kernel` to verify a candidate against the IR. It can revise and check the CUDA as often as its budget allows.
+4. Pi calls `submit_kernel()` to save its latest passing candidate. It can keep working and submit again. When Pi stops, Lemma verifies and installs the last explicit submission.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.svg">
-    <img src="docs/pipeline-light.svg" alt="Lemma code is lowered naively to an inefficient IR; an LLM writes CUDA that is lifted to an efficient IR; the verifier proves the two equal; the LLM's CUDA then runs on the GPU as written." width="890">
+    <img src="docs/pipeline-light.svg" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
   </picture>
 </p>
 
@@ -58,7 +58,7 @@ The verifier is the heart of this project.
 
 In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming language to formally verify the equivalence of two different scripts. Proofs are over real ($\mathbb{R}$) arithmetic, not floating point arithmetic. What stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
 
-The verifier proves that the LLM's CUDA computes the same function as your Lemma code, for the shapes it was compiled with. If it cannot prove it, the kernel never runs and the LLM is asked again.
+The verifier proves that the LLM's CUDA computes the same function as your Lemma code, for the shapes it was compiled with. Pi can check kernels and submit passing versions throughout a session. When Pi stops, Lemma installs the last explicit submission. If Pi finishes without one, compilation raises `lemma.verify.Rejected`.
 
 ### How it does it
 
@@ -134,7 +134,7 @@ model = LinearNet()    # no .to(device): the llm figures out what device to use
 opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def step(x, y):
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)
@@ -172,7 +172,7 @@ As instructive example, here is a purpusly badly written transformer inference c
 import lemma as lm
 from examples.transformer import TransformerLayer
 
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def replay(x, layer):
     outputs = []
     for end in range(1, x.shape[1] + 1):

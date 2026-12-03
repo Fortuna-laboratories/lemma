@@ -18,7 +18,7 @@ CASES = (*small_cases(), *HISTORICAL)
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 def test_architecture_trace_and_replay(case):
-    compiled = lm.compile(case.model)
+    compiled = lm.compile(case.model, model="test/model", effort="high")
     for seed in (12, 73):
         args = case.inputs(seed)
         expected = case.expected(*args)

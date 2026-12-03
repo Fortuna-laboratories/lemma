@@ -81,7 +81,7 @@ def prepare_flat(case, args, variant, candidate_dir):
     import lemma as lm
     from lemma import cuda
 
-    probe = lm.compile(case.model)
+    probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
     probe(*args)
     directory = Path(probe.last.dir)
     baseline = directory.joinpath("spec.cu").read_bytes()
@@ -90,7 +90,7 @@ def prepare_flat(case, args, variant, candidate_dir):
         directory.joinpath("candidate.cu").write_bytes(source)
     print(f"{case.name}: cache={directory}", flush=True)
     baseline_ir = cuda.lift(baseline.decode(), probe.last.ir)
-    return lm.compile(case.model), baseline_ir
+    return lm.compile(case.model, model="openai/gpt-5.4", effort="high"), baseline_ir
 
 
 def resident_call(compiled, arrays, expected):

@@ -89,8 +89,7 @@ def check_pi():
     models = subprocess.run([path, "--list-models"], capture_output=True, text=True, timeout=60)
     if "No models available" in models.stdout + models.stderr:
         return MISSING, f"pi {version} has no model: set an API key or run `pi` and /login"
-    model = os.environ.get("LEMMA_LLM_MODEL", "its default model")
-    return OK, f"pi {version}, asking {model}"
+    return OK, f"pi {version}, model and effort selected by lemma.compile"
 
 
 CHECKS = [("numpy", check_numpy), ("cupy", check_cupy), ("clang", check_clang),

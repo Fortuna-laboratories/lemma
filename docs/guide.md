@@ -23,7 +23,7 @@ You can look at the equations Lemma keeps:
 ```python
 import lemma as lm
 
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def energy(x):
     return (x * x).sum(1)
 
@@ -272,7 +272,7 @@ lm.manual_seed(0)
 model = nn.Linear(2, 1)
 opt = optim.Adam(model.parameters(), lr=0.1)
 
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def step(x, y):
     opt.zero_grad()
     err = model(x) - y
@@ -295,15 +295,15 @@ first call, new shapes                   later calls, same shapes
 ────────────────────────────────         ──────────────────────────
 trace  → the spec (equations)            run the verified kernel
 lower  → naive CUDA (the baseline)
-LLM    → fast CUDA candidate
-prove  → Bend: candidate == spec ?   ──► yes: it runs.   no: asked again, then `Rejected`
+Pi     → check candidates and submit passing versions
+finish → verify and install the latest submission
 ```
 
 What the compiler does for you:
 
 - **Captured tensors become inputs, re-assigned handles become outputs.** `model` and `opt` aren't arguments of `step`, but their tensors are read, so they're inputs. `opt.step()` re-assigns them, so they're outputs. The result is a pure function of (arguments + captured state), which is why `opt.step()` can look like PyTorch.
 - **It specializes.** One kernel per set of argument shapes and per Python-number value. `step(x, y)` with a batch of 8 compiles again; a call with the same shapes reuses the kernel.
-- **It never runs unproven CUDA.** A candidate that the lifter can't read or that Bend can't prove is sent back to the LLM with the reason (`LEMMA_LLM_ATTEMPTS`, default 3). If none is proven, you get `lemma.verify.Rejected`.
+- **Pi can check and submit repeatedly.** The checker returns proof diagnostics. When Pi stops, Lemma installs the latest explicit submission. If Pi never submitted a passing kernel, the call raises `lemma.verify.Rejected`.
 - **Offline, it still works.** With `LEMMA_LLM=0` and no cached candidate, the function runs exactly as written on the reference interpreter.
 
 Poke at it:
@@ -314,7 +314,7 @@ Poke at it:
 | `step.status` / `step.last.detail` | `"verified"`, `"reference"` (no candidate) or `"rejected"`, and why |
 | `.lemma/step-<hash>/` | next to your file: `spec.lm`, `spec.cu`, `candidate.cu`, `PROOF.auto.bend`, `report.txt` |
 
-`lm.compile` is a plain decorator, so `fast = lm.compile(fn)` works too. Calling one compiled function from another just inlines it.
+`lm.compile` is a plain decorator, so `fast = lm.compile(fn, model="ai-lab/model", effort="high")` works too. Calling one compiled function from another just inlines it.
 
 ### What you can write inside a compiled function
 
@@ -324,7 +324,7 @@ What you can't write is anything that needs a tensor's *value* during the trace:
 
 <!-- skip -->
 ```python
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def bad(x):
     if x.sum() > 0:          # no comparisons, no `if` on tensor values
         return x
@@ -346,7 +346,7 @@ Loops and recursion stay loops in the spec: they do not unroll into one giant gr
 ```python
 import lemma as lm
 
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def smooth(x, state):
     outputs = []
     for row in x:                      # a fold over the rows of x
@@ -373,7 +373,7 @@ Supported: `for` over `range(n)` or over a tensor, nested loops, `while` (its gu
 ```python
 import lemma as lm
 
-@lm.compile
+@lm.compile(model="ai-lab/model", effort="high")
 def halve_until_small(x):
     while x.sum().item() > 1.0:
         x = x * 0.5
@@ -382,7 +382,7 @@ def halve_until_small(x):
 print(halve_until_small(lm.ones(4)))   # tensor([0.25 0.25 0.25 0.25])
 ```
 
-The loop capture reads your function's source, so define compiled functions in a `.py` file (not in `python -c` or a bare REPL). Code the structural capture doesn't understand falls back to the flat tracer, which unrolls it (or force that with `lm.compile(fn, loops=False)`). More, including how a recompute-everything transformer loop becomes a KV cache: [loops.md](loops.md).
+The loop capture reads your function's source, so define compiled functions in a `.py` file (not in `python -c` or a bare REPL). Code the structural capture doesn't understand falls back to the flat tracer, which unrolls it (or force that with `lm.compile(fn, model="ai-lab/model", effort="high", loops=False)`). More, including how a recompute-everything transformer loop becomes a KV cache: [loops.md](loops.md).
 
 ## Axis types
 
@@ -439,4 +439,4 @@ Not sure why a call is slow or rejected? Read `.lemma/<name>-<hash>/report.txt`.
 | `x += 1`, `x[i] = v` | not allowed: values are immutable (`assign` only rebinds a handle) |
 | `if x > 0:` on a tensor | not allowed inside `@lm.compile`; use arithmetic |
 | `torch.float16`, dtype promotion | FP32 only |
-| `torch.compile(fn)` | `lm.compile(fn)`: also proven equal to your code |
+| `torch.compile(fn)` | `lm.compile(fn, model="ai-lab/model", effort="high")`: also proven equal to your code |

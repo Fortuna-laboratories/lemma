@@ -11,7 +11,7 @@ def cancellation(x):
 
 
 def test_precision_default_and_explicit_fp64(monkeypatch):
-    compiled = lm.compile(cancellation, loops=False)
+    compiled = lm.compile(cancellation, loops=False, model="test/model", effort="high")
     for mode, dtype, expected in ((None, np.float32, 0), ("float64", np.float64, 3)):
         if mode is None:
             monkeypatch.delenv("LEMMA_DTYPE")

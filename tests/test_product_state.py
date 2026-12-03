@@ -5,9 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from proposal import supply_agent
 import lemma as lm
 from examples.rolling_sum import replay
-from lemma import control, llm, product_state, relational_terms as rt
+from lemma import control, verify, product_state, relational_terms as rt
 from lemma.relational_eval import Rows
 from conftest import HAVE_BEND
 
@@ -53,16 +54,21 @@ def test_compile_sliding_sum_over_empty_short_and_arbitrary_inputs(monkeypatch, 
     def propose(ir):
         requests.append(ir)
         return json.dumps(data)
-    monkeypatch.setattr(llm, 'propose_control', propose)
+    supply_agent(monkeypatch, propose)
     monkeypatch.setenv('LEMMA_DEVICE', 'cpu')
     monkeypatch.setenv('LEMMA_LLM', '1')
-    compiled = lm.compile(replay)
-    for n in ((0,) if defect else (0, 1, 2, 3, 4, 11)):
+    compiled = lm.compile(replay, model="test/model", effort="high")
+    if defect:
+        with pytest.raises(verify.Rejected, match="without submitting"):
+            compiled(lm.zeros(2, 0, 4))
+        assert len(requests) == 1
+        return
+    for n in (0, 1, 2, 3, 4, 11):
         x = lm.tensor(rng.normal(size=(2, n, 4)))
         outputs = compiled(x)
         assert len(outputs) == max(0, n - 3)
         for actual, expected in zip(outputs, replay(x), strict=True):
             np.testing.assert_allclose(actual.numpy(), expected.numpy(), atol=1e-12)
-        assert (compiled.last.relational_candidate is not None) == (defect is None), compiled.last.detail
-        assert compiled.status == ('reference' if defect else 'verified')
+        assert compiled.last.relational_candidate is not None, compiled.last.detail
+        assert compiled.status == 'verified'
     assert len(requests) == 1

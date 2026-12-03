@@ -127,9 +127,14 @@ def _live(body, live, *, check):
 
 
 def decode(spec, raw):
-    if len(raw) > 65536:
+    if len(raw) > 65536 + 1024:  # room for the compiler-added transcript path
         raise Unsupported('proposal exceeds 64 KiB')
     data = json.loads(raw)
+    if isinstance(data, dict) and 'pi_session' in data:
+        data.pop('pi_session')  # cache provenance is outside the proof language
+        raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+    if len(raw) > 65536:
+        raise Unsupported('proposal exceeds 64 KiB')
     required = {'body', 'align', 'invariant'}
     if type(data) is not dict or not required <= data.keys() <= required | {'reference_invariant'}:
         raise Unsupported('expected body, align, invariant and an optional reference_invariant')

@@ -1,6 +1,7 @@
 """Install a structured specialization and keep its executable proof artifacts."""
 from hashlib import sha256
 import inspect
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,14 +9,15 @@ import tempfile
 
 import numpy as np
 
-from . import control, control_proof, core, cuda, gpu, prove, types, verify
+from . import control, control_proof, core, cuda, gpu, llm, prove, types, verify
 from .nn import Module
 from .source import Unsupported
 from .tensor import Tensor, Value, _array_module
 
 
 class ControlKernel:
-    def __init__(self, fn, capture):
+    def __init__(self, fn, capture, options):
+        self.pi_options = options
         self.dtype = core.real_dtype()
         self.spec = self.ir = capture.program
         self.modules = capture.modules
@@ -65,16 +67,7 @@ class ControlKernel:
             result = self._run_native(bound)
             if result is not None:
                 return result
-        try:
-            return self._execute(bound, self.executor)
-        except (ArithmeticError, ValueError, TypeError, IndexError, RuntimeError) as error:
-            if self.relational_candidate is None:
-                raise
-            reference = control.lower(self.spec)
-            result = self._execute(bound, reference)
-            self.executor, self.relational_candidate, self.candidate = reference, None, None
-            self.status, self.detail = 'reference', f'structured proposal execution failed ({error})'
-            return result
+        return self._execute(bound, self.executor)
 
     def _run_native(self, bound, expected=None):
         # The relational proof is length-independent; grid layout, buffer sizes
@@ -94,14 +87,16 @@ class ControlKernel:
                     path = Path(self.dir) / ('native-' + native_schedule.key(base.flat)) if self.dir else None
                     if expected is None:
                         expected = self._execute(bound, self.executor)
-                    self.native_by_shape[key] = _admit_native(base, path, bound, self.cells, expected)
-            self.native, self.native_origin, self.detail = self.native_by_shape[key]
-            if self.native is not None:
-                return self.native.run(bound, self.cells)
+                    self.native_by_shape[key] = _admit_native(base, path, bound, self.cells, expected, self.pi_options)
+        except verify.Rejected:
+            raise
         except errors as e:
             self.native, self.native_origin = None, None
             self.detail = f'relational loop induction, native CUDA unavailable ({e})'
             self.native_by_shape[key] = (None, None, self.detail)
+        self.native, self.native_origin, self.detail = self.native_by_shape[key]
+        if self.native is not None:
+            return self.native.run(bound, self.cells)
         return expected
 
     def _execute(self, bound, graph):
@@ -157,29 +152,41 @@ def _check_outputs(expected, actual):
             raise Unsupported('proposal disagrees with reference on the compilation input')
 
 
-def _admit_native(base, path, bound, cells, expected):
-    from . import llm, native_proof, native_schedule
+def _admit_native(base, path, bound, cells, expected, options):
+    from . import native_proof, native_schedule
     from cupy.cuda.compiler import CompileException
 
-    native, origin, note = base, 'compiler', ''
+    def evaluate(source):
+        groups, threads = native_schedule.decode(source, len(base.flat.defs))
+        native = base.with_schedule(groups, threads)
+        cert = native_schedule.certify(native)
+        _check_outputs(expected, native.run(bound, cells))
+        return native, cert
+
+    def check(source):
+        evaluate(source)
+        return "PASS. Schedule, native CUDA, and tracing outputs verified."
+
     raw = verify._read(path / 'candidate.schedule') if path else None
-    generate = path is not None and raw is None and os.environ.get('LEMMA_LLM', '1') != '0'
-    if raw is not None or generate:
-        try:
-            if generate:
-                raw = llm.propose_native(native_schedule.describe(base.flat))
-            groups, threads = native_schedule.decode(raw, len(base.flat.defs))
-            native = base.with_schedule(groups, threads)
-            cert = native_schedule.certify(native)
-            _check_outputs(expected, native.run(bound, cells))
-            origin = 'model' if generate else 'saved'
-        except (cuda.Reject, CompileException, subprocess.SubprocessError, OSError, ValueError, TypeError,
-                RuntimeError) as e:
-            native, note = base, f'; proposed schedule rejected ({e})'
-    if origin == 'compiler':
+    origin = 'saved'
+    if raw is None and os.environ.get('LEMMA_LLM', '1') == '0':
+        native, origin = base, 'compiler'
         cert = native_schedule.certify(base)
         _check_outputs(expected, base.run(bound, cells))
-    detail = f'relational loop induction, verified native CUDA, one block of {native.threads} threads ({origin}){note}'
+    else:
+        try:
+            if raw is None:
+                if path is None:
+                    raise OSError("the Pi session needs a writable specialization directory")
+                prompt = llm.native_prompt(native_schedule.describe(base.flat))
+                raw, session = llm.generate(path, options, prompt, check)
+                raw = f"// Pi session: {session}\n{raw}"
+                origin = 'model'
+            native, cert = evaluate(raw)
+        except (cuda.Reject, CompileException, subprocess.SubprocessError, OSError, ArithmeticError, ValueError,
+                TypeError, RuntimeError) as e:
+            raise verify.Rejected(f"native schedule rejected: {e}") from e
+    detail = f'relational loop induction, verified native CUDA, one block of {native.threads} threads ({origin})'
     if path:
         try:
             path.mkdir(parents=True, exist_ok=True)
@@ -191,7 +198,8 @@ def _admit_native(base, path, bound, cells, expected):
                         os.link(draft.name, path / 'candidate.schedule')
                     except FileExistsError:
                         pass
-            verify._write(path / 'kernel.cu', native.source)
+            header = raw.splitlines()[0] + '\n' if origin != 'compiler' and raw.startswith('// Pi session: ') else ''
+            verify._write(path / 'kernel.cu', header + native.source)
             verify._write(path / 'spec.lm', native.flat.text())
             verify._write(path / 'Schedule.bend', cert)
             for name, content in base.specialization_files.items():
@@ -205,7 +213,7 @@ def _admit_native(base, path, bound, cells, expected):
 
 
 def _try_relational(bound, kernel, directory):
-    from . import llm, relational, relational_proof, structured_proposal
+    from . import relational, relational_proof, structured_proposal
     domain = _domain(bound, kernel.params)
     if domain is None or not any(isinstance(s, control.Fold) for s in kernel.spec.functions[0].body):
         return None
@@ -216,27 +224,36 @@ def _try_relational(bound, kernel, directory):
     if not relational.supports_reference(kernel.spec):
         return None
     kernel.input_domain = domain
-    reference = kernel.executor = control.lower(kernel.spec)
+    kernel.executor = control.lower(kernel.spec)
     backend = kernel.detail
     expected = kernel.run(bound)
     generated = raw is None
-    try:
-        if generated:
-            raw = llm.propose_control(kernel.spec.text())
-        program, hints = structured_proposal.decode(kernel.spec, raw)
+
+    def evaluate(source):
+        program, hints = structured_proposal.decode(kernel.spec, source)
         verdict = prove.strict(relational.check(kernel.spec, program, hints))
         if not verdict.ok:
             raise Unsupported(verdict.reason)
         graph = control.lower(program)
-        kernel.executor = graph
-        actual = kernel.run(bound)
+        actual = kernel._execute(bound, graph)
         _check_outputs(expected, actual)
+        return program, verdict, graph, actual
+
+    def check(source):
+        _, verdict, _, _ = evaluate(source)
+        return f"PASS. {verdict.reason}. Tracing outputs verified."
+
+    try:
+        if generated:
+            raw, session = llm.generate(directory, kernel.pi_options, llm.control_prompt(kernel.spec.text()), check)
+            raw = json.dumps({**json.loads(raw), "pi_session": session}, ensure_ascii=False, separators=(",", ":"))
+        program, verdict, graph, actual = evaluate(raw)
     except (OSError, subprocess.SubprocessError, ArithmeticError, ValueError, IndexError, KeyError,
             TypeError, SyntaxError, RuntimeError) as e:
-        kernel.executor = reference
-        kernel.status = 'reference'
-        kernel.detail = f'structured proposal rejected ({e}), {backend}'
-        return expected
+        kernel.status = 'rejected'
+        kernel.detail = f'structured proposal rejected ({e})'
+        raise verify.Rejected(kernel.detail, kernel) from e
+    kernel.executor = graph
     kernel.relational_candidate, kernel.candidate = program, graph
     kernel.status, kernel.detail = 'verified', f'{verdict.reason}, {backend}'
     try:

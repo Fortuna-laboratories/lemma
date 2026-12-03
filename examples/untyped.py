@@ -17,7 +17,7 @@ opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
 # No Python branching on tensor values inside it (`if loss > 1:`).
-@lm.compile
+@lm.compile(model="openai/gpt-5.4", effort="high")
 def step(x, y):
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)

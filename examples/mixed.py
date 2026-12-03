@@ -17,7 +17,7 @@ class LinearNet(nn.Module):
 model = LinearNet()
 opt = optim.Adam(model.parameters(), lr=0.001)
 
-@lm.compile
+@lm.compile(model="openai/gpt-5.4", effort="high")
 def step[B](x: Tensor[B, Any, Any, Any], y: Index[Any, B]) -> Scalar:   # labels share x's batch axis
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)

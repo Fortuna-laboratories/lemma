@@ -50,7 +50,7 @@ def lemma_run(inputs, weights):
     os.environ.update(LEMMA_DEVICE="gpu", LEMMA_LLM="0")
     with tempfile.TemporaryDirectory() as cache:
         os.environ["LEMMA_CACHE"] = cache
-        compiled = lm.compile(replay)
+        compiled = lm.compile(replay, model="openai/gpt-5.4", effort="high")
         reference = np.stack([t.numpy() for t in replay(x, layer)], axis=1)
         result = np.stack([t.numpy() for t in compiled(x, layer)], axis=1)
         assert isinstance(compiled.spec, control.Program) and compiled.last.device is not None, compiled.last.detail
@@ -61,7 +61,7 @@ def lemma_run(inputs, weights):
         fresh_reference = np.stack([t.numpy() for t in replay(tensors[-1], layer)], axis=1)
 
         def time_native(origin):
-            cached = lm.compile(replay)
+            cached = lm.compile(replay, model="openai/gpt-5.4", effort="high")
             result = np.stack([t.numpy() for t in cached(x, layer)], axis=1)
             kernel = cached.last
             assert cached.status == "verified" and kernel.relational_candidate is not None, kernel.detail

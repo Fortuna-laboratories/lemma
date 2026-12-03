@@ -72,7 +72,7 @@ def test_native_schedule_checks_memory_and_dependencies():
 def test_cached_transformer_cuda_rejects_projection_operand_change():
     model = transformer.TransformerLayer(4, 3, 6)
     x = lm.ones(2, 3, 4)
-    replay = lm.compile(transformer.replay)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
     replay(x, model)
     raw = (Path(__file__).parents[1] / 'examples/proposals/transformer_replay_loop.json').read_text()
     program, _ = structured_proposal.decode(replay.spec, raw)

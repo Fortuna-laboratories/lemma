@@ -15,7 +15,7 @@ def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
         return x * x
 
     x = lm.tensor([2.0, -3.0])
-    first = lm.compile(square)
+    first = lm.compile(square, model="test/model", effort="high")
     first(x)
     directory = Path(first.last.dir)
     candidate = "// independent proposal\n" + (directory / "spec.cu").read_text()
@@ -33,7 +33,7 @@ def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(gpu, "GpuProgram", build)
-    compiled = lm.compile(square)
+    compiled = lm.compile(square, model="test/model", effort="high")
     compiled(x)
     np.testing.assert_array_equal(compiled(x).numpy(), [4, 9])
     assert compiled.status == "verified" and built == [candidate]

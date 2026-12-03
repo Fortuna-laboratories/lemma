@@ -41,7 +41,7 @@ def lemma_step():
     opt = optim.Adam(model.parameters(), lr=0.001)
 
     # The same function as examples/untyped.py, so it finds the same cached, proven CUDA.
-    @lm.compile
+    @lm.compile(model="openai/gpt-5.4", effort="high")
     def step(x, y):
         opt.zero_grad()
         loss = F.cross_entropy(model(x), y)

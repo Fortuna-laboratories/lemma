@@ -1,41 +1,50 @@
 """Ask an LLM, through the pi CLI, for a proposal on a specialization miss."""
+from dataclasses import dataclass
 import inspect
+import json
+import math
 import os
+import re
+from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import textwrap
+from threading import Timer
+import warnings
 
-from . import clang, cuda, kernels
-
-
-def _retry(rejected):
-    """The part of the prompt that hands back what the verifier refused. Each
-    request is a fresh conversation, so the last candidate is sent in full."""
-    if not rejected:
-        return ""
-    last, why = rejected[-1]
-    earlier = "".join(f"- {r.splitlines()[0]}\n" for _, r in rejected[:-1])
-    return f"""
-This is attempt {len(rejected) + 1}. The verifier refused your previous CUDA, so it did not run.
-{"Earlier attempts were refused for:" + chr(10) + earlier if earlier else ""}Your previous CUDA:
-
-{last}
-
-Why the verifier refused it:
-
-{why}
-
-Fix that and return the whole corrected translation unit.
-"""
+from . import clang, cuda, gpu, kernels
 
 
-def _propose_kernels_per_tensor(fn, ir, baseline, rejected=()):
+@dataclass(frozen=True)
+class Options:
+    model: str
+    effort: str
+    token_budget: int | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValueError("model must be a nonempty Pi model name")
+        if self.effort not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise ValueError("effort must be off, minimal, low, medium, high, xhigh, or max")
+        if self.token_budget is not None and (type(self.token_budget) is not int or self.token_budget <= 0):
+            raise ValueError("token_budget must be a positive number of output tokens")
+
+
+class AgentCapabilityWarning(UserWarning):
+    """The Pi invocation lacks terminal access or GPU profiling tools."""
+
+
+def _source(fn):
     try:
-        source = textwrap.dedent(inspect.getsource(fn))
+        return textwrap.dedent(inspect.getsource(fn))
     except (OSError, TypeError):
-        source = "(Python source unavailable)"
-    prompt = f"""Optimize the following Lemma function for this traced specialization.
-Return only the full candidate CUDA translation unit, without Markdown or commentary.
+        return "(Python source unavailable)"
+
+
+def _instructions():
+    if not clang.available():
+        return f"""Optimize the following Lemma function for this traced specialization.
 Use the equations in spec.lm as the correctness reference. Preserve every output
 and its name. Try to fuse intermediates and reduce memory traffic or arithmetic.
 Follow the syntax of spec.cu exactly where possible.
@@ -47,31 +56,8 @@ guarded out[i] store per kernel. Use its explicit constant loop bounds and index
 expressions; derivatives of the baseline must not need CUDA libraries or intrinsics.
 
 {cuda.__doc__}
-
-Python function:
-{source}
-
-spec.lm:
-{ir}
-
-spec.cu:
-{baseline}
-""" + _retry(rejected)
-    return _request(prompt)
-
-
-def propose(fn, ir, baseline, rejected=()):
-    """CUDA for one specialization. `rejected` lists earlier (candidate, reason) pairs the verifier refused."""
-    if not clang.available():
-        # Without clang only the older format can be read back: one kernel per tensor.
-        return _propose_kernels_per_tensor(fn, ir, baseline, rejected)
-    try:
-        source = textwrap.dedent(inspect.getsource(fn))
-    except (OSError, TypeError):
-        source = "(Python source unavailable)"
-    prompt = f"""Write fast CUDA for the following Lemma function, for this traced specialization.
-Return only the full CUDA translation unit, without Markdown or commentary.
-
+"""
+    return f"""Write fast CUDA for this traced specialization.
 spec.lm says what every tensor equals and is the correctness reference. spec.cu is its
 naive lowering, one launch per tensor. Your CUDA replaces all of spec.cu. It is read back
 into equations, proved equal to spec.lm, and then compiled and run on the GPU exactly as
@@ -131,22 +117,12 @@ What the proof can follow, and what it cannot yet:
 The language your CUDA is read in:
 
 {kernels.__doc__}
-
-Python function:
-{source}
-
-spec.lm:
-{ir}
-
-spec.cu:
-{baseline}
-""" + _retry(rejected)
-    return _request(prompt)
+"""
 
 
-def propose_control(ir):
-    return _request(f"""Optimize the first function in the following structured tensor IR.
-Reduce repeated work across iterations. Return one JSON object with three required fields:
+def control_prompt(ir):
+    return f"""Optimize the first function in the following structured tensor IR.
+Reduce repeated work across iterations. The candidate is a JSON object with three required fields:
 "body": a string containing the replacement function body in ordinary indented Python syntax (no def).
 Use one outer for over a unit-stride range. You may peel initial iterations into
 straight-line code before the loop, guarded by a length comparison for short inputs.
@@ -166,57 +142,19 @@ where x is the input and i counts completed synchronized iterations. For example
 accumulator can denote x[:, i:i+3].sum(1). You may call original named helpers and index their results.
 If the original loop also updates carried tensor values, add an optional "reference_invariant"
 mapping those variables to value expressions in the same syntax.
-Return only JSON without markdown. A valid proposal must preserve every returned tensor.
+A valid proposal must preserve every returned tensor.
 
 Structured IR:
 {ir}
-""")
+"""
 
 
-def command() -> list[str]:
-    """The pi command a proposal is asked with: print mode, no tools, nothing saved.
-    pi picks the provider and model it is set up with; LEMMA_LLM_MODEL overrides the model."""
-    # No context files, extensions or skills either: the model sees only the prompt.
-    argv = ["pi", "-p", "--no-tools", "--no-session", "--no-context-files", "--no-extensions", "--no-skills"]
-    if os.environ.get("LEMMA_LLM_MODEL"):
-        argv += ["--model", os.environ["LEMMA_LLM_MODEL"]]
-    # pi puts piped input before its first prompt, so the long prompt goes on stdin.
-    return argv + ["--", "Answer the request above exactly as it asks."]
-
-
-def name() -> str:
-    """Who wrote a proposal, for report.txt."""
-    model = os.environ.get("LEMMA_LLM_MODEL")
-    return f"pi ({model})" if model else "pi"
-
-
-def _request(prompt):
-    # Run in an empty directory, so the agent finds no project to read.
-    with tempfile.TemporaryDirectory() as work:
-        r = subprocess.run(
-            command(), input=prompt, text=True, cwd=work, capture_output=True,
-            timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
-        )
-    if r.returncode != 0:
-        why = next((line for line in r.stderr.splitlines() if line.strip() and not line.startswith(" ")), "")
-        why = why.removeprefix("Warning: ").removesuffix(" See:")
-        if "No models available" in r.stderr or "No API key" in r.stderr:
-            raise OSError("pi has no model to ask: run `pi` and /login, or set an API key such as ANTHROPIC_API_KEY")
-        raise OSError(f"pi failed: {why or f'exit status {r.returncode}'}")
-    reply = r.stdout.strip()
-    # Models asked for bare code often wrap it in one Markdown fence anyway.
-    lines = reply.splitlines()
-    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
-        reply = "\n".join(lines[1:-1]).strip()
-    return reply
-
-
-def propose_native(stages):
-    return _request(f"""Schedule these native GPU stages for low latency, using one CUDA block.
+def native_prompt(stages):
+    return f"""Schedule these native GPU stages for low latency, using one CUDA block.
 Each stage computes one fixed tensor equation with a thread-strided loop over element_count.
 The template compiler offers phase<stage_id,...>();: all listed stages execute between two
 uniform CTA barriers, so every prerequisite must belong to a strictly earlier phase.
-Return only the full schedule template:
+The candidate must be a full schedule template:
 __launch_bounds__(THREADS) void schedule() {{
   phase<...>();
   ...
@@ -225,8 +163,154 @@ Choose THREADS from 32,64,128,256,512,1024 for the small tensor extents on RTX 5
 List every stage exactly once. Batch independent jobs to reduce barrier overhead, while
 limiting peak shared memory. You may use local arithmetic or scripts to schedule and check
 the DAG. The validator rejects missing stages, races, and reusing a slot that is still live.
-No comments, markdown, preprocessor, ellipses, or arbitrary C++ in the reply.
+Use only the schedule template syntax.
 
 Stage dependencies and tensor sizes:
 {stages}
-""")
+"""
+
+
+class KernelTools:
+    """One Pi run. Only the compiler owns the snapshot that submit_kernel can accept."""
+
+    def __init__(self, check):
+        self.check = check
+        self.last_valid = None
+        self.submitted_source = None
+        self.last_error = ""
+
+    def call(self, name, source=None):
+        if name == "submit_kernel":
+            if self.last_valid is None:
+                return False, "No passing check yet. Call check_kernel first."
+            self.submitted_source = self.last_valid
+            return True, "Submission saved. You can keep optimizing and submit again."
+        if name != "check_kernel":
+            raise ValueError(f"Unknown kernel tool: {name}")
+        try:
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError("Supply the complete candidate to check_kernel.")
+            detail = self.check(source)
+        except Exception as e:  # a failed check is feedback, including backend/prover diagnostics
+            self.last_error = str(e) or type(e).__name__
+            return False, self.last_error
+        self.last_valid = source
+        return True, detail or "PASS"
+
+
+def generate(directory, options, prompt, check, *, prepare_workspace=None):
+    """Wait for Pi to finish, then return its latest explicit submission."""
+    directory = Path(directory).resolve()
+    sessions = directory / "pi-sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=sessions))
+    (work / "transcript").mkdir()
+    if prepare_workspace:
+        prepare_workspace(work)
+    prompt += """
+Call check_kernel with the full candidate to get verification feedback. You can check as often
+as useful within your budget. A failed check leaves the last passing candidate available.
+Call submit_kernel() to save the last passing check. You can keep working and submit again.
+If you prefer an earlier version, check that exact version again before submitting it.
+Finish normally when satisfied. Lemma uses your latest explicit submission when you stop.
+Ending with only text, a file, or a passing check makes compilation fail.
+"""
+    if options.token_budget is not None:
+        prompt += f"This session has a budget of {options.token_budget} model output tokens.\n"
+    tools = KernelTools(check)
+    try:
+        _run_pi(work, options, prompt, tools, workspace=bool(prepare_workspace))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        if tools.submitted_source is None:
+            raise OSError(f"Pi ended without submitting a kernel ({work}): {e}") from e
+    if tools.submitted_source is None:
+        why = f" Last failed check: {tools.last_error}" if tools.last_error else ""
+        raise ValueError(f"Pi ended without submitting a kernel ({work}).{why}")
+    transcripts = list((work / "transcript").glob("*.jsonl"))
+    if len(transcripts) != 1:
+        raise OSError(f"Pi did not leave a unique resumable session in {work}")
+    return tools.submitted_source, transcripts[0].relative_to(directory).as_posix()
+
+
+def _capabilities(workspace):
+    if not workspace:
+        reason = "Pi has no terminal in this proposal mode. For flat CUDA, LEMMA_PI_WORKSPACE=1 enables shell profiling."
+    elif not shutil.which("bash"):
+        reason = "Pi's terminal tool requires bash, which is missing from PATH."
+    elif os.environ.get("LEMMA_DEVICE") == "cpu" or not gpu.available():
+        reason = "GPU profiling is unavailable for this Pi workspace: Lemma is using the CPU."
+    elif not any(shutil.which(tool) for tool in ("ncu", "nsys")):
+        reason = "Neither ncu nor nsys is on PATH for Pi. check_kernel can still time CUDA."
+    else:
+        return
+    warnings.warn(reason, AgentCapabilityWarning, stacklevel=3)
+
+
+def _dialogue(process, prompt, tools):
+    """Pi's RPC extension dialogs carry tool arguments and their compiler-owned results."""
+    def send(record):
+        process.stdin.write(json.dumps(record).encode() + b"\n")
+        process.stdin.flush()
+
+    send({"type": "prompt", "message": prompt})
+    failure = budget_stop = None
+    for line in process.stdout:
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "extension_ui_request":
+            if event["method"] == "editor" and event["title"] in ("check_kernel", "submit_kernel"):
+                ok, message = tools.call(event["title"], event.get("prefill"))
+                send({"type": "extension_ui_response", "id": event["id"],
+                      "value": json.dumps({"ok": ok, "message": message})})
+            elif event["method"] == "setStatus" and event.get("statusKey") == "lemma-budget":
+                budget_stop = event.get("statusText")
+            elif event["method"] in ("editor", "input", "select", "confirm"):
+                send({"type": "extension_ui_response", "id": event["id"], "cancelled": True})
+        elif kind == "response":
+            if not event["success"]:
+                raise OSError(event.get("error", "Pi rejected the RPC command"))
+            if event.get("data", {}).get("disposition") == "handled":
+                break  # Pi handled the prompt without starting a run
+        elif kind == "message_end" and event["message"].get("role") == "assistant":
+            failure = event["message"].get("errorMessage")  # a later turn may recover
+        elif kind == "agent_settled":
+            break
+    if budget_stop or failure:
+        raise OSError(budget_stop or failure)
+
+
+def _run_pi(work, options, prompt, tools, *, workspace):
+    _capabilities(workspace)
+    enabled = "check_kernel,submit_kernel" + (",read,write,edit,bash" if workspace else "")
+    argv = ["pi", "--mode", "rpc", "--tools", enabled, "--no-mcp", "--no-context-files",
+            "--no-extensions", "--extension", str(Path(__file__).with_name("kernel_tools.ts")),
+            "--no-skills", "--session-dir", str(work / "transcript"),
+            "--model", options.model, "--thinking", options.effort]
+    env = dict(os.environ, LEMMA_PI_OUTPUT_TOKENS=str(options.token_budget or 0))
+    timeout = float(os.environ["LEMMA_LLM_TIMEOUT"]) if "LEMMA_LLM_TIMEOUT" in os.environ else None
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("LEMMA_LLM_TIMEOUT must be a positive number of seconds")
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        argv, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, env=env,
+    ) as process:
+        timer = Timer(timeout, process.kill) if timeout is not None else None
+        if timer:
+            timer.start()
+        try:
+            _dialogue(process, prompt, tools)
+            process.stdin.close()  # orderly RPC shutdown flushes session history
+            if process.wait(timeout=10) != 0:
+                errors.seek(0)
+                raise OSError(errors.read().decode(errors="replace").strip() or f"Pi exited with code {process.returncode}")
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            if re.search(r"(?:does not support|unsupported) (?:tool|function)|"
+                         r"(?:tool|function) calling (?:is )?not supported", str(e), re.I):
+                warnings.warn("The selected Pi model or provider rejected tool use.", AgentCapabilityWarning)
+            if timer and not timer.is_alive():
+                raise TimeoutError("Pi reached its session time limit") from e
+            raise
+        finally:
+            if timer:
+                timer.cancel()
+            if process.poll() is None:
+                process.kill()

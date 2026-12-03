@@ -10,8 +10,8 @@ in the core calculus: the spec.
 The spec is lowered naively to the flat IR and written next to your code
 (`.lemma/<name>-<hash>/`). If `candidate.cu` is present, the compiler lifts it
 to the same IR and derives a certificate for any changed equations. Bend
-checks the certificate before admission. An unproved candidate goes back to
-the LLM with the reason, and if none is proved the call raises.
+checks the certificate before admission. Pi may check and submit repeatedly.
+Compilation uses the last explicit submission after the agent stops.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from types import CodeType
 
 import numpy as np
 
-from . import control, control_frontend, core, types
+from . import control, control_frontend, core, llm, types
 from .control_compile import ControlKernel
 from .core import Def, IRead, Input, Program, Read
 from .tensor import Tensor, Trace, Value
@@ -308,7 +308,8 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn, *, fuse=False, loops=True):
+    def __init__(self, fn, *, fuse=False, loops=True, options):
+        self.pi_options = options
         self.fn = fn
         self.fuse = fuse
         self.loops = loops
@@ -386,7 +387,7 @@ class Compiled:
         if general is not None:
             previous = self.last
             kernel = (previous if isinstance(previous, ControlKernel) and previous.matches(general, bound)
-                      else ControlKernel(self.fn, general))
+                      else ControlKernel(self.fn, general, self.pi_options))
             # Previously supplied CUDA still goes through the flat CUDA lifter
             # and proof gate, including candidates stored under the old hash.
             supplied = os.path.join(verify.kernel_dir(self.fn, kernel), "candidate.cu")
@@ -398,19 +399,20 @@ class Compiled:
                 except (NotImplementedError, RecursionError):
                     if explicit:
                         if kernel is previous:
-                            kernel = ControlKernel(self.fn, general)
+                            kernel = ControlKernel(self.fn, general, self.pi_options)
                         kernel.detail += " (supplied CUDA requires a flat trace)"
                         return kernel.run(bound), kernel
                 else:
                     old = os.path.join(verify.kernel_dir(self.fn, traced[1]), "candidate.cu")
                     if explicit or os.path.isfile(old):
-                        verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old)
+                        verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old,
+                                      options=self.pi_options)
                         return traced
             if kernel is previous:
                 return kernel.run(bound), kernel
             return control_compile.install(self.fn, bound, kernel)
         out, k = self._trace(args, kwargs, bound, cells)
-        verify.attach(k, self.fn, fuse=self.fuse)
+        verify.attach(k, self.fn, fuse=self.fuse, options=self.pi_options)
         return out, k
 
     @property
@@ -595,8 +597,12 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, fuse=False, loops=True):
-    """Compile a function, preserving supported control flow. loops=False requests a flat trace."""
+def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, fuse=False, loops=True):
+    """Compile a function, preserving supported control flow unless loops=False.
+    model and effort select the Pi model and thinking level for new proposals.
+    token_budget optionally limits output tokens per session, checked between turns.
+    """
+    options = llm.Options(model, effort, token_budget)
     if fn is None:
-        return lambda function: Compiled(function, fuse=fuse, loops=loops)
-    return Compiled(fn, fuse=fuse, loops=loops)
+        return lambda function: Compiled(function, fuse=fuse, loops=loops, options=options)
+    return Compiled(fn, fuse=fuse, loops=loops, options=options)

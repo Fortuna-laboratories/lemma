@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from proposal import supply_agent
 import lemma as lm
-from lemma import llm, loop_claim, prove, structured_proposal
+from lemma import verify, loop_claim, prove, structured_proposal
 from conftest import HAVE_BEND, close
 
 
@@ -57,9 +58,9 @@ def test_one_product_certificate_for_empty_singleton_and_long_inputs(monkeypatch
     def proposal(source):
         requests.append(source)
         return json.dumps(hint)
-    monkeypatch.setattr(llm, 'propose_control', proposal)
+    supply_agent(monkeypatch, proposal)
     monkeypatch.setenv('LEMMA_LLM', '1')
-    compiled = lm.compile(all_rows)
+    compiled = lm.compile(all_rows, model="test/model", effort="high")
     for n in (0, 1, 2, 17):
         x = lm.tensor(rng.normal(size=(2, n, 3)))
         observed = compiled(x)
@@ -81,13 +82,13 @@ def test_bad_proposal_cannot_pass_on_matching_sample(monkeypatch, defect):
         hint['body'] = hint['body'].replace('x[:, 0]', 'x[:, 0] + x[:, 0]')
     else:
         hint['body'] = hint['body'].replace('range(1, x.shape[1])', 'range(1, x.shape[1] - 1)')
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(hint))
+    supply_agent(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     # At length one with zero input, all four candidates return exactly the reference output.
-    kernel = lm.compile(all_rows)
-    observed = kernel(lm.zeros(1, 1, 2))
-    assert len(observed) == 1
-    assert kernel.last.relational_candidate is None and kernel.status == 'reference', kernel.last.detail
+    kernel = lm.compile(all_rows, model="test/model", effort="high")
+    with pytest.raises(verify.Rejected, match="without submitting"):
+        kernel(lm.zeros(1, 1, 2))
+    assert kernel.last is None
 
 
 def test_a_false_peel_hint_cannot_change_what_is_proved(monkeypatch):
@@ -95,10 +96,10 @@ def test_a_false_peel_hint_cannot_change_what_is_proved(monkeypatch):
     wrong count: the claim is stated over the two programs, so it is the same claim and still derived."""
     right, wrong = peeled(), peeled()
     wrong['align']['reference']['peel'] = 0
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(wrong))
+    supply_agent(monkeypatch, lambda _: json.dumps(wrong))
     monkeypatch.setenv('LEMMA_LLM', '1')
     monkeypatch.setenv('LEMMA_STRICT', '1')
-    kernel = lm.compile(all_rows)
+    kernel = lm.compile(all_rows, model="test/model", effort="high")
     assert len(kernel(lm.zeros(1, 1, 2))) == 1
     assert kernel.last.relational_candidate is not None and kernel.status == 'verified', kernel.last.detail
     candidate, _ = structured_proposal.decode(kernel.spec, json.dumps(right))
@@ -118,9 +119,9 @@ def test_peeled_window_proves_state_at_shifted_cutpoint(monkeypatch, rng):
         'for j in range(4, x.shape[1]):')
     hint['align']['reference']['peel'] = 1
     hint['invariant']['total'] = {'value': 'x[:, i+1:i+4].sum(1)'}
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(hint))
+    supply_agent(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    compiled = lm.compile(rolling_sum.replay)
+    compiled = lm.compile(rolling_sum.replay, model="test/model", effort="high")
     for n in (1, 3, 4, 5, 12):
         x = lm.tensor(rng.normal(size=(1, n, 3)))
         observed = compiled(x)
@@ -151,12 +152,16 @@ def test_reference_accumulator_is_also_proved(monkeypatch, rng, bad_reference_cl
     }
     if bad_reference_claim:
         hint['reference_invariant']['total']['value'] = 'x[:, i:i+2].sum(1)'
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(hint))
+    supply_agent(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    f = lm.compile(incremental)
+    f = lm.compile(incremental, model="test/model", effort="high")
     x = lm.tensor(rng.normal(size=(1, 7, 2)))
+    if bad_reference_claim:
+        with pytest.raises(verify.Rejected, match="without submitting"):
+            f(x)
+        return
     observed = f(x)
-    assert (f.last.relational_candidate is not None) == (not bad_reference_claim), f.last.detail
+    assert f.last.relational_candidate is not None, f.last.detail
     for got, want in zip(observed, incremental(x), strict=True):
         close(got, want.numpy())
 
@@ -180,9 +185,9 @@ def test_full_windows_include_the_last_input_row(monkeypatch, rng):
         'invariant': {'total': {'value': 'x[:, i:i+2].sum(1)'},
                       'rows': {'history': 'out'}},
     }
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(hint))
+    supply_agent(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    f = lm.compile(full_windows)
+    f = lm.compile(full_windows, model="test/model", effort="high")
     for n in (0, 1, 2, 3, 10):
         x = lm.tensor(rng.normal(size=(1, n, 2)))
         observed = f(x)
@@ -199,9 +204,9 @@ def test_kv_histories_remain_aligned_after_first_token(monkeypatch, rng):
     hint = json.loads(path.read_text())
     hint['align'] = {side: {'loop': name, 'peel': 1}
                      for side, name in zip(('reference', 'candidate'), hint['align'], strict=True)}
-    monkeypatch.setattr(llm, 'propose_control', lambda _: json.dumps(hint))
+    supply_agent(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    replay = lm.compile(transformer.replay)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
     layer = transformer.TransformerLayer(4, 3, 6)
     for n in (0, 1, 5):
         x = lm.tensor(rng.normal(size=(1, n, 4)))

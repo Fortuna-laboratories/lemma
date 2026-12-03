@@ -40,7 +40,7 @@ def test_constant_with_singular_derivative_is_held_fixed():
 def test_checked_backward_during_tracing():
     model = nn.Linear(2, 1)
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def derivative(x):
         y = model(x).relu().sum()
         y.backward(check=True)

@@ -9,7 +9,7 @@ import lemma as lm
 from lemma import cuda, gpu
 
 
-@lm.compile(fuse=True)
+@lm.compile(fuse=True, model="openai/gpt-5.4", effort="high")
 def row_energy(x):
     return (x * x).sum(1)
 
