@@ -313,6 +313,76 @@ def test_blocks_do_not_wait_for_each_other():
     rejected(src, "blocks do not wait for each other")
 
 
+READ_THEN_WRITE = """// lemma: shape tmp 128
+// lemma: launch first grid 2 block 64
+// lemma: launch second grid GRID block BLOCK
+__global__ void first(float* tmp, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    tmp[i] = 2.0f * b[i];
+}
+__global__ void second(float* o, float* tmp, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = tmp[100];
+    __syncthreads();
+    tmp[i] = 0.0f;
+    o[i] = b[i] + v;
+}
+"""
+
+WRITTEN_TWICE = """// lemma: shape tmp 128
+// lemma: launch only grid GRID block BLOCK
+// lemma: launch out grid 1 block 128
+__global__ void only(float* tmp, const float* b) {
+BODY
+}
+__global__ void out(float* o, const float* tmp) {
+    o[threadIdx.x] = tmp[threadIdx.x];
+}
+"""
+EACH_ITS_OWN = """    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    tmp[i] = 0.0f;
+    __syncthreads();
+    tmp[i] = 2.0f * b[i];"""
+ONE_BLOCK_THEN_THE_OTHER = """    if (blockIdx.x < 1) {
+        tmp[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+    if (blockIdx.x < 1) {
+    } else {
+        tmp[threadIdx.x] = 2.0f * b[threadIdx.x];
+    }"""
+
+
+def _launched(src, grid, block, body=""):
+    return src.replace("GRID", str(grid)).replace("BLOCK", str(block)).replace("BODY", body)
+
+
+def test_a_barrier_does_not_hold_back_another_block():
+    """`__syncthreads()` waits for the threads of one block. In a launch of several blocks,
+    one block can be past the barrier while another has not reached it. So global memory
+    that a phase read is not overwritten by a later phase: here block 1 could clear
+    tmp[100] before block 0 reads it. With a single block the barrier orders every thread,
+    and the same text is read."""
+    outs = {"o": (128,)}
+    rejected(_launched(READ_THEN_WRITE, 2, 64), "read before a barrier and written after it", outs)
+    prog, _ = lifted(_launched(READ_THEN_WRITE, 1, 128), outs)
+    assert text(prog)[-1] == "def o[v0:128] = b[v0] + tmp[100]"
+
+
+@pytest.mark.parametrize("body", [EACH_ITS_OWN, ONE_BLOCK_THEN_THE_OTHER], ids=["its own element", "another block's"])
+def test_two_phases_of_several_blocks_do_not_write_the_same_memory(body):
+    """Which store lands last depends on which block runs last: block 1 can finish both of
+    its phases before block 0 starts. The reader does not tell a thread rewriting its own
+    element from one rewriting another block's, and refuses both."""
+    outs = {"o": (128,)}
+    rejected(_launched(WRITTEN_TWICE, 2, 64 if body is EACH_ITS_OWN else 128, body), "written twice in a launch of 2 blocks", outs)
+
+
+def test_one_block_may_write_the_same_memory_in_two_phases():
+    prog, _ = lifted(_launched(WRITTEN_TWICE, 1, 128, EACH_ITS_OWN), {"o": (128,)})
+    assert text(prog)[-1] == "def o[v0:128] = tmp_2[v0]"
+
+
 def test_every_block_has_its_own_shared_memory():
     """Two blocks of two lanes: each block squares its row of m, then sums what it holds."""
     body = """    __shared__ float h[2];

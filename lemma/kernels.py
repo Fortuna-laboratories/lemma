@@ -88,7 +88,10 @@ What makes the reading sound:
   every thread: at the top level of the kernel, outside branches, or at the
   top level of the body of a loop over tiles. A value is read only from a
   phase before the one that wrote it; a phase that reads and writes the same
-  stretch of a buffer is refused. In a loop over tiles every iteration has
+  stretch of a buffer is refused. A barrier holds back the threads of one
+  block only: in a launch of several blocks, memory that is not `__shared__`
+  is not written after an earlier phase read it, nor written by two phases.
+  In a loop over tiles every iteration has
   its own copy of the `__shared__` memory the loop stores, as every block
   has: an iteration reads what the same iteration stored, which the barrier
   at the end of the body makes true, and nothing reads it after the loop. Between blocks
@@ -359,6 +362,7 @@ class _Kernel:
         self.frames = [_Frame("top")]
         self.stores: list[_Store] = []
         self.loads: list[tuple[str, int, int]] = []
+        self.earlier: list[tuple[str, int, int]] = []    # global memory read in the phases that have ended
         self.nested = 0             # inside a loop, a branch or a call: no barrier here
         self.uniform = True         # every thread is still running
         self.exited = False
@@ -875,6 +879,13 @@ class _Kernel:
             for name, a, b in self.loads:
                 if name == buf.name and a < hi and lo < b:
                     self.fail(f"{buf.name.split('@')[0]} is read and written between the same two barriers")
+            if self.grid > 1 and not buf.shared:
+                # A barrier holds back the threads of one block only. Another block may
+                # still be in the phase that read this memory, so it is not overwritten.
+                for name, a, b in self.earlier:
+                    if name == buf.name and a < hi and lo < b:
+                        self.fail(f"{buf.name} is read before a barrier and written after it in a launch of "
+                                  f"{self.grid} blocks, and blocks do not wait for each other")
             claimed.append((buf.name, lo, hi))
             pending.append((buf, lo, hi, shape, order, s))
         for buf, lo, hi, shape, order, s in pending:
@@ -884,6 +895,10 @@ class _Kernel:
                     kept.append(r)
                 elif not (lo <= r.lo and r.hi <= hi):
                     self.fail(f"a store overwrites part of what {r.name} holds")
+                elif r.launch == self.launch and self.grid > 1 and not buf.shared:
+                    # Which of the two stores lands last depends on which block runs last.
+                    self.fail(f"{buf.name} is written twice in a launch of {self.grid} blocks, and blocks "
+                              "do not wait for each other")
             if buf.name in self.L.out_shapes and (buf.written is not None or (lo, hi) != (0, buf.size)):
                 self.fail(f"the output {buf.name} is written once, whole, by a single store")
             name = self.L.name(buf)
@@ -900,6 +915,7 @@ class _Kernel:
             self.L.defs.append(d)
             buf.regions = kept + [Region(lo, hi, name, d.shape, self.launch)]
             buf.written = self.launch
+        self.earlier.extend(load for load in self.loads if not self.L.buffers[load[0]].shared)
         self.stores, self.loads = [], []
 
     def cover(self, s: _Store) -> tuple[int, list[tuple[str, int]]]:
