@@ -10,7 +10,7 @@ import lemma as lm
 from lemma import clang
 import lemma.nn.functional as F
 from examples.granite import Granite, highest
-from examples.granite_weights import Config, random_weights
+from examples.granite_weights import Config, random_weights, read_weights
 
 from conftest import HAVE_BEND
 
@@ -192,3 +192,42 @@ def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
         assert counts == launches, (name, counts)
     assert len(model.blocks[0][2].kernels) == 2 and len(model.logits.kernels) == 2
     assert len(model.blocks[0][1].last.ir.defs) == 61 and len(model.blocks[0][0].last.ir.defs) == 52
+
+
+def write_safetensors(path, tensors):
+    """A safetensors file: eight bytes of header length, a JSON header, the raw tensors."""
+    import json
+    import struct
+    header, blobs, offset = {}, [], 0
+    for name, (dtype, values) in tensors.items():
+        raw = values.tobytes()
+        header[name] = {"dtype": dtype, "shape": list(values.shape), "data_offsets": [offset, offset + len(raw)]}
+        blobs.append(raw)
+        offset += len(raw)
+    text = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(text)) + text + b"".join(blobs))
+
+
+def test_the_checkpoint_reader_joins_files_and_renames_the_experts(tmp_path, rng):
+    """The checkpoint is two files in bfloat16, with the experts under the names of an older
+    `transformers`. The reader returns float32 under the names the model uses."""
+    def bf16(a):                    # the upper half of a float32
+        return (a.view(np.uint32) >> 16).astype("<u2")
+
+    p = "model.layers.0.block_sparse_moe."
+    gate_up = rng.normal(size=(3, 4, 2)).astype(np.float32)
+    down = rng.normal(size=(3, 2, 2)).astype(np.float32)
+    router = rng.normal(size=(3, 2)).astype(np.float32)
+    norm = rng.normal(size=(2,)).astype(np.float32)
+    write_safetensors(tmp_path / "model-00001-of-00002.safetensors",
+                      {p + "input_linear.weight": ("BF16", bf16(gate_up)), "model.norm.weight": ("F32", norm)})
+    write_safetensors(tmp_path / "model-00002-of-00002.safetensors",
+                      {p + "output_linear.weight": ("BF16", bf16(down)), p + "router.layer.weight": ("BF16", bf16(router))})
+    got = read_weights(sorted(str(f) for f in tmp_path.glob("*.safetensors")))
+    assert set(got) == {p + "experts.gate_up_proj", p + "experts.down_proj", p + "router.weight", "model.norm.weight"}
+    rounded = lambda a: (a.view(np.uint32) & 0xFFFF0000).view(np.float32)
+    np.testing.assert_array_equal(got[p + "experts.gate_up_proj"], rounded(gate_up))
+    np.testing.assert_array_equal(got[p + "experts.down_proj"], rounded(down))
+    np.testing.assert_array_equal(got[p + "router.weight"], rounded(router))
+    np.testing.assert_array_equal(got["model.norm.weight"], norm)
+    assert all(a.dtype == np.float32 for a in got.values())

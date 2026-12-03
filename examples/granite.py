@@ -17,8 +17,6 @@ them in ordinary Python, the way the next token is chosen from the logits:
 The numbers enter `experts` as an index input, like token ids enter an embedding, and the
 weights of the mixture (the softmax over the 8 chosen scores) are computed inside it.
 
-    PYTHONPATH=. python -m examples.granite
-
 Positions and the key/value cache are as in examples/qwen.py.
 """
 import numpy as np

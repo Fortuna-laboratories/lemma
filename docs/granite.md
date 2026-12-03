@@ -1,6 +1,6 @@
 # Running a pretrained mixture of experts: Granite 3.1 1B-A400M
 
-[Granite 3.1 1B-A400M](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-base) is a 1.33B-parameter decoder from IBM: 24 pre-norm blocks of width 1024 with RMSNorm, rotary positions and grouped-query attention (16 query heads over 8 key/value heads), and in place of one MLP a mixture of 32 experts, each a gated SiLU MLP of width 512. A router scores the experts for every token, the 8 with the highest scores run, and their outputs are added with the softmax of those 8 scores as weights. A token therefore uses about 400M of the parameters. It is the smallest mixture-of-experts language model that standard `transformers` runs, and in FP32 it takes 5.3 GB. [The model in Lemma](../examples/granite.py) · [The same model in PyTorch](../examples/torch_granite.py)
+[Granite 3.1 1B-A400M](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-base) is a 1.33B-parameter decoder from IBM: 24 pre-norm blocks of width 1024 with RMSNorm, rotary positions and grouped-query attention (16 query heads over 8 key/value heads), and in place of one MLP a mixture of 32 experts, each a gated SiLU MLP of width 512. A router scores the experts for every token, the 8 with the highest scores run, and their outputs are added with the softmax of those 8 scores as weights. A token therefore uses about 400M of the parameters. It is the smallest pretrained mixture-of-experts language model I found that standard `transformers` runs, and in FP32 it takes 5.3 GB. [The model in Lemma](../examples/granite.py) · [The same model in PyTorch](../examples/torch_granite.py)
 
 This page follows [the one on Qwen](qwen.md), which has the parts the two models share: positions as data, the key/value cache of fixed length, the rotary halves, and how the kernels read weights.
 
@@ -50,15 +50,15 @@ A decode step is 243 launches and 24 choices on the host; the naive lowering wou
 for (int j = 0; j < 8; j++) total += t14[t * 8 + j] * ed[(t * 32 + chosen[t * 8 + j]) * 1024 + n];
 ```
 
-That is four times the arithmetic and a sixth of the memory traffic. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `ed` at `chosen[t, j]` and arrives at the specification's sum.
+That is four times the arithmetic, for a sixth of the weights read (32 matrices in place of 192). Which of the two forms is faster has not been timed. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `ed` at `chosen[t, j]` and arrives at the specification's sum.
 
 Each candidate lifts in a few hundredths of a second and is proved in 0.1 to 5.4 seconds with `LEMMA_STRICT=1`.
 
 ## Checking it
 
-With random weights, at the real widths:
+So far with random weights only:
 
-- the toy model equals Hugging Face's `GraniteMoeForCausalLM` loaded with the same weights (logits within 5e-8), and an independent NumPy model in the tests;
-- on the GPU with the proved kernels, the decode path's logits are within 6e-7 of the NumPy model and the prompt pass's within 1.5e-5 (largest logit 17), with the same experts chosen in every block.
+- at toy size, the model equals Hugging Face's `GraniteMoeForCausalLM` loaded with the same weights (logits within 5e-8), and an independent NumPy model in the tests;
+- at the real widths, on the GPU with the proved kernels, the decode path's logits are within 6e-7 of that NumPy model and those of a 24-token prompt pass within 1.5e-5 (largest logit 17), with the same experts chosen in every block.
 
-With the pretrained weights and against Hugging Face's own run: not done yet. Neither are the timings.
+The pretrained weights have not been loaded yet, so nothing here has been compared with Hugging Face's own run of the real model, and nothing has been timed. The prompt-pass kernels are written for exactly 24 tokens.
