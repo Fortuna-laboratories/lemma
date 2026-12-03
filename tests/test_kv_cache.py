@@ -48,7 +48,7 @@ def strict(monkeypatch):
 
 
 @needs_bend
-@pytest.mark.parametrize("n", [5, 8])
+@pytest.mark.parametrize("n", [2, 5, 8])
 def test_replay_is_proved_from_prefill_cuda(n, rng, strict):
     spec, inputs = spec_of(n, rng)
     candidate, _ = kernels.lift(saved(n), spec)

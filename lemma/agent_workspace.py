@@ -32,6 +32,8 @@ def propose(directory, options, fn, kernel, refused=None):
 
     workspace = os.environ.get("LEMMA_PI_WORKSPACE") == "1"
     prompt = llm._instructions()
+    if getattr(kernel, "rows", None) is not None:
+        prompt += llm.LOOPS
     if workspace:
         prompt += f"""
 Read function.py for context and spec.lm for the equations.

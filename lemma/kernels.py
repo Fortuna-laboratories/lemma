@@ -990,6 +990,8 @@ class _Kernel:
                 self.fail(f"{fixed.split('#')[0]} is changed inside the loop whose range it sets")
         a, b = _constant(start), _constant(stop)
         trip = None if a is None or b is None else max(0, -(-(b - a) // stride))
+        if trip == 0:
+            return                  # C runs no iteration: its start and its bound were read, its body is not
         stores, barrier = self._effects(body)
         if stores and trip is None and self.whole() is not None and start == self.env["%lane"]:
             self.split()                    # each block strides over its own lanes
@@ -1259,7 +1261,7 @@ class _Kernel:
                 self.fail(f"a loop from {start} up to a bound set by the thread, which may be below {start}")
             trip = self.upper(count)            # the longest loop any thread runs
             if trip < 1:
-                self.fail("a loop needs at least one iteration")
+                return                          # no thread runs an iteration: the loop does nothing
             size = core.literal(ipoly.expr(count))
         elif trip < 1:
             self.fail("a loop needs at least one iteration")
@@ -1271,8 +1273,15 @@ class _Kernel:
             # an accumulator of a loop around this one is poisoned here, and is still a float
             if not isinstance(self.env.get(t), Expr) and self.env.get(t) is not _POISON:
                 raise _Unroll(f"{self.who}: the loop assigns {t}, which is not a float with a value")
-        counter = self.variable(trip)
-        k = next(iter(counter))[0].name
+        if isinstance(size, int):
+            counter = self.variable(trip)
+            k = next(iter(counter))[0].name
+        else:
+            # A varying number of terms, at most `trip`. Where that is 1 the counter is 0 for
+            # the one thread that runs an iteration, and the sum still has one term or none.
+            k = self.L.fresh()
+            self.ranges[k] = trip
+            counter = {(IVar(k),): 1} if trip > 1 else {}
         # What each accumulator held before the loop stays in scope under its own key, so
         # that a change of variables while the loop is read reaches it as well.
         start_of = {t: f"%start{len(self.frames)}#{t}" for t in targets}

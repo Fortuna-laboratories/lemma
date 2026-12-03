@@ -24,11 +24,31 @@ def benchmark(fn, inputs, synchronize=lambda: None):
     return statistics.median(times)
 
 
-def lemma_run(inputs, weights):
-    raise SystemExit(
-        "The Lemma side of this benchmark is withdrawn. It timed CUDA that Lemma generated from a saved "
-        "loop rewrite, not CUDA an LLM wrote; that generator is deleted. It comes back when the LLM's "
-        "own CUDA for `replay` is proved and measured. Run --backend torch for the PyTorch figures.")
+def lemma_run(inputs, weights, model, effort):
+    """Lemma on `replay`, as the README shows it. The CUDA that runs is what the LLM wrote for
+    this function inside `lm.compile`, proved equal to it, or that same text from the cache of
+    an earlier run. No CUDA comes from this repository or from Lemma itself."""
+    import lemma as lm
+    from lemma import gpu
+    from examples.transformer import TransformerLayer, replay
+
+    layer = TransformerLayer(features=16, head=8, hidden=32)
+    for name in ("q", "k", "v", "out", "up", "down"):
+        getattr(layer, name).weight.assign(lm.tensor(weights[name]))
+    compiled = lm.compile(replay, model=model, effort=effort)
+
+    def run(x):
+        return np.stack([row.numpy() for row in compiled(lm.tensor(x), layer)], axis=1)
+
+    first = run(inputs[0])      # on a cold cache the LLM writes the CUDA here and Bend proves it
+    kernel = compiled.last
+    if compiled.status != "verified" or not isinstance(kernel.executor, gpu.GpuProgram):
+        raise SystemExit(f"replay did not get proved CUDA on the GPU ({compiled.status}: {kernel.detail}), "
+                         "so there is nothing of Lemma's to time.")
+    print(f"Lemma: {kernel.detail}; {len(kernel.ir.defs)} equations; candidate in {kernel.dir}")
+    host = benchmark(run, list(inputs))
+    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+    return first
 
 
 def torch_run(inputs, weights):
@@ -97,13 +117,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=["lemma", "torch", "both"], default="both")
     parser.add_argument("--output", help="Save the final outputs for a cross-environment comparison")
+    parser.add_argument("--model", default="openai/gpt-5.4", help="The pi model that writes the CUDA on a cold cache")
+    parser.add_argument("--effort", default="high")
     args = parser.parse_args()
     rng = np.random.default_rng(42)
     shapes = dict(q=(8, 16), k=(8, 16), v=(8, 16), out=(16, 8), up=(32, 16), down=(16, 32))
     weights = {k: rng.normal(0, s[1] ** -.5, s).astype("float32") for k, s in shapes.items()}
     inputs = rng.normal(size=(WARMUPS + SAMPLES, 2, 8, 16)).astype("float32")
     if args.backend in ("both", "lemma"):
-        result = lemma_result = lemma_run(inputs, weights)
+        result = lemma_result = lemma_run(inputs, weights, args.model, args.effort)
     if args.backend in ("both", "torch"):
         result = torch_run(inputs, weights)
     if args.backend == "both":

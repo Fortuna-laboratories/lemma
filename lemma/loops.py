@@ -153,9 +153,11 @@ class Ten:
 
 @dataclass(eq=False)
 class Seq:
-    """A sequence of rows: how many it has, and the row at a position."""
+    """A sequence of rows: how many it has, and the row at a position. `kind` is what
+    Python holds it in, a list or a tuple: the rows are the same, the value returned is not."""
     length: "int | Sym"
     at: object          # position (int or Sym) -> value
+    kind: str = "list"
 
 
 _EMPTY = Seq(0, None)           # `[]`, before a loop appends to it
@@ -406,7 +408,7 @@ class _Lower:
         if op in ("tuple", "list") and len(args) == 1:
             x = args[0]
             if isinstance(x, Seq):
-                return x
+                return x if x is _EMPTY or x.kind == op else Seq(x.length, x.at, op)
             if isinstance(x, tuple):
                 return _EMPTY if op == "list" and not x else x
         if op == "range":
@@ -634,6 +636,10 @@ def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:
         _equations_only.reset(token)
     if not isinstance(result, Seq) or result is _EMPTY or not isinstance(result.length, int) or result.length < 1:
         raise Unsupported("the function does not return a sequence of rows from its outermost loop")
+    if result.kind != "tuple":
+        # The kernel hands its rows back as a tuple. This is settled here, from the function's
+        # own text, because a call that finds proved CUDA does not run the loops to see.
+        raise Unsupported("the function returns its rows in a list, not as tuple(...)")
     # The rows of the result: the value its outermost loop appended, for every counter.
     scope = low.open(result.length)       # a whole number, checked above
     token = _equations_only.set(True)

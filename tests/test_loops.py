@@ -163,6 +163,21 @@ def test_equations_that_do_not_give_what_the_loops_give_are_not_used(rng, monkey
         np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
 
 
+def listed(x):
+    outputs = []
+    for row in x:
+        outputs.append(row + row)
+    return outputs
+
+
+def test_rows_returned_in_a_list_are_not_turned_into_a_tuple(rng):
+    """A compiled function returns a tensor or a tuple of tensors, and a kernel hands its rows
+    back as a tuple. The loop reading takes only `tuple(...)`, read from the function's text
+    and not from a run of it, so a list is the error it is everywhere else."""
+    with pytest.raises(TypeError, match="a tuple of tensors"):
+        lm.compile(listed, model="test/model", effort="high")(lm.tensor(rng.normal(size=(3, 2))))
+
+
 def test_what_is_not_read_faithfully_is_refused(rng):
     x = lm.tensor(rng.normal(size=(2, 4, 16)))
     # a mean along the prefix would average rows the prefix does not have

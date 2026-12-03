@@ -167,6 +167,37 @@ def test_a_loop_from_one_after_an_accumulator_that_starts_at_the_first_term(rng)
 
 
 @needs_clang
+def test_short_loops_are_read_as_c_runs_them(rng):
+    """With two rows the loop for the maximum runs once, for the second row only, and with
+    one row it runs for no thread. C runs both, so both are read: the first as a maximum of
+    one term or none, the second as nothing at all."""
+    two = PREFIX.replace("shape y 6", "shape y 2").replace("block 6", "block 2")
+    x, w = Input("x", (2, 3)), Input("w", (3,))
+    spec = core.normalize(Program([x, w], [
+        Def("y", ("j",), (2,), Sum("c", 3, Mul(Read("x", (J, C)), Read("w", (C,))))),
+        Def("total", ("t",), (2,), Sum("j", FIRST, Read("y", (J,)))),
+        Def("top", ("t",), (2,), Max("j", T, Read("y", (IConst(1),)), Read("y", (IConst(0),)))),
+    ], ["total", "top"]))
+    cand, _ = kernels.lift(two, spec)
+    assert core.print_def(cand.get("top")) == "def top[v0:2] = max[v1:v0](init=y[0], y[1])"
+    data = {"x": rng.normal(size=(2, 3)), "w": rng.normal(size=3)}
+    y = data["x"] @ data["w"]
+    np.testing.assert_allclose(core.run(cand, data)["top"], [y[0], max(y[0], y[1])])
+    np.testing.assert_allclose(core.run(cand, data)["total"], [y[0], y[0] + y[1]])
+    # one row: `for (int j = 0; j < t; j++)` has no iteration, and the maximum is y[0]
+    one = PREFIX.replace("shape y 6", "shape y 1").replace("block 6", "block 1")
+    spec1 = core.normalize(Program([Input("x", (1, 3)), Input("w", (3,))], [
+        Def("y", ("j",), (1,), Sum("c", 3, Mul(Read("x", (J, C)), Read("w", (C,))))),
+        Def("total", ("t",), (1,), Read("y", (IConst(0),))),
+        Def("top", ("t",), (1,), Read("y", (IConst(0),))),
+    ], ["total", "top"]))
+    cand1, _ = kernels.lift(one, spec1)
+    assert core.print_def(cand1.get("top")) == "def top[v0:1] = y[0]"
+    data = {"x": rng.normal(size=(1, 3)), "w": rng.normal(size=3)}
+    np.testing.assert_allclose(core.run(cand1, data)["total"], core.run(spec1, data)["total"])
+
+
+@needs_clang
 @pytest.mark.parametrize(("change", "why"), [
     (("j < t + 1", "j < t + 2"), "index may reach 6"),                       # the last thread would read past y
     (("j < t + 1; j++", "j < t + 1; j += 2"), "from a constant in steps of 1"),

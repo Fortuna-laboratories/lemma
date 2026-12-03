@@ -119,6 +119,25 @@ The language your CUDA is read in:
 """
 
 
+LOOPS = """
+spec.lm was read from the loops of the function, once for all of their iterations:
+- The first index of a tensor computed inside a loop is that loop's counter, and every
+  such tensor is written out for every counter, whether or not its value depends on it.
+  Your CUDA need not store that. Where an equation does not mention one of its tensor's
+  indices, the value is the same along that axis: compute it once and let every
+  iteration read the one copy. A function that redoes the same work on every growing
+  prefix of its input is usually far cheaper this way, and that is the saving to look for.
+- Private buffers that hold less than a tensor of spec.lm (one copy for every counter)
+  are named after what they hold, not after that tensor, and get their own shape line.
+- `sum[v4:v1 + 1](...)` is a sum over the first v1 + 1 terms, and `max[v4:v1](init=a, ...)`
+  the maximum of a and the first v1 terms. Write each as a loop whose bound is the thread's
+  own index: `for (int j = 0; j < t + 1; j++) s += ...;`, or from 1 after an accumulator
+  that starts at the first term. Keep the terms of such a loop as spec.lm has them; a
+  factor that does not depend on the loop's counter may be applied once, after the loop.
+- The function returns the rows of `ret` as a tuple: ret[r] is its r-th tensor.
+"""
+
+
 class KernelTools:
     """One Pi run. Only the compiler owns the snapshot that submit_kernel can accept."""
 
