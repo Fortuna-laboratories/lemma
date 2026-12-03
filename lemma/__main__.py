@@ -72,7 +72,7 @@ def check_bend():
     from . import prove
     path = prove.bend_binary()
     if path is None:
-        return MISSING, "not found; only kernels whose equations are identical to the spec are accepted"
+        return MISSING, "not found; Codex is not asked, since nothing it writes could be proved"
     version = _run(path, "version")
     return (OK, f"{version} ({path})") if version else (MISSING, f"{path} does not run")
 

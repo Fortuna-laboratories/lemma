@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import prove
+from lemma import prove, verify
 
 # the binary lemma itself would use: $LEMMA_BEND, `bend` on PATH, or ~/.bend/bin/bend
 HAVE_BEND = prove.bend_binary() is not None
@@ -16,6 +16,8 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LEMMA_QUIET", "1")
     monkeypatch.setenv("LEMMA_DEVICE", "cpu")
     monkeypatch.setenv("LEMMA_LLM", "0")
+    # Tests that turn the LLM on replace it with a stub, so Codex need not be installed.
+    monkeypatch.setattr(verify, "llm_ready", lambda: True)
     # The reference and gradient oracles in the legacy suite use FP64 tolerances.
     monkeypatch.setenv("LEMMA_DTYPE", "float64")
     lm.manual_seed(0)

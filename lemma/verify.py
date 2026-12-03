@@ -115,6 +115,12 @@ def _close(a: dict, b: dict, names) -> str | None:
     return None
 
 
+def llm_ready() -> bool:
+    """Whether the LLM can be asked: the Codex CLI is installed, and Bend, without which nothing
+    it writes could be proved. Otherwise, as with LEMMA_LLM=0, cached CUDA or the reference runs."""
+    return shutil.which("codex") is not None and prove.bend_binary() is not None
+
+
 def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     """Find, verify and install a candidate for a freshly traced kernel."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
@@ -148,7 +154,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
-    ask = d is not None and os.environ.get("LEMMA_LLM", "1") != "0"
+    ask = d is not None and os.environ.get("LEMMA_LLM", "1") != "0" and llm_ready()
     budget = int(os.environ.get("LEMMA_LLM_ATTEMPTS", 3))
     rejected: list[tuple[str, str]] = []      # (candidate, why the verifier refused it)
     asked = 0
