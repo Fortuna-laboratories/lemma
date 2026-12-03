@@ -9,8 +9,9 @@
 # is a DAG in topological order by construction: there is no way to write a
 # cycle or a forward reference. `Input{id, ..}` reads a real input tensor.
 #
-# A defined tensor is a function of a list of indices, one for each of its
-# axes, so it may have any number of them. An input has at most four.
+# A real tensor, an input or a defined one, is a function of a list of
+# indices, one for each of its axes, so it may have any number of them. An
+# index input has at most two.
 import Base
 import ./Prelude.bend as P
 
@@ -29,7 +30,7 @@ type IList is Data:
 
 type Exp is Data:
   Const{id: Nat}
-  Input{id: Nat, i0: IExp, i1: IExp, i2: IExp, i3: IExp}
+  Input{id: Nat, at: IList}
   Local{back: Nat, at: IList}
   Add{a: Exp, b: Exp}
   Mul{a: Exp, b: Exp}
@@ -60,7 +61,7 @@ def index(~ix: Nat -> Nat -> Nat -> Nat, ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat 
     case IOp{code, a, b}: io(code, index(~ix, ~io, ~n, a, env), index(~ix, ~io, ~n, b, env))
     case IRead{id, i0, i1}: ix(id, index(~ix, ~io, ~n, i0, env), index(~ix, ~io, ~n, i1, env))
 
-# The indices a definition is read at.
+# The indices a real tensor is read at.
 def indices(~ix: Nat -> Nat -> Nat -> Nat, ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat -> Nat,
             es: IList, +env: +List<Nat>) -> +List<Nat>:
   match es:
@@ -71,14 +72,13 @@ def indices(~ix: Nat -> Nat -> Nat -> Nat, ~io: Nat -> Nat -> Nat -> Nat, ~n: Na
 # `back` places below at the indices `at`. Every other symbol is the abstract
 # real model the proofs are stated over.
 def eval(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~fn: Nat -> R -> R, ~c: Nat -> R,
-         ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R, ~ix: Nat -> Nat -> Nat -> Nat,
+         ~t: Nat -> +List<Nat> -> R, ~ix: Nat -> Nat -> Nat -> Nat,
          ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat -> Nat,
          ~look: Nat -> +List<Nat> -> R, e: Exp, +env: +List<Nat>) -> R:
   match e:
     case Const{id}: c(id)
-    case Input{id, i0, i1, i2, i3}:
-      t(id, index(~ix, ~io, ~n, i0, env), index(~ix, ~io, ~n, i1, env),
-            index(~ix, ~io, ~n, i2, env), index(~ix, ~io, ~n, i3, env))
+    case Input{id, at}:
+      t(id, indices(~ix, ~io, ~n, at, env))
     case Local{back, at}:
       look(back, indices(~ix, ~io, ~n, at, env))
     case Add{a, b}:
@@ -107,7 +107,7 @@ def eval(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~fn: Nat 
 # places below the top. Each definition is evaluated over the ones before it,
 # with `at` as the values of its own index variables.
 def value(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~fn: Nat -> R -> R, ~c: Nat -> R,
-          ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R, ~ix: Nat -> Nat -> Nat -> Nat,
+          ~t: Nat -> +List<Nat> -> R, ~ix: Nat -> Nat -> Nat -> Nat,
           ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat -> Nat,
           +defs: Defs, back: Nat, +at: +List<Nat>) -> R:
   match defs back:
@@ -129,7 +129,7 @@ def shift(off: Nat, j: Nat) -> Nat:
 # place equals the definition's body, read over d. `off` counts the
 # definitions already passed, so d is indexed from the top of the program.
 def Holds(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~fn: Nat -> R -> R, ~c: Nat -> R,
-          ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R, ~ix: Nat -> Nat -> Nat -> Nat,
+          ~t: Nat -> +List<Nat> -> R, ~ix: Nat -> Nat -> Nat -> Nat,
           ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat -> Nat,
           ~d: Nat -> +List<Nat> -> R, defs: Defs, k: Nat, +off: Nat) -> Type:
   match defs k:
@@ -180,7 +180,7 @@ law ext:
   for ~neg: R -> R
   for ~fn: Nat -> R -> R
   for ~c: Nat -> R
-  for ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R
+  for ~t: Nat -> +List<Nat> -> R
   for ~ix: Nat -> Nat -> Nat -> Nat
   for ~io: Nat -> Nat -> Nat -> Nat
   for ~n: Nat -> Nat
@@ -194,7 +194,7 @@ law ext:
 def ext(R, add, mul, neg, fn, c, t, ix, io, n, f, g, same, e, env):
   match e:
     case Const{id}: {==}
-    case Input{id, i0, i1, i2, i3}: {==}
+    case Input{id, at}: {==}
     case Local{back, at}:
       same(back, indices(~ix, ~io, ~n, at, env))
     case Add{a, b}:
@@ -259,7 +259,7 @@ law climb:
   for ~neg: R -> R
   for ~fn: Nat -> R -> R
   for ~c: Nat -> R
-  for ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R
+  for ~t: Nat -> +List<Nat> -> R
   for ~ix: Nat -> Nat -> Nat -> Nat
   for ~io: Nat -> Nat -> Nat -> Nat
   for ~n: Nat -> Nat
@@ -279,7 +279,7 @@ def climb(R, add, mul, neg, fn, c, t, ix, io, n, newer, older, j, at):
 # Equation k of `older` holds for the values of the whole program, where
 # `newer` holds the definitions above `older`.
 def below(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~fn: Nat -> R -> R, ~c: Nat -> R,
-          ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R, ~ix: Nat -> Nat -> Nat -> Nat,
+          ~t: Nat -> +List<Nat> -> R, ~ix: Nat -> Nat -> Nat -> Nat,
           ~io: Nat -> Nat -> Nat -> Nat, ~n: Nat -> Nat,
           +older: Defs, +k: Nat, +newer: Defs) ->
     Holds(~R, ~add, ~mul, ~neg, ~fn, ~c, ~t, ~ix, ~io, ~n,
@@ -316,7 +316,7 @@ law solves:
   for ~neg: R -> R
   for ~fn: Nat -> R -> R
   for ~c: Nat -> R
-  for ~t: Nat -> Nat -> Nat -> Nat -> Nat -> R
+  for ~t: Nat -> +List<Nat> -> R
   for ~ix: Nat -> Nat -> Nat -> Nat
   for ~io: Nat -> Nat -> Nat -> Nat
   for ~n: Nat -> Nat

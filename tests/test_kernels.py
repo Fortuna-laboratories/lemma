@@ -583,6 +583,51 @@ def test_a_product_tiled_in_both_directions_derives_its_claim(monkeypatch):
     assert not prove.check(spec, wrong).ok
 
 
+# y = x * w + x for an input and an output of five axes, w along the last. The kernel reads x
+# at its flat position and takes the index of w from that position.
+WIDE = """// lemma: launch f grid 3 block 16
+__global__ void f(float* y, const float* x, const float* w) {
+    int i = blockIdx.x * 16 + threadIdx.x;
+    y[i] = x[i] * (w[i % 2] + 1.0f);
+}
+"""
+
+
+def wide_spec():
+    shape, at = (2, 2, 3, 2, 2), tuple(core.IVar(f"v{k}") for k in range(5))
+    x = core.Read("x", at)
+    y = Def("y", tuple(v.name for v in at), shape, core.Add(core.Mul(x, core.Read("w", (at[4],))), x))
+    return Program([Input("x", shape), Input("w", (2,))], [y], ["y"])
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+def test_a_kernel_with_five_axes_in_and_out_derives_its_claim(monkeypatch):
+    """An input and an output are read at a list of indices, one for each axis, like any tensor."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = wide_spec()
+    cand, plan = kernels.lift(WIDE, spec)
+    assert text(cand) == ["def y[v0:2, v1:2, v2:3, v3:2, v4:2] = x[v0, v1, v2, v3, v4] * (w[v4] + 1.0)"]
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    # w read along the fourth axis is another program, and has no proof
+    wrong, _ = kernels.lift(WIDE.replace("w[i % 2]", "w[i / 2 % 2]"), spec)
+    assert text(wrong) == ["def y[v0:2, v1:2, v2:3, v3:2, v4:2] = x[v0, v1, v2, v3, v4] * (w[v3] + 1.0)"]
+    assert not prove.check(spec, wrong).ok
+
+
+def test_the_gpu_runs_five_axes_as_they_were_read(monkeypatch):
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    cand, plan = kernels.lift(WIDE, wide_spec())
+    rng = np.random.default_rng(5)
+    inputs = {"x": rng.normal(size=(2, 2, 3, 2, 2)).astype(np.float32), "w": rng.normal(size=2).astype(np.float32)}
+    got = gpu.GpuProgram(WIDE, cand, plan=plan)(inputs)["y"].reshape(2, 2, 3, 2, 2)
+    np.testing.assert_allclose(got, inputs["x"] * inputs["w"] + inputs["x"], rtol=2e-5, atol=2e-6)
+
+
 @pytest.mark.parametrize("source", [TILED, TILED_2D], ids=["strips", "grid"])
 def test_the_gpu_runs_the_tiled_product_as_it_was_read(source, monkeypatch):
     from lemma import gpu

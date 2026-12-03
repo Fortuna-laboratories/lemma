@@ -42,9 +42,9 @@ DROPPED = ret_kernel("a[r * 4 + c] * a[r * 4 + c]")
 WRONG_OPERAND = ret_kernel("(a[r * 4 + c] + b[c]) * b[c]")
 DISTRIBUTED = ret_kernel("a[r * 4 + c] * a[r * 4 + c] + b[c] * a[r * 4 + c]")
 
-# the two tensors as the laws name them: t(id, i0, i1, i2, i3)
-A_ = "t(0n, v0, v1, 0n, 0n)"
-B_ = "t(1n, v1, 0n, 0n, 0n)"
+# the two tensors as the laws name them: t(id, [indices])
+A_ = "t(0n, [v0, v1])"
+B_ = "t(1n, [v1])"
 BY_REFL = "{==}"
 BY_ADD_COMM = f"%add_comm({A_}, {B_}) : {{mul(add({A_}, {B_}), {A_}) == mul(_, {A_}) : R}}\n  {{==}}"
 BY_DISTRIB = (f"%mul_comm({A_}, {B_}) : {{mul(add({A_}, {B_}), {A_}) == add(mul({A_}, {A_}), _) : R}}\n"
@@ -119,11 +119,24 @@ def test_laws_refuse_what_they_cannot_state():
     k = trace()
     with pytest.raises(prove.Unsupported, match="does not compute ret"):
         prove.laws(k.ir, core.Program(k.ir.inputs, [k.ir.defs[0]], k.ir.outputs))
-    k5 = trace(lambda a: a * 2.0, lm.rand(2, 2, 2, 2, 2))
-    with pytest.raises(prove.Unsupported, match="5 axes"):
-        prove.laws(k5.ir, k5.ir)
-    r = prove.check(k5.ir, k5.ir, "")
+    wide = core.Input("k", (2, 2, 2), "index", 3)
+    k3 = core.Program([*k.ir.inputs, wide], k.ir.defs, k.ir.outputs)
+    with pytest.raises(prove.Unsupported, match="3 axes"):
+        prove.laws(k3, k3)
+    r = prove.check(k3, k3, "")
     assert not r.ok and "unsupported" in r.reason
+
+
+@needs_bend
+def test_a_traced_function_of_five_axes_is_proved(monkeypatch):
+    """An input and an output may have any number of axes."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    k5 = trace(lambda a: a * 2.0, lm.rand(2, 2, 2, 2, 2))
+    twice = core.Program(k5.ir.inputs, [core.Def(d.name, d.vars, d.shape, core.Mul(d.body.b, d.body.a))
+                                        for d in k5.ir.defs], k5.ir.outputs)
+    assert "t(0n, [v0, v1, v2, v3, v4])" in prove.laws(k5.ir, twice).text
+    r = prove.check(k5.ir, twice)
+    assert r.ok and r.claim, r.reason
 
 
 def test_laws_refuse_a_claimed_tensor_of_another_shape():

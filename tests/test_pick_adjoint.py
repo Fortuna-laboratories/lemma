@@ -21,10 +21,10 @@ def _check(scatter, gather):
     # Tensor/size ordinals are assigned by the same law generator used in production.
     em = prove._Emitter(scatter, gather)
     label = f"ix({em.xid['labels']}n, v0, 0n)"
-    seed = f"t({em.tid['upstream']}n, v0, 0n, 0n, 0n)"
+    seed = f"t({em.tid['upstream']}n, [v0])"
     width = f"n({em.sid[scatter.input('labels').bound]}n)"
-    row = f"~(+j => t({em.tid['direction']}n, v0, j, 0n, 0n))"
-    selected = f"t({em.tid['direction']}n, v0, {label}, 0n, 0n)"
+    row = f"~(+j => t({em.tid['direction']}n, [v0, j]))"
+    selected = f"t({em.tid['direction']}n, [v0, {label}])"
     params = ", ".join(laws.params + laws.vars["ret"])
     # The upstream cotangent is 1 * seed because the scalar loss sums the rows.
     proof = f"""import Base

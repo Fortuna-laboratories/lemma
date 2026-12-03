@@ -120,7 +120,7 @@ def test_no_accept_without_bend(monkeypatch):
         assert not prove.check(SPEC, CAND).ok
 
 
-# -- a defined tensor has as many axes as it needs ---------------------------------------------------
+# -- a real tensor has as many axes as it needs ------------------------------------------------------
 
 def five_axes(tile=2, by=2):
     """y[i, j, c] = x[i, c] * w[j], directly and through a private tensor with five axes: the
@@ -140,7 +140,7 @@ def five_axes(tile=2, by=2):
 @needs_bend
 def test_a_private_tensor_with_five_axes_derives_its_claim(monkeypatch):
     """A definition is read at a list of indices, one for each axis, so it may have any number of
-    them. Inputs and outputs still have at most four: the obligations name them with four."""
+    them."""
     monkeypatch.setenv("LEMMA_STRICT", "1")
     spec, cand = five_axes()
     assert same_outputs(spec, cand, x=np.arange(12.0).reshape(4, 3), w=np.arange(4.0) + 1)
@@ -154,12 +154,57 @@ def test_a_private_tensor_with_five_axes_derives_its_claim(monkeypatch):
     assert not prove.check(wrong_spec, wrong).ok
 
 
-def test_an_output_with_five_axes_is_refused():
-    wide = Def("y", ("a", "b", "c", "d", "e"), (2, 2, 2, 2, 2), Read("x", (IVar("a"), IVar("b"))))
-    p = Program([Input("x", (2, 2))], [wide], ["y"])
-    with pytest.raises(prove.Unsupported, match="5 axes"):
-        prove.laws(p, p)
-    assert not prove.check(p, p).ok
+FIVE = ("a", "b", "c", "d", "e")
+
+
+def wide(read=FIVE, out=FIVE):
+    """Five axes from end to end: s = x * w[e] and y = s + x, for an input x, a private s and an
+    output y of five axes each. The candidate commutes both and keeps s under its name. It reads
+    x's axes in the order `read` and names y's axes in the order `out`."""
+    shape = (2, 2, 3, 2, 2)
+    inputs = (Input("x", shape), Input("w", (2,)))
+    at = tuple(IVar(v) for v in FIVE)
+    x, w = Read("x", at), Read("w", (IVar("e"),))
+    spec = program(Def("s", FIVE, shape, Mul(x, w)), Def("y", FIVE, shape, Add(Read("s", at), x)), inputs=inputs)
+    mine = Read("x", tuple(IVar(v) for v in read))
+    cand = program(Def("s", FIVE, shape, Mul(w, mine)), Def("y", out, shape, Add(mine, Read("s", at))),
+                   inputs=inputs)
+    return spec, cand
+
+
+WIDE_DATA = {"x": np.arange(48.0).reshape(2, 2, 3, 2, 2), "w": np.array([3.0, 5.0])}
+
+
+@needs_bend
+def test_an_input_and_an_output_with_five_axes_derive_their_claim(monkeypatch):
+    """An input is read at a list of indices too, and so is what the obligations name: inputs,
+    outputs and the private tensors a proof is cut at."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec, cand = wide()
+    assert same_outputs(spec, cand, **WIDE_DATA)
+    stated = prove.claim(spec, cand)
+    five = "K.ICons{K.IVar{0n}, K.ICons{K.IVar{1n}, K.ICons{K.IVar{2n}, K.ICons{K.IVar{3n}, K.ICons{K.IVar{4n}, K.INil{}}}}}}"
+    assert f"K.Input{{0n, {five}}}" in stated.text and "[v0, v1, v2, v3, v4])" in stated.text
+    result = prove.check(spec, cand)
+    assert result.ok and result.claim, result.reason
+    # and with the private tensor as a cut: the obligations then name s itself, at five indices
+    flat = prove._proof_programs(spec, cand)
+    obligations = prove._laws(*flat, cuts=True)
+    assert "eq_s" in obligations.names and "add(t(2n, [v0, v1, v2, v3, v4]), " in obligations.text
+    cut = prove.strict(prove._symbolic(*flat, obligations, True, None, 120))
+    assert cut.ok and cut.claim, cut.reason
+
+
+@needs_bend
+@pytest.mark.parametrize("wrong", [{"read": ("b", "a", "c", "d", "e")}, {"out": ("b", "a", "c", "d", "e")},
+                                   {"read": ("a", "b", "c", "e", "d")}])
+def test_five_axes_in_another_order_are_refused(wrong):
+    """Two axes of the same length exchanged, in the read of the input or in the output."""
+    spec, cand = wide(**wrong)
+    assert not same_outputs(spec, cand, **WIDE_DATA)
+    assert not prove.check(spec, cand).ok
+    flat = prove._proof_programs(spec, cand)
+    assert not prove._symbolic(*flat, prove._laws(*flat, cuts=True), True, None, 120).ok
 
 
 # -- what the claim cannot say is refused ----------------------------------------------------------
@@ -179,8 +224,10 @@ REFUSED = {
                                                       Def("y", ("i",), (3,), Read("s", (I,)))),
     "a definition read with too many indices": program(Def("s", ("i",), (3,), row_sum(X)),
                                                        Def("y", ("i",), (3,), Read("s", (I, I)))),
-    "an input with five axes": program(Def("y", ("i",), (3,), Read("x", (I, I, I, I, I))),
-                                       inputs=(Input("x", (3, 3, 3, 3, 3)),)),
+    "an input with five axes read with four indices": program(Def("y", ("i",), (3,), Read("x", (I, I, I, I))),
+                                                              inputs=(Input("x", (3, 3, 3, 3, 3)),)),
+    "an index input with three axes": program(Def("y", ("i",), (3,), Read("a", (core.IRead("k", (I, I, I)),))),
+                                              inputs=(Input("a", (3,)), Input("k", (3, 3, 3), "index", 3))),
     "a maximum over nothing": unary(Max("j", 0, A, B)),
     "a sum over a negative range": unary(Sum("j", -1, A)),
     "a constant that is not a real number": unary(Mul(A, Const(float("nan")))),
