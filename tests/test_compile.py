@@ -1288,10 +1288,11 @@ def test_a_missing_pi_or_bend_raises(monkeypatch):
     """Without the LLM or the prover nothing can be written and proved: the call says which is missing."""
     from lemma import verify
     monkeypatch.delenv("LEMMA_LLM")
-    monkeypatch.setattr(verify, "llm_ready", lambda: False)
-    monkeypatch.setattr(verify, "llm_missing", lambda: "pi is not installed")
+    monkeypatch.setattr(verify, "llm_ready", lambda: verify.llm_missing() is None)
+    monkeypatch.setattr(verify.shutil, "which", lambda name: None if name == "pi" else "/bin/" + name)
     compiled = lm.compile(lambda x: x * x)
-    with pytest.raises(verify.Rejected, match="pi is not installed"):
+    with pytest.raises(verify.Rejected, match="pi is not installed") as e:
         compiled(T([2.]))
+    assert "curl -fsSL https://pi.dev/install.sh | sh" in str(e.value)
     monkeypatch.setenv("LEMMA_LLM", "0")
     close(lm.compile(lambda x: x + x)(T([2.])), [4.])

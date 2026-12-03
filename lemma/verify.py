@@ -115,15 +115,25 @@ def _close(a: dict, b: dict, names) -> str | None:
     return None
 
 
+INSTALL = {
+    "Bend": "curl -fsSL https://bend-lang.com/install.sh | sh",
+    "pi": "curl -fsSL https://pi.dev/install.sh | sh   (then run `pi` and /login)",
+}
+
+
 def llm_missing() -> str | None:
-    """What keeps the LLM from being asked: the pi CLI, or Bend, without which nothing it writes
-    could be proved. Then only cached CUDA can run; without it the call raises `Rejected`."""
+    """What keeps the LLM from being asked, and how to install it: the pi CLI, or Bend,
+    without which nothing it writes could be proved. Then only cached CUDA can run;
+    without it the call raises `Rejected` with this text."""
     bend = prove.bend_binary()
-    if shutil.which("pi") is None:
-        return "pi is not installed"
-    if bend is None or shutil.which(bend) is None:
-        return "Bend is not installed"
-    return None
+    missing = [name for name, absent in (("Bend", bend is None or shutil.which(bend) is None),
+                                         ("pi", shutil.which("pi") is None)) if absent]
+    if not missing:
+        return None
+    verb = "is" if len(missing) == 1 else "are"
+    lines = "".join(f"\n  {INSTALL[name]}" for name in missing)
+    return (f"{' and '.join(missing)} {verb} not installed. Install {'it' if len(missing) == 1 else 'them'} with:"
+            f"{lines}\nor set LEMMA_LLM=0 to run on the reference interpreter instead.")
 
 
 def llm_ready() -> bool:
@@ -218,7 +228,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         _install(kernel, spec, "gpu", lines, "naive kernels")
     elif os.environ.get("LEMMA_LLM", "1") != "0" and not llm_ready():
         kernel.status, kernel.detail = "rejected", (
-            f"no CUDA was written: {llm_missing()} (see `lemma doctor`; LEMMA_LLM=0 runs the reference instead)")
+            f"no CUDA was written: {llm_missing()}")
     else:
         kernel.status, kernel.detail = "reference", "no candidate"
     lines.append(f"status: {kernel.status} ({kernel.detail})")

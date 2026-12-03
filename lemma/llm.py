@@ -180,6 +180,8 @@ def _request(prompt):
     if r.returncode != 0:
         why = next((line for line in r.stderr.splitlines() if line.strip() and not line.startswith(" ")), "")
         why = why.removeprefix("Warning: ").removesuffix(" See:")
+        if "No models available" in r.stderr or "No API key" in r.stderr:
+            raise OSError("pi has no model to ask: run `pi` and /login, or set an API key such as ANTHROPIC_API_KEY")
         raise OSError(f"pi failed: {why or f'exit status {r.returncode}'}")
     reply = r.stdout.strip()
     # Models asked for bare code often wrap it in one Markdown fence anyway.

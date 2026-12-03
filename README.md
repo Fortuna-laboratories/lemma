@@ -53,18 +53,14 @@ Setup, design notes, the compilation pipeline and the trust boundaries are in [d
 
 # Get started
 
-One script installs what Lemma needs outside Python and checks it:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Francesco215/lemma/main/install.sh | sh
-```
-
-Run it inside a uv project and it offers to add Lemma to it. Otherwise add Lemma to a project with [uv](https://docs.astral.sh/uv/):
+Add Lemma to a project with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv init my-project && cd my-project
 uv add "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
 ```
+
+Lemma also needs [Bend](https://github.com/bendlang/bend) and [pi](https://pi.dev), which are not Python packages. If one is missing, Lemma says so in the terminal and prints the command that installs it.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)

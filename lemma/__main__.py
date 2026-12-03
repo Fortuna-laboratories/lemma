@@ -20,7 +20,7 @@ OK, MISSING = "ok", "missing"
 HINTS = {
     "cupy": 'pip install cupy-cuda13x nvidia-cuda-nvrtc nvidia-cuda-runtime   (CUDA 12: the -cu12 ones)',
     "clang": "pip install libclang (a dependency of lemma)",
-    "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
+    "bend": "curl -fsSL https://bend-lang.com/install.sh | sh",
     "pi": "curl -fsSL https://pi.dev/install.sh | sh, then run `pi` and /login\n"
           "         (or set an API key such as ANTHROPIC_API_KEY)",
 }
