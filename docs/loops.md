@@ -17,7 +17,7 @@ rows = filter_rows(lm.ones(8, 3), lm.zeros(3))
 print(filter_rows.spec.text())
 ```
 
-The IR contains one fold. Its body reads a row, updates the state, and appends the output. A `while` loop keeps its guard, which can read a scalar tensor with `.item()`. Calls refer to function definitions by number, so a recursive function keeps its base case and recursive call. For branching recursion the interpreter saves pending work on an explicit stack, and it reuses the frame for tail calls. A function compiled with its loops kept runs on the CPU interpreter. Nothing of it reaches a GPU: Lemma writes no CUDA, and the LLM's CUDA is read only against a flat trace so far.
+The IR contains one fold. Its body reads a row, updates the state, and appends the output. A `while` loop keeps its guard, which can read a scalar tensor with `.item()`. Calls refer to function definitions by number, so a recursive function keeps its base case and recursive call. For branching recursion the interpreter saves pending work on an explicit stack, and it reuses the frame for tail calls. A function compiled with its loops kept, like this one, runs on the CPU interpreter: each row needs the one before it, and that is not read as equations yet. A loop whose iterations do not carry a value into the next is read once for all iterations and gets CUDA from the LLM (see the transformer replay below). Lemma itself writes no CUDA in either case.
 
 The backend keeps each loop in the executable graph and writes the structured specification to `control.lm`. When the verifier compares a loop with a transformed graph, Bend can check that they take equivalent steps along every finite path. A single certificate then covers every iteration count and every input value. A change to a guard, a live value or a return edge can invalidate it.
 
@@ -33,9 +33,13 @@ The compiler keeps the loop over `end`, the loop over query positions inside the
 
 ### What runs
 
-`replay` compiled as written keeps its loops and runs on the CPU interpreter, with the status `reference`. Lemma generates no CUDA for it, and the LLM is not asked to rewrite the loop in Python: the only thing an LLM writes for Lemma is CUDA, and only its CUDA is checked against a specification. With `LEMMA_DEVICE=gpu` the call raises `lemma.verify.Rejected` instead of moving to the CPU quietly.
+`replay` compiled as written is read once for all iterations of its loops (`lemma/loops.py`). Every tensor computed inside a loop gets that loop's counter as a leading axis, and the attention over a prefix becomes sums and a maximum over the first `t + 1` rows: `sum[v4:v1 + 1](...)`. That is 45 equations at every length, where unrolling gives 616 at 8 tokens. The reading is trusted, so it is naive: nothing is hoisted or shared, and a slice or a position it cannot show to fit at every iteration is refused. On each call that runs the loops, the equations are also evaluated and compared with what the loops returned.
 
-With `loops=False` the function is unrolled at the called shape into tensor equations, the LLM writes CUDA for them, and the flat gate checks that CUDA ([flat-compilation.md](flat-compilation.md)). Each sequence length is then its own specification.
+The LLM writes CUDA against those equations, the CUDA reader lifts it (a loop `for (int j = 0; j < t + 1; j++)` is a sum of `t + 1` terms), and Bend derives the claim. For CUDA that projects each token once and lets row `t` attend to the first `t + 1` rows, the claim holds the sizes of the layer and no row count: it is the same text at 3 tokens and at 24. [The CUDA pi wrote](../examples/.lemma/replay-aa13a69a0887/candidate.cu) for `replay(lm.rand(2, 8, 16), layer)` is one launch in which every output row computes its own attention over the rows seen so far.
+
+With no CUDA for it, `replay` runs as written on the CPU interpreter, with the status `reference`. With `LEMMA_DEVICE=gpu` and no proved CUDA the call raises `lemma.verify.Rejected` instead of moving to the CPU quietly. `loops=False` still unrolls the function at the called shape ([flat-compilation.md](flat-compilation.md)).
+
+A function whose loop carries a value from one iteration to the next (a running filter, the `cached` function that appends to lists it reads) is not read this way yet and stays on the interpreter.
 
 ### Comparing two loops, for every length
 

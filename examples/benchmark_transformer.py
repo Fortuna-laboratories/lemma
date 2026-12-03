@@ -46,8 +46,10 @@ def lemma_run(inputs, weights, model, effort):
         raise SystemExit(f"replay did not get proved CUDA on the GPU ({compiled.status}: {kernel.detail}), "
                          "so there is nothing of Lemma's to time.")
     print(f"Lemma: {kernel.detail}; {len(kernel.ir.defs)} equations; candidate in {kernel.dir}")
+    # What a call moves: the input goes up and the outputs come down. The weights went up on
+    # the first call and stay on the device, since the arrays a tensor holds never change.
     host = benchmark(run, list(inputs))
-    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, host input/outputs, weights on the GPU): {host:.4f} ms")
     return first
 
 
@@ -55,8 +57,8 @@ def torch_run(inputs, weights):
     import torch
     import torch.nn.functional as F
 
-    # Weights are explicit arguments so the host-to-host timing can upload them on every
-    # call, exactly as Lemma's native kernel packs its input and weights per call.
+    # Weights are explicit arguments so that one timing can upload them on every call and
+    # another can leave them on the device, as a Lemma call does after its first.
     def project(x, w):
         z = F.rms_norm(x, (x.shape[-1],), eps=1e-5)
         return F.linear(z, w["q"]), F.linear(z, w["k"]), F.linear(z, w["v"])
@@ -106,9 +108,15 @@ def torch_run(inputs, weights):
                 w = {name: value.to("cuda", non_blocking=True) for name, value in host_weights.items()}
                 return fn(x.to("cuda", non_blocking=True), w).cpu()
 
+            def input_and_outputs(x):
+                # what a Lemma call moves: the input up, the outputs down, the weights already there
+                return fn(x.to("cuda", non_blocking=True), gpu_weights).cpu()
+
             host = benchmark(host_to_host, host_inputs)
+            like = benchmark(input_and_outputs, host_inputs)
             resident = benchmark(lambda inp: fn(inp, gpu_weights), gpu_inputs, torch.cuda.synchronize)
             print(f"{label} ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+            print(f"{label} ({inputs.dtype}, host input/outputs, weights on the GPU): {like:.4f} ms")
             print(f"{label} ({inputs.dtype}, GPU-resident, for reference): {resident:.4f} ms")
         return eager.cpu().numpy()
 

@@ -299,6 +299,13 @@ def test_the_cache_that_goes_into_a_decode_step_is_spent(rng):
     step = lm.compile(transformer.decode_at, loops=False, model="test/model", effort="high")
     assert step(token, keys, values, position, layer)[1].numpy()[0].any()
     assert step.last.taken == ("keys", "values")
+    # the default, which keeps loops where there are any, reads this function the same way
+    plain = lm.compile(transformer.decode_at, model="test/model", effort="high")
+    k2, v2 = lm.zeros(8, 2, 8), lm.zeros(8, 2, 8)
+    plain(token, k2, v2, position, layer)
+    assert type(plain.last).__name__ == "Kernel" and plain.last.taken == ("keys", "values")
+    with pytest.raises(RuntimeError, match="passed to decode_at"):
+        k2.numpy()
     for spent in (keys, values):
         with pytest.raises(RuntimeError, match="passed to decode_at.*Use the tensor that call returned"):
             spent.numpy()
@@ -367,6 +374,10 @@ NOT_AN_UPDATE = {
         ("    ret0[i] = res[i] + s;\n}", "    ret0[i] = res[i] + s;\n}\n// lemma: launch again grid 1 block 16\n"
          "__global__ void again(float* keys, const int* position) {\n    int p = position[0];\n"
          "    keys[p * 16 + threadIdx.x] = 0.0f;\n}"), "one store, and it has one already"),
+    "the output of an update as a buffer of its own": (
+        ("    ret0[i] = res[i] + s;\n}", "    ret0[i] = res[i] + s;\n}\n// lemma: launch again grid 1 block 128\n"
+         "__global__ void again(float* ret1) {\n    ret1[threadIdx.x] = 0.0f;\n}"),
+        "ret1 is keys updated in place, and is passed as keys"),
     "an update of something that is not an input": (
         ("// lemma: update ret1 keys", "// lemma: update ret1 query"), "a real input of the same shape"),
     "an output named twice": (
@@ -432,6 +443,22 @@ def test_attention_before_the_store_reads_the_old_cache_and_is_not_proved(rng, s
     candidate, _ = kernels.lift(early, spec)
     assert "keys[v2, v0, v3]" in core.print_def(candidate.get("mixed"))        # the input, as it came in
     assert not prove.check(spec, candidate).ok
+
+
+def test_an_updated_input_is_updated_in_place_only_where_it_is_alone():
+    """Two tensors can hold one allocation on the device (`Tensor.assign`). A row stored
+    through one of them would show through the other, so the launcher updates an input
+    where it lies only if no other input of the call lies in the same bytes; otherwise it
+    works on a copy and the input stays as it was."""
+    from lemma.gpu import _alone
+
+    updated = {"keys": 128, "values": 128}
+    assert _alone(updated, {"keys": (1000, 1512), "values": (2000, 2512), "w": (3000, 3064)}) == {"keys", "values"}
+    assert _alone(updated, {"values": (2000, 2512)}) == {"values"}                     # keys comes from the host
+    assert _alone(updated, {"keys": (1000, 1512), "values": (1000, 1512)}) == set()    # the same tensor twice
+    assert _alone(updated, {"keys": (1000, 1512), "values": (2000, 2512), "w": (1500, 1600)}) == {"values"}
+    assert _alone(updated, {"keys": (1000, 1512), "values": (1512, 2024)}) == {"keys", "values"}   # side by side
+    assert _alone(updated, {"w": (0, 64)}) == set()
 
 
 def test_the_gpu_updates_the_cache_in_place_as_it_was_read(rng, monkeypatch):

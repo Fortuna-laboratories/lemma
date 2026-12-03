@@ -19,6 +19,15 @@ class Consumed(RuntimeError):
     """The elements were on the device and a later call updated them in place."""
 
 
+def _alone(updated, spans: dict) -> set:
+    """Which of the inputs a call updates lie on the device in memory that no other input
+    of the call lies in. `spans` gives, for every input that is on the device, the bytes it
+    occupies as (first, one past the last). Only these are updated where they are."""
+    return {name for name in updated if name in spans and not any(
+        other != name and first < spans[name][1] and spans[name][0] < last
+        for other, (first, last) in spans.items())}
+
+
 def available() -> bool:
     try:
         import cupy as cp
@@ -291,18 +300,28 @@ class GpuProgram:
             stream.synchronize()
             self.uploaded.clear()
             raise
-        # An updated input that an earlier call left on the device is updated where it is.
-        # One that comes from the host gets memory in this call's allocation, after the results.
-        brought = [n for n in self.updated if n not in found]
+        # An updated input that an earlier call left on the device is updated where it is,
+        # if it is alone there. Two tensors can hold one allocation (`Tensor.assign`), and a
+        # row stored through one name would then show through the other: an updated input
+        # whose elements another input of this call also lies in is copied first, like one
+        # that comes from the host, into this call's allocation after the results.
+        alone = _alone(self.updated, {n: (g.ptr, g.ptr + g.n * 4) for n, g in inputs.items()
+                                      if isinstance(g, Resident)})
+        brought = [n for n in self.updated if n not in alone]
         extra = self.fresh_total if brought else 0
         out = cp.empty(max(self.results.total + extra, 1), dtype=np.float32)
         base = out.data.ptr
         after = base + self.results.total * 4
         for name in brought:
-            self._bring(inputs[name], after + self.fresh[name] * 4, self.updated[name], name)
+            given = inputs[name]
+            if isinstance(given, Resident):
+                # Shared with another input. It comes down and goes up again: slow, rare, and
+                # made of the two copies every other path already uses.
+                given = given.download((self.updated[name],), np.float32)
+            self._bring(given, after + self.fresh[name] * 4, self.updated[name], name)
 
         def updated_at(name):
-            return found[name] if name in found else after + self.fresh[name] * 4
+            return found[name] if name in alone else after + self.fresh[name] * 4
 
         if self.direct is not None:
             launch, ensure_context, blocks = self.direct
@@ -327,7 +346,7 @@ class GpuProgram:
                    for name, off in self.results.offset.items()}
         for name, n in self.updated.items():
             given = inputs[name]
-            if name in found:
+            if name in alone:
                 # The same elements, now the output: the handle that held the input is spent.
                 results[self.updates[name]] = Resident(given.alloc, given.offset, n, stream)
                 given.consumed = "a later call"

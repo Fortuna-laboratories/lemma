@@ -484,6 +484,10 @@ class _Kernel:
                 self.frames[0].local.add(name)
                 continue
             target = self.who if name == "out" else name      # the older convention: `out` is the kernel's own buffer
+            if target in self.L.updates.values():
+                # It has no memory of its own to bind: it is the input's, under the input's name.
+                source = next(i for i, o in self.L.updates.items() if o == target)
+                self.fail(f"parameter {name}: {target} is {source} updated in place, and is passed as {source}")
             if prm.type in ("const float*", "const int*"):
                 buf = self.L.buffers.get(target)
                 kind = "real" if "float" in prm.type else "index"

@@ -340,7 +340,11 @@ Two more rules:
 
 ## Loops
 
-Loops and recursion stay loops in the spec: they do not unroll into one giant graph. A function compiled this way runs as written on the CPU interpreter. The LLM is not asked for anything, because its CUDA is read only against a flat trace so far. To run a loop on the GPU today, compile with `loops=False`: the loop is unrolled at the called shape and the LLM writes CUDA for that trace.
+Loops and recursion stay loops in the spec: they do not unroll into one giant graph. What happens next depends on the loop.
+
+**A loop whose iterations each compute their own row** is read once for all of them. Every tensor of the body gets the loop's counter as one more axis, and a sum over the rows seen so far becomes a sum whose length depends on that counter. The equations are the same at every input length, an LLM writes CUDA against them, and that CUDA goes through the same gate as any other function. [`replay`](../examples/transformer.py), which runs a transformer layer on every growing prefix, is read this way: 45 equations whether the input has 3 tokens or 96. This reading takes loops over `range(...)` or over rows that end by appending one value to a list, `sum(...)` and running maxima over a sequence, slices `x[:, :end]`, and a result returned as `tuple(...)`.
+
+**A loop that carries a value from one iteration to the next**, like the filter below, stays a loop. The function runs as written on the CPU interpreter and the LLM is not asked for anything. To run such a loop on the GPU today, compile with `loops=False`: it is unrolled at the called shape and the LLM writes CUDA for that trace.
 
 ```python
 import lemma as lm
@@ -380,6 +384,35 @@ def halve_until_small(x):
 
 print(halve_until_small(lm.ones(4)))   # tensor([0.25 0.25 0.25 0.25])
 ```
+
+### One CUDA text for every length
+
+CUDA that names its sizes runs at other shapes than the one it was written at. The text declares `// lemma: size n x 1` (n is the length of axis 1 of the input `x`), its kernels take `int n`, and its launch and shape lines use `n` in place of a number. At a new length Lemma finds the saved text, reads it with the new `n` and proves it again: the same bytes, a few seconds, no LLM. A text with the length written in as a number serves that length only.
+
+### A cache that takes one row per call
+
+For a decode step, keep the cache as a tensor of fixed capacity and pass the position as an index tensor:
+
+```python
+import lemma as lm
+import lemma.nn.functional as F
+from examples.transformer import TransformerLayer
+
+@lm.compile(model="openai/gpt-5.4", effort="high")
+def decode_at(token, keys, values, position, layer):
+    q, k, v = layer.project_qkv(token)
+    keys, values = F.put_row(keys, position, k), F.put_row(values, position, v)
+    attention = F.attention_upto(q, keys, values, position)
+    return layer.finish_layer(token, attention), keys, values
+
+layer = TransformerLayer(features=16, head=8, hidden=32)
+keys, values = lm.zeros(8, 2, 8), lm.zeros(8, 2, 8)      # room for 8 tokens of 2 sequences
+for t in range(3):
+    out, keys, values = decode_at(lm.rand(2, 16), keys, values, lm.tensor([t]), layer)
+print(out.shape)                       # (2, 16)
+```
+
+`F.put_row` replaces one row, and `F.sum_upto`, `F.max_upto` and `F.attention_upto` read the rows up to a position and nothing after it. The position is data, so one compiled function serves every position. CUDA for it may store the new row in place (`// lemma: update OUTPUT INPUT`). For that reason a compiled function that returns an argument with a row replaced **takes that argument's storage**: after `out, keys, values = decode_at(token, keys, values, position, layer)` use the tensors the call returned. The ones you passed in raise an error where they are read.
 
 The loop capture reads your function's source, so define compiled functions in a `.py` file (not in `python -c` or a bare REPL). Code the structural capture doesn't understand falls back to the flat tracer, which unrolls it (or force that with `lm.compile(fn, model="openai/gpt-5.4", effort="high", loops=False)`). More on loops, and on the provers that compare two loop programs: [loops.md](loops.md).
 
