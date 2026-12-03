@@ -17,7 +17,10 @@ them in ordinary Python, the way the next token is chosen from the logits:
 The numbers enter `experts` as an index input, like token ids enter an embedding, and the
 weights of the mixture (the softmax over the 8 chosen scores) are computed inside it.
 
-Positions and the key/value cache are as in examples/qwen.py.
+    PYTHONPATH=. python -m examples.granite
+
+continues a fixed prompt greedily and checks the tokens against the ones Hugging Face's
+implementation generates. Positions and the key/value cache are as in examples/qwen.py.
 """
 import numpy as np
 
@@ -213,3 +216,25 @@ class Granite:
             if position >= len(tokens) - 1:
                 out.append(int(np.argmax(logits.numpy())))
         return out[len(tokens):]
+
+
+if __name__ == "__main__":
+    import sys
+    from time import perf_counter
+
+    from examples.granite_weights import CONTINUATION, CONTINUATION_TOKENS, PROMPT, PROMPT_TOKENS
+
+    start = perf_counter()
+    model = Granite()
+    generated = model.greedy(list(PROMPT_TOKENS), len(CONTINUATION_TOKENS), context=128)
+    print(f"prompt:    {PROMPT!r}")
+    print(f"generated: {generated}")
+    if tuple(generated) == CONTINUATION_TOKENS:
+        print(f"the tokens Hugging Face generates: {CONTINUATION!r}")
+    else:
+        sys.exit("these are not the tokens Hugging Face generates")
+    units = {"arrive": model.arrive(128), "attend_decode": model.blocks[0][1], "experts": model.blocks[0][2],
+             "logits": model.logits}
+    for name, unit in units.items():
+        print(f"{name}: {unit.last.status} ({unit.last.detail})")
+    print(f"{perf_counter() - start:.0f} s in all, tracing and proofs included")

@@ -56,9 +56,20 @@ Each candidate lifts in a few hundredths of a second and is proved in 0.1 to 5.4
 
 ## Checking it
 
-So far with random weights only:
+`examples/torch_granite.py --reference` runs Hugging Face's own implementation in FP32 on a fixed 24-token prompt and checks the PyTorch twin against it (logits within 2.4e-5, the same greedy tokens). Lemma, on the GPU with the proved kernels and the pretrained weights, is checked against the same numbers:
 
-- at toy size, the model equals Hugging Face's `GraniteMoeForCausalLM` loaded with the same weights (logits within 5e-8), and an independent NumPy model in the tests;
-- at the real widths, on the GPU with the proved kernels, the decode path's logits are within 6e-7 of that NumPy model and those of a 24-token prompt pass within 1.5e-5 (largest logit 17), with the same experts chosen in every block.
+- next-token logits of the prompt pass within 4.2e-5 of Hugging Face's, at a largest logit of 31;
+- 24 greedily generated tokens identical: after "The Eiffel Tower is in Paris. Big Ben is in London. The Brandenburg Gate is in" all three continue " Berlin. The Eiffel Tower is in Paris. The Brandenburg Gate is in Berlin.";
+- no unit raises the numeric cross-check's warning on either path.
 
-The pretrained weights have not been loaded yet, so nothing here has been compared with Hugging Face's own run of the real model, and nothing has been timed. The prompt-pass kernels are written for exactly 24 tokens.
+```bash
+hf download ibm-granite/granite-3.1-1b-a400m-base    # 2.7 GB, into the Hugging Face cache
+PYTHONPATH=. .venv/bin/python -m examples.granite     # generate with the proved CUDA and compare the tokens
+PYTHONPATH=. .venv-torch/bin/python -m examples.torch_granite --reference /tmp/granite.npz   # needs transformers
+```
+
+Before the weights were there, the same was checked with random ones: at toy size the model equals Hugging Face's `GraniteMoeForCausalLM` loaded with the same weights (logits within 5e-8) and an independent NumPy model in the tests; at the real widths the proved kernels are within 6e-7 (one token) and 1.5e-5 (a 24-token prompt) of that NumPy model, with the same experts chosen in every block.
+
+Starting up is slow for a prompt: the first call traces each of the 24 blocks on the reference interpreter, and for 24 rows that takes about two minutes and 14 GB of host memory in all. Decoding starts in 16 seconds. The prompt-pass kernels are written for exactly 24 tokens.
+
+Nothing has been timed yet.

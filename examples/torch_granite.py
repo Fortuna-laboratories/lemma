@@ -20,14 +20,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from examples.granite_weights import Config, find_weights, read_weights
+from examples.granite_weights import (CONTINUATION_TOKENS, PROMPT, PROMPT_TOKENS, Config, find_weights,
+                                      read_weights)
 from examples.torch_qwen import Positions
 
 
 class Block(torch.nn.Module):
-    def __init__(self, config, w):
+    def __init__(self, config, w, gather=True):
         super().__init__()
-        self.config = config
+        self.config, self.gather = config, gather       # gather: how one arriving token runs its experts
         for name, value in w.items():
             self.register_buffer(name, value)
 
@@ -89,11 +90,12 @@ class Block(torch.nn.Module):
         q, k, v = self.project(x, cos, sin)
         keys = keys + slot * (k - keys)
         values = values + slot * (v - values)
-        return self.chosen(self.attend(x, q, keys, values, mask)), keys, values
+        x = self.attend(x, q, keys, values, mask)
+        return (self.chosen(x) if self.gather else self.every(x)), keys, values
 
 
 class Granite(torch.nn.Module):
-    def __init__(self, config, weights, device="cuda"):
+    def __init__(self, config, weights, device="cuda", gather=True):
         super().__init__()
         self.config = config
         t = lambda name: torch.from_numpy(np.ascontiguousarray(weights[name])).to(device)
@@ -108,7 +110,7 @@ class Granite(torch.nn.Module):
                 "v_weight": t(p + "self_attn.v_proj.weight"), "o_weight": t(p + "self_attn.o_proj.weight"),
                 "router": t(p + "block_sparse_moe.router.weight"),
                 "gate_up": t(p + "block_sparse_moe.experts.gate_up_proj"),
-                "down": t(p + "block_sparse_moe.experts.down_proj")}))
+                "down": t(p + "block_sparse_moe.experts.down_proj")}, gather))
         self.blocks = torch.nn.ModuleList(blocks)
 
     def head(self, x):
@@ -160,7 +162,7 @@ def greedy(model, tokens, new, context, device="cuda", step=None):
 
 
 @torch.no_grad()
-def reference(path, prompt, new=24, device="cuda"):
+def reference(path, prompt=PROMPT, new=24, device="cuda"):
     """Check the twin against Hugging Face's model and save what Lemma is compared with."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -184,6 +186,9 @@ def reference(path, prompt, new=24, device="cuda"):
     print(f"greedy continuation, twin:         {tokenizer.decode(mine)!r}")
     assert mine == generated, "the twin's greedy tokens differ from Hugging Face's"
     assert int(logits.argmax()) == int(out.logits[0, -1].argmax())
+    if prompt == PROMPT:
+        assert tuple(tokens[0].tolist()) == PROMPT_TOKENS
+        assert tuple(generated) == CONTINUATION_TOKENS[:new], "examples/granite_weights.py is out of date"
     np.savez(path, tokens=tokens[0].cpu().numpy(), logits=out.logits[0, -1].cpu().numpy(),
              generated=np.array(generated), text=np.array(tokenizer.decode(generated)), prompt=np.array(prompt))
     print(f"wrote {path}")
@@ -192,7 +197,7 @@ def reference(path, prompt, new=24, device="cuda"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", required=True, help="where to write the reference .npz")
-    parser.add_argument("--prompt", default="The Eiffel Tower is in Paris. The Colosseum is in Rome. The Brandenburg Gate is in")
+    parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument("--new", type=int, default=24)
     args = parser.parse_args()
     reference(args.reference, args.prompt, new=args.new)

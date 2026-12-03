@@ -13,6 +13,15 @@ from examples.qwen_weights import read_safetensors
 
 REPO = "ibm-granite/granite-3.1-1b-a400m-base"
 
+# A fixed prompt of 24 tokens, its token ids, and the 24 tokens Hugging Face's own implementation
+# then generates greedily in float32 (examples/torch_granite.py --reference reproduces them).
+PROMPT = "The Eiffel Tower is in Paris. Big Ben is in London. The Brandenburg Gate is in"
+PROMPT_TOKENS = (1318, 516, 2937, 342, 394, 2118, 438, 328, 2716, 297, 32, 7758, 17676, 438, 328, 43908, 32, 886, 32559,
+                 272, 42546, 37796, 438, 328)
+CONTINUATION = " Berlin. The Eiffel Tower is in Paris. The Brandenburg Gate is in Berlin."
+CONTINUATION_TOKENS = (20859, 1800, 32, 886, 516, 2937, 342, 394, 2118, 438, 328, 2716, 297, 32, 886, 32559, 272, 42546,
+                       37796, 438, 328, 20859, 1800, 32)
+
 # The checkpoint predates the names the current `transformers` gives the experts.
 RENAMED = {"block_sparse_moe.input_linear.weight": "block_sparse_moe.experts.gate_up_proj",
            "block_sparse_moe.output_linear.weight": "block_sparse_moe.experts.down_proj",
