@@ -981,9 +981,15 @@ def check(root, cells, updates, trace, timeout: float = 600) -> prove.Result:
             prove._validate_names(program, side)
             prove._wellformed(program, side)
         claim = prove._claim(spec, cand)
+    except (Unsupported, RecursionError) as e:
+        return prove.Result(False, f"unsupported: {e}")
+    try:
         derivation = _Derivation(spec, cand, claim, trace, root, cells, updates).text()
     except (Unsupported, RecursionError) as e:
         return prove.Result(False, f"unsupported: {e}")
+    except (KeyError, IndexError, ValueError, TypeError) as e:
+        # The writer replays grad.py's record. A record it cannot follow is a pass it cannot prove.
+        return prove.Result(False, f"unsupported: the reverse pass does not replay ({type(e).__name__}: {e})")
     if prove.bend_binary() is None:
         return prove.Result(False, "bend is not installed")
     with tempfile.TemporaryDirectory(prefix="lemma-grad-") as tmp:
