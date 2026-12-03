@@ -6,13 +6,31 @@ This page follows [the one on Qwen](qwen.md), which has the parts the two models
 
 ## Choosing experts
 
-Choosing the 8 highest of 32 scores turns numbers into indices. The calculus Lemma compiles to has index inputs, which is how token ids reach an embedding, but no way to compute an index from a real number. So a block is two compiled functions, with the choice made between them in ordinary Python, the way the next token is chosen from the logits:
+Choosing the 8 highest of 32 scores turns numbers into indices. The calculus Lemma compiles to has index inputs, which is how token ids reach an embedding, but no way to compute an index from a real number. What it can compute is the number of each chosen expert, as a number:
 
 ```python
-x, z, scores = attend(x, cos, sin, mask)        # attention, the norm the experts read, the router's 32 scores
-chosen = highest(scores.numpy(), 8)             # on the host: the numbers of the 8 highest scores of every row
-x = experts(x, z, scores, lm.tensor(chosen))    # those 8 experts and their mixture
+def choose(self, scores):                           # scores (rows, 32) -> the chosen experts (rows, 8)
+    mine, other = scores.unflatten(-1, (32, 1)), scores.unflatten(-1, (1, 32))
+    higher, lower = (other - mine).step(), (mine - other).step()
+    rank = (higher + (1.0 - higher - lower) * self.before).sum(-1)      # how many experts come first
+    away = rank.unflatten(-1, (1, 32)) - self.place.unflatten(0, (8, 1))
+    here = (0.5 - away.relu() - (-away).relu()).step()                  # 1 where the rank is this place
+    return einsum("t j e, e -> t j", here, self.number)
 ```
+
+An expert comes after every expert that scores higher, and after the lower-numbered ones that score the same (`before[e, f]` is 1 where f is below e). So its rank is a count, and the expert in place j of the choice is the one whose rank is j: the sum of the experts' numbers, each times 1 where its rank is j. `step` is 1 above zero and 0 elsewhere. Every value on the way is a small whole number, which float32 holds exactly.
+
+This is part of the compiled attention function and of its proof. A block is still two compiled functions, because the experts read their weights at an index, and between the two one cast turns the numbers into indices:
+
+```python
+x, z, scores, numbers = attend(x, cos, sin, mask)   # attention, the norm the experts read, the 32 scores, the 8 chosen
+chosen = numbers.as_index(32)                       # numbers to indices, where they are
+x = experts(x, z, scores, chosen)                   # those 8 experts and their mixture
+```
+
+`Tensor.as_index(bound)` rounds every number to the nearest whole number and keeps it inside the axis. It is not compiled and no proof covers it. On the GPU it is a kernel of a few lines in the runtime (`lemma_as_index` in [gpu.py](../lemma/gpu.py)), trusted the way the copies to and from the device are, and a test holds it to the NumPy definition. Whatever it is given, what comes out is inside the axis, which is what a kernel that reads at those indices assumes. Nothing comes to the host. Before this the choice was a line of NumPy between the two functions, and the host waited for the GPU 24 times a token.
+
+What the proof says is that the kernel computes the specification's `choose`. That `choose` picks the 8 highest scores is a property of the model as written; a test checks it against a sort, equal scores included.
 
 `chosen` is an index input of `experts`. The experts' weights are a stack of 32 matrices, and the specification reads it at `chosen[t, j]`:
 
@@ -21,11 +39,9 @@ def t0[v0:1, v1:8, v2:1024] = sum[v3:1024](layer_gate_up[chosen[0, v1], v2, v3] 
 def t9[v0:1, v1:8] = scores[0, chosen[0, v1]]
 ```
 
-The weights of the mixture, the softmax over the 8 chosen scores, are computed inside the compiled function from `scores` and `chosen`. What is outside the proof is the choice itself: `highest` is one line of NumPy, and a wrong choice gives a wrong model, as a wrong `argmax` over the logits would.
+The weights of the mixture, the softmax over the 8 chosen scores, are computed inside the compiled function from `scores` and `chosen`.
 
-That costs one trip from the GPU to the host per block, 24 a token.
-
-New in the library for this: `F.routed_linear`, a linear layer picked by index from a stack of them; `F.embedding` for tables of any shape; `Tensor.pick` with one lookup for every element of an index tensor. They lower to constructs the calculus already had. Nothing was added to the calculus, to the CUDA reader or to the prover.
+New in the library for this: `F.routed_linear`, a linear layer picked by index from a stack of them; `F.embedding` for tables of any shape; `Tensor.pick` with one lookup for every element of an index tensor; `Tensor.step`. They lower to constructs the calculus already had. Nothing was added to the calculus, to the CUDA reader or to the prover. `Tensor.as_index` and its kernel are new in the runtime.
 
 ## The CUDA and its proof
 
@@ -34,15 +50,15 @@ As for Qwen, Claude wrote CUDA for each whole function in an interactive session
 | Unit | Tensors in the specification | Launches, naive → LLM |
 |---|---:|---:|
 | `arrive`: one token's embedding and position rows | 8 | 8 → 1 |
-| `attend_decode`: attention and the router, one token against a 128-row cache | 61 | 61 → 7 |
+| `attend_decode`: attention, the router and the choice, one token against a 128-row cache | 82 | 82 → 8 |
 | `experts`: the 8 chosen experts of one token | 18 | 18 → 3 |
 | `logits`: final norm and the output layer | 10 | 10 → 2 |
-| `attend`: attention and the router over a 24-token prompt | 52 | 52 → 8 |
+| `attend`: attention, the router and the choice over a 24-token prompt | 73 | 73 → 9 |
 | `experts`: the chosen experts of 24 tokens | 18 | 18 → 4 |
 
-A decode step is 243 launches and 24 choices on the host; the naive lowering would take 1,914 launches.
+A decode step is 267 launches of proved kernels and 24 casts; the naive lowering would take 2,418 launches.
 
-**One token.** `experts` is three launches. `hidden` gives a block to every (chosen expert, hidden unit): the unit's gate row and up row are 512 rows apart in that expert's matrix, and 32 lanes read both, each taking every 32nd term. `weigh` is the softmax of the 8 chosen scores. `mixture` gives a block to every output: lane (j, r) takes every 32nd term of expert j's row, 8 lanes add an expert's partial sums, and one lane mixes the 8. The kernels read the weights at `chosen[j] * 1024 + ...`, and the reader takes `chosen` for what it is, an index input with values below 32.
+**One token.** `experts` is three launches. `hidden` gives a block to every (chosen expert, hidden unit): the unit's gate row and up row are 512 rows apart in that expert's matrix, and 32 lanes read both, each taking every 32nd term. `weigh` is the softmax of the 8 chosen scores. `mixture` gives a block to every output: lane (j, r) takes every 32nd term of expert j's row, 8 lanes add an expert's partial sums, and one lane mixes the 8. The kernels read the weights at `chosen[j] * 1024 + ...`, and the reader takes `chosen` for what it is, an index input with values below 32. The choice is the last launch of `attend_decode`: 32 threads each count the experts that come before their own, and after a barrier 8 of them find the expert whose rank is their place.
 
 **A prompt.** Each token chooses its own 8 experts, so there is no single weight matrix for the 24 rows to share. Kernels written like the ones for one token would read a matrix for every (token, expert) pair: 192 matrices where the block has 32. So `experts` applies every expert to every token, which reads each matrix once, and the mixture then reads the results at the chosen experts only:
 
@@ -51,6 +67,8 @@ for (int j = 0; j < 8; j++) total += t14[t * 8 + j] * ed[(t * 32 + chosen[t * 8 
 ```
 
 That is four times the arithmetic, for a sixth of the weights read (32 matrices in place of 192). Which of the two forms is faster has not been timed. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `ed` at `chosen[t, j]` and arrives at the specification's sum.
+
+The way back to the model width is a tiled product, the form [Qwen's page](qwen.md) describes: a block computes a 24 by 32 tile of one expert's outputs, with tiles of both operands in shared memory, and every thread keeps 24 sums of its own. The hidden layer is sums spread over lanes.
 
 Each candidate lifts in a few hundredths of a second and is proved in 0.1 to 5.4 seconds with `LEMMA_STRICT=1`.
 
@@ -73,6 +91,8 @@ Before the weights were there, the same was checked with random ones: at toy siz
 Starting up is slow for a prompt: the first call traces each of the 24 blocks on the reference interpreter, which for 24 rows takes about a minute. Decoding starts in 12 seconds. Either takes 8 GB of host memory: the model's 5.3 GB once, since a large input now goes to the GPU straight from its array instead of through a page-locked copy. The prompt-pass kernels are written for exactly 24 tokens.
 
 ## Timings
+
+Not yet re-measured together since the experts are chosen on the GPU and the way back is tiled: Lemma alone now measures 2.04 ms a token and 9.5 ms for the prompt pass. The table and the two paragraphs under it are from before those changes.
 
 RTX 5090, FP32, TF32 off. Each entry is the median of three run medians. Lemma and PyTorch ran in alternating processes, and JAX 0.10.1 ran separately on the same GPU. Each timed call ends when the next token ID reaches the host. Decode generates 24 tokens after the 24-token prompt using a 128-row cache (47 steps per sequence, 141 timed steps per run). The prompt pass uses 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
 
