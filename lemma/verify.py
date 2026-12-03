@@ -118,7 +118,8 @@ def _close(a: dict, b: dict, names) -> str | None:
 def llm_ready() -> bool:
     """Whether the LLM can be asked: the Codex CLI is installed, and Bend, without which nothing
     it writes could be proved. Otherwise, as with LEMMA_LLM=0, cached CUDA or the reference runs."""
-    return shutil.which("codex") is not None and prove.bend_binary() is not None
+    bend = prove.bend_binary()
+    return shutil.which("codex") is not None and bend is not None and shutil.which(bend) is not None
 
 
 def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
