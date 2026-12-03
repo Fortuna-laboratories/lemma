@@ -172,7 +172,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
             generated, own = True, False
             lines.append(f"proposed by Codex (attempt {asked} of {budget})")
         kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
-        certificate = _candidate(kernel, d, src, device, lines, own=own)
+        certificate = _candidate(kernel, d, src, device, lines, own=own, allow_llm_proof=ask)
         if kernel.status == "verified":
             break
         reason = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
@@ -228,7 +228,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         )
 
 
-def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
+def _candidate(kernel, d, src, device, lines, *, own=False, allow_llm_proof=False) -> str | None:
     spec = kernel.ir
     plan = None
     try:
@@ -253,8 +253,59 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
         shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))
     _write(os.path.join(d, "LAWS.bend"), l.text)
     _write(os.path.join(d, "candidate.lm"), cand.text())
-    _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
+    skeleton = prove.skeleton(l)
+    _write(os.path.join(d, "PROOF.skeleton.bend"), skeleton)
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
+    custom_proof = None
+    if not r.ok and l.names and prove.bend_binary() is not None:
+        # 1. Replay a previously cached PROOF.bend if present (works offline with LEMMA_LLM=0).
+        cached_proof = _read(os.path.join(d, "PROOF.bend")) if d else None
+        if cached_proof:
+            r_cached = prove.check(spec, cand, proof=cached_proof)
+            if r_cached.ok:
+                r = r_cached
+                custom_proof = cached_proof
+                lines.append("  replayed cached PROOF.bend")
+    if not r.ok and allow_llm_proof and l.names and prove.bend_binary() is not None:
+        # 2. In-session LLM proof fallback: the model can only supply PROOF.bend;
+        #    LAWS.bend, CLAIM.bend, and the axioms are regenerated and checked by Bend.
+        proof_budget = int(os.environ.get("LEMMA_LLM_PROOF_ATTEMPTS", 2))
+        if proof_budget > 0:
+            from . import llm
+            proof_rejected: list[tuple[str, str]] = []
+            initial_detail = _explain(spec, cand, r)
+            for attempt in range(1, proof_budget + 1):
+                try:
+                    proposed = llm.propose_proof(
+                        l.text, skeleton, spec.text(), cand.text(),
+                        r.reason, initial_detail, proof_rejected,
+                    )
+                    if not proposed:
+                        raise ValueError("empty proof response")
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    lines.append(f"  LLM proof attempt {attempt} failed: {e}")
+                    break
+                r_try = prove.check(spec, cand, proof=proposed)
+                if r_try.ok:
+                    r = r_try
+                    custom_proof = proposed
+                    lines.append(f"  LLM proof accepted (attempt {attempt} of {proof_budget})")
+                    if d:
+                        try:
+                            with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
+                                draft.write(proposed)
+                            os.replace(draft.name, os.path.join(d, "PROOF.bend"))
+                        except OSError as e:
+                            lines.append(f"  could not cache PROOF.bend: {e}")
+                    break
+                why_proof = r_try.reason + (f"\n{r_try.output[-2000:]}" if r_try.output else "")
+                proof_rejected.append((proposed, why_proof))
+                lines.append(f"  LLM proof attempt {attempt} rejected: {r_try.reason}")
+                if d:
+                    try:
+                        _write(os.path.join(d, f"rejected-proof-{attempt}.bend"), proposed)
+                    except OSError:
+                        pass
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         kernel.rejection = _explain(spec, cand, r)
@@ -265,7 +316,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
              plan=plan)
-    return r.certificate
+    return r.certificate or custom_proof
 
 
 def _explain(spec, cand, r, limit=2000) -> str | None:
