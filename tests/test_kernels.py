@@ -701,6 +701,27 @@ def test_sums_kept_in_an_array_at_fixed_positions_are_sums():
     np.testing.assert_allclose(core.run(cand, {"A": A, "B": B})["C"], A @ B, rtol=1e-6, atol=1e-6)
 
 
+def test_two_additions_into_one_array_inside_a_sum():
+    """Both are terms of the same sum over the loop, the second with the counter taken apart."""
+    src = TWO_COLUMNS.replace(
+        "for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];",
+        "for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];\n"
+        "        for (int b = 0; b < 2; b++) acc[b] += A[i * 12 + k / 2] * B[(k / 2) * 8 + b];")
+    assert src != TWO_COLUMNS
+    cand, plan = kernels.lift(src, product_spec())
+    rng = np.random.default_rng(10)
+    inputs = {"A": rng.normal(size=(8, 12)).astype(np.float32), "B": rng.normal(size=(12, 8)).astype(np.float32)}
+    A, B = inputs["A"], inputs["B"]
+    half = np.arange(12) // 2
+    extra = (A[:, half, None] * B[half][None, :, :2]).sum(1)            # for columns b = 0, 1 of every pair
+    want = A @ B + np.tile(extra, (1, 4))
+    np.testing.assert_allclose(core.run(cand, inputs)["C"], want, rtol=1e-5, atol=1e-5)
+    from lemma import gpu
+    if gpu.available():
+        got = gpu.GpuProgram(src, cand, plan=plan)(inputs)["C"].reshape(8, 8)
+        np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+
+
 def test_tiles_in_shared_memory_and_a_tile_of_outputs_in_each_thread():
     """The form fast matrix products take. It reads as the product tiled in both directions: the
     array's index and the lane are digits of the output's row and column."""

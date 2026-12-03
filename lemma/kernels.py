@@ -1060,6 +1060,10 @@ class _Kernel:
             self.frames.pop()
         for local in declared + [name]:
             self.env.pop(local, None)
+        try:
+            self.accumulate(inner, k, trip)     # while the counter still has its range
+        except _Unroll as reason:
+            raise Reject(f"{reason} (in a loop with __syncthreads() inside)") from None
         self.domain = [d for d in self.domain if d != k]
         self.ranges.pop(k, None)
         for t in targets:
@@ -1070,10 +1074,6 @@ class _Kernel:
             for x in terms[1:]:
                 total = Add(total, x)
             self.env[t] = Sum(k, trip, total, self.env.pop(f"%start#{t}"))
-        try:
-            self.accumulate(inner, k, trip)
-        except _Unroll as reason:
-            raise Reject(f"{reason} (in a loop with __syncthreads() inside)") from None
 
     def snapshot(self):
         # An array may be reachable under several names (a pointer to it, a helper's
@@ -1257,9 +1257,9 @@ class _Kernel:
             self.summing -= 1
             self.nested -= 1
             self.frames.pop()
+        self.accumulate(inner, k, trip)     # while the counter still has its range: the terms mention it
         del self.ranges[k]
         self.env.pop(name, None)
-        self.accumulate(inner, k, trip)
         for t in targets:
             before = self.env[t] = self.env.pop(start_of[t])
             if maximum is not None:
