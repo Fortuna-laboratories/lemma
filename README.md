@@ -82,7 +82,7 @@ $ lemma doctor
 
 Anything missing is skipped, never trusted: the code still runs, on Lemma's own reference interpreter, and `lemma doctor` says how to install it.
 
-Save the training run below as `train.py` and run `python train.py`. The first call asks Codex for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs start at once, and `LEMMA_LLM=0` runs offline from that cache.
+Save the training run below as `train.py` and run `python train.py`. The first call asks Codex for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
