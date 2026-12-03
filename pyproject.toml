@@ -12,11 +12,11 @@ authors = [{ name = "Francesco Sacco" }]
 dependencies = ["numpy>=2"]
 
 [project.optional-dependencies]
-# cupy compiles and runs the kernels through NVRTC. The [ctk] extra brings NVRTC and the
-# CUDA runtime from pip, so only an NVIDIA driver is needed on the machine.
-cuda = ["cupy-cuda13x[ctk]>=14"]
+# cupy compiles and runs the kernels. Lemma needs only NVRTC and the CUDA runtime from the
+# toolkit, both from pip, so only an NVIDIA driver is needed on the machine.
+cuda = ["cupy-cuda13x>=14", "nvidia-cuda-nvrtc>=13,<14", "nvidia-cuda-runtime>=13,<14"]
 # The same for drivers that only support CUDA 12.
-cuda12 = ["cupy-cuda12x[ctk]>=13"]
+cuda12 = ["cupy-cuda12x>=13", "nvidia-cuda-nvrtc-cu12", "nvidia-cuda-runtime-cu12"]
 dev = ["pytest>=8"]
 
 [project.scripts]

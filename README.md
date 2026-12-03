@@ -59,7 +59,7 @@ You need Python 3.12 or newer, and an NVIDIA driver to run on a GPU.
 pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
 ```
 
-`[cuda]` brings cupy with NVRTC and the CUDA runtime from pip, so no CUDA toolkit is needed. Use `[cuda12]` if your driver only supports CUDA 12, or leave it out for a CPU-only install.
+`[cuda]` brings cupy, NVRTC and the CUDA runtime from pip (about 400 MB), so no CUDA toolkit is needed. Use `[cuda12]` if your driver only supports CUDA 12, or leave it out for a CPU-only install.
 
 Lemma itself is plain Python on numpy. The rest of the pipeline is three programs outside Python:
 
@@ -67,7 +67,9 @@ Lemma itself is plain Python on numpy. The rest of the pipeline is three program
 |---|---|---|
 | [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | `sudo apt install clang` |
 | [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | `curl -fsSL https://bend-lang.com/install.sh \| sh` |
-| [Codex CLI](https://github.com/openai/codex) | The LLM that writes the CUDA | `npm install -g @openai/codex`, then `codex login` |
+| [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` (Node 22.19+) |
+
+pi works with most providers. Set an API key such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or run `pi` once and `/login` with a Claude, ChatGPT or Copilot subscription. `LEMMA_LLM_MODEL` picks the model, otherwise pi's default is used.
 
 Then ask Lemma what it found:
 
@@ -77,12 +79,12 @@ $ lemma doctor
   ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
   ✓ clang  clang version 22.1.4
   ✓ bend   bend 2.0.40 (/home/you/.bend/bin/bend)
-  ✓ codex  codex-cli 0.167.0, Logged in using ChatGPT
+  ✓ pi     pi 1.7.0, asking pi's default model (its sign-in is checked on the first request)
 ```
 
 Anything missing is skipped, never trusted: the code still runs, on Lemma's own reference interpreter, and `lemma doctor` says how to install it.
 
-Save the training run below as `train.py` and run `python train.py`. The first call asks Codex for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
+Save the training run below as `train.py` and run `python train.py`. The first call asks the LLM for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs skip the LLM and start in seconds, and `LEMMA_LLM=0` runs offline from that cache.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)

@@ -6,7 +6,7 @@ without it that stage is skipped and the code still runs, on the reference inter
   cupy + a GPU   compiles the CUDA with NVRTC and runs it
   clang          reads the LLM's CUDA back into equations (only its syntax tree is used)
   bend           proves those equations equal to the spec
-  codex          the LLM that writes the CUDA
+  pi             asks an LLM to write the CUDA
 """
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ import sys
 OK, MISSING = "ok", "missing"
 
 HINTS = {
-    "cupy": 'pip install "cupy-cuda13x[ctk]"   (or "cupy-cuda12x[ctk]" for a CUDA 12 driver)',
+    "cupy": 'pip install cupy-cuda13x nvidia-cuda-nvrtc nvidia-cuda-runtime   (CUDA 12: the -cu12 ones)',
     "clang": "install a recent clang, e.g. `sudo apt install clang`, or set LEMMA_CLANG",
     "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
-    "codex": "npm install -g @openai/codex && codex login",
+    "pi": "npm install -g --ignore-scripts @earendil-works/pi-coding-agent, then set an API key "
+          "(e.g. ANTHROPIC_API_KEY) or run `pi` and /login",
 }
 
 
@@ -72,25 +73,26 @@ def check_bend():
     from . import prove
     path = prove.bend_binary()
     if path is None:
-        return MISSING, "not found; Codex is not asked, since nothing it writes could be proved"
+        return MISSING, "not found; the LLM is not asked, since nothing it writes could be proved"
     version = _run(path, "version")
     return (OK, f"{version} ({path})") if version else (MISSING, f"{path} does not run")
 
 
-def check_codex():
+def check_pi():
     if os.environ.get("LEMMA_LLM", "1") == "0":
         return OK, "LEMMA_LLM=0: only CUDA already cached in .lemma/ is used"
-    path = shutil.which("codex")
+    path = shutil.which("pi")
     if path is None:
         return MISSING, "not found; no new CUDA is written, cached CUDA in .lemma/ is still used"
-    status = _run(path, "login", "status")
-    if not status:
-        return MISSING, f"{path} is installed but not logged in: run `codex login`"
-    return OK, f"{_run(path, '--version') or path}, {status}"
+    version = _run(path, "--version")
+    if not version:
+        return MISSING, f"{path} does not run"
+    model = os.environ.get("LEMMA_LLM_MODEL", "pi's default model")
+    return OK, f"pi {version.removeprefix('pi ')}, asking {model} (its sign-in is checked on the first request)"
 
 
 CHECKS = [("numpy", check_numpy), ("cupy", check_cupy), ("clang", check_clang),
-          ("bend", check_bend), ("codex", check_codex)]
+          ("bend", check_bend), ("pi", check_pi)]
 
 
 def doctor() -> int:

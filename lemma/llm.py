@@ -1,7 +1,6 @@
-"""Ask the configured Codex CLI for a proposal on a specialization miss."""
+"""Ask an LLM, through the pi CLI, for a proposal on a specialization miss."""
 import inspect
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
@@ -154,16 +153,27 @@ Structured IR:
 """)
 
 
+def command() -> list[str]:
+    """The pi command a proposal is asked with: print mode, no tools, nothing saved.
+    pi picks the provider and model it is set up with; LEMMA_LLM_MODEL overrides the model."""
+    argv = ["pi", "-p", "--no-tools", "--no-session"]
+    if os.environ.get("LEMMA_LLM_MODEL"):
+        argv += ["--model", os.environ["LEMMA_LLM_MODEL"]]
+    return argv
+
+
 def _request(prompt):
+    # Run in an empty directory, so the agent finds no project to read.
     with tempfile.TemporaryDirectory() as work:
-        result = Path(work, "candidate.txt")
-        subprocess.run(
-            ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox",
-             "read-only", "--output-last-message", str(result), "-"],
-            input=prompt, text=True, cwd=work, capture_output=True, check=True,
+        reply = subprocess.run(
+            command(), input=prompt, text=True, cwd=work, capture_output=True, check=True,
             timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
-        )
-        return result.read_text().strip()
+        ).stdout.strip()
+    # Models asked for bare code often wrap it in one Markdown fence anyway.
+    lines = reply.splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        reply = "\n".join(lines[1:-1]).strip()
+    return reply
 
 
 def propose_native(stages):

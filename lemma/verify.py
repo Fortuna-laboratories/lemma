@@ -116,10 +116,10 @@ def _close(a: dict, b: dict, names) -> str | None:
 
 
 def llm_ready() -> bool:
-    """Whether the LLM can be asked: the Codex CLI is installed, and Bend, without which nothing
+    """Whether the LLM can be asked: the pi CLI is installed, and Bend, without which nothing
     it writes could be proved. Otherwise, as with LEMMA_LLM=0, cached CUDA or the reference runs."""
     bend = prove.bend_binary()
-    return shutil.which("codex") is not None and bend is not None and shutil.which(bend) is not None
+    return shutil.which("pi") is not None and bend is not None and shutil.which(bend) is not None
 
 
 def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
@@ -177,7 +177,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append(failure)
                 break
             generated, own = True, False
-            lines.append(f"proposed by Codex (attempt {asked} of {budget})")
+            lines.append(f"proposed by the LLM (attempt {asked} of {budget})")
         kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
         certificate = _candidate(kernel, d, src, device, lines, own=own)
         if kernel.status == "verified":
