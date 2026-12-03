@@ -18,6 +18,13 @@ bottom-up on its own, and every rewrite carries its Bend proof:
   * every sum, product and negation is flattened and sorted, treating whatever
     is not ring arithmetic (reads, sums, functions) as an atom (`algebra`).
 
+Where that does not close the equation, a second pass also uses that a sum is
+linear: it is split over an addition of its terms (`sum_add`), and a factor that
+does not depend on its index is moved out of it (`sum_scale`). That is how a
+kernel which divides by the total once, after the loop, is recognized against a
+spec that divides every term. The pass holds for a sum of any length, also one
+that depends on an index.
+
 Nothing here is trusted. The result is a proof term that Bend checks against
 the laws like any other certificate.
 """
@@ -28,8 +35,8 @@ from .core import IBin, IConst, IVar
 
 
 class _Normalizer:
-    def __init__(self, prover, expand: bool):
-        self.prover, self.em, self.expand = prover, prover.emitter, expand
+    def __init__(self, prover, expand: bool, linear: bool = False):
+        self.prover, self.em, self.expand, self.linear = prover, prover.emitter, expand, linear
         self.cache: dict = {}
 
     def render(self, x) -> str:
@@ -102,13 +109,13 @@ class _Normalizer:
             # same fold, with its start value and its terms normalized
             y = type(x)(x.var, x.size, body, init)
             if pb is None and pi is None:
-                return self.merge(y, axes) if isinstance(x, core.Sum) else (y, None)
+                return self.finish(y, axes) if isinstance(x, core.Sum) else (y, None)
             start = pi or "{==}"
             terms = pb or "{==}"
             p = (f"Lem.sum_ext(~R, ~{combine}, ~({self.render(x.init)}), ~({self.render(init)}), {f(x.body)}, {f(body)}, "
                  f"~({start}), ~(+{x.var} => {terms}), {size})")
             if isinstance(x, core.Sum):
-                whole, pw = self.merge(y, axes)
+                whole, pw = self.finish(y, axes)
                 return whole, self.trans(x, y, whole, p, pw)
             return y, p
         # a sum from z is the sum from zero, plus z
@@ -122,7 +129,7 @@ class _Normalizer:
         move = (f"Lem.sum_init(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, {f(body)}, {size}, "
                 f"{self.render(x.init)})")
         p = self.trans(x, terms, hoisted, p, move)
-        whole, pw = self.merge(zero, axes)
+        whole, pw = self.finish(zero, axes)
         if pw is not None:
             # a sum taken in blocks is one sum
             joined = core.Add(whole, x.init)
@@ -131,6 +138,74 @@ class _Normalizer:
         y = core.Add(zero, init)
         p = self.trans(x, hoisted, y, p, self.cong(lambda u: f"add({self.render(zero)}, {u})", x.init, init, pi))
         return self.ring(x, y, p, axes)
+
+    def finish(self, outer, axes):
+        """A sum from zero whose terms are in normal form: taken in blocks it is one sum
+        (`merge`), and in the linear pass it is spread out (`spread`)."""
+        whole, p = self.merge(outer, axes)
+        if not self.linear or not (isinstance(whole, core.Sum) and whole.init == core.ZERO):
+            return whole, p
+        out, q = self.spread(whole, axes)
+        if q is None:
+            return whole, p
+        out, q = self.ring(whole, out, q, axes)
+        return out, self.trans(outer, whole, out, p, q)
+
+    def spread(self, s, axes):
+        """`s` is a sum from zero. A sum is linear: it splits over an addition of its
+        terms, and a factor that does not depend on its index stands outside it. Return
+        `s` with both done, all the way down, and the proof; (s, None) where neither
+        applies."""
+        var, body = s.var, s.body
+        size = self.em.i(core.size_expr(s.size))
+
+        def f(e):
+            return f"~(+{var} => {self.render(e)})"
+
+        if isinstance(body, core.Add):
+            left, right = core.Sum(var, s.size, body.a), core.Sum(var, s.size, body.b)
+            split = core.Add(left, right)
+            p = (f"Lem.sum_add(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+                 f"{f(body.a)}, {f(body.b)}, {size})")
+            a, pa = self.spread(left, axes)
+            b, pb = self.spread(right, axes)
+            mid, out = core.Add(a, right), core.Add(a, b)
+            p = self.trans(s, split, mid, p, self.cong(lambda u: f"add({u}, {self.render(right)})", left, a, pa))
+            p = self.trans(s, mid, out, p, self.cong(lambda u: f"add({self.render(a)}, {u})", right, b, pb))
+            return out, self.prover.named(s, out, axes, p)
+        factors = _factors(body)
+        outside = [x for x in factors if var not in _free(x)]
+        inside = [x for x in factors if var in _free(x)]
+        if not outside or not inside:
+            return s, None
+        k, g = _product(outside), _product(inside)
+        regrouped = core.Mul(k, g)
+        p = None
+        if regrouped != body:
+            steps = algebra.proof(body, regrouped, self.render)
+            if steps is None:
+                return s, None
+            pointwise = self.prover.named(body, regrouped, axes + [var], steps)
+            p = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), {f(body)}, {f(regrouped)}, "
+                 f"~(+{var} => {pointwise}), {size})")
+        inner = core.Sum(var, s.size, g)
+        out = core.Mul(k, inner)
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"{f(g)}, {size}, {self.render(k)})")
+        p = self.trans(s, core.Sum(var, s.size, regrouped), out, p, scale)
+        rest, pr = self.spread(inner, axes)         # k * (a + b) leaves an addition inside
+        if pr is not None:
+            final = core.Mul(k, rest)
+            p = self.trans(s, out, final, p, self.cong(lambda u: f"mul({self.render(k)}, {u})", inner, rest, pr))
+            out = final
+        # A factor that stood under the sum's binder now stands beside it: name its own
+        # binders after the depth they have there, as the other side's are.
+        return _rename(out, self.depth(axes)), self.prover.named(s, out, axes, p)
+
+    @staticmethod
+    def depth(axes) -> int:
+        """How many binders `autoprove` has named around a term with these axes."""
+        return max((int(v[1:]) + 1 for v in axes if v[0] == "j" and v[1:].isdigit()), default=0)
 
     def merge(self, outer, axes):
         """`outer` is sum over c < a of (sum over r < b of e), from zero. Its terms are the
@@ -170,7 +245,7 @@ class _Normalizer:
             return outer, None
         quotient, remainder = IBin("//", IVar(k), IConst(b)), IBin("%", IVar(k), IConst(b))
         # `autoprove` names a binder j<depth>; the merged sum takes the outer one's place
-        depth = max((int(v[1:]) + 1 for v in axes if v[0] == "j" and v[1:].isdigit()), default=0)
+        depth = self.depth(axes)
         whole = _rename(core.Sum(k, a * b, core.subst(named, {c: quotient, r: remainder})), depth)
         fun = f"~(+{whole.var} => {self.render(whole.body)})"
         na, nb, nab = (em.i(IConst(v)) for v in (a, b, a * b))
@@ -405,6 +480,10 @@ def _free(x) -> set:
         elif isinstance(x, (core.Neg, core.Fn)):
             g(x.a, bound)
         elif isinstance(x, core.Reduction):
+            if not isinstance(x.size, int):         # how many terms it has may depend on an index
+                before = set(out)
+                gi(x.size)
+                out.difference_update((out - before) & bound)
             g(x.init, bound)
             g(x.body, bound | {x.var})
         elif isinstance(x, core.Select):
@@ -414,6 +493,19 @@ def _free(x) -> set:
             g(x.a, bound), g(x.b, bound)
 
     g(x, set())
+    return out
+
+
+def _factors(x) -> list:
+    """The factors of a product, left to right."""
+    return _factors(x.a) + _factors(x.b) if isinstance(x, core.Mul) else [x]
+
+
+def _product(xs: list):
+    """Their product, associated to the right, as `algebra` leaves a sorted one."""
+    out = xs[-1]
+    for x in reversed(xs[:-1]):
+        out = core.Mul(x, out)
     return out
 
 
@@ -444,8 +536,8 @@ def _rename(x, depth: int):
 
 def proof(left, right, axes, prover) -> str | None:
     """A Bend proof that `left == right`, or None when their normal forms differ."""
-    for expand in (False, True):
-        normalizer = _Normalizer(prover, expand)
+    for linear, expand in ((False, False), (False, True), (True, False), (True, True)):
+        normalizer = _Normalizer(prover, expand, linear)
         checkpoint = len(prover.helpers)
         a, pa = normalizer.norm(left, list(axes))
         b, pb = normalizer.norm(right, list(axes))

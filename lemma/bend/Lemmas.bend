@@ -566,3 +566,30 @@ def sum_swap(R, add, zero, assoc, comm, unit, g, a, b):
         Equal.cong(R, R, x => add(x, last), rows, cols, sum_swap(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~g, p, b)),
         Equal.sym(R, wide, add(cols, last),
           sum_add(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~(+j => P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), p)), ~(+j => g(p, j)), b)))
+
+# A factor that does not depend on the index moves out of a sum.
+law sum_scale:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~inv: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~dist: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for ~f: @+i: Nat -> R
+  for +n: Nat
+  for +k: R
+  {P.sum(~R, ~add, ~zero, ~(+i => mul(k, f(i))), n) == mul(k, P.sum(~R, ~add, ~zero, ~f, n)) : R}
+
+def sum_scale(R, add, mul, neg, zero, assoc, unit, inv, dist, f, n, k):
+  match n:
+    case 0n:
+      Equal.sym(R, mul(k, zero), zero, mul_zero(~R, ~add, ~mul, ~neg, ~zero, ~assoc, ~unit, ~inv, ~dist, k))
+    case 1n+p:
+      +s = P.sum(~R, ~add, ~zero, ~f, p)
+      +scaled = P.sum(~R, ~add, ~zero, ~(+i => mul(k, f(i))), p)
+      Equal.trans(R, add(scaled, mul(k, f(p))), add(mul(k, s), mul(k, f(p))), mul(k, add(s, f(p))),
+        Equal.cong(R, R, x => add(x, mul(k, f(p))), scaled, mul(k, s), sum_scale(~R, ~add, ~mul, ~neg, ~zero, ~assoc, ~unit, ~inv, ~dist, ~f, p, k)),
+        Equal.sym(R, mul(k, add(s, f(p))), add(mul(k, s), mul(k, f(p))), dist(k, s, f(p))))

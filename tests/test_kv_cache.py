@@ -75,6 +75,53 @@ def test_the_claim_does_not_mention_the_length(rng, strict):
     assert "K.IAdd{K.IVar{" in claims[0]             # a sum whose length is the row it is for
 
 
+def attend(body):
+    """The attention launch of replay_8.cu with another body."""
+    return ("// lemma: launch attend grid 1 block 128\n"
+            "__global__ void attend(float* mixed, const float* queries, const float* keys, const float* values) {\n"
+            "    int i = threadIdx.x;\n    int b = i / 64;\n    int t = (i / 8) % 8;\n    int h = i % 8;\n"
+            + body + "}\n\n")
+
+
+# Other ways to write the attention of replay_8.cu that compute the same rows.
+REWRITTEN = {
+    "the division by the total is done once, after the loop": attend("""\
+    float peak = score(queries, keys, b, t, 0);
+    for (int j = 0; j < t; j++) peak = fmaxf(peak, score(queries, keys, b, t, j + 1));
+    float total = 0.0f;
+    for (int j = 0; j < t + 1; j++) total += expf(score(queries, keys, b, t, j) - peak);
+    float s = 0.0f;
+    for (int j = 0; j < t + 1; j++) s += expf(score(queries, keys, b, t, j) - peak) * values[(b * 8 + j) * 8 + h];
+    mixed[i] = s / total;
+"""),
+    "the scores are kept in an array of the thread": attend("""\
+    float sc[8];
+    for (int j = 0; j < 8; j++) sc[j] = score(queries, keys, b, t, j);
+    float peak = sc[0];
+    for (int j = 0; j < t; j++) peak = fmaxf(peak, sc[j + 1]);
+    float total = 0.0f;
+    for (int j = 0; j < t + 1; j++) total += expf(sc[j] - peak);
+    float s = 0.0f;
+    for (int j = 0; j < t + 1; j++) s += expf(sc[j] - peak) * values[(b * 8 + j) * 8 + h];
+    mixed[i] = s / total;
+"""),
+}
+
+
+@needs_bend
+@pytest.mark.parametrize("what", REWRITTEN)
+def test_the_attention_written_another_way_is_proved(what, rng, strict):
+    """The saved kernel mirrors the spec term for term. These do not: the proof moves a
+    factor out of a sum over the first t + 1 rows."""
+    spec, inputs = spec_of(8, rng)
+    source = saved(8)
+    start, end = source.index("// Row t of the attention"), source.index("// lemma: launch residual")
+    candidate, _ = kernels.lift(source[:start] + REWRITTEN[what] + source[end:], spec)
+    np.testing.assert_allclose(core.run(candidate, inputs)["ret"], core.run(spec, inputs)["ret"], rtol=1e-5, atol=1e-6)
+    result = prove.check(spec, candidate)
+    assert result.ok and result.claim, result.reason
+
+
 WRONG = {
     "the total is one term short":
         ("for (int j = 0; j < t + 1; j++) total +=", "for (int j = 0; j < t; j++) total +="),
