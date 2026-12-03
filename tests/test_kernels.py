@@ -796,9 +796,69 @@ DEPENDENT = {
 }
 
 
-@pytest.mark.parametrize("why", DEPENDENT)
+def pairs(first, second):
+    """C whose columns 2 * jj and 2 * jj + 1 hold `first` and `second`, functions of the row."""
+    return np.repeat(np.stack([first, second], 1)[:, None, :], 4, 1).reshape(8, 8)
+
+
+# The same array under another name. A loop is judged by the arrays it touches, not by their names.
+DEPENDENT.update({
+    "an array written through a pointer and read by its name": ("""    float acc[2];
+    float* p = acc;
+    float s = 0.0f;
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        p[0] += A[i * 12 + k];
+        s += acc[0];
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = s + (b == 0 ? acc[0] : acc[1]);
+""", lambda A, B: pairs(4 * A[:, 0] + 3 * A[:, 1] + 2 * A[:, 2], 3 * A[:, 0] + 2 * A[:, 1] + A[:, 2])),
+    "an array read by its name and then written through a pointer": ("""    float acc[2];
+    float* p = acc;
+    float s = 0.0f;
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        s += acc[0];
+        p[0] += A[i * 12 + k];
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = s + (b == 0 ? acc[0] : acc[1]);
+""", lambda A, B: pairs(3 * A[:, 0] + 2 * A[:, 1] + A[:, 2], 2 * A[:, 0] + A[:, 1])),
+    "an element written through a pointer from the one before it": ("""    float d[4];
+    float* p = d;
+    for (int a = 0; a < 4; a++) d[a] = A[i * 12 + a];
+    for (int a = 1; a < 4; a++) p[a] = d[a - 1] + 1.0f;
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = b == 0 ? d[1] : d[3];
+""", lambda A, B: pairs(A[:, 0] + 1.0, A[:, 0] + 3.0)),
+})
+
+# An array declared inside a loop belongs to one iteration: writing it at fixed positions there is
+# straight-line code, in a sum as in a loop around stores.
+LOCAL = {
+    "an array of one iteration of a sum": ("""    float s = 0.0f;
+    for (int k = 0; k < 12; k++) {
+        float t[2];
+        t[0] = A[i * 12 + k];
+        t[1] = B[k * 8 + jj * 2];
+        s += t[0] * t[1];
+    }
+    for (int b = 0; b < 2; b++) C[i * 8 + jj * 2 + b] = b == 0 ? s : s + 1.0f;
+""", lambda A, B: np.repeat((A @ B)[:, 0::2], 2, 1) + np.tile([0.0, 1.0], 4)[None]),
+    "an array of one execution of a store": ("""    for (int b = 0; b < 2; b++) {
+        float t[2];
+        t[0] = A[i * 12 + b];
+        t[1] = 2.0f;
+        C[i * 8 + jj * 2 + b] = t[0] * t[1];
+    }
+""", lambda A, B: pairs(2 * A[:, 0], 2 * A[:, 1])),
+}
+ONE_BY_ONE = {**DEPENDENT, **LOCAL}
+
+
+@pytest.mark.parametrize("why", ONE_BY_ONE)
 def test_iterations_that_depend_on_each_other_are_read_one_by_one(why):
-    body, expected = DEPENDENT[why]
+    body, expected = ONE_BY_ONE[why]
     src = product_kernel(body)
     cand, plan = kernels.lift(src, product_spec())
     rng = np.random.default_rng(9)
@@ -826,6 +886,9 @@ def test_what_a_loop_over_an_array_cannot_be_read_as_is_refused():
     # past the end of the array
     rejected_product(acc.replace("for (int b = 0; b < 2; b++) acc[b] = 0.0f;", "for (int b = 0; b < 3; b++) acc[b] = 0.0f;"),
                      "position inside it")
+    # written at fixed positions inside a loop around stores, where it was declared outside
+    rejected_product(acc.replace("C[i * 8 + jj * 2 + b] = acc[b];", "{ acc[0] = 1.0f; C[i * 8 + jj * 2 + b] = acc[b]; }"),
+                     "straight-line code")
     # read at a counter, but only ever written element by element
     rejected_product(acc.replace("for (int b = 0; b < 2; b++) acc[b] = 0.0f;", "acc[0] = 0.0f;\n    acc[1] = 0.0f;")
                      .replace("for (int b = 0; b < 2; b++) acc[b] += a * B[k * 8 + jj * 2 + b];",
