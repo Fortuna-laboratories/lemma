@@ -26,7 +26,7 @@ from types import CodeType
 
 import numpy as np
 
-from . import control, control_frontend, core, llm, types
+from . import control, control_frontend, core, llm, python_frontend, types
 from .control_compile import ControlKernel
 from .core import Def, IRead, Input, Program, Read
 from .tensor import Tensor, Trace, Value
@@ -230,11 +230,12 @@ def discover(fn, bound: dict, guards: list | None = None) -> tuple[list[tuple[st
 class Kernel:
     """One traced shape-specialization of a compiled function."""
 
-    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret):
+    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret, *, source=None):
         self.name = name
         self.spec = spec
         try:
-            self.ir = core.normalize(core.live(spec))   # what candidates are compared against
+            # A source certificate covers this exact program, including its indices.
+            self.ir = spec if source is not None else core.normalize(core.live(spec))
             self.unsupported = None
         except ValueError as e:                         # e.g. a constant float32 cannot hold
             self.ir, self.unsupported = None, str(e)
@@ -246,10 +247,17 @@ class Kernel:
         self.executor = None        # callable(inputs: dict) -> dict of flat arrays, when verified
         self.candidate: Program | None = None
         self.first = None
+        self.source = source
+        self.source_proof = None
 
     @property
     def key(self) -> str:
-        return hashlib.sha256((self.ir or self.spec).text().encode()).hexdigest()[:12]
+        text = (self.ir or self.spec).text()
+        if self.source is not None:
+            # Distinct source blocks can lower to identical IR. Their replay
+            # files must still describe the particular block being checked.
+            text = f"{self.source!r}\n{text}"
+        return hashlib.sha256(text.encode()).hexdigest()[:12]
 
     def inputs(self, bound: dict) -> dict:
         """The program's inputs for a call: arguments, captured tensors and literals."""
@@ -308,13 +316,14 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn, *, fuse=False, loops=True, options):
+    def __init__(self, fn, *, fuse=False, loops=True, options, verified_source=False):
         self.pi_options = options
         self.fn = fn
         self.fuse = fuse
         self.loops = loops
-        self.checked = types.checked(fn)
-        self.sig = inspect.signature(fn)
+        self.verified_source = verified_source
+        self.checked = fn if verified_source else types.checked(fn)
+        self.sig = python_frontend.signature(fn) if verified_source else inspect.signature(fn)
         # Plain positional parameters bind by position; `inspect` is only needed for the rest.
         self.positional = (tuple(self.sig.parameters)
                            if all(p.kind is p.POSITIONAL_OR_KEYWORD for p in self.sig.parameters.values()) else None)
@@ -325,6 +334,10 @@ class Compiled:
 
     def __call__(self, *args, **kwargs):
         from .tensor import _TRACE
+        if self.verified_source:
+            if _TRACE:
+                raise python_frontend.Unsupported("a verified-source function requires its own compilation boundary")
+            return self._from_source(args, kwargs)
         if _TRACE:                       # called from inside another compiled function: just part of it
             return self.checked(*args, **kwargs)
         if not kwargs and self.positional is not None and len(args) == len(self.positional):
@@ -367,6 +380,30 @@ class Compiled:
             return out
         self.last = k
         return k.run(bound)
+
+    def _from_source(self, args, kwargs):
+        from . import prove, verify
+
+        # Bind the current function and recheck dispatch before every cache lookup.
+        bound = python_frontend.signature(self.fn).bind(*args, **kwargs).arguments
+        source = python_frontend.capture(self.fn, bound)
+        key = (source, core.real_dtype())
+        kernel = self.kernels.get(key)
+        if kernel is None:
+            spec = source.materialize()
+            proof = prove.check_frontend(source, spec)
+            if not proof.ok or not proof.claim:
+                raise verify.Rejected(f"{self.fn.__name__}: source lowering was not proved ({proof.reason})")
+            kernel = Kernel(self.fn.__name__, spec, [("arg", p) for p in source.parameters],
+                            [("ret", 0)], "one", source=source)
+            kernel.source_proof = proof
+            # Preserve the numerical cross-check used when installing a candidate.
+            expected = self.fn(*args, **kwargs)
+            kernel.first = (kernel.inputs(bound), {"ret": expected._v.data})
+            verify.attach(kernel, self.fn, fuse=self.fuse, options=self.pi_options)
+            self.kernels[key] = kernel
+        self.last = kernel
+        return kernel.run(bound)
 
     def _discover(self, bound):
         """`discover`, reusing the last walk when every object it read is unchanged. Only
@@ -417,6 +454,11 @@ class Compiled:
 
     @property
     def spec(self) -> Program | control.Program | None:
+        if self.verified_source and self.last is not None:
+            # Callers can edit a candidate derived from .spec. Keep the
+            # certified executor's program private. Individual nodes are frozen.
+            p = self.last.spec
+            return Program(list(p.inputs), list(p.defs), list(p.outputs))
         return self.last.spec if self.last else None
 
     @property
@@ -597,12 +639,14 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, fuse=False, loops=True):
+def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, fuse=False, loops=True,
+            verified_source=False):
     """Compile a function, preserving supported control flow unless loops=False.
+    verified_source=True requires a Bend proof of lowering for a straight-line tensor function.
     model and effort select the Pi model and thinking level for new proposals.
     token_budget optionally limits output tokens per session, checked between turns.
     """
     options = llm.Options(model, effort, token_budget)
     if fn is None:
-        return lambda function: Compiled(function, fuse=fuse, loops=loops, options=options)
-    return Compiled(fn, fuse=fuse, loops=loops, options=options)
+        return lambda function: Compiled(function, fuse=fuse, loops=loops, options=options, verified_source=verified_source)
+    return Compiled(fn, fuse=fuse, loops=loops, options=options, verified_source=verified_source)

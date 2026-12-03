@@ -31,6 +31,37 @@ When Lemma invokes Pi, it emits a Python `AgentCapabilityWarning` if that invoca
 
 Each agent session has its own directory under `pi-sessions/`. A generated `candidate.cu` or `candidate.schedule` records the session transcript in its first-line `// Pi session:` comment. A loop proposal stores the same relative path in the `pi_session` JSON field. From the directory containing the candidate, run `pi --session <path-from-candidate>` to reopen that conversation in its original workspace. Keep the session directory with the candidate when archiving a specialization.
 
+## Proving the Python lowering
+
+`verified_source=True` asks Bend to check the source lowering before the first execution of each specialization. For example, put this function in a Python file so Lemma can recover its source.
+
+```python
+import lemma as lm
+
+@lm.compile(model="ai-lab/model", effort="high", verified_source=True)
+def affine(x, scale, bias):
+    scaled = x * scale
+    return scaled + bias
+
+y = affine(lm.ones(3, 5), lm.ones(5), lm.ones(5))
+```
+
+In this example the proof establishes that the output has shape `(3, 5)` and its element at every valid `(i, j)` is `x[i, j] * scale[j] + bias[j]`. The theorem applies to all input values of these shapes. Set `LEMMA_LLM=0` to check and execute the source specialization offline.
+
+The supported functions take unannotated positional parameters without defaults and compute one fresh matrix using local assignments, addition, multiplication and unary negation. Inputs are plain real Lemma tensors with positive dimensions and unnamed axes. All matrices share a shape `(B, D)` and vectors have length `D`. This backend inlines local expressions and limits each expanded expression to 4,096 nodes. The reader rejects unsupported syntax or dispatch. A missing or unsuccessful Bend check raises an error before execution.
+
+The compiler proves two steps. The first interprets local assignments in order and proves that expanding a local read preserves its value. The second compiles the resulting expression to a flat tensor definition and proves that reading it gives the source value at each valid coordinate. Shape and bounds checks cover singleton axes as well. From the repository root, run `bend lemma/bend/PythonBlock.bend --verdict` to check the universal `compile_sound` theorem. [Source compiler and theorem](../lemma/bend/PythonBlock.bend) · [Tensor lowering and bounds theorems](../lemma/bend/PythonTensor.bend)
+
+The generated `SOURCE.bend` checks structural equality between the pointwise IR and the exact result of the Bend compiler. A second proof embeds that term into the general flat IR and checks it against the host program used for execution. For an admitted CUDA candidate, the final claim equates the Python block's value with the lifted candidate's value. [Embedding into flat IR](../lemma/bend/PythonKernelBridge.bend) · [Trust assumptions](verification-boundaries.md)
+
+Replay the proofs from the specialization directory. The first command uses Bend's independent proof kernel. The other two use the main checker for the general flat evaluator.
+
+```bash
+bend SOURCE.bend --verdict
+bend FLAT_SOURCE.bend --check-only
+bend GLUE.bend --check-only  # available for an admitted CUDA candidate
+```
+
 ## Worked examples
 
 **MLP training step.** The shipped batch-4 MLP has 101 equations and an estimated 7,252,493 scalar operations per step. The candidate uses 29 kernels and 5,720,244 operations. Bend checks 20 equality obligations, including the sparse cross-entropy gradient and the regrouped Adam updates. [MLP artifacts](../examples/.lemma/step-98e8175e988e/)

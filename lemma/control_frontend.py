@@ -55,6 +55,8 @@ class _Reader:
     def function(self, fn, modules=None):
         from .compiler import Compiled
         if type(fn) is Compiled:
+            if fn.verified_source:
+                raise Unsupported('a verified-source function requires its own compilation boundary')
             if fn.fn.__annotations__:
                 raise Unsupported('nested compiled call with runtime type checks')
             fn = fn.fn

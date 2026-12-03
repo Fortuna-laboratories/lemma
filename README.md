@@ -111,6 +111,8 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 
 
 
+For straight-line matrix and vector arithmetic, `@lm.compile(model="ai-lab/model", effort="high", verified_source=True)` also checks the Python-to-IR lowering. Bend proves that every element of the compiled output agrees with the source program and that each generated input read is in bounds. [Example and proof replay](docs/flat-compilation.md#proving-the-python-lowering)
+
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
 

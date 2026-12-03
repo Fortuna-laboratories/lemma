@@ -158,6 +158,9 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
             print(f"lemma: {fn.__name__}: reference ({kernel.detail})", file=sys.stderr)
         return
     lines = [f"{fn.__name__}: {len(spec.defs)} tensors, cost {core.cost(spec):,} scalar ops"]
+    source_proof = getattr(kernel, "source_proof", None)
+    if source_proof is not None:
+        lines.append(f"Python to IR: {source_proof.reason}")
     d = kernel_dir(fn, kernel)
     failure = None
     try:
@@ -165,6 +168,9 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
         _write(os.path.join(d, "spec.lm"), spec.text())
         baseline = cuda.emit(spec)
         _write(os.path.join(d, "spec.cu"), baseline)
+        if source_proof is not None:
+            for name, body in source_proof.auxiliary_files.items():
+                _write(os.path.join(d, name), body)
     except (OSError, cuda.Reject) as e:
         failure = f"cache unavailable ({e})"
         lines.append(failure)
@@ -270,11 +276,16 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     except prove.Unsupported as e:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
         return
-    pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
+    source = getattr(kernel, "source", None)
+    # Key a derivation by the two actual trees, including their input and
+    # output interfaces. Pretty-printed equations are for people to read.
+    pair = (source, tuple(spec.inputs), tuple(spec.defs), tuple(spec.outputs),
+            tuple(cand.inputs), tuple(cand.defs), tuple(cand.outputs),
+            prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
     r = _PROVED.get(pair)
     if r is None:
-        r = prove.check(spec, cand)
-        if r.ok:
+        r = prove.check(spec, cand, source=source) if source is not None else prove.check(spec, cand)
+        if r.ok and (source is None or r.claim):
             _PROVED[pair] = r
     l = r.obligations or l
     for f in ("Prelude.bend", "Lemmas.bend"):
@@ -283,7 +294,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     _write(os.path.join(d, "candidate.lm"), cand.text())
     _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
-    if not r.ok:
+    if not r.ok or (source is not None and not r.claim):
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         kernel.rejection = _explain(spec, cand, r)
         lines.append(r.output)
@@ -293,6 +304,9 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
              plan=plan)
+    if source is not None and kernel.status == "verified":
+        for name, body in r.auxiliary_files.items():
+            _write(os.path.join(d, name), body)
     return r.certificate
 
 
