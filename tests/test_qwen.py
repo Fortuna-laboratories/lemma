@@ -166,7 +166,7 @@ def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
     logits, _ = model.decode(prompt[0], 0, model.empty_cache(128))
     model(prompt)
     units = {"arrive": (model.arrive(128), 1), "decode": (model.blocks[0][1], 9), "embed": (model.embed, 1),
-             "block": (model.blocks[0][0], 9), "logits": (model.logits, 2)}
+             "block": (model.blocks[0][0], 10), "logits": (model.logits, 2)}
     for name, (unit, launches) in units.items():
         for kernel in unit.kernels.values():
             assert kernel.status == "verified", f"{name}: {kernel.detail}"

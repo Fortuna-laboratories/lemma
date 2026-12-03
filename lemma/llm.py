@@ -107,6 +107,15 @@ What the proof can follow, and what it cannot yet:
   then the tile, then its own two.
 - A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
   `threadIdx.x % 4` as a column) and store at the index those parts give.
+- A thread may keep several outputs in an array of its own. Write every element in a loop
+  at its counter (`for (int b = 0; b < 4; b++) acc[b] = 0.0f;`), add to it the same way
+  inside the loop over the terms or over the tiles (`acc[a * 4 + b] += x[a] * y[b];`), and
+  store it in loops over the same counters, at an index that has them as digits
+  (`out[(row * 2 + a) * n + col * 4 + b] = acc[a * 4 + b];`). A loop that writes such an
+  array reads no array it writes and assigns nothing else declared outside it.
+- A sum over many terms may be split in parts across blocks, each block storing its part
+  in a private buffer with the part as the first axis, and a second launch adding the
+  parts: `P * m + tile * b + q` for part P, with at most as many parts as terms in a part.
 - Keep every other sum a loop over the same range as in spec.lm, with nested loops in
   the same order. Do not unroll or interchange them.
 - Keep constants as they are: write `x * 0.125f`, not `x / 8.0f`, and give float

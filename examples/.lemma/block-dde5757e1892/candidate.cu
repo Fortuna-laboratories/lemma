@@ -1,4 +1,4 @@
-// One Qwen2.5-0.5B block over a 24-token prompt, in 9 launches.
+// One Qwen2.5-0.5B block over a 24-token prompt, in 10 launches.
 // Private buffers named after tensors of spec.lm hold exactly those tensors.
 
 // lemma: shape sq1 24 28
@@ -241,23 +241,46 @@ __global__ void hidden(float* t59, const float* t52, const float* layer_up_weigh
     }
 }
 
-// lemma: shape pd 896 24 128
+// lemma: shape zd 38 14 2 24 64
+// lemma: shape wd 38 14 2 64 64
+// lemma: shape pd 38 24 896
 
-// Back to the model width, plus the residual: 128 lanes, each taking every 128th term.
-// lemma: launch down grid 896 block 128
-__global__ void down(float* ret, const float* t59, const float* layer_down_weight, const float* t45) {
-    __shared__ float pd[3072];
-    int o = blockIdx.x;
-    int r = threadIdx.x;
-    for (int t = 0; t < 24; t++) {
-        float s = 0.0f;
-        for (int c = 0; c < 38; c++) s += layer_down_weight[o * 4864 + c * 128 + r] * t59[t * 4864 + c * 128 + r];
-        pd[t * 128 + r] = s;
+// Back to the model width, tiled the same way: a block sums one part of the 4,864 terms for a
+// tile of 24 x 64 outputs, and every thread keeps a tile of outputs in its own array.
+// lemma: launch down_parts grid 532 block 256
+__global__ void down_parts(float* pd, const float* t59, const float* layer_down_weight) {
+    __shared__ float zd[1536];
+    __shared__ float wd[4096];
+    int P = blockIdx.x / 14;
+    int J = blockIdx.x % 14;
+    int ti = threadIdx.x / 32;
+    int tj = threadIdx.x % 32;
+    float c[6];
+    for (int r = 0; r < 6; r++) c[r] = 0.0f;
+    for (int tile = 0; tile < 2; tile++) {
+        for (int e = threadIdx.x; e < 1536; e += 256) zd[e] = t59[(e / 64) * 4864 + P * 128 + tile * 64 + e % 64];
+        for (int e = threadIdx.x; e < 4096; e += 256) wd[e] = layer_down_weight[(J * 64 + e % 64) * 4864 + P * 128 + tile * 64 + e / 64];
+        __syncthreads();
+        for (int q = 0; q < 64; q++) {
+            float x[3];
+            float y[2];
+            for (int a = 0; a < 3; a++) x[a] = zd[(a * 8 + ti) * 64 + q];
+            for (int b = 0; b < 2; b++) y[b] = wd[q * 64 + b * 32 + tj];
+            for (int a = 0; a < 3; a++)
+                for (int b = 0; b < 2; b++) c[a * 2 + b] += y[b] * x[a];
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    if (r < 24) {
-        float total = 0.0f;
-        for (int p = 0; p < 128; p++) total += pd[r * 128 + p];
-        ret[r * 896 + o] = t45[r * 896 + o] + total;
-    }
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 2; b++)
+            pd[(P * 24 + a * 8 + ti) * 896 + J * 64 + b * 32 + tj] = c[a * 2 + b];
+}
+
+// Add the parts, plus the residual.
+// lemma: launch down grid 84 block 256
+__global__ void down(float* ret, const float* pd, const float* t45) {
+    int o = blockIdx.x * 256 + threadIdx.x;
+    float s = 0.0f;
+    for (int p = 0; p < 38; p++) s += pd[p * 21504 + o];
+    ret[o] = t45[o] + s;
 }
