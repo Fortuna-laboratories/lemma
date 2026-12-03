@@ -1139,15 +1139,15 @@ def test_llm_on_cache_miss(tmp_path, monkeypatch):
 
     run = llm.subprocess.run
 
-    def codex(args, *, input=None, **kwargs):
-        if "--output-last-message" not in args:      # Bend, checking the candidate
+    def pi(args, *, input=None, **kwargs):
+        if args[0] != "pi":                          # Bend, checking the candidate
             return run(args, input=input, **kwargs)
         prompts.append(input)
         baseline = input.split("\nspec.cu:\n")[-1]
-        Path(args[args.index("--output-last-message") + 1]).write_text(baseline)
+        return llm.subprocess.CompletedProcess(args, 0, stdout=baseline, stderr="")
 
     monkeypatch.delenv("LEMMA_LLM")
-    monkeypatch.setattr(llm.subprocess, "run", codex)
+    monkeypatch.setattr(llm.subprocess, "run", pi)
     for _ in range(2):
         compiled = lm.compile(square)
         close(compiled(T([2.])), [4.])
@@ -1167,7 +1167,7 @@ def test_llm_failure_raises_instead_of_running_unverified(monkeypatch, reply):
     def propose(fn, ir, baseline, rejected=()):
         asked.append(len(rejected))
         if reply is None:
-            raise FileNotFoundError("codex")
+            raise FileNotFoundError("pi")
         return reply
 
     monkeypatch.delenv("LEMMA_LLM")
