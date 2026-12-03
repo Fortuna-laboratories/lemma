@@ -11,20 +11,27 @@ import pytest
 
 import lemma as lm
 from lemma import core, loops
+from lemma.control_compile import ControlKernel
 from examples import transformer
 
 
 def lowered(fn, *args):
-    """The loop program of `fn`, lowered: its flat program, the data of its inputs, and
-    what Python returns."""
+    """`fn` as the compiler reads it: the flat program of its loops, the data of that
+    program's inputs, and what Python returns."""
     compiled = lm.compile(fn, model="test/model", effort="high")
     want = compiled(*args)
     kernel = compiled.last
-    low = loops.lower(kernel.spec, args, kernel.cells)
-    inputs = [core.Input(v.name, v.shape, v.kind) for v in low.values if v.name in low.leaves]
-    defs = [low.definition(v, lambda n: n) for v in low.values if v.name not in low.leaves]
-    program = core.normalize(core.live(core.Program(inputs, defs, [low.result.name])))
-    return program, {v.name: v.data for v in low.values if v.name in low.leaves}, want
+    assert kernel.rows == len(want)
+    return kernel.ir, kernel.inputs(dict(zip(compiled.positional, args))), want
+
+
+def refused(fn, *args):
+    """Lower the loops of a function the compiler left to the interpreter."""
+    compiled = lm.compile(fn, model="test/model", effort="high")
+    compiled(*args)
+    kernel = compiled.last
+    assert compiled.status == "reference" and isinstance(kernel, ControlKernel)
+    loops.lower(kernel.spec, args, kernel.cells)
 
 
 def shape_of_text(program):
@@ -90,9 +97,21 @@ def test_what_is_not_read_faithfully_is_refused(rng):
     x = lm.tensor(rng.normal(size=(2, 4, 16)))
     # a mean along the prefix would average rows the prefix does not have
     with pytest.raises(loops.Unsupported, match="along a prefix"):
-        lowered(centered_replay, x, SequenceCentered(16, 8, 32))
+        refused(centered_replay, x, SequenceCentered(16, 8, 32))
     # a value carried from one iteration to the next is a recurrence, not read here yet
     with pytest.raises(loops.Unsupported, match="carried from one iteration"):
-        lowered(running, lm.tensor(rng.normal(size=(4, 3))), lm.zeros(3))
+        refused(running, lm.tensor(rng.normal(size=(4, 3))), lm.zeros(3))
     with pytest.raises(loops.Unsupported):
-        lowered(windows, x)
+        refused(windows, x)
+
+
+def test_a_function_read_this_way_still_returns_what_python_computes(rng):
+    """With no CUDA for it, the function runs as written, loops and all, at every length."""
+    layer = transformer.TransformerLayer(16, 8, 32)
+    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
+    for n in (3, 5, 3):
+        x = lm.tensor(rng.normal(size=(2, n, 16)))
+        rows = compiled(x, layer)
+        assert compiled.status == "reference" and len(rows) == n
+        for end, row in enumerate(rows, 1):
+            np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)

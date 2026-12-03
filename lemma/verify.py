@@ -294,6 +294,7 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         lines.append(f"  bend: {r.reason}, but the claim itself was not derived")
         return
     lines.append(f"  bend: {r.reason}")
+    _write(os.path.join(d, "CLAIM.bend"), r.claim)      # the statement Bend checked, for a reader
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)

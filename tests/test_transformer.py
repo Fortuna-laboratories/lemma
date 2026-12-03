@@ -10,7 +10,7 @@ from lemma import control, core, cuda, prove, verify
 from lemma.compiler import Compiled
 from examples import transformer as block
 from conftest import HAVE_BEND, close
-from proposal import compile_proposal, group_iterations, refused_proposal
+from proposal import compile_proposal, group_iterations, keep_loops, refused_proposal
 
 
 def _inputs(n, rng, batch=1):
@@ -161,6 +161,7 @@ def test_transformer_loops_are_independent_of_sequence_length(fn, rng, monkeypat
     def fail_trace(*args):
         pytest.fail("transformer fell back to the flat tracer")
     monkeypatch.setattr(Compiled, "_trace", fail_trace)
+    keep_loops(monkeypatch)             # the interpreter's own reading: one program for every length
     compiled = lm.compile(fn, model="test/model", effort="high")
     _, layer = _inputs(1, rng)
     kernels = []

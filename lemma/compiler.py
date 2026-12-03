@@ -230,8 +230,10 @@ def discover(fn, bound: dict, guards: list | None = None) -> tuple[list[tuple[st
 class Kernel:
     """One traced shape-specialization of a compiled function."""
 
-    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret):
+    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret, rows: int | None = None):
         self.name = name
+        self.rows = rows            # the one output holds this many returned tensors, one per row
+        self.interpreter = None     # a function that keeps its loops: how it runs with no CUDA
         self.spec = spec
         try:
             self.ir = core.normalize(core.live(spec))   # what candidates are compared against
@@ -259,7 +261,9 @@ class Kernel:
         return inputs
 
     def run(self, bound: dict):
-        if getattr(self.executor, "resident", None) is not None:
+        if self.executor is None and self.interpreter is not None:
+            return self.interpreter.run(bound)
+        if getattr(self.executor, "resident", None) is not None and self.rows is None:
             return self._run_resident(bound)
         inputs = self.inputs(bound)
         if self.executor is not None:
@@ -267,6 +271,10 @@ class Kernel:
             env = {n: np.asarray(out[n], dtype=core.real_dtype()).reshape(self.spec.shape_of(n)) for n in self.spec.outputs}
         else:
             env = core.run(self.spec, inputs)
+        if self.rows is not None:
+            # the rows of the one output are the tensors the function returns
+            data = env[self.spec.outputs[0]]
+            return tuple(Tensor(Value(data.shape[1:], "real", np.ascontiguousarray(data[k]))) for k in range(self.rows))
         rets = {}
         for name, (how, what) in zip(self.spec.outputs, self.sinks):
             v = Value(env[name].shape, "real", env[name])
@@ -407,11 +415,69 @@ class Compiled:
                         verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old,
                                       options=self.pi_options)
                         return traced
+            lowered = self._lowered(general, kernel, bound, cells)
+            if lowered is not None:
+                # Its loops were read once for all iterations: equations whose number does not
+                # depend on the length, for an LLM to write CUDA against, as for a flat trace.
+                out, k = lowered
+                verify.attach(k, self.fn, options=self.pi_options)
+                return out, k
             if kernel is previous:
                 return kernel.run(bound), kernel
             return control_compile.install(self.fn, bound, kernel)
         out, k = self._trace(args, kwargs, bound, cells)
         verify.attach(k, self.fn, options=self.pi_options)
+        return out, k
+
+    def _lowered(self, general, interpreter, bound, cells):
+        """A function that keeps its loops, as equations read once for all iterations
+        (`loops.lower`): what this call returns and the kernel for those equations, or
+        None where that reading does not apply."""
+        from . import loops
+        try:
+            low = loops.lower(general.program, tuple(bound[p] for p in interpreter.params), interpreter.cells)
+        except loops.Unsupported:
+            return None
+        arg_of = {v._v.name: n for n, v in bound.items() if isinstance(v, Tensor)}
+        cell_of = {}
+        for path, c in cells:
+            cell_of.setdefault(c._v.name, (path, c))
+        names, inputs, sources, used = {}, [], [], set()
+
+        def unique(name):
+            while name in used:
+                name += "_"
+            used.add(name)
+            return name
+
+        for v in low.values:
+            if v.name not in low.leaves:
+                continue
+            if v.name in arg_of:
+                names[v.name], source = unique(_ident(arg_of[v.name])), ("arg", arg_of[v.name])
+            elif v.name in cell_of:
+                names[v.name], source = unique(_ident(cell_of[v.name][0])), ("cell", cell_of[v.name][1])
+            elif v.name in low.literals:
+                names[v.name], source = unique(f"const{len(sources)}"), ("const", v.data)
+            else:
+                return None             # a tensor from somewhere the call does not name: not frozen in
+            inputs.append(Input(names[v.name], v.shape, v.kind))
+            sources.append(source)
+        count = 0
+        for v in low.values:
+            if v.name not in names:
+                names[v.name] = "ret" if v is low.result else f"t{count}"
+                count += v is not low.result
+        defs = [core.canon(low.definition(v, names.__getitem__)) for v in low.values if v.name not in low.leaves]
+        if any(_has_rand(d.body) for d in defs):
+            return None
+        out = interpreter.run(bound)            # the rows as Python computes them
+        k = Kernel(self.fn.__name__, Program(_bounds(inputs, defs), defs, ["ret"]), sources, [("ret", 0)], "one",
+                   rows=low.rows)
+        k.interpreter = interpreter
+        k.first = ({i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
+                    for i, (how, w) in zip(inputs, sources)},
+                   {"ret": np.stack([row._v.data for row in out])})
         return out, k
 
     @property

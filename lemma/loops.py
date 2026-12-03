@@ -545,6 +545,7 @@ class Lowered:
     result: Value           # the rows of the result: one tensor, the loop's counter first
     rows: int               # how many tensors the function returns
     leaves: set = field(default_factory=set)    # the tensors that are inputs: defined outside this reading
+    literals: set = field(default_factory=set)  # ... and those of them made from constants while it was read
 
     def definition(self, v: Value, name) -> core.Def:
         """The equation of one tensor, with the counters of its loops as leading axes."""
@@ -613,4 +614,5 @@ def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:
         stack.append((v, True))
         for name in dict.fromkeys(core.reads_of(v.body)):
             stack.append((v.parents[name], False))
-    return Lowered(order, low.home, low.explicit, row.tensor._v, result.length, leaves)
+    return Lowered(order, low.home, low.explicit, row.tensor._v, result.length, leaves,
+                   {v.name for v in low.trace.literals})

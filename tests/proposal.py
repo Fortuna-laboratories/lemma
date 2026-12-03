@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import (control, control_compile, control_proof, core, llm, prove, relational, relational_proof,
+from lemma import (control, control_compile, control_proof, core, llm, loops, prove, relational, relational_proof,
                    structured_proposal, verify)
 from lemma.source import Unsupported
 import saved_cuda
@@ -176,9 +176,19 @@ def _install_proved(fn, bound, kernel):
     return kernel.run(bound), kernel
 
 
+def keep_loops(monkeypatch):
+    """Send a function that keeps its loops to the loop provers below: the compiler otherwise
+    reads its loops once for all iterations (`loops.lower`) and asks for CUDA, as for any
+    other function."""
+    def refuse(*_):
+        raise loops.Unsupported("this test drives the loop provers")
+    monkeypatch.setattr(loops, "lower", refuse)
+
+
 def supply_rewrite(monkeypatch, propose):
     """Hand the loop provers a Python rewrite of a loop: `propose` gets the spec's text and
     returns the rewrite as JSON. The compiler itself never asks for one."""
+    keep_loops(monkeypatch)
     supply_agent(monkeypatch, propose)
     monkeypatch.setattr(control_compile, "install", _install_proved)
 
@@ -189,4 +199,5 @@ def group_iterations(monkeypatch, factor):
         kernel.executor = control.lower(kernel.spec, unroll=factor)
         return _install_proved(fn, bound, kernel)
 
+    keep_loops(monkeypatch)
     monkeypatch.setattr(control_compile, "install", install_grouped)
