@@ -54,9 +54,9 @@ def card(c, x, y, w, h, title, who, lang=None, code=(), note=None):
     return "\n".join(s)
 
 
-def label(c, x, y, text, anchor="start", mono=False):
+def label(c, x, y, text, anchor="start", mono=False, colour=None):
     return (f'<text x="{x}" y="{y}" text-anchor="{anchor}" dominant-baseline="central" font-family="{MONO if mono else SANS}" '
-            f'font-size="12" fill="{c["muted"]}">{escape(text)}</text>')
+            f'font-size="12" fill="{colour or c["muted"]}">{escape(text)}</text>')
 
 
 def draw(c):
@@ -73,7 +73,7 @@ def draw(c):
         "which is lifted to a one-kernel IR. The verifier proves the two IRs equal, and the LLM's CUDA then runs on the GPU as written.</desc>",
         f'<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
         f'<path d="M2 1L8 5L2 9" fill="none" stroke="{c["line"]}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>'
-        f'<marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">'
+        f'<marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
         f'<path d="M2 1L8 5L2 9" fill="none" stroke="{c["llm"]}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>',
         card(c, lx, top, lw, th, "Lemma code", "you", "py",
              ["import lemma as lm", "", "@lm.compile", "def row_energy(x):", "    return (x * x).sum(1)"]),
@@ -92,13 +92,13 @@ def draw(c):
              note="2 kernels · 2,621,440 scalar ops"),
         card(c, rx, ir, rw, ih, "Efficient IR", "lemma", "ir",
              ["def ret[i:2048] = sum[j:256](x[i, j] * x[i, j])"], note="1 kernel · 2,097,152 scalar ops"),
-        f'<line x1="{lx + lw + 6}" y1="{ir + ih / 2}" x2="{rx - 6}" y2="{ir + ih / 2}" {line} marker-start="url(#a)" marker-end="url(#a)"/>',
-        label(c, (lx + lw + rx) / 2, ir + ih / 2 - 14, "verifier", "middle"),
-        label(c, (lx + lw + rx) / 2, ir + ih / 2 + 14, "proves equal", "middle"),
+        f'<line x1="{lx + lw + 6}" y1="{ir + ih / 2}" x2="{rx - 6}" y2="{ir + ih / 2}" stroke="{c["llm"]}" stroke-width="1.5" fill="none" marker-start="url(#b)" marker-end="url(#b)"/>',
+        label(c, (lx + lw + rx) / 2, ir + ih / 2 - 14, "verifier", "middle", colour=c["llm"]),
+        label(c, (lx + lw + rx) / 2, ir + ih / 2 + 14, "proves equal", "middle", colour=c["llm"]),
         card(c, rx, gpu, rw, gh, "GPU", "LLM"),
         f'<text x="{rx + PAD}" y="{gpu + HEAD + 23}" dominant-baseline="central" font-family="{SANS}" font-size="12" fill="{c["text"]}">'
         "Runs the LLM's kernel exactly as written</text>",
-        f'<path d="M{rx + rw} {mid}H{bx}V{gpu + gh / 2}H{rx + rw + 5}" stroke="{c["llm"]}" stroke-width="2" fill="none" stroke-linejoin="round" marker-end="url(#b)"/>',
+        f'<path d="M{rx + rw} {mid}H{bx}V{gpu + gh / 2}H{rx + rw + 5}" {line} stroke-linejoin="round" marker-end="url(#a)"/>',
         "</svg>",
     ]
     return "\n".join(parts) + "\n"

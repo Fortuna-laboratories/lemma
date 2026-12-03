@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# Lemma: A stochastically-compiled ML-library
+# Lemma: A Fast and Stochastically-Compiled ML-library
 
 **Lemma is a tiny PyTorch-style ML library. It uses an LLM as a stochastic compiler that writes optimized kernels and it formally verifies the correctness**
 
@@ -44,12 +44,66 @@ But how do we trust the code they write? *Formal verification!*
 
 The literature calls this *translation validation*: proving that the optimized code is equivalent to the spec it was compiled from.
 
-In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming language to formally verify the equivalence of two different scripts. Proofs are over real ($\mathbb{R}$) arithmetic, not float32; what stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
-
 > [!NOTE]
 > There are other translation verifiers out there such as [Volta](https://arxiv.org/abs/2511.12638), [LARK](https://arxiv.org/abs/2611.02028) and [ProofWright](https://arxiv.org/abs/2511.12294), check them out! They verify GPU kernels one at a time, each against its own spec. Lemma instead is an ML library that compiles with an LLM and formally verifies the correctness. 
 
-Setup, design notes, the compilation pipeline and the trust boundaries are in [docs/](docs/README.md).
+# The Verifier
+
+The verifier is the heart of this project.
+
+In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming language to formally verify the equivalence of two different scripts. Proofs are over real ($\mathbb{R}$) arithmetic, not floating point arithmetic. What stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
+
+The verifier proves that the LLM's CUDA computes the same function as your Lemma code, for the shapes it was compiled with. If it cannot prove it, the kernel never runs and the LLM is asked again.
+
+### How it does it
+
+Both sides are translated into the same small language, the **IR**. An IR program is a list of equations, one per tensor, saying what element `[i, j]` equals. There are no loops, threads or memory in it, only *what* is computed, never *how*.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.svg">
+    <img src="docs/ir-translation-light.svg" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
+  </picture>
+</p>
+
+- **Your Lemma code** becomes IR through Lemma's own naive lowering.
+- **The LLM's CUDA** is parsed by [clang](https://clang.llvm.org/), the usual C/CUDA front end. Here it compiles nothing, it only builds a syntax tree. A small *lifter* (about 1,800 lines of Python) then reads that tree and writes the IR.
+- The **Bend** verifier proves that the two IRs are equal.
+
+### What is verifiably correct
+
+Turns out it is possible to verify the verifier!
+
+A proof checker is only as good as its rules, so the rules themselves are proved in Bend, once, for every program and every model of the real numbers, not just for the programs we happen to try!
+
+So:
+- **No false positives.** The verifier can never prove a false statement: if it says two IRs are equal, they are.
+- **False negatives are possible.** The verifier may fail to prove a statement that is true, and then it rejects a correct kernel. That can waste a good kernel, but it can never let a wrong one through.
+
+> Over time the hope is to slowly bring the rate of false negative as close as possible to zero. This part of the development process can likely be fully automated and crowd-sourced thanks to formal verification.
+
+Being able to verify instead of having to "trust" is quite awesome, but some other parts of the code need to be trusted
+
+### What is trusted
+Right now we have to trust that both the compilation to the IR are correct
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.svg">
+    <img src="docs/trust-light.svg" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
+  </picture>
+</p>
+
+Bend never sees the CUDA itself. It sees the equations the lifter read from it, so:
+
+- **If the CUDA -> IR compiler makes a mistake**, for this to happen there must be a mistake in the clang compiler or in the ~1800 lines of python code lifter
+- **If the Lemma -> IR compiler makes a mistake**, however this step is kept deliberately naive: each Lemma operation is written straight down as its own equation, with no optimisation and no clever rewriting, so it is short and easy to check by hand.
+
+| Proved by Bend | Trusted: code and tools | Not covered |
+|---|---|---|
+| The CUDA's equations equal the spec's. A dropped term or a wrong index is rejected. Reordered sums and fused steps are accepted. | The CUDA reader (clang plus the ~1,800-line lifter), the translation to Bend, NVRTC, driver, hardware. | float32 rounding (a mismatch with the eager result only warns). Gradient rules (checked numerically, proved only for `pick`). Shapes it was not compiled for. Speed. |
+
+
 
 # Get started
 
