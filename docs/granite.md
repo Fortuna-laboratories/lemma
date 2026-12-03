@@ -21,7 +21,7 @@ def t0[v0:1, v1:8, v2:1024] = sum[v3:1024](layer_gate_up[chosen[0, v1], v2, v3] 
 def t9[v0:1, v1:8] = scores[0, chosen[0, v1]]
 ```
 
-The weights of the mixture, the softmax over the 8 chosen scores, are computed inside the compiled function from `scores` and `chosen`. What is outside the proof is the choice itself: `highest` is twelve characters of NumPy, and a wrong choice gives a wrong model, as a wrong `argmax` over the logits would.
+The weights of the mixture, the softmax over the 8 chosen scores, are computed inside the compiled function from `scores` and `chosen`. What is outside the proof is the choice itself: `highest` is one line of NumPy, and a wrong choice gives a wrong model, as a wrong `argmax` over the logits would.
 
 That costs one trip from the GPU to the host per block, 24 a token.
 
