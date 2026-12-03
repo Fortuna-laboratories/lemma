@@ -1230,3 +1230,98 @@ def test_the_gpu_runs_the_text_that_was_read(case, FUSED, monkeypatch):
     got = gpu.GpuProgram(source, cand, plan=plan)(inputs)
     for name in cand.outputs:
         np.testing.assert_allclose(got[name].reshape(want[name].shape), want[name], rtol=2e-5, atol=2e-6)
+
+
+# -- sizes the text names: one text at several shapes ------------------------------------------
+
+from lemma.core import Add, IBin, IConst, IVar, Mul, Read, Sum       # noqa: E402
+
+needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+
+SIZED = """// lemma: size n x 0
+// lemma: shape part 2 n
+// lemma: launch halves grid 2 block n
+// lemma: launch turn grid 1 block n
+__global__ void halves(float* part, const float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    part[i] = x[i % n] * 0.5f;
+}
+__global__ void turn(float* y, const float* x, const float* part, int n) {
+    int i = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < n; j++) s += part[j] + part[n + j];
+    y[i] = x[(i + 1) % n] + s;
+}
+"""
+
+
+def sized_spec(n):
+    i, j = IVar("i"), IVar("j")
+    turned = Read("x", (IBin("%", IBin("+", i, IConst(1)), IConst(n)),))
+    half = Mul(Read("x", (j,)), Const(0.5))
+    return core.normalize(Program([Input("x", (n,))],
+                                  [Def("y", ("i",), (n,), Add(turned, Sum("j", n, Add(half, half))))], ["y"]))
+
+
+@pytest.mark.parametrize("n", [1, 5, 7])
+def test_a_text_that_names_its_size_is_read_at_the_size_of_the_call(n, rng):
+    """`int n` is the length of x in the call at hand. The text is read as if that number
+    were written in it: the launches, the layout of `part` and the loop all have it."""
+    cand, plan = kernels.lift(SIZED, sized_spec(n))
+    assert [(l.kernel, l.grid, l.block, l.args) for l in plan.launches] == [
+        ("halves", 2, n, ("part", "x", n)), ("turn", 1, n, ("y", "x", "part", n))]
+    assert cand.get("part").shape == ((2, n) if n > 1 else (2, 1))
+    x = rng.normal(size=n)
+    np.testing.assert_allclose(core.run(cand, {"x": x})["y"], np.roll(x, -1) + x.sum())
+
+
+def test_sizes_that_are_not_declared_or_not_there_are_refused():
+    spec = sized_spec(5)
+    for change, why in [
+        (("// lemma: size n x 0\n", ""), "not a number or a size"),
+        (("size n x 0", "size n x 1"), "not an input with an axis 1"),
+        (("size n x 0", "size n z 0"), "not an input"),
+        (("size n x 0", "size x x 0"), "takes the name of a buffer"),
+        (("const float* part, int n)", "const float* part, int n, int m)"), "int m is not a size"),
+        (("grid 1 block n", "grid 1 block n-6"), "goes below zero"),
+        (("grid 1 block n", "grid 1 block n n"), "not a launch, shape or size line"),
+        (("// lemma: shape part 2 n", "// lemma: shapes part 2 n"), "not a launch, shape or size line"),
+    ]:
+        with pytest.raises(clang.Reject, match=why):
+            kernels.lift(SIZED.replace(*change), spec)
+
+
+@needs_bend
+@pytest.mark.parametrize("n", [1, 5, 7])
+def test_one_text_is_proved_at_each_size_it_runs_at(n, monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = sized_spec(n)
+    result = prove.check(spec, kernels.lift(SIZED, spec)[0])
+    assert result.ok and result.claim, result.reason
+    # a text that leaves out the last term is another program at every size
+    short = SIZED.replace("for (int j = 0; j < n; j++)", "for (int j = 0; j < n - 1; j++)")
+    if n > 1:
+        assert not prove.check(spec, kernels.lift(short, spec)[0]).ok
+
+
+@pytest.mark.parametrize("n", [5, 7])
+def test_the_gpu_gets_the_size_the_text_was_read_with(n, monkeypatch):
+    """The reader and the launcher have to agree on n: it is the launcher that passes it.
+    The same text at two sizes, through each of the three ways a launch is issued."""
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    cand, plan = kernels.lift(SIZED, sized_spec(n))
+    x = np.random.default_rng(n).normal(size=n).astype(np.float32)
+    want = np.roll(x, -1) + x.sum()
+    program = gpu.GpuProgram(SIZED, cand, plan=plan)
+    np.testing.assert_allclose(program({"x": x})["y"], want, rtol=2e-5, atol=2e-6)                 # CuPy's call
+    assert program.direct is not None
+    blocks = program.resident({"x": x})["y"].download((n,), np.float32)                             # parameter blocks
+    np.testing.assert_allclose(blocks, want, rtol=2e-5, atol=2e-6)
+    program.direct = None
+    plain = program.resident({"x": x})["y"].download((n,), np.float32)                              # CuPy, by pointer
+    np.testing.assert_allclose(plain, want, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(core.run(cand, {"x": x})["y"], want, rtol=2e-5, atol=2e-6)

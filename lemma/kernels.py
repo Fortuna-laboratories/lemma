@@ -6,6 +6,7 @@ and returns the same computation in the core calculus: one definition
 writes. It is the trusted reading of the candidate, so it refuses whatever it
 cannot account for.
 
+    // lemma: size n x 1                         (optional: n is how long axis 1 of the input x is)
     // lemma: shape h 1 128                      (optional: the layout of private memory)
     // lemma: launch mlp grid 1 block 128        (one line per launch, in the order they run)
     __global__ void mlp(float* ret, const float* x, const float* w, const float* b,
@@ -34,6 +35,15 @@ written and its value as functions of g and of the loops around the store.
 
 The language:
 
+* Sizes. A text that names its sizes can run at other shapes than the one it
+  was written at. `// lemma: size n x 1` declares n as the length of axis 1 of
+  the input x in the call at hand. A kernel takes it as a parameter `int n`,
+  which the launcher passes, and shape and launch lines may use it in place of
+  a number, with `+ - * /` and parentheses and no spaces
+  (`// lemma: launch attend grid (n*8+255)/256 block 256`). The text is read
+  and proved again for every shape it runs at, with n the number it then is,
+  so everything else on this page holds at that shape or the text is not used
+  there.
 * Buffers. A kernel's parameters are `const float*`, `const int*` or
   `float*`, and each is named after the buffer it is bound to: an input of
   the spec (read through a const pointer), an output of the spec, or private
@@ -157,7 +167,7 @@ class Launch:
     kernel: str
     grid: int
     block: int
-    args: tuple[str, ...]          # the buffer bound to each parameter
+    args: tuple                    # for each parameter the buffer bound to it, or the number an `int` size is
 
 
 @dataclass
@@ -315,6 +325,18 @@ class _Lift:
         for i in spec.inputs:
             n = core._size(i.shape)
             self.buffers[i.name] = Buffer(i.name, i.kind, n, [Region(0, n, i.name, i.shape, -1)])
+        # The sizes the text names, as the numbers they are in this call. From here on the
+        # text is read as if it had those numbers written in it.
+        self.sizes: dict[str, int] = {}
+        shapes = {i.name: i.shape for i in spec.inputs}
+        for name, (source, axis) in unit.sizes.items():
+            if source not in shapes or axis >= len(shapes[source]):
+                raise Reject(f"size {name}: {source} is not an input with an axis {axis}")
+            if name in self.taken:
+                raise Reject(f"size {name} takes the name of a buffer")
+            self.sizes[name] = shapes[source][axis]
+        self.shapes = {name: tuple(clang.size_value(n, self.sizes, f"shape of {name}") for n in written)
+                       for name, written in unit.shapes.items()}
 
     def fresh(self) -> str:
         self.counter += 1
@@ -340,6 +362,8 @@ class _Lift:
             fn = self.unit.functions.get(kernel)
             if fn is None or fn.value[0] != "global":
                 raise Reject(f"launch of {kernel}: no such `__global__` function")
+            grid = clang.size_value(grid, self.sizes, f"launch of {kernel}")
+            block = clang.size_value(block, self.sizes, f"launch of {kernel}")
             if not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX:
                 raise Reject(f"launch of {kernel}: grid {grid} block {block} is not a launch geometry")
             thread = _Kernel(self, fn, grid, block, k)
@@ -427,6 +451,14 @@ class _Kernel:
         args = []
         for prm in params:
             name = prm.value
+            if prm.type == "int":
+                # A size the text declared: the number it is in this call, which the launcher passes.
+                if name not in self.L.sizes:
+                    self.fail(f"parameter int {name} is not a size declared with `// lemma: size {name} INPUT AXIS`")
+                args.append(self.L.sizes[name])
+                self.env[name] = ipoly.const(self.L.sizes[name])
+                self.frames[0].local.add(name)
+                continue
             target = self.who if name == "out" else name      # the older convention: `out` is the kernel's own buffer
             if prm.type in ("const float*", "const int*"):
                 buf = self.L.buffers.get(target)
@@ -441,7 +473,8 @@ class _Kernel:
                     size = core._size(self.L.out_shapes[target]) if target in self.L.out_shapes else None
                     buf = self.L.buffers[target] = Buffer(target, "real", size)
             else:
-                self.fail(f"parameter {name} has type {prm.type}; parameters are float* or int* buffers")
+                self.fail(f"parameter {name} has type {prm.type}; parameters are float* or int* buffers, or "
+                          "an int size")
             if target in args:
                 self.fail(f"buffer {target} is passed twice")
             args.append(target)
@@ -912,7 +945,7 @@ class _Kernel:
             d = Def(name, tuple(v for v, _ in order) or (self.L.fresh(),), shape, s.value)
             # An output takes the spec's shape, even a 0-d one: () is a shape, not a missing one.
             want = (self.L.out_shapes[buf.name] if buf.name in self.L.out_shapes
-                    else self.L.unit.shapes.get(buf.name.split("@")[0]))
+                    else self.L.shapes.get(buf.name.split("@")[0]))
             if want is None and len(d.vars) == 1:
                 want = _digits(d)       # private memory without a declared shape: the layout its value uses
             if want is not None and want != shape:

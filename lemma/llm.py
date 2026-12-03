@@ -135,6 +135,14 @@ spec.lm was read from the loops of the function, once for all of their iteration
   that starts at the first term. Keep the terms of such a loop as spec.lm has them; a
   factor that does not depend on the loop's counter may be applied once, after the loop.
 - The function returns the rows of `ret` as a tuple: ret[r] is its r-th tensor.
+- The function will be called at other lengths than this one. Name the length its loop
+  runs over as a size (`// lemma: size n x 1` for axis 1 of the input x) and write n
+  wherever your text depends on it: in shape and launch lines, as an `int n` parameter of
+  the kernels that need it, in index arithmetic and in loop bounds. The same text is then
+  read and proved at every length it runs at, with no further work from you. A text with
+  the length written in as a number serves this length only. `__shared__` arrays have a
+  constant length in CUDA: give them room for the longest input you expect to fit a block,
+  or keep what grows with n in private buffers between launches.
 """
 
 

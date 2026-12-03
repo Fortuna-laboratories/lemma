@@ -84,8 +84,9 @@ class Node:
 @dataclass(frozen=True, slots=True)
 class Unit:
     functions: dict          # name -> Node("function", ...), in source order
-    launches: tuple          # (kernel, grid, block), in launch order
-    shapes: dict             # buffer -> declared layout, from `// lemma: shape NAME n n ...`
+    launches: tuple          # (kernel, grid, block), in launch order: the numbers as written
+    shapes: dict             # buffer -> declared layout as written, from `// lemma: shape NAME n n ...`
+    sizes: dict              # name -> (input, axis), from `// lemma: size NAME INPUT AXIS`
 
 
 def available() -> bool:
@@ -97,8 +98,71 @@ _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c
          "-Werror=implicit-function-declaration"]
 
 
-_LAUNCH = re.compile(r"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+(\d+)[ \t]+block[ \t]+(\d+)[ \t]*$", re.M)
-_SHAPE = re.compile(r"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+\d+)+)[ \t]*$", re.M)
+# A number in a launch or shape line is written without spaces: digits, the name of a size,
+# and + - * / with parentheses (`size_value`).
+_NUMBER = r"[\w+\-*/()]+"
+_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_NUMBER})[ \t]+block[ \t]+({_NUMBER})[ \t]*$",
+                     re.M)
+_SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
+_SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
+_DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
+
+
+def size_value(text: str, sizes: dict[str, int], who: str) -> int:
+    """The natural number a launch or shape line writes: digits, names of sizes, `+ - * /`
+    and parentheses. `/` rounds down, and `-` may not go below zero."""
+    tokens = re.findall(r"\d+|[A-Za-z_]\w*|[+\-*/()]", text)
+    if "".join(tokens) != text:
+        raise Reject(f"{who}: `{text}` is not a number")
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom() -> int:
+        t = peek()
+        if t is None:
+            raise Reject(f"{who}: `{text}` ends too early")
+        take()
+        if t == "(":
+            v = total()
+            if peek() != ")":
+                raise Reject(f"{who}: `{text}` has an unclosed parenthesis")
+            take()
+            return v
+        if t.isdigit():
+            return int(t)
+        if t in sizes:
+            return sizes[t]
+        raise Reject(f"{who}: `{t}` in `{text}` is not a number or a size declared with `// lemma: size`")
+
+    def product() -> int:
+        v = atom()
+        while peek() in ("*", "/"):
+            op, w = take(), atom()
+            if op == "/" and w == 0:
+                raise Reject(f"{who}: `{text}` divides by zero")
+            v = v * w if op == "*" else v // w
+        return v
+
+    def total() -> int:
+        v = product()
+        while peek() in ("+", "-"):
+            op, w = take(), product()
+            v = v + w if op == "+" else v - w
+            if v < 0:
+                raise Reject(f"{who}: `{text}` goes below zero")
+        return v
+
+    value = total()
+    if pos != len(tokens):
+        raise Reject(f"{who}: `{text}` is not a number")
+    return value
 _DEFINE = re.compile(r"[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])[^\n]*\Z")
 
 
@@ -221,9 +285,20 @@ class _Reader:
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
-        launches = tuple((m[1], int(m[2]), int(m[3])) for m in _LAUNCH.finditer(self.src))
-        shapes = {m[1]: tuple(int(x) for x in m[2].split()) for m in _SHAPE.finditer(self.src)}
-        return Unit(functions, launches, shapes)
+        launches = tuple((m[1], m[2], m[3]) for m in _LAUNCH.finditer(self.src))
+        shapes = {m[1]: tuple(m[2].split()) for m in _SHAPE.finditer(self.src)}
+        sizes = {}
+        for m in _SIZE.finditer(self.src):
+            if m[1] in sizes or m[1] in functions or m[1] in THREAD or m[1] in BUILTINS:
+                self.fail(f"the size {m[1]} is declared twice or takes a name that is in use")
+            sizes[m[1]] = (m[2], int(m[3]))
+        # A line that begins as one of ours and is none of them would be ignored, and the text
+        # would then run with fewer launches or another layout than its author wrote.
+        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE) for m in pattern.finditer(self.src)}
+        for m in _DIRECTIVE.finditer(self.src):
+            if m.start() not in known:
+                self.fail(f"`{m[0].strip()}` is not a launch, shape or size line")
+        return Unit(functions, launches, shapes, sizes)
 
     def name(self, d: dict) -> str:
         name = base = d["name"]

@@ -882,10 +882,15 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
         if isinstance(x, Fn):
             return Fn(x.name, g(x.a, m))
         if isinstance(x, Reduction):
-            if isinstance(x, Sum) and x.size == 1:
+            # how many terms it has, once the variables that take one value are 0: `v + 1`
+            # terms along an axis of one row is one term
+            size = map_size(x.size, lambda n: gi(n, m))
+            if size == 0:
+                return g(x.init, m)                 # no terms: what it starts from
+            if isinstance(x, Sum) and size == 1:
                 return add(g(x.init, m), g(x.body, {**m, x.var: IConst(0)}))
             inner = {k: v for k, v in m.items() if k != x.var}
-            return type(x)(x.var, map_size(x.size, lambda n: gi(n, m)), g(x.body, inner), g(x.init, m))
+            return type(x)(x.var, size, g(x.body, inner), g(x.init, m))
         if isinstance(x, Select):
             i, j = gi(x.i, m), gi(x.j, m)
             if i == j:

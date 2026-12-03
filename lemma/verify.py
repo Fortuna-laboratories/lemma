@@ -148,8 +148,34 @@ def llm_ready() -> bool:
     return llm_missing() is None
 
 
-def attach(kernel, fn, *, candidate_path=None, options) -> None:
-    """Find, verify and install a candidate for a freshly traced kernel."""
+def named_sizes(fn, d) -> list[tuple[str, str]]:
+    """Texts saved for other shapes of this function that name their sizes (`// lemma: size`),
+    newest first: (path, text). Such a text may be the candidate at this shape as well. That
+    is for the reader and the proof to say, at this shape, like for any other candidate."""
+    from . import clang
+    found = []
+    try:
+        for path in _cache_base(fn).glob(f"{fn.__name__}-*/candidate.cu"):
+            if str(path.parent) == str(d):
+                continue
+            text = _read(str(path))
+            if text and clang._SIZE.search(text):
+                found.append((path.stat().st_mtime, str(path), text))
+    except OSError:
+        return []
+    return [(path, text) for _, path, text in sorted(found, reverse=True)]
+
+
+def has_saved_text(fn, kernel) -> bool:
+    """Whether there is CUDA to try for this kernel without asking for any."""
+    d = kernel_dir(fn, kernel)
+    return os.path.isfile(os.path.join(d, "candidate.cu")) or bool(named_sizes(fn, d))
+
+
+def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
+    """Find, verify and install a candidate for a freshly traced kernel. With `ask` off only
+    saved text is tried: nothing is asked of the LLM, and a kernel that ends without proved
+    CUDA is left as it came, for the caller to go on with."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
     if spec is None:                 # the spec has no flat IR: it runs as written, nothing else
@@ -172,9 +198,43 @@ def attach(kernel, fn, *, candidate_path=None, options) -> None:
     src = _read(candidate_path or os.path.join(d, "candidate.cu")) if d else None
     certificate = None
     refused = None
+    elsewhere = None                 # a text for another shape that is not the candidate here, and why
+    if src is None and d:
+        # A text that names its sizes, saved for another shape of this function, is read and
+        # proved at this one. It is the same text, byte for byte, with other numbers for its sizes.
+        before = kernel.status, kernel.detail
+        for path, text in named_sizes(fn, d):
+            where = os.path.basename(os.path.dirname(path))
+            attempt = []
+            kernel.rejection = None
+            certificate = _candidate(kernel, d, text, device, attempt)
+            if kernel.status == "verified":
+                lines.append(f"the text saved in {where} names its sizes and is read at this shape")
+                lines.extend(attempt)
+                try:
+                    _write(os.path.join(d, "candidate.cu"), text)
+                    session = _read(os.path.join(os.path.dirname(path), "candidate.session"))
+                    if session is not None:
+                        _write(os.path.join(d, "candidate.session"), f"{session.strip()} (in {where})\n")
+                except OSError as e:
+                    lines.append(f"could not cache the candidate: {e}")
+                break
+            # Not a candidate at this shape. That is not a refusal of anything written for it.
+            why = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
+            lines.append(f"the text saved in {where} is not used at this shape: {kernel.detail}")
+            elsewhere = elsewhere or (text, "This text was written for another shape of this function and names "
+                                            f"its sizes. At this shape it is not accepted:\n{why}")
+            kernel.status, kernel.detail = before
+            kernel.rejection = certificate = None
+    if not ask and kernel.status != "verified" and src is None:
+        kernel.first = None
+        return
     if src is not None:
         kernel.rejection = None
         certificate = _candidate(kernel, d, src, device, lines)
+        if not ask and kernel.status != "verified":
+            kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
+            return
         if kernel.status != "verified":
             failure = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
             refused = src, failure
@@ -184,14 +244,14 @@ def attach(kernel, fn, *, candidate_path=None, options) -> None:
             except OSError:
                 pass
 
-    online = os.environ.get("LEMMA_LLM", "1") != "0"
+    online = ask and os.environ.get("LEMMA_LLM", "1") != "0"
     if kernel.status != "verified" and online and d is not None:
         if not llm_ready():
             failure = f"no CUDA was written: {llm_missing()}"
         else:
             from . import agent_workspace
             try:
-                src, session = agent_workspace.propose(d, options, fn, kernel, refused)
+                src, session = agent_workspace.propose(d, options, fn, kernel, refused or elsewhere)
                 lines.append(f"submitted by pi ({options.model}), session {session}")
                 kernel.rejection = None
                 certificate = _candidate(kernel, d, src, device, lines)

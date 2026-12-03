@@ -11,6 +11,7 @@ _TO_DEVICE, _TO_HOST = 1, 2          # cudaMemcpyKind
 _CHUNK = 16384                       # elements staged before their upload is started
 _DIRECT = 1 << 22                    # an input of this many elements is not mirrored on the host
 _ABSENT = object()
+_NUMBER = object()                   # in a launch's argument list: an `int` passed by value, not a buffer
 
 
 def available() -> bool:
@@ -151,7 +152,9 @@ class GpuProgram:
                 kernel = self.module.get_function(name)
                 self.launches.append((name, (name, *reads), kernel, (n + BLOCK - 1) // BLOCK, BLOCK))
 
-        read = {r for _, args, *_ in self.launches for r in args} | set(prog.outputs)
+        # A launch argument is a buffer, by name, or the number a declared size is in this
+        # call, which is passed by value as an `int`.
+        read = {r for _, args, *_ in self.launches for r in args if isinstance(r, str)} | set(prog.outputs)
         self.inputs = [i for i in prog.inputs if i.name in read]
         self.reals = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind != "index"}, np.float32,
                              direct={i.name for i in self.inputs if core._size(i.shape) >= _DIRECT})
@@ -162,7 +165,7 @@ class GpuProgram:
         self.uploaded: dict[str, object] = {}     # input -> the array whose elements the device holds
         self.pending = None          # an event after the last uploads `resident` queued from the host mirror
         buffers = {**self.reals.views, **self.indices.views, **self.scratch.views, **self.results.views}
-        self.calls = [(kernel, (grid,), (block,), tuple(buffers[a] for a in args))
+        self.calls = [(kernel, (grid,), (block,), tuple(buffers[a] if isinstance(a, str) else np.int32(a) for a in args))
                       for _, args, kernel, grid, block in self.launches]
         # For `resident`: where each launch argument lives, as (pack or None for the
         # results, offset in elements). Inputs may instead be found where a call left them.
@@ -172,7 +175,8 @@ class GpuProgram:
                 where[name] = (pack, off)
         for name, off in self.results.offset.items():
             where[name] = (None, off)
-        self.arguments = [(kernel, (grid,), (block,), tuple((a, *where[a]) for a in args))
+        self.arguments = [(kernel, (grid,), (block,),
+                           tuple((a, *where[a]) if isinstance(a, str) else (None, _NUMBER, a) for a in args))
                           for _, args, kernel, grid, block in self.launches]
         self.direct = self._parameter_blocks()
 
@@ -197,7 +201,9 @@ class GpuProgram:
             params = (ctypes.c_void_p * len(args))(*(ctypes.addressof(values) + 8 * k for k in range(len(args))))
             moving = []              # (slot, an input's name or None for a result, where it is otherwise)
             for k, (name, pack, off) in enumerate(args):
-                if pack is None:
+                if pack is _NUMBER:
+                    values[k] = off      # an `int`, by value: the driver reads its four bytes from this slot
+                elif pack is None:
                     moving.append((k, None, off * 4))
                 else:
                     values[k] = pack.device.data.ptr + off * pack.dtype.itemsize
@@ -254,9 +260,10 @@ class GpuProgram:
                 launch(function, grid, 1, 1, block, 1, 1, 0, queue, params, 0)
         else:
             for kernel, grid, block, args in self.arguments:
-                kernel(grid, block, tuple(np.uint64(found[a] if a in found else
-                                                     base + off * 4 if pack is None else
-                                                     pack.device.data.ptr + off * pack.dtype.itemsize)
+                kernel(grid, block, tuple(np.int32(off) if pack is _NUMBER else
+                                          np.uint64(found[a] if a in found else
+                                                    base + off * 4 if pack is None else
+                                                    pack.device.data.ptr + off * pack.dtype.itemsize)
                                           for a, pack, off in args))
         self.pending = stream.record()   # nothing waited for the uploads: the next one must
         results = {name: Resident(out, off, self.results.sizes[name], stream)

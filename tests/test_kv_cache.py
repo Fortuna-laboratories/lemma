@@ -131,6 +131,58 @@ def test_the_attention_written_another_way_is_proved(what, rng, strict):
     assert result.ok and result.claim, result.reason
 
 
+@needs_bend
+@pytest.mark.parametrize("n", [1, 2, 3, 12])
+def test_one_text_that_names_its_size_is_proved_at_every_length_tried(n, rng, strict):
+    """replay_n.cu takes the number of tokens as `int n`. It is read with n the number of the
+    call at hand, and proved there, like a text with that number written in it."""
+    spec, inputs = spec_of(n, rng)
+    candidate, plan = kernels.lift(saved("n"), spec)
+    assert [(launch.kernel, launch.grid) for launch in plan.launches][:2] == [("project", n), ("attend", n)]
+    assert plan.launches[1].args[-1] == n                    # what the launcher passes for `int n`
+    np.testing.assert_allclose(core.run(candidate, inputs)["ret"], core.run(spec, inputs)["ret"], rtol=1e-5, atol=1e-6)
+    result = prove.check(spec, candidate)
+    assert result.ok and result.claim, result.reason
+
+
+@needs_bend
+def test_a_text_written_at_one_length_runs_at_another_without_the_llm(rng, monkeypatch, strict):
+    """An agent submits replay_n.cu at 8 tokens. At 5 tokens the saved text is found, read
+    with n = 5 and proved: no session, and the loops of the function are not run. A text
+    for another shape that does not fit is not a rejected candidate: the call goes on as
+    if there were none."""
+    from lemma.control_compile import ControlKernel
+
+    layer = transformer.TransformerLayer(16, 8, 32)
+    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
+    monkeypatch.setenv("LEMMA_LLM", "1")
+    supply_agent(monkeypatch, lambda _: saved("n"))
+    compiled(lm.tensor(rng.normal(size=(2, 8, 16))), layer)
+    assert compiled.status == "verified", compiled.last.detail
+    written = Path(compiled.last.dir)
+
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    monkeypatch.setattr(llm, "_run_pi", lambda *a, **k: pytest.fail("the LLM was asked"))
+    loops_ran = []
+    real = ControlKernel.run
+    monkeypatch.setattr(ControlKernel, "run", lambda self, bound: loops_ran.append(1) or real(self, bound))
+    x = lm.tensor(rng.normal(size=(2, 5, 16)))
+    rows = compiled(x, layer)
+    here = Path(compiled.last.dir)
+    assert compiled.status == "verified" and here != written and not loops_ran
+    assert (here / "candidate.cu").read_text() == (written / "candidate.cu").read_text() == saved("n")
+    assert "names its sizes and is read at this shape" in (here / "report.txt").read_text()
+    assert len(rows) == 5
+    for end, row in enumerate(rows, 1):
+        np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
+
+    # the same text does not fit a layer of another width: there it is no candidate at all
+    wide = transformer.TransformerLayer(24, 8, 32)
+    compiled(lm.tensor(rng.normal(size=(2, 5, 24))), wide)
+    assert compiled.status == "reference" and loops_ran
+    assert "is not used at this shape" in (Path(compiled.last.dir) / "report.txt").read_text()
+
+
 WRONG = {
     "the total is one term short":
         ("for (int j = 0; j < t + 1; j++) total +=", "for (int j = 0; j < t; j++) total +="),

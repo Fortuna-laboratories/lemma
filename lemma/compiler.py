@@ -420,9 +420,17 @@ class Compiled:
             if lowered is not None:
                 # Its loops were read once for all iterations: equations whose number does not
                 # depend on the length, for an LLM to write CUDA against, as for a flat trace.
-                out, k = lowered
-                verify.attach(k, self.fn, options=self.pi_options)
-                return out, k
+                k, run_loops = lowered
+                if verify.has_saved_text(self.fn, k):
+                    # Saved CUDA that is proved at this shape computes the call: the loops,
+                    # which at a longer input take far longer than the proof, are not run.
+                    verify.attach(k, self.fn, options=self.pi_options, ask=False)
+                    if k.status == "verified":
+                        return k.run(bound), k
+                out = run_loops()
+                if out is not None:
+                    verify.attach(k, self.fn, options=self.pi_options)
+                    return out, k
             if kernel is previous:
                 return kernel.run(bound), kernel
             return control_compile.install(self.fn, bound, kernel)
@@ -432,8 +440,13 @@ class Compiled:
 
     def _lowered(self, general, interpreter, bound, cells):
         """A function that keeps its loops, as equations read once for all iterations
-        (`loops.lower`): what this call returns and the kernel for those equations, or
-        None where that reading does not apply."""
+        (`loops.lower`): the kernel for those equations and a function that runs the loops
+        for this call, or None where that reading does not apply.
+
+        Running the loops gives what the call returns and checks the reading against it: it
+        returns None where the two disagree, and the equations are then not used. A call that
+        finds proved CUDA for the equations does not run the loops, so that check covers the
+        shapes at which the loops ran, among them every shape an LLM wrote CUDA at."""
         from . import loops
         try:
             low = loops.lower(general.program, tuple(bound[p] for p in interpreter.params), interpreter.cells)
@@ -473,29 +486,33 @@ class Compiled:
         if any(_has_rand(d.body) for d in defs):
             return None
         program = Program(_bounds(inputs, defs), defs, ["ret"])
-        out = interpreter.run(bound)            # the rows as Python computes them
-        row = program.shape_of("ret")[1:]
-        if (type(out) is not tuple or len(out) != low.rows
-                or any(not isinstance(r, Tensor) or r.kind != "real" or r.shape != row for r in out)):
-            return None
-        data = {i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
-                for i, (how, w) in zip(inputs, sources)}
-        rows = np.stack([r._v.data for r in out])
-        if core.cost(program) <= _CROSS_CHECK:
-            # The equations are the trusted reading of the loops, and the loops have just run.
-            # Where the two disagree on this call the reading is wrong, and the loops stay
-            # loops. This catches a mistake in `loops.py`; it is never what admits a kernel.
-            got = core.run(program, data)["ret"]
-            if got.shape != rows.shape or not np.allclose(got, rows, rtol=1e-4, atol=1e-5, equal_nan=True):
-                interpreter.detail += " (the equations read from its loops do not give what the loops give)"
-                if not os.environ.get("LEMMA_QUIET"):
-                    print(f"lemma: {self.fn.__name__}: the equations read from its loops do not give what the "
-                          "loops give on this call, so they are not used. Please report this.", file=sys.stderr)
-                return None
         k = Kernel(self.fn.__name__, program, sources, [("ret", 0)], "one", rows=low.rows)
         k.interpreter = interpreter
-        k.first = data, {"ret": rows}
-        return out, k
+
+        def run_loops():
+            out = interpreter.run(bound)            # the rows as Python computes them
+            row = program.shape_of("ret")[1:]
+            if (type(out) is not tuple or len(out) != low.rows
+                    or any(not isinstance(r, Tensor) or r.kind != "real" or r.shape != row for r in out)):
+                return None
+            data = {i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
+                    for i, (how, w) in zip(inputs, sources)}
+            rows = np.stack([r._v.data for r in out])
+            if core.cost(program) <= _CROSS_CHECK:
+                # The equations are the trusted reading of the loops, and the loops have just run.
+                # Where the two disagree on this call the reading is wrong, and the loops stay
+                # loops. This catches a mistake in `loops.py`; it is never what admits a kernel.
+                got = core.run(program, data)["ret"]
+                if got.shape != rows.shape or not np.allclose(got, rows, rtol=1e-4, atol=1e-5, equal_nan=True):
+                    interpreter.detail += " (the equations read from its loops do not give what the loops give)"
+                    if not os.environ.get("LEMMA_QUIET"):
+                        print(f"lemma: {self.fn.__name__}: the equations read from its loops do not give what the "
+                              "loops give on this call, so they are not used. Please report this.", file=sys.stderr)
+                    return None
+            k.first = data, {"ret": rows}
+            return out
+
+        return k, run_loops
 
     @property
     def spec(self) -> Program | control.Program | None:
