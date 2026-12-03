@@ -1,29 +1,25 @@
-"""Ask an LLM for a proposal on a specialization miss.
+"""Ask an LLM for a proposal on a specialization miss, through pi.
 
-Lemma does not depend on which model writes the proposal: every reply is
-lifted and proved before it runs, so a backend only has to turn a prompt into
-text. LEMMA_LLM chooses it:
+pi (https://pi.dev, `npm install -g @earendil-works/pi-coding-agent`) is a
+minimal agent harness that talks to every major provider: sign in once with
+`pi` then `/login`, or set the provider's key (ANTHROPIC_API_KEY,
+OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, ...). Lemma runs it in
+print mode with no tools, so the model only answers. Its reply does not need
+to be trusted: every proposal is lifted and proved before it runs.
 
-    codex            (default, also "1") the signed-in `codex exec` CLI
-    cmd:<command>    any command that reads the prompt on stdin and prints the
-                     reply, e.g. `cmd:pi -p`, `cmd:claude -p`, `cmd:ollama run qwen3`
-    openai:<model>   an OpenAI-compatible chat endpoint at LEMMA_LLM_BASE_URL
-                     (default https://api.openai.com/v1) with key LEMMA_LLM_KEY
-                     (or OPENAI_API_KEY); OpenRouter, vLLM, llama.cpp, Ollama...
-    0                no LLM: only cached candidates are checked
+    LEMMA_LLM=0          no LLM: only cached candidates are checked
+    LEMMA_LLM_MODEL      the model, as pi's --model reads it (e.g. `sonnet`,
+                         `openai/gpt-5`, `sonnet:high`); pi's default if unset
+    LEMMA_PI             the pi executable (default `pi`)
+    LEMMA_LLM_TIMEOUT    seconds one request may take (default 300)
 
-`use(fn)` installs a Python function `fn(prompt) -> str` instead, and wins
-over LEMMA_LLM (except 0). LEMMA_LLM_TIMEOUT bounds one request in seconds.
+`use(fn)` sends requests to a Python function `fn(prompt) -> str` instead.
 """
 import inspect
-import json
 import os
-from pathlib import Path
-import shlex
 import subprocess
 import tempfile
 import textwrap
-import urllib.request
 
 from . import clang, cuda, kernels
 
@@ -194,53 +190,28 @@ Structured IR:
 
 
 def _timeout():
-    return float(os.environ.get("LEMMA_LLM_TIMEOUT", 300))      # seconds a proposal may take
+    return float(os.environ.get("LEMMA_LLM_TIMEOUT", 300))
 
 
-def _codex(prompt):
+def _pi(prompt):
+    argv = [os.environ.get("LEMMA_PI", "pi"), "--print", "--no-tools", "--no-session",
+            "--no-context-files", "--no-extensions", "--no-skills"]
+    model = os.environ.get("LEMMA_LLM_MODEL")
+    if model:
+        argv += ["--model", model]
+    # pi puts piped input before its first prompt, so the long prompt goes on stdin.
+    argv += ["--", "Answer the request above exactly as it asks."]
+    # An empty directory, so nothing of the caller's project is read into the context.
     with tempfile.TemporaryDirectory() as work:
-        result = Path(work, "candidate.txt")
-        subprocess.run(
-            ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox",
-             "read-only", "--output-last-message", str(result), "-"],
-            input=prompt, text=True, cwd=work, capture_output=True, check=True,
-            timeout=_timeout(),
-        )
-        return result.read_text()
-
-
-def _command(argv):
-    def complete(prompt):
-        # Run in an empty directory, so an agent CLI finds no project to wander into.
-        with tempfile.TemporaryDirectory() as work:
-            return subprocess.run(argv, input=prompt, text=True, cwd=work, capture_output=True,
-                                  check=True, timeout=_timeout()).stdout
-    return complete
-
-
-def _openai(model):
-    def complete(prompt):
-        base = os.environ.get("LEMMA_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        key = os.environ.get("LEMMA_LLM_KEY") or os.environ.get("OPENAI_API_KEY")
-        headers = {"Content-Type": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]})
-        request = urllib.request.Request(f"{base}/chat/completions", body.encode(), headers)
-        with urllib.request.urlopen(request, timeout=_timeout()) as response:
-            reply = json.load(response)
-        try:
-            return reply["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError, TypeError):
-            raise ValueError(f"unexpected reply from {base}: {str(reply)[:200]}")
-    return complete
+        return subprocess.run(argv, input=prompt, text=True, cwd=work, capture_output=True,
+                              check=True, timeout=_timeout()).stdout
 
 
 _custom = None
 
 
 def use(fn, name=None):
-    """Send every proposal request to `fn(prompt) -> str`. `use(None)` goes back to LEMMA_LLM."""
+    """Send every proposal request to `fn(prompt) -> str`. `use(None)` goes back to pi."""
     global _custom
     _custom = None if fn is None else (fn, name or getattr(fn, "__name__", "custom"))
 
@@ -249,20 +220,19 @@ def backend():
     """(complete, name) for the backend in use; `name` goes in report.txt."""
     if _custom:
         return _custom
-    choice = os.environ.get("LEMMA_LLM", "codex").strip()
-    if choice in ("", "1", "codex"):
-        return _codex, "codex"
-    kind, _, arg = choice.partition(":")
-    if kind == "cmd" and arg.strip():
-        return _command(shlex.split(arg)), choice
-    if kind == "openai" and arg.strip():
-        return _openai(arg.strip()), choice
-    raise ValueError(f"LEMMA_LLM={choice!r}: expected codex, cmd:<command>, openai:<model> or 0")
+    model = os.environ.get("LEMMA_LLM_MODEL")
+    return _pi, f"pi ({model})" if model else "pi"
 
 
 def _request(prompt):
     complete, _ = backend()
-    return _strip_fence(complete(prompt).strip())
+    try:
+        reply = complete(prompt)
+    except FileNotFoundError:
+        raise OSError("pi is not installed: npm install -g @earendil-works/pi-coding-agent (or set LEMMA_LLM=0)")
+    except subprocess.CalledProcessError as e:
+        raise ValueError(f"pi failed ({e.returncode}): {(e.stderr or '').strip()[-500:]}")
+    return _strip_fence(reply.strip())
 
 
 def _strip_fence(text):
