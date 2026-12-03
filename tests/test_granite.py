@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import warnings
 
 import numpy as np
 import pytest
@@ -81,14 +82,14 @@ def test_forward_matches_numpy(weights):
         states = model.hidden(TOKENS)
         for mine, theirs in zip(states, expected, strict=True):
             np.testing.assert_allclose(mine.numpy(), theirs, rtol=2e-4, atol=2e-5)
-        assert [r.tolist() for r in model.routes] == routes
+        assert [r.numpy().tolist() for r in model.routes] == routes
         np.testing.assert_allclose(model(TOKENS).numpy(), numpy_logits(CONFIG, weights, TOKENS), rtol=2e-4, atol=2e-5)
 
 
 def test_layers_share_one_specification(weights):
     model = Granite(CONFIG, weights)
     model(TOKENS)
-    for unit in (0, 2):         # attention with the router, and the experts
+    for unit in (0, 2):         # attention with the router and the choice, and the experts
         assert len({block[unit].last.key for block in model.blocks}) == 1
         assert len({id(block[unit].last) for block in model.blocks}) == CONFIG.layers
 
@@ -126,6 +127,79 @@ def test_greedy_follows_the_most_likely_token(weights):
 def test_highest_scores_first():
     scores = np.array([[0.1, 0.9, -0.3, 0.9, 0.5], [2.0, -1.0, 3.0, 0.0, 1.0]], dtype=np.float32)
     assert highest(scores, 3).tolist() == [[1, 3, 4], [2, 0, 4]]
+
+
+def test_the_compiled_choice_is_the_highest_scores(weights, rng):
+    """An expert's rank is how many score higher, and the j-th chosen is the one of rank j: the
+    same experts as sorting gives, equal scores included (the lower number wins)."""
+    block = Granite(CONFIG, weights).layers[0]
+    scores = rng.normal(size=(9, CONFIG.experts)).astype(np.float32)
+    scores[1] = 0.25                                # every score equal
+    scores[2, [0, 3, 6]] = scores[2].max() + 1.0    # three equal at the top
+    scores[3, 4] = scores[3, 2]                     # two equal somewhere
+    numbers = block.choose(lm.tensor(scores))
+    assert numbers.shape == (9, CONFIG.chosen)
+    np.testing.assert_array_equal(numbers.numpy(), highest(scores, CONFIG.chosen).astype(np.float32))
+    np.testing.assert_array_equal(numbers.as_index(CONFIG.experts).numpy(), highest(scores, CONFIG.chosen))
+
+
+def test_numbers_become_indices_inside_the_axis():
+    """The bridge between two compiled functions rounds, and keeps what it is given inside the
+    axis, whatever it is. It is not something a compiled function can do."""
+    x = lm.tensor(np.array([[0.2, 2.6, -3.0, 99.0, float("nan"), 4.49, float("inf")]], dtype=np.float32))
+    index = x.as_index(5)
+    assert index.kind == "index" and index.numpy().tolist() == [[0, 3, 0, 4, 0, 4, 4]]
+
+    @lm.compile(loops=False)
+    def inside(v):
+        return F.embedding(v, v.as_index(7))
+
+    with pytest.raises(TypeError, match="not part of what gets compiled"):
+        inside(lm.tensor(np.arange(7.0, dtype=np.float32)))
+    with pytest.raises(ValueError, match="length of the axis"):
+        x.as_index(0)
+
+
+def test_the_gpu_turns_numbers_into_indices_where_they_are(monkeypatch, tmp_path):
+    """A compiled function leaves numbers on the GPU; as indices they are still there, and the
+    next compiled function reads them in place."""
+    from lemma import gpu
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    monkeypatch.setenv("LEMMA_CACHE", str(tmp_path))
+    table = lm.tensor(np.arange(40.0, dtype=np.float32).reshape(8, 5))
+
+    @lm.compile(loops=False)
+    def numbers(v):
+        return v * 2.0 + 0.4
+
+    @lm.compile(loops=False)
+    def rows(index):
+        return F.embedding(table, index)
+
+    given = np.array([0.0, 3.0, 1.0, 9.0, -2.0], dtype=np.float32)      # 0.4, 6.4, 2.4, 18.4, -3.6
+    for _ in range(3):              # the tracing call, then the kernels
+        doubled = numbers(lm.tensor(given))
+        index = doubled.as_index(8)
+        got = rows(index).numpy()
+        np.testing.assert_array_equal(got, table.numpy()[[0, 6, 2, 7, 0]])
+    assert isinstance(index._v.device, gpu.ResidentIndex)
+    assert index.numpy().tolist() == [0, 6, 2, 7, 0]
+
+    # The device and the host round the same way, halves included, and both stay inside the axis.
+    @lm.compile(loops=False)
+    def halved(v):
+        return v * 0.5
+
+    odd = np.array([1.0, 3.0, 5.0, 7.0, 9.0, 2.2, 80.0, -3.0, float("nan"), float("inf")], dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")         # the tracing call notices the values that are not numbers
+        for _ in range(2):
+            there = halved(lm.tensor(odd))
+    assert isinstance(there._v.device, gpu.Resident)
+    on_host = lm.tensor(odd * np.float32(0.5)).as_index(6).numpy().tolist()
+    assert there.as_index(6).numpy().tolist() == on_host == [0, 2, 2, 4, 4, 1, 5, 0, 0, 5]
 
 
 def test_a_linear_layer_picked_by_index(rng):
@@ -180,8 +254,8 @@ def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
     model = Granite(config, weights)
     model.decode(7, 0, model.empty_cache(128))
     model(list(range(24)))
-    units = {"arrive": (model.arrive(128), {1}), "attend_decode": (model.blocks[0][1], {7}),
-             "embed": (model.embed, {1}), "attend": (model.blocks[0][0], {8}),
+    units = {"arrive": (model.arrive(128), {1}), "attend_decode": (model.blocks[0][1], {8}),
+             "embed": (model.embed, {1}), "attend": (model.blocks[0][0], {9}),
              "experts": (model.blocks[0][2], {3, 4}), "logits": (model.logits, {2})}      # one token, and 24
     for name, (unit, launches) in units.items():
         counts = set()
@@ -191,7 +265,7 @@ def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
             counts.add(int(kernel.detail.split(" kernels")[0].split()[-1]))
         assert counts == launches, (name, counts)
     assert len(model.blocks[0][2].kernels) == 2 and len(model.logits.kernels) == 2
-    assert len(model.blocks[0][1].last.ir.defs) == 61 and len(model.blocks[0][0].last.ir.defs) == 52
+    assert len(model.blocks[0][1].last.ir.defs) == 82 and len(model.blocks[0][0].last.ir.defs) == 73
 
 
 def write_safetensors(path, tensors):

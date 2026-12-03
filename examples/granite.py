@@ -7,13 +7,16 @@ token, the 8 with the highest scores run, and their outputs are added with the s
 those 8 scores as weights. 1.33B parameters, of which a token uses about 400M.
 
 Choosing the 8 highest scores turns numbers into indices, which the calculus Lemma
-compiles to does not do. So a block is two compiled functions with the choice between
-them in ordinary Python, the way the next token is chosen from the logits:
+compiles to does not do. So a block is two compiled functions:
 
-    attend     attention, and the router's 32 scores for every row
-    (host)     the numbers of the 8 highest scores of every row
+    attend     attention, the router's 32 scores for every row, and the numbers of
+               the 8 highest of them, as numbers: an expert's rank is how many
+               experts score higher, and the j-th chosen one is the expert whose
+               rank is j
     experts    those 8 experts, read from the stack of 32 by their numbers
 
+Between the two the numbers become indices (`Tensor.as_index`). That step is not
+compiled or proved, and it runs on the GPU, so nothing comes to the host.
 The numbers enter `experts` as an index input, like token ids enter an embedding, and the
 weights of the mixture (the softmax over the 8 chosen scores) are computed inside it.
 
@@ -45,6 +48,11 @@ class Block(nn.Module):
         self.v_weight, self.o_weight = w("self_attn.v_proj.weight"), w("self_attn.o_proj.weight")
         self.router = w("block_sparse_moe.router.weight")
         self.gate_up, self.down = w("block_sparse_moe.experts.gate_up_proj"), w("block_sparse_moe.experts.down_proj")
+        # For the choice: before[e, f] is 1 where expert f comes before expert e, which breaks
+        # ties; and the numbers of the experts and of the places they are chosen into.
+        self.before = lm.tensor(np.tril(np.ones((config.experts, config.experts), dtype=np.float32), -1))
+        self.number = lm.tensor(np.arange(config.experts, dtype=np.float32))
+        self.place = lm.tensor(np.arange(config.chosen, dtype=np.float32))
 
     def project(self, x, cos, sin):
         """Queries (rows, kv head, query head within it, head_dim / 2) and keys
@@ -57,13 +65,15 @@ class Block(nn.Module):
 
     def route(self, x, q, k, v, mask):
         """Attend from the rows of q to the rows of k and v. Returns the residual stream,
-        what the experts read (its norm), and the router's score of every expert."""
+        what the experts read (its norm), the router's score of every expert, and the
+        numbers of the experts it chooses."""
         scores = (einsum("t g r d, s g d -> g r t s", q[0], k[0])
                   + einsum("t g r d, s g d -> g r t s", q[1], k[1])) * self.attention + mask
         mixed = einsum("g r t s, s g d -> t g r d", F.softmax(scores, -1), v).flatten(1)
         x = x + F.linear(mixed, self.o_weight) * self.residual
         z = rms_norm(x, self.ln2, self.eps)
-        return x, z, F.linear(z, self.router)
+        scores = F.linear(z, self.router)
+        return x, z, scores, self.choose(scores)
 
     def attend(self, x, cos, sin, mask):
         q, k, v = self.project(x, cos, sin)
@@ -77,6 +87,17 @@ class Block(nn.Module):
         keys_b = keys_b + slot * (kb - keys_b)
         values = values + slot * (v - values)
         return (*self.route(x, q, (keys_a, keys_b), values, mask), keys_a, keys_b, values)
+
+    def choose(self, scores):
+        """For every row, the numbers of the experts with the highest scores, highest
+        first, as numbers (rows, 8). Of two equal scores the lower-numbered expert wins."""
+        experts, places = self.number.shape[0], self.place.shape[0]
+        mine, other = scores.unflatten(-1, (experts, 1)), scores.unflatten(-1, (1, experts))
+        higher, lower = (other - mine).step(), (mine - other).step()
+        rank = (higher + (1.0 - higher - lower) * self.before).sum(-1)      # how many experts come first
+        away = rank.unflatten(-1, (1, experts)) - self.place.unflatten(0, (places, 1))
+        here = (0.5 - away.relu() - (-away).relu()).step()                  # 1 where the rank is this place
+        return einsum("t j e, e -> t j", here, self.number)
 
     def experts(self, x, z, scores, chosen):
         """The mixture: `chosen` (rows, 8) holds the numbers of each row's experts."""
@@ -139,8 +160,8 @@ def compiled_arrive(head, positions):
 
 
 def highest(scores, count):
-    """The numbers of the `count` highest scores of every row, highest first. This is the
-    router's decision. It is made on the host, between two compiled functions."""
+    """The numbers of the `count` highest scores of every row, highest first, in NumPy:
+    what `Block.choose` computes, for checking it."""
     return np.argsort(-scores, axis=-1, kind="stable")[:, :count]
 
 
@@ -153,7 +174,7 @@ class Granite:
         self.blocks = [compiled_block(layer) for layer in self.layers]
         self.embed, self.logits = compiled_head(self.head)
         self._positions, self._arrive = {}, {}
-        self.routes = []            # the experts chosen in the last pass, per layer
+        self.routes = []            # the experts chosen in the last pass, per layer, as index tensors
 
     def positions(self, context):
         if context not in self._positions:
@@ -165,10 +186,12 @@ class Granite:
             self._arrive[context] = compiled_arrive(self.head, self.positions(context))
         return self._arrive[context]
 
-    def choose(self, scores):
-        chosen = highest(scores.numpy(), self.config.chosen)
+    def chosen(self, numbers):
+        """The experts a block runs: chosen by compiled code, as numbers, and read as
+        indices where they are."""
+        chosen = numbers.as_index(self.config.experts)
         self.routes.append(chosen)
-        return lm.tensor(chosen)
+        return chosen
 
     # -- inference ---------------------------------------------------------------
 
@@ -179,8 +202,8 @@ class Granite:
         states = [self.embed(tokens)]
         self.routes = []
         for attend, _, experts in self.blocks:
-            x, z, scores = attend(states[-1], where.cos, where.sin, where.causal)
-            states.append(experts(x, z, scores, self.choose(scores)))
+            x, z, scores, numbers = attend(states[-1], where.cos, where.sin, where.causal)
+            states.append(experts(x, z, scores, self.chosen(numbers)))
         return states
 
     def __call__(self, tokens):
@@ -200,8 +223,8 @@ class Granite:
         new = []
         self.routes = []
         for (_, attend, experts), entry in zip(self.blocks, cache):
-            x, z, scores, *entry = attend(x, cos, sin, mask, slot, *entry)
-            x = experts(x, z, scores, self.choose(scores))
+            x, z, scores, numbers, *entry = attend(x, cos, sin, mask, slot, *entry)
+            x = experts(x, z, scores, self.chosen(numbers))
             new.append(tuple(entry))
         return self.logits(x), new
 

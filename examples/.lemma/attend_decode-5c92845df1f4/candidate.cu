@@ -1,5 +1,5 @@
 // Attention of one Granite block for one arriving token, against a cache of 128 rows, and
-// the scores its router gives the 32 experts. 7 launches.
+// the scores its router gives the 32 experts, and the experts it chooses. 8 launches.
 // Private buffers named after tensors of spec.lm hold exactly those tensors.
 
 // lemma: shape sq1 32
@@ -76,19 +76,19 @@ __global__ void project(float* t21, float* t12, float* t8, const float* t6,
 // Rotate the new key and the queries by the angles of this position, and write the cache
 // row: one thread per cache element, each working out the rotated value it may need.
 // lemma: launch write_cache grid 256 block 256
-__global__ void write_cache(float* ret3, float* ret4, float* ret5, float* t35, float* t26,
+__global__ void write_cache(float* ret4, float* ret5, float* ret6, float* t35, float* t26,
                             const float* t21, const float* t12, const float* t8,
                             const float* cos, const float* sin, const float* slot,
                             const float* keys_a, const float* keys_b, const float* values) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    ret5[i] = values[i] + slot[i / 512] * (t8[i % 512] - values[i]);
+    ret6[i] = values[i] + slot[i / 512] * (t8[i % 512] - values[i]);
     if (i < 32768) {
         int g = (i / 32) % 8;
         int d = i % 32;
         float a = t12[g * 64 + d];
         float b = t12[g * 64 + d + 32];
-        ret3[i] = keys_a[i] + slot[i / 256] * ((a * cos[d] - b * sin[d]) - keys_a[i]);
-        ret4[i] = keys_b[i] + slot[i / 256] * ((b * cos[d] + a * sin[d]) - keys_b[i]);
+        ret4[i] = keys_a[i] + slot[i / 256] * ((a * cos[d] - b * sin[d]) - keys_a[i]);
+        ret5[i] = keys_b[i] + slot[i / 256] * ((b * cos[d] + a * sin[d]) - keys_b[i]);
     }
     if (i < 512) {
         int h = i / 32;
@@ -110,7 +110,7 @@ __global__ void write_cache(float* ret3, float* ret4, float* ret5, float* t35, f
 // its sum taken as 8 partial sums of 16 terms.
 // lemma: launch attend grid 16 block 128
 __global__ void attend(float* t44, const float* t35, const float* t26,
-                       const float* ret3, const float* ret4, const float* mask) {
+                       const float* ret4, const float* ret5, const float* mask) {
     __shared__ float t39[128];
     __shared__ float t40[1];
     __shared__ float t42[128];
@@ -121,8 +121,8 @@ __global__ void attend(float* t44, const float* t35, const float* t26,
     float sa = 0.0f;
     float sb = 0.0f;
     for (int d = 0; d < 32; d++) {
-        sa += t35[h * 32 + d] * ret3[(s * 8 + g) * 32 + d];
-        sb += t26[h * 32 + d] * ret4[(s * 8 + g) * 32 + d];
+        sa += t35[h * 32 + d] * ret4[(s * 8 + g) * 32 + d];
+        sb += t26[h * 32 + d] * ret5[(s * 8 + g) * 32 + d];
     }
     t39[s] = (sa + sb) * 0.015625f + mask[s];
     __syncthreads();
@@ -151,14 +151,14 @@ __global__ void attend(float* t44, const float* t35, const float* t26,
 // Mix the cached values with those weights, one block per head: 8 lanes of 16 terms for
 // each of its 64 outputs.
 // lemma: launch mix grid 16 block 512
-__global__ void mix(float* t46, const float* t44, const float* ret5) {
+__global__ void mix(float* t46, const float* t44, const float* ret6) {
     __shared__ float pm[512];
     int g = blockIdx.x / 2;
     int r = blockIdx.x % 2;
     int d = threadIdx.x / 8;
     int c = threadIdx.x % 8;
     float v = 0.0f;
-    for (int q = 0; q < 16; q++) v += t44[(g * 2 + r) * 128 + c * 16 + q] * ret5[((c * 16 + q) * 8 + g) * 64 + d];
+    for (int q = 0; q < 16; q++) v += t44[(g * 2 + r) * 128 + c * 16 + q] * ret6[((c * 16 + q) * 8 + g) * 64 + d];
     pm[threadIdx.x] = v;
     __syncthreads();
     if (threadIdx.x < 64) {
@@ -217,5 +217,35 @@ __global__ void route(float* ret1, float* ret2, const float* ret0, const float* 
         float whole = 0.0f;
         for (int p = 0; p < 32; p++) whole += pr[i * 32 + p];
         ret2[i] = whole;
+    }
+}
+
+// lemma: shape t66 1 32
+
+// The experts this token runs: the numbers of the 8 with the highest scores, highest
+// first. An expert comes after every expert that scores higher, and after the lower-numbered
+// ones that score the same. So its rank is a count, and the j-th chosen expert is the one
+// whose rank is j. The numbers come out as numbers; the runtime reads them as indices.
+// lemma: launch choose grid 1 block 32
+__global__ void choose(float* ret3, const float* ret2, const float* layer_before, const float* layer_number,
+                       const float* layer_place) {
+    __shared__ float t66[32];
+    int e = threadIdx.x;
+    float rank = 0.0f;
+    for (int f = 0; f < 32; f++) {
+        float higher = ret2[f] - ret2[e] > 0.0f ? 1.0f : 0.0f;
+        float lower = ret2[e] - ret2[f] > 0.0f ? 1.0f : 0.0f;
+        rank += higher + (1.0f - higher - lower) * layer_before[e * 32 + f];
+    }
+    t66[e] = rank;
+    __syncthreads();
+    if (e < 8) {
+        float number = 0.0f;
+        for (int f = 0; f < 32; f++) {
+            float away = t66[f] - layer_place[e];
+            float here = 0.5f - (away > 0.0f ? away : 0.0f) - (-away > 0.0f ? -away : 0.0f) > 0.0f ? 1.0f : 0.0f;
+            number += here * layer_number[f];
+        }
+        ret3[e] = number;
     }
 }

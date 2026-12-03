@@ -9,6 +9,9 @@ input layer_q_weight: real[1024,1024]
 input layer_o_weight: real[1024,1024]
 input layer_ln2: real[1024]
 input layer_router: real[32,1024]
+input layer_number: real[32]
+input layer_place: real[8]
+input layer_before: real[32,32]
 def t0[v0:24, v1:1024] = x[v0, v1] * x[v0, v1]
 def t1[v0:24, v1:1] = sum[v2:1024](t0[v0, v2])
 def t2[v0:24, v1:1] = t1[v0, 0] * 0.0009765625
@@ -61,4 +64,25 @@ def t47[v0:24, v1:1] = sqrt(t46[v0, 0])
 def t48[v0:24, v1:1024] = ret0[v0, v1] / t47[v0, 0]
 def ret1[v0:24, v1:1024] = t48[v0, v1] * layer_ln2[v1]
 def ret2[v0:24, v1:32] = sum[v2:1024](layer_router[v1, v2] * ret1[v0, v2])
-output ret0, ret1, ret2
+def t49[v0:8, v1:1] = layer_place[v0]
+def t50[v0:24, v1:1, v2:32] = ret2[v0, v2]
+def t51[v0:24, v1:32, v2:1] = ret2[v0, v1]
+def t52[v0:24, v1:32, v2:32] = t51[v0, v1, 0] - t50[v0, 0, v2]
+def t53[v0:24, v1:32, v2:32] = step(t52[v0, v1, v2])
+def t54[v0:24, v1:32, v2:32] = t50[v0, 0, v2] - t51[v0, v1, 0]
+def t55[v0:24, v1:32, v2:32] = step(t54[v0, v1, v2])
+def t56[v0:24, v1:32, v2:32] = 1.0 - t55[v0, v1, v2]
+def t57[v0:24, v1:32, v2:32] = t56[v0, v1, v2] - t53[v0, v1, v2]
+def t58[v0:24, v1:32, v2:32] = t57[v0, v1, v2] * layer_before[v1, v2]
+def t59[v0:24, v1:32, v2:32] = t55[v0, v1, v2] + t58[v0, v1, v2]
+def t60[v0:24, v1:32] = sum[v2:32](t59[v0, v1, v2])
+def t61[v0:24, v1:1, v2:32] = t60[v0, v2]
+def t62[v0:24, v1:8, v2:32] = t61[v0, 0, v2] - t49[v1, 0]
+def t63[v0:24, v1:8, v2:32] = -t62[v0, v1, v2]
+def t64[v0:24, v1:8, v2:32] = relu(t63[v0, v1, v2])
+def t65[v0:24, v1:8, v2:32] = relu(t62[v0, v1, v2])
+def t66[v0:24, v1:8, v2:32] = 0.5 - t65[v0, v1, v2]
+def t67[v0:24, v1:8, v2:32] = t66[v0, v1, v2] - t64[v0, v1, v2]
+def t68[v0:24, v1:8, v2:32] = step(t67[v0, v1, v2])
+def ret3[v0:24, v1:8] = sum[v2:32](t68[v0, v1, v2] * layer_number[v2])
+output ret0, ret1, ret2, ret3

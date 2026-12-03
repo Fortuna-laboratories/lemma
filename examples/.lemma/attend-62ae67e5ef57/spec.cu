@@ -493,3 +493,192 @@ __global__ void ret2(float* out, const float* layer_router, const float* ret1) {
     }
     out[i] = s0;
 }
+
+__global__ void t49(float* out, const float* layer_place) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 8) return;
+    out[i] = layer_place[i];
+}
+
+__global__ void t50(float* out, const float* ret2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 768) return;
+    int a0 = (i / 32);
+    int a2 = (i % 32);
+    out[i] = ret2[((a0 * 32) + a2)];
+}
+
+__global__ void t51(float* out, const float* ret2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 768) return;
+    int a0 = (i / 32);
+    int a1 = (i % 32);
+    out[i] = ret2[((a0 * 32) + a1)];
+}
+
+__global__ void t52(float* out, const float* t51, const float* t50) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t51[((a0 * 32) + a1)] - t50[((a0 * 32) + a2)]);
+}
+
+__global__ void t53(float* out, const float* t52) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t52[((((a0 * 32) + a1) * 32) + a2)] > 0.0f ? 1.0f : 0.0f);
+}
+
+__global__ void t54(float* out, const float* t50, const float* t51) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t50[((a0 * 32) + a2)] - t51[((a0 * 32) + a1)]);
+}
+
+__global__ void t55(float* out, const float* t54) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t54[((((a0 * 32) + a1) * 32) + a2)] > 0.0f ? 1.0f : 0.0f);
+}
+
+__global__ void t56(float* out, const float* t55) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (1.0f - t55[((((a0 * 32) + a1) * 32) + a2)]);
+}
+
+__global__ void t57(float* out, const float* t56, const float* t53) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t56[((((a0 * 32) + a1) * 32) + a2)] - t53[((((a0 * 32) + a1) * 32) + a2)]);
+}
+
+__global__ void t58(float* out, const float* t57, const float* layer_before) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t57[((((a0 * 32) + a1) * 32) + a2)] * layer_before[((a1 * 32) + a2)]);
+}
+
+__global__ void t59(float* out, const float* t55, const float* t58) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 24576) return;
+    int a0 = (i / 1024);
+    int a1 = ((i / 32) % 32);
+    int a2 = (i % 32);
+    out[i] = (t55[((((a0 * 32) + a1) * 32) + a2)] + t58[((((a0 * 32) + a1) * 32) + a2)]);
+}
+
+__global__ void t60(float* out, const float* t59) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 768) return;
+    int a0 = (i / 32);
+    int a1 = (i % 32);
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 32; k0++) {
+        s0 += t59[((((a0 * 32) + a1) * 32) + k0)];
+    }
+    out[i] = s0;
+}
+
+__global__ void t61(float* out, const float* t60) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 768) return;
+    int a0 = (i / 32);
+    int a2 = (i % 32);
+    out[i] = t60[((a0 * 32) + a2)];
+}
+
+__global__ void t62(float* out, const float* t61, const float* t49) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = (t61[((a0 * 32) + a2)] - t49[a1]);
+}
+
+__global__ void t63(float* out, const float* t62) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = (-t62[((((a0 * 8) + a1) * 32) + a2)]);
+}
+
+__global__ void t64(float* out, const float* t63) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = fmaxf(t63[((((a0 * 8) + a1) * 32) + a2)], 0.0f);
+}
+
+__global__ void t65(float* out, const float* t62) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = fmaxf(t62[((((a0 * 8) + a1) * 32) + a2)], 0.0f);
+}
+
+__global__ void t66(float* out, const float* t65) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = (0.5f - t65[((((a0 * 8) + a1) * 32) + a2)]);
+}
+
+__global__ void t67(float* out, const float* t66, const float* t64) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = (t66[((((a0 * 8) + a1) * 32) + a2)] - t64[((((a0 * 8) + a1) * 32) + a2)]);
+}
+
+__global__ void t68(float* out, const float* t67) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 6144) return;
+    int a0 = (i / 256);
+    int a1 = ((i / 32) % 8);
+    int a2 = (i % 32);
+    out[i] = (t67[((((a0 * 8) + a1) * 32) + a2)] > 0.0f ? 1.0f : 0.0f);
+}
+
+__global__ void ret3(float* out, const float* t68, const float* layer_number) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 192) return;
+    int a0 = (i / 8);
+    int a1 = (i % 8);
+    float s0 = 0.0f;
+    for (int k0 = 0; k0 < 32; k0++) {
+        s0 += (t68[((((a0 * 8) + a1) * 32) + k0)] * layer_number[k0]);
+    }
+    out[i] = s0;
+}

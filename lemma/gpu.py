@@ -43,6 +43,49 @@ class Resident:
         return host[:self.n].astype(dtype, copy=False).reshape(shape)
 
 
+class ResidentIndex(Resident):
+    """Indices on the device, as 32-bit integers: what a kernel takes as an index input."""
+    __slots__ = ()
+
+    def download(self, shape, dtype) -> np.ndarray:
+        import cupy as cp
+        host = np.empty(max(self.n, 1), dtype=np.int32)
+        self.stream.synchronize()
+        if self.n:
+            cp.cuda.runtime.memcpy(host.ctypes.data, self.ptr, self.n * 4, _TO_HOST)
+        return host[:self.n].astype(np.intp).reshape(shape)
+
+
+# Not part of any proof: trusted runtime code, as the copies to and from the device are. A
+# number becomes the nearest index inside the axis (a half goes to the even neighbour, as
+# on the host): anything that is not a number above zero becomes 0, and anything at or past
+# the end becomes the last.
+_AS_INDEX = """
+extern "C" __global__ void lemma_as_index(int* out, const float* x, int n, int bound) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    int k = v > 0.0f ? (v < 2147483520.0f ? (int)rintf(v) : bound - 1) : 0;
+    out[i] = k < bound ? k : bound - 1;
+}
+"""
+_as_index_kernel = None
+
+
+def as_index(values: Resident, bound: int) -> ResidentIndex:
+    """The numbers a compiled call left on the device, as indices in [0, bound), made on
+    the device: nothing is downloaded and the host does not wait. See `Tensor.as_index`."""
+    import cupy as cp
+    global _as_index_kernel
+    if _as_index_kernel is None:
+        _as_index_kernel = cp.RawKernel(_AS_INDEX, "lemma_as_index")
+    out = cp.empty(max(values.n, 1), dtype=np.int32)
+    if values.n:
+        _as_index_kernel(((values.n + 255) // 256,), (256,),
+                         (out, np.uint64(values.ptr), np.int32(values.n), np.int32(bound)))
+    return ResidentIndex(out, 0, values.n, cp.cuda.get_current_stream())
+
+
 class _Packed:
     """Buffers of one element type, side by side in a single device allocation,
     with a page-locked host mirror. One copy moves all of them.

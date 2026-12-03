@@ -89,8 +89,8 @@ def lemma_backend(mode, runs, context, naive=False):
                  model.logits]
     states = [on_gpu(u) for u in units]
     print(f"lemma {mode}: a block is {states[1]} and {states[2]}; "
-          f"{sum(len(u.last.executor.launches) for u in units)} launches and {len(model.blocks)} choices on the host "
-          f"per {'pass' if mode == 'forward' else 'token'}")
+          f"{sum(len(u.last.executor.launches) for u in units) + len(model.blocks)} launches "
+          f"per {'pass' if mode == 'forward' else 'token'}, counting one per block that turns the chosen numbers into indices")
     report(f"lemma {'naive ' if naive else ''}{mode}", samples)
 
 
