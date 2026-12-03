@@ -72,4 +72,17 @@ Before the weights were there, the same was checked with random ones: at toy siz
 
 Starting up is slow for a prompt: the first call traces each of the 24 blocks on the reference interpreter, which for 24 rows takes about a minute. Decoding starts in 12 seconds. Either takes 8 GB of host memory: the model's 5.3 GB once, since a large input now goes to the GPU straight from its array instead of through a page-locked copy. The prompt-pass kernels are written for exactly 24 tokens.
 
-Nothing has been timed yet.
+## Timings
+
+RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyTorch alternating, one process at a time, and ends when the next token's id is a Python int on the host. Decode feeds the 24 prompt tokens and 24 generated ones through a 128-row cache, one at a time (141 timed steps per run); the prompt pass is 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
+
+| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|---:|
+| Decode, per token | 2.74 ms | 17.4 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
+| 24-token prompt, one pass | 13.7 ms | 32.5 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
+
+`torch.compile` and PyTorch eager run the twin in `examples/torch_granite.py`, with the same fixed-length cache as Lemma. The `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.44 and 2.31 ms per token, 5.50 and 5.37 ms for the prompt). For one token the twin gathers the 8 chosen experts' matrices; applying all 32 instead is slower there (4.04 ms compiled, 6.79 eager). For a prompt it applies all 32. Hugging Face is `transformers`' own implementation, which loops over the experts that some token chose.
+
+**Decode.** Lemma is 19% behind `torch.compile` and ahead of eager PyTorch (2.3 times) and of Hugging Face (4.3 times). A token is 243 launches and 24 choices on the host. Timed one launch at a time, the experts take the most: 28 microseconds for the hidden layers of the 8 chosen experts and 17 for the mixture, per block, then 14 for the three projections of attention. A choice costs 12 microseconds once its scores are ready, 0.3 ms a token; it also makes the host wait for the GPU 24 times a token, where Qwen's decode waits once. A way to choose inside the compiled function would need the calculus to compute an index from numbers, which it cannot do.
+
+**Prompt pass.** Here Lemma is 2.5 times behind `torch.compile`. Of 13.9 ms, 10.9 are the two launches that apply all 32 experts to all 24 tokens (`hidden` 201 microseconds a block, `widen` 254): 1.2 billion multiply-adds a block, written as sums spread over lanes. That is the form a tiled product with several outputs per thread ([Qwen's page](qwen.md)) is faster for, and these kernels have not been rewritten that way yet. Whether reading only the chosen experts, a matrix per (token, expert) pair, would be faster than applying all 32 has not been timed.
