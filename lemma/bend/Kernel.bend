@@ -1,6 +1,6 @@
 # The flat tensor IR, as data, and what a program means.
 #
-# Trusted: the datatypes, `index`, `eval`, `value` and `Holds`. They are the
+# Trusted: the datatypes, `index`, `indices`, `eval`, `value` and `Holds`. They are the
 # definition of the claim the flat gate makes. The laws below them are proved
 # here once, for every program.
 #
