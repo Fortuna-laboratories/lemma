@@ -43,12 +43,10 @@ def _assert_outputs(outputs, expected, **tolerance):
 
 
 @needs_bend
-@pytest.mark.parametrize(("length", "device"), [
-    *((length, "cpu") for length in range(1, 11)),
-    pytest.param(4, "gpu", marks=pytest.mark.skipif(not gpu.available(), reason="needs CUDA")),
-])
-def test_dense_convolution_proves_every_output_and_the_continuation(length, device, monkeypatch):
-    monkeypatch.setenv("LEMMA_DEVICE", device)
+@pytest.mark.parametrize("length", range(1, 11))
+def test_dense_convolution_proves_every_output_and_the_continuation(length, monkeypatch):
+    # CPU only: the candidate is saved text that no LLM wrote (tests/saved_cuda.py), so it
+    # is read and proved here and never sent to a GPU.
     args = _geometric_signal(length)
     f = compile_proposal(conv.geometric_parallel, conv.geometric_stream, args, monkeypatch)
     expected = _geometric_oracle(args)
@@ -61,8 +59,6 @@ def test_dense_convolution_proves_every_output_and_the_continuation(length, devi
     assert (directory / "candidate.cu").is_file()
     assert len(f.last.ir.outputs) == length + 1
     assert core.cost(f.last.candidate) < core.cost(f.last.ir)
-    if device == "gpu":
-        assert isinstance(f.last.executor, gpu.GpuProgram)
 
 
 def _one_token_parallel(token, decay, gain, state):

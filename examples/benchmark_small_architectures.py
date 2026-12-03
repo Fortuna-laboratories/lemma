@@ -14,8 +14,10 @@ from examples.small_architectures import cases as small_cases
 
 
 def prepare(case, args):
-    """Stage a saved LLM reply in the caller's isolated LEMMA_CACHE. Lemma writes no CUDA
-    of its own, so a case with no saved reply has nothing to run offline. A function that
+    """Stage the CUDA saved for this case under examples/proposals/ (codex/ holds replies of
+    the Codex proposer; where historical/ came from is not recorded) in the caller's isolated
+    LEMMA_CACHE. Lemma writes no CUDA of its own, so a case with no saved file has nothing
+    to run offline. A function that
     keeps its loops has no candidate at all: it runs as written on the CPU interpreter."""
     if case.keeps_loops:
         return lm.compile(case.model, model="openai/gpt-5.4", effort="high")
@@ -26,7 +28,7 @@ def prepare(case, args):
     saved = [p for p in (proposals / "codex" / f"{case.name}.cu", proposals / "historical" / f"{case.name}.cu")
              if p.exists()]
     if not saved:
-        raise FileNotFoundError(f"no saved LLM CUDA for {case.name}")
+        raise FileNotFoundError(f"no saved CUDA for {case.name}")
     (directory / "candidate.cu").write_bytes(saved[0].read_bytes())
     return lm.compile(case.model, model="openai/gpt-5.4", effort="high")
 
@@ -53,7 +55,7 @@ def execution_path(case, compiled, device):
     uses_gpu = isinstance(kernel.executor, gpu.GpuProgram)
     if uses_gpu != (device == "gpu"):
         raise ValueError(f"requested {device} but ran {kernel.detail}")
-    return "saved LLM CUDA" + ("/GPU" if uses_gpu else ", run as CPU IR")
+    return "saved CUDA" + ("/GPU" if uses_gpu else ", run as CPU IR")
 
 
 def measure(case, device, samples, warmups):

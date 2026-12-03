@@ -64,18 +64,14 @@ def test_default_replay_uses_each_visible_prefix_and_live_weights(layer_type, rn
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
-@pytest.mark.parametrize(("length", "device"), [
-    (1, "cpu"), (3, "cpu"), (8, "cpu"), (16, "cpu"),
-    pytest.param(3, "gpu", marks=pytest.mark.skipif(not gpu.available(), reason="needs CUDA")),
-])
-def test_prove_one_layer(length, device, rng, monkeypatch):
+@pytest.mark.parametrize("length", [1, 3, 8, 16])
+def test_prove_one_layer(length, rng, monkeypatch):
+    # CPU only: the candidate is saved text that no LLM wrote (tests/saved_cuda.py), so it
+    # is read and proved here and never sent to a GPU.
     x, layer = _inputs(length, rng)
-    monkeypatch.setenv("LEMMA_DEVICE", device)
     compiled = compile_proposal(block.parallel, block.cached, (x, layer), monkeypatch)
     assert compiled.status == "verified", compiled.last.detail
     assert (Path(compiled.last.dir) / "PROOF.auto.bend").is_file()
-    if device == "gpu":
-        assert isinstance(compiled.last.executor, gpu.GpuProgram)
     kernel = compiled.last
     fresh = lm.tensor(rng.normal(size=x.shape))
     for result, want in zip(compiled(fresh, layer), _oracle(fresh, layer), strict=True):
