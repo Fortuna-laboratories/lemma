@@ -79,18 +79,17 @@ def warm(fn, args, warmups, samples, synchronize=None):
 def prepare_flat(case, args, variant, candidate_dir):
     """Stage the chosen source after discovering this specialization offline."""
     import lemma as lm
-    from lemma import cuda
 
     probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
     probe(*args)
     directory = Path(probe.last.dir)
-    baseline = directory.joinpath("spec.cu").read_bytes()
-    if variant == "emitted" or candidate_dir is not None:
-        source = baseline if variant == "emitted" else (candidate_dir / f"{case.name}.cu").read_bytes()
-        directory.joinpath("candidate.cu").write_bytes(source)
+    if variant == "emitted":
+        raise SystemExit("--variant emitted is gone: Lemma writes no CUDA of its own. Use --variant model.")
+    if candidate_dir is not None:
+        directory.joinpath("candidate.cu").write_bytes((candidate_dir / f"{case.name}.cu").read_bytes())
     print(f"{case.name}: cache={directory}", flush=True)
-    baseline_ir = cuda.lift(baseline.decode(), probe.last.ir)
-    return lm.compile(case.model, model="openai/gpt-5.4", effort="high"), baseline_ir
+    # What a candidate is compared with is the spec's own equations, one tensor each.
+    return lm.compile(case.model, model="openai/gpt-5.4", effort="high"), probe.last.ir
 
 
 def resident_call(compiled, arrays, expected):

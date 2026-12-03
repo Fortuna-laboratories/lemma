@@ -3,7 +3,6 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, native_loop, native_match
 
 
 def cancellation(x):
@@ -25,19 +24,6 @@ def test_precision_default_and_explicit_fp64(monkeypatch):
             assert result.item() == expected
         assert lm.tensor([0, 1]).numpy().dtype == np.intp
     assert len(compiled.kernels) == 2
-
-
-def test_fp32_native_source_matches_checked_abi():
-    v = core.IVar("i")
-    body = core.Fn("relu", core.Add(core.Read("x", (v,)), core.Const(float(np.float32(0.1)))))
-    flat = core.Program([core.Input("x", (4,))], [core.Def("y", ("i",), (4,), body)], ["y"])
-    groups = ((0,),)
-    offsets, size = native_loop._storage(flat, groups)
-    source = native_loop._source(flat, groups, offsets, size, fp64=False)
-    assert native_match.verify_source(flat, source, offsets, size, groups, fp64=False)
-    assert not native_match.verify_source(flat, source, offsets, size, groups, fp64=True)
-    mixed = source.replace("const float* inputs", "const double* inputs")
-    assert not native_match.verify_source(flat, mixed, offsets, size, groups, fp64=False)
 
 
 def test_default_fp32_gradient_audit(monkeypatch):

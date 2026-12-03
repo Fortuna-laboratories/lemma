@@ -29,19 +29,6 @@ def program(request):
     return tc.PROGRAMS[request.param]()
 
 
-def test_naive_kernels_agree_with_the_interpreter(program):
-    ir = program.ir
-    run = gpu.GpuProgram(cuda.emit(ir), ir)
-    for seed in (0, 1):
-        inputs = random_inputs(ir, seed)
-        want = core.run(program.spec, inputs)
-        got = run(inputs)
-        assert set(got) == set(ir.outputs)
-        for name in ir.outputs:
-            assert got[name].dtype == np.float32 and got[name].shape == (int(np.prod(ir.shape_of(name))),)
-            np.testing.assert_allclose(got[name].reshape(ir.shape_of(name)), want[name], err_msg=name, **F32)
-
-
 HAND_WRITTEN = {
     "matvec": (tc.MATVEC, {"o": (4,)}, lambda d: d["a"] @ d["b"]),
     "softmax": (tc.SOFTMAX, {"o": (4, 128)}, lambda d: np.exp(d["a"]) / np.exp(d["a"]).sum(1, keepdims=True)),
@@ -93,35 +80,6 @@ def test_comments_are_read_the_way_nvrtc_reads_them(case, rng):
     got = gpu.GpuProgram(src, prog)({"b": b, "a": np.zeros((4, 128)), "m": np.zeros((3, 5)), "sc": np.zeros(()),
                                      "y": np.zeros(4, dtype=int), "u": np.zeros(4, dtype=int)})["o"]
     np.testing.assert_allclose(got, b * factor, **F32)
-
-
-@pytest.mark.parametrize("name", list(tc.ARGUMENT_NAMES))
-def test_naive_kernels_compile_with_any_argument_name(name, rng):
-    """An argument called s0, i, out, ... is renamed in the program, so NVRTC sees no redeclaration."""
-    ns = {}
-    exec(f"def f({name}):\n    return {name}.sum(2)\n", ns)
-    k = tc.traced(ns["f"], lm.rand(2, 3, 4))
-    x = rng.normal(size=(2, 3, 4))
-    got = gpu.GpuProgram(cuda.emit(k.ir), k.ir)({tc.ARGUMENT_NAMES[name]: x})["ret"]
-    np.testing.assert_allclose(got.reshape(2, 3), x.sum(2), **F32)
-
-
-def test_index_inputs_are_bounds_checked_before_launch():
-    k = tc.PROGRAMS["pick"]()
-    run = gpu.GpuProgram(cuda.emit(k.ir), k.ir)
-    inputs = random_inputs(k.ir)
-    run(inputs)
-    inputs["y"] = np.array([0, 5, 2, 2])
-    with pytest.raises(IndexError):
-        run(inputs)
-
-
-def test_more_elements_than_one_block(rng):
-    """Outputs larger than a block (256 threads) and not a multiple of it."""
-    k = tc.traced(lambda a, b: a * b + 1.0, lm.rand(7, 131), lm.rand(131))
-    a, b = rng.normal(size=(7, 131)), rng.normal(size=(131,))
-    got = gpu.GpuProgram(cuda.emit(k.ir), k.ir)({"a": a, "b": b})["ret"]
-    np.testing.assert_allclose(got.reshape(7, 131), a * b + 1.0, **F32)
 
 
 # -- through @lm.compile ---------------------------------------------------------------------------
@@ -179,7 +137,6 @@ def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
     assert f.status == "verified" and f.last.detail == "proven candidate, 1 kernels on the GPU"
     assert isinstance(f.last.executor, gpu.GpuProgram)
     assert f.last.executor.source == tp.SWAPPED          # the supplied text runs, not a re-print of its IR
-    assert f.last.executor.source != cuda.emit(f.last.candidate)
     for got, want in results:
         np.testing.assert_allclose(got, want, **F32)
 

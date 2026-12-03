@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import core, cuda, prove, reduction
+from . import core, cuda
 from .core import Program
 
 BLOCK = 256
@@ -123,13 +123,12 @@ class GpuProgram:
 
     immutable_inputs = False
 
-    def __init__(self, src: str, prog: Program, *, cooperative: bool = False, plan=None):
+    def __init__(self, src: str, prog: Program, *, plan=None):
         import cupy as cp
         self.cp = cp
         self.prog = prog
         self.source = src            # the text NVRTC compiles
         self.launches = []           # (name, the buffers it is passed, kernel, grid, block)
-        scheduled = []
         if plan is not None:
             # The candidate chose its own launches (`kernels.lift`): run exactly those.
             # Its text is compiled as it stands, as C++, and NVRTC is asked for each
@@ -147,19 +146,8 @@ class GpuProgram:
             self.sigs = cuda.signatures(src)
             produced = {name: n for name, _, n in self.sigs}
             for name, reads, n in self.sigs:
-                d = prog.get(name)
-                reduce = reduction.row_reduction(d, prog) if cooperative and d is not None else None
-                if reduce is not None and reduction.certified(reduce[0], prove.bend_binary()):
-                    width, square = reduce
-                    kernel = cp.RawKernel(reduction.source(width, square), "lemma_row_sum")
-                    reads = list(dict.fromkeys(core.reads_of(d.body)))
-                    grid, block = n, width   # a whole block owns each output row
-                    scheduled.append(name)
-                else:
-                    kernel = self.module.get_function(name)
-                    grid, block = (n + BLOCK - 1) // BLOCK, BLOCK
-                self.launches.append((name, (name, *reads), kernel, grid, block))
-        self.cooperative_names = tuple(scheduled)
+                kernel = self.module.get_function(name)
+                self.launches.append((name, (name, *reads), kernel, (n + BLOCK - 1) // BLOCK, BLOCK))
 
         read = {r for _, args, *_ in self.launches for r in args} | set(prog.outputs)
         self.inputs = [i for i in prog.inputs if i.name in read]

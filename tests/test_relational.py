@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from proposal import supply_agent
+from proposal import supply_rewrite
 import lemma as lm
 from examples import transformer
 from lemma import control, structured_proposal, verify
@@ -22,7 +22,7 @@ def supply(monkeypatch, raw):
     def propose(ir):
         calls.append(ir)
         return raw
-    supply_agent(monkeypatch, propose)
+    supply_rewrite(monkeypatch, propose)
     monkeypatch.setenv("LEMMA_LLM", "1")
     return calls
 

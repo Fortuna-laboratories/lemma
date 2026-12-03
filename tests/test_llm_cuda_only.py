@@ -1,0 +1,70 @@
+"""Lemma writes no CUDA and runs none of its own: an LLM is the only source.
+
+These pin the rule from the outside. The package has no printer, the one place that hands
+text to NVRTC takes it from a proved candidate, and a GPU run with no such candidate raises
+instead of running something else.
+"""
+from pathlib import Path
+import re
+
+import pytest
+
+import lemma as lm
+from lemma import cuda, gpu, verify
+
+PACKAGE = Path(lm.__file__).parent
+
+
+def test_the_package_has_no_cuda_printer():
+    for name in ("emit", "emit_kernel", "element"):
+        assert not hasattr(cuda, name)
+    for module in ("fusion", "reduction", "native_loop", "native_match", "native_proof",
+                   "native_schedule", "native_specialization"):
+        assert not (PACKAGE / f"{module}.py").exists()
+
+
+def test_only_the_gpu_runner_compiles_cuda_and_only_text_it_is_given():
+    """NVRTC is reached in one file, with the `src` its caller passed and nothing built here."""
+    compiling = re.compile(r"RawModule|RawKernel|ElementwiseKernel|ReductionKernel")
+    users = sorted(p.name for p in PACKAGE.glob("**/*.py") if compiling.search(p.read_text()))
+    assert users == ["gpu.py"]
+    calls = re.findall(r"RawModule\(code=([^,]+),", (PACKAGE / "gpu.py").read_text())
+    assert calls == ["src", "'extern \"C\" {\\n' + src + \"\\n}\\n\""]
+    assert "RawKernel(" not in (PACKAGE / "gpu.py").read_text().replace("a RawKernel wraps", "")
+
+
+def test_no_array_library_but_numpy_evaluates_tensors():
+    for path in PACKAGE.glob("**/*.py"):
+        if path.name in ("gpu.py", "__main__.py", "agent_workspace.py"):
+            continue                      # device set-up and memory copies, no arithmetic
+        assert not re.search(r"\bimport cupy|\bfrom cupy", path.read_text()), path.name
+
+
+def test_the_installer_cannot_run_without_the_llm_source():
+    with pytest.raises(TypeError):
+        verify._install(None, None, "gpu", [], "anything")
+
+
+def test_gpu_without_proved_cuda_raises(monkeypatch):
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    built = []
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "GpuProgram", lambda *a, **k: built.append(a))
+    f = lm.compile(lambda x: x * x, model="test/model", effort="high")
+    with pytest.raises(verify.Rejected, match="no proved CUDA"):
+        f(lm.tensor([1.0, 2.0]))
+    assert not built
+
+
+def test_a_function_that_keeps_its_loops_does_not_reach_the_gpu(monkeypatch):
+    def rows(x):
+        out = []
+        for row in x:
+            out.append(row + row)
+        return tuple(out)
+
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    with pytest.raises(verify.Rejected, match="loops"):
+        lm.compile(rows, model="test/model", effort="high")(lm.ones(3, 2))

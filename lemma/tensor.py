@@ -17,7 +17,6 @@ import numpy as np
 from . import core
 from .core import (IConst, IExpr, IRead, IVar, Read, Const, Fn, Sum, Def, add, mul, neg)
 
-_array_module = ContextVar("lemma_array_module", default=np)
 _equations_only = ContextVar("lemma_equations_only", default=False)
 _ids = itertools.count()
 _TRACE: list["Trace"] = []
@@ -87,7 +86,7 @@ def build(shape, fn, parents: list[Value], *, stop_gradient: bool = False) -> Va
     body = fn(*[IVar(v) for v in vars])
     ps = {p.name: p for p in parents}
     d = Def("_", vars, shape, body)
-    data = None if _equations_only.get() else core.evaluate(d, {n: p.data for n, p in ps.items()}, xp=_array_module.get())
+    data = None if _equations_only.get() else core.evaluate(d, {n: p.data for n, p in ps.items()})
     return Value(shape, "real", data, vars, body, ps, stop_gradient=stop_gradient)
 
 
@@ -462,7 +461,7 @@ def ones(*shape) -> Tensor:
 
 def tensor(data) -> Tensor:
     """Integers make an index tensor, anything else a real one."""
-    a = _array_module.get().asarray(data)
+    a = np.asarray(data)
     if a.dtype.kind in "iu":
         if a.size and a.min() < 0:
             raise ValueError("index tensors hold natural numbers")

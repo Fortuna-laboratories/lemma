@@ -31,7 +31,7 @@ New in the library for this: `F.routed_linear`, a linear layer picked by index f
 
 As for Qwen, Claude wrote CUDA for each whole function in an interactive session; `lm.compile` did not ask its proposer for it, and what it would find on its own has not been measured. The front end reads the CUDA back into equations and Bend derives the claim that they equal the specification's. [Candidates](../examples/.lemma/), in the directories `arrive-b67d*`, `attend_decode-*`, `experts-*`, `logits-0f4e*` and `logits-c79f*`, `embed-361c*` and `attend-*`.
 
-| Unit | Tensors in the specification | Launches, naive → LLM |
+| Unit | Tensors in the specification | Launches, one per tensor → the LLM's |
 |---|---:|---:|
 | `arrive`: one token's embedding and position rows | 8 | 8 → 1 |
 | `attend_decode`: attention and the router, one token against a 128-row cache | 61 | 61 → 7 |
@@ -40,7 +40,7 @@ As for Qwen, Claude wrote CUDA for each whole function in an interactive session
 | `attend`: attention and the router over a 24-token prompt | 52 | 52 → 8 |
 | `experts`: the chosen experts of 24 tokens | 18 | 18 → 4 |
 
-A decode step is 243 launches and 24 choices on the host; the naive lowering would take 1,914 launches.
+A decode step is 243 launches and 24 choices on the host; one launch per tensor would be 1,914.
 
 **One token.** `experts` is three launches. `hidden` gives a block to every (chosen expert, hidden unit): the unit's gate row and up row are 512 rows apart in that expert's matrix, and 32 lanes read both, each taking every 32nd term. `weigh` is the softmax of the 8 chosen scores. `mixture` gives a block to every output: lane (j, r) takes every 32nd term of expert j's row, 8 lanes add an expert's partial sums, and one lane mixes the 8. The kernels read the weights at `chosen[j] * 1024 + ...`, and the reader takes `chosen` for what it is, an index input with values below 32.
 
@@ -76,10 +76,10 @@ Starting up is slow for a prompt: the first call traces each of the 24 blocks on
 
 RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyTorch alternating, one process at a time, and ends when the next token's id is a Python int on the host. Decode feeds the 24 prompt tokens and 24 generated ones through a 128-row cache, one at a time (141 timed steps per run); the prompt pass is 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
 
-| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|---:|
-| Decode, per token | 2.74 ms | 17.4 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
-| 24-token prompt, one pass | 13.7 ms | 32.5 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
+| | Lemma, proved CUDA | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|
+| Decode, per token | 2.74 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
+| 24-token prompt, one pass | 13.7 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
 
 `torch.compile` and PyTorch eager run the twin in `examples/torch_granite.py`, with the same fixed-length cache as Lemma. The `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.44 and 2.31 ms per token, 5.50 and 5.37 ms for the prompt). For one token the twin gathers the 8 chosen experts' matrices; applying all 32 instead is slower there (4.04 ms compiled, 6.79 eager). For a prompt it applies all 32. Hugging Face is `transformers`' own implementation, which loops over the experts that some token chose.
 

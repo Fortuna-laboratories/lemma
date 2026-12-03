@@ -46,20 +46,19 @@ def _instructions():
     if not clang.available():
         return f"""Optimize the following Lemma function for this traced specialization.
 Use the equations in spec.lm as the correctness reference. Preserve every output
-and its name. Try to fuse intermediates and reduce memory traffic or arithmetic.
-Follow the syntax of spec.cu exactly where possible.
+and its name. Write one kernel per tensor you keep, named after it. Try to fuse
+intermediates and reduce memory traffic or arithmetic.
 For long programs, prefer a small number of high-confidence fusions, such as a
 single-use bias or activation into its consumer or producer. Preserve expensive
 reductions across fanout and broadcasting; avoid duplicating a contraction in
-many threads. Keep untouched kernels unchanged. The accepted subset has one
-guarded out[i] store per kernel. Use its explicit constant loop bounds and index
-expressions; derivatives of the baseline must not need CUDA libraries or intrinsics.
+many threads. The accepted subset has one guarded out[i] store per kernel, explicit
+constant loop bounds and index expressions, and no CUDA libraries or intrinsics.
 
 {cuda.__doc__}
 """
     return f"""Write fast CUDA for this traced specialization.
-spec.lm says what every tensor equals and is the correctness reference. spec.cu is its
-naive lowering, one launch per tensor. Your CUDA replaces all of spec.cu. It is read back
+spec.lm says what every tensor equals and is the correctness reference. There is no
+other CUDA for this function: yours is all of it. It is read back
 into equations, proved equal to spec.lm, and then compiled and run on the GPU exactly as
 you wrote it. If it is not understood or not proved, nothing runs: you get the reason back.
 
@@ -117,56 +116,6 @@ What the proof can follow, and what it cannot yet:
 The language your CUDA is read in:
 
 {kernels.__doc__}
-"""
-
-
-def control_prompt(ir):
-    return f"""Optimize the first function in the following structured tensor IR.
-Reduce repeated work across iterations. The candidate is a JSON object with three required fields:
-"body": a string containing the replacement function body in ordinary indented Python syntax (no def).
-Use one outer for over a unit-stride range. You may peel initial iterations into
-straight-line code before the loop, guarded by a length comparison for short inputs.
-Initialize carried lists or tensor values before the loop. Return a tuple of output rows.
-You may call named helper functions from the IR with their displayed signatures, use
-ordinary local and tuple assignment, integer indexing and slicing, .shape, .sum(1), +, -, tuple(),
-and tuple packing or starred expansion. Treat helpers as immutable. No imports or new helpers.
-"align": {{"reference":{{"loop":"original loop variable","peel":0}},
-"candidate":{{"loop":"candidate loop variable","peel":0}}}}. For each side, peel counts
-initial iterations of its actual loop to execute before synchronizing the remaining iterations
-one for one. The verifier checks the ranges and the short-input cases.
-"invariant": object with entries for candidate carried state. Use {{"history":"name"}} if a list
-contains the same rows as an original loop's list. Use {{"map":"expression"}} if its ith
-entry is that expression on the input tensor row at position i. In this expression the
-variable row denotes one input row. For a carried tensor use {{"value":"expression"}},
-where x is the input and i counts completed synchronized iterations. For example a window
-accumulator can denote x[:, i:i+3].sum(1). You may call original named helpers and index their results.
-If the original loop also updates carried tensor values, add an optional "reference_invariant"
-mapping those variables to value expressions in the same syntax.
-A valid proposal must preserve every returned tensor.
-
-Structured IR:
-{ir}
-"""
-
-
-def native_prompt(stages):
-    return f"""Schedule these native GPU stages for low latency, using one CUDA block.
-Each stage computes one fixed tensor equation with a thread-strided loop over element_count.
-The template compiler offers phase<stage_id,...>();: all listed stages execute between two
-uniform CTA barriers, so every prerequisite must belong to a strictly earlier phase.
-The candidate must be a full schedule template:
-__launch_bounds__(THREADS) void schedule() {{
-  phase<...>();
-  ...
-}}
-Choose THREADS from 32,64,128,256,512,1024 for the small tensor extents on RTX 5090.
-List every stage exactly once. Batch independent jobs to reduce barrier overhead, while
-limiting peak shared memory. You may use local arithmetic or scripts to schedule and check
-the DAG. The validator rejects missing stages, races, and reusing a slot that is still live.
-Use only the schedule template syntax.
-
-Stage dependencies and tensor sizes:
-{stages}
 """
 
 

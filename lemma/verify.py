@@ -4,9 +4,8 @@ Each traced function gets a directory next to the file that defines it:
 
     .lemma/<function>-<hash of the spec>/
         spec.lm          the spec, in the core calculus
-        spec.cu          its naive lowering to CUDA (what a candidate must beat)
         candidate.cu     CUDA written by an LLM            (optional)
-        rejected-1.cu    a refused cached or built-in candidate   (optional)
+        rejected-1.cu    a refused cached candidate        (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
@@ -148,11 +147,11 @@ def llm_ready() -> bool:
     return llm_missing() is None
 
 
-def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
+def attach(kernel, fn, *, candidate_path=None, options) -> None:
     """Find, verify and install a candidate for a freshly traced kernel."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
-    if spec is None:                 # the spec has no CUDA lowering: it runs as written, nothing else
+    if spec is None:                 # the spec has no flat IR: it runs as written, nothing else
         kernel.status, kernel.detail, kernel.dir, kernel.first = "reference", kernel.unsupported, None, None
         if not os.environ.get("LEMMA_QUIET"):
             print(f"lemma: {fn.__name__}: reference ({kernel.detail})", file=sys.stderr)
@@ -163,31 +162,18 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
     try:
         os.makedirs(d, exist_ok=True)
         _write(os.path.join(d, "spec.lm"), spec.text())
-        baseline = cuda.emit(spec)
-        _write(os.path.join(d, "spec.cu"), baseline)
-    except (OSError, cuda.Reject) as e:
+    except OSError as e:
         failure = f"cache unavailable ({e})"
         lines.append(failure)
         d = None
     kernel.dir = d
 
     src = _read(candidate_path or os.path.join(d, "candidate.cu")) if d else None
-    own = False                      # True when Lemma printed the candidate source itself
-    if src is None and d and fuse:
-        from . import fusion
-        proposal = fusion.propose(spec)
-        if proposal is not None:
-            try:
-                src = cuda.emit(proposal)
-                own = True
-                lines.append("proposed elementwise-to-sum fusion")
-            except cuda.Reject as e:
-                lines.append(f"could not lower fusion: {e}")
     certificate = None
     refused = None
     if src is not None:
         kernel.rejection = None
-        certificate = _candidate(kernel, d, src, device, lines, own=own)
+        certificate = _candidate(kernel, d, src, device, lines)
         if kernel.status != "verified":
             failure = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
             refused = src, failure
@@ -204,7 +190,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
         else:
             from . import agent_workspace
             try:
-                src, session = agent_workspace.propose(d, options, fn, kernel, baseline, refused)
+                src, session = agent_workspace.propose(d, options, fn, kernel, refused)
                 src = f"// Pi session: {session}\n{src}"
                 lines.append(f"submitted by pi ({options.model})")
                 kernel.rejection = None
@@ -224,8 +210,12 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
     if kernel.status != "verified":
         if online or refused:
             kernel.status, kernel.detail = "rejected", failure or "no kernel was submitted"
-        elif device == "gpu" and gpu.available():
-            _install(kernel, spec, "gpu", lines, "naive kernels")
+        elif device == "gpu":
+            # Only CUDA an LLM wrote runs on the GPU. With none cached and the LLM switched
+            # off there is nothing to run there, and the call does not move to the CPU quietly.
+            kernel.status = "rejected"
+            kernel.detail = ("LEMMA_DEVICE=gpu, but no proved CUDA is cached for this function and LEMMA_LLM=0 "
+                             "keeps the LLM from writing it")
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -251,7 +241,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
 _PROVED: dict = {}
 
 
-def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
+def _candidate(kernel, d, src, device, lines) -> str | None:
     spec = kernel.ir
     plan = None
     try:
@@ -291,8 +281,7 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
     lines.append(f"  bend: {r.reason}")
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
-             plan=plan)
+    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)
     return r.certificate
 
 
@@ -351,22 +340,17 @@ def _inlined(p, name, given, depth=6):
     return core.Def(d.name, d.vars, d.shape, expand(d.body, {}, depth))
 
 
-def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False, plan=None) -> None:
-    """Install `prog`. On the GPU a candidate runs as `source`, the exact text
-    that was lifted and proved, so the proof covers the run only as far as
-    the front-end reads that text the way NVRTC compiles it. Without `source`
-    (the naive kernels) Lemma prints the CUDA. `cooperative` lets the backend
-    replace a row sum with its own template; it is off for supplied source.
-    `plan` holds the launches a candidate chose for itself."""
+def _install(kernel, prog, where, lines, what, *, source, plan=None) -> None:
+    """Install the proved candidate `prog`. On the GPU it runs as `source`, the exact
+    text the LLM wrote, that was lifted and proved: Lemma has no CUDA of its own to run
+    instead. The proof covers the run only as far as the front-end reads that text the
+    way NVRTC compiles it. `plan` holds the launches a candidate chose for itself."""
     try:
         if where == "gpu":
             launches = {} if plan is None else {"plan": plan}
-            run = gpu.GpuProgram(cuda.emit(prog) if source is None else source, prog, cooperative=cooperative,
-                                 **launches)
+            run = gpu.GpuProgram(source, prog, **launches)
             # A tensor's array is never written after it is made: the same array is the same value.
             run.immutable_inputs = True
-            if run.cooperative_names:
-                lines.append("  cooperative reduction: " + ", ".join(run.cooperative_names))
         else:
             run = lambda inputs: core.run(prog, inputs)
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
@@ -391,5 +375,5 @@ def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False
                           f"{bad}. The candidate is installed: its proof is about real numbers, not float32.",
                           NumericMismatch, stacklevel=2)
     kernel.executor = run
-    kernel.status = "verified" if prog is not kernel.ir else "reference"
+    kernel.status = "verified"
     kernel.detail = f"{what} on {'the GPU' if where == 'gpu' else 'the reference interpreter'}"

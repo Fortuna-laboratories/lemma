@@ -8,7 +8,7 @@ Reference material behind the top-level [README](../README.md).
 | [design.md](design.md) | Governing principle, the PyTorch-style surface, the core calculus that gets formalized |
 | [typing.md](typing.md) | Optional static types: typed and mixed examples, axis rules, einops with types |
 | [flat-compilation.md](flat-compilation.md) | The six-stage flat pipeline (trace → lower → propose → lift → prove → execute), MLP and row-energy workloads |
-| [loops.md](loops.md) | Keeping loops and recursion in the IR, `prove.check`, the transformer replay and its KV-cache proof and GPU schedule |
+| [loops.md](loops.md) | Keeping loops and recursion in the IR, `prove.check`, the transformer replay and the provers that compare two loop programs |
 | [verification-boundaries.md](verification-boundaries.md) | What a proof covers and what remains trusted |
 | [qwen.md](qwen.md) | A pretrained 494M-parameter transformer (Qwen2.5-0.5B): what is compiled, the CUDA and its proof, the check against Hugging Face |
 | [granite.md](granite.md) | A pretrained mixture of experts (Granite 3.1 1B-A400M): how experts are chosen, the CUDA and its proof; real weights and timings still to come |
@@ -20,7 +20,6 @@ Reference material behind the top-level [README](../README.md).
 ```bash
 uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python -e ".[cuda,dev]"
 PYTHONPATH=. .venv/bin/python examples/untyped.py     # also typed.py, mixed.py
-PYTHONPATH=. .venv/bin/python examples/row_energy.py --benchmark  # needs CUDA and Bend
 PYTHONPATH=. .venv/bin/python -m pytest tests -q
 ```
 

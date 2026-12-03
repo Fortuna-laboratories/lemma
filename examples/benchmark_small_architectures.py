@@ -9,22 +9,26 @@ import time
 import numpy as np
 
 import lemma as lm
-from lemma import cuda, gpu
+from lemma import gpu
 from examples.small_architectures import cases as small_cases
 
 
 def prepare(case, args):
-    """Stage an offline candidate in the caller's isolated LEMMA_CACHE."""
-    if not case.fuse:
-        probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
-        probe(*args)
-        directory = Path(probe.last.dir)
-        if case.proposal:
-            source = Path(__file__).with_name("proposals") / case.proposal
-            (directory / "candidate.loop.json").write_bytes(source.read_bytes())
-        else:
-            (directory / "candidate.cu").write_text(cuda.emit(probe.last.ir))
-    return lm.compile(case.model, fuse=case.fuse, model="openai/gpt-5.4", effort="high")
+    """Stage a saved LLM reply in the caller's isolated LEMMA_CACHE. Lemma writes no CUDA
+    of its own, so a case with no saved reply has nothing to run offline. A function that
+    keeps its loops has no candidate at all: it runs as written on the CPU interpreter."""
+    if case.keeps_loops:
+        return lm.compile(case.model, model="openai/gpt-5.4", effort="high")
+    probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
+    probe(*args)
+    directory = Path(probe.last.dir)
+    proposals = Path(__file__).with_name("proposals")
+    saved = [p for p in (proposals / "codex" / f"{case.name}.cu", proposals / "historical" / f"{case.name}.cu")
+             if p.exists()]
+    if not saved:
+        raise FileNotFoundError(f"no saved LLM CUDA for {case.name}")
+    (directory / "candidate.cu").write_bytes(saved[0].read_bytes())
+    return lm.compile(case.model, model="openai/gpt-5.4", effort="high")
 
 
 def check_outputs(actual, expected, *, rtol, atol):
@@ -42,20 +46,14 @@ def check_outputs(actual, expected, *, rtol, atol):
 
 def execution_path(case, compiled, device):
     kernel = compiled.last
+    if case.keeps_loops:
+        return "kept loops/CPU, as written"
     if kernel.status != "verified" or kernel.executor is None or kernel.candidate is None:
         raise ValueError(f"candidate was not installed ({kernel.detail})")
-    if case.proposal:
-        if kernel.relational_candidate is None:
-            raise ValueError(f"loop proposal was not installed ({kernel.detail})")
-        if kernel.native is not None:
-            return f"native CUDA/{kernel.native_origin}"
-        if device == "gpu" and kernel.device is None:
-            raise ValueError(f"requested GPU but used CPU ({kernel.detail})")
-        return "loop graph/" + ("CuPy" if kernel.device is not None else "CPU")
     uses_gpu = isinstance(kernel.executor, gpu.GpuProgram)
     if uses_gpu != (device == "gpu"):
         raise ValueError(f"requested {device} but ran {kernel.detail}")
-    return ("fused" if case.fuse else "emitted") + ("/CUDA" if uses_gpu else "/CPU IR")
+    return "saved LLM CUDA" + ("/GPU" if uses_gpu else ", run as CPU IR")
 
 
 def measure(case, device, samples, warmups):

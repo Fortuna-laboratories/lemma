@@ -1,14 +1,10 @@
 """Run from the repo root: python -m examples.benchmark_transformer"""
 import argparse
-import os
-from pathlib import Path
 import statistics
-import tempfile
 import time
 
 import numpy as np
 
-from examples.transformer import TransformerLayer, replay
 
 
 WARMUPS = 10
@@ -29,50 +25,10 @@ def benchmark(fn, inputs, synchronize=lambda: None):
 
 
 def lemma_run(inputs, weights):
-    import lemma as lm
-    from lemma import control, gpu, native_schedule
-
-    if not gpu.available():
-        raise RuntimeError("The benchmark requires CUDA and CuPy")
-    layer = TransformerLayer(inputs.shape[-1], weights["q"].shape[0], weights["up"].shape[0])
-    for name, value in weights.items():
-        getattr(layer, name).weight = lm.tensor(value)
-    tensors = tuple(map(lm.tensor, inputs))
-    x = tensors[0]
-    os.environ.update(LEMMA_DEVICE="gpu", LEMMA_LLM="0")
-    with tempfile.TemporaryDirectory() as cache:
-        os.environ["LEMMA_CACHE"] = cache
-        compiled = lm.compile(replay, model="openai/gpt-5.4", effort="high")
-        reference = np.stack([t.numpy() for t in replay(x, layer)], axis=1)
-        result = np.stack([t.numpy() for t in compiled(x, layer)], axis=1)
-        assert isinstance(compiled.spec, control.Program) and compiled.last.device is not None, compiled.last.detail
-        np.testing.assert_allclose(result, reference, rtol=2e-5, atol=2e-6)
-        print(f"Lemma replay ({compiled.last.detail}): {benchmark(lambda inp: compiled(inp, layer), tensors):.4f} ms")
-        proposal = Path(__file__).with_name("proposals") / "transformer_replay_loop.json"
-        (Path(compiled.last.dir) / "candidate.loop.json").write_bytes(proposal.read_bytes())
-        fresh_reference = np.stack([t.numpy() for t in replay(tensors[-1], layer)], axis=1)
-
-        def time_native(origin):
-            cached = lm.compile(replay, model="openai/gpt-5.4", effort="high")
-            result = np.stack([t.numpy() for t in cached(x, layer)], axis=1)
-            kernel = cached.last
-            assert cached.status == "verified" and kernel.relational_candidate is not None, kernel.detail
-            assert kernel.native is not None and kernel.native_origin == origin, kernel.detail
-            np.testing.assert_allclose(result, reference, rtol=2e-5, atol=2e-6)
-            fresh = np.stack([t.numpy() for t in cached(tensors[-1], layer)], axis=1)
-            np.testing.assert_allclose(fresh, fresh_reference, rtol=2e-5, atol=2e-6)
-            elapsed = benchmark(lambda inp: cached(inp, layer), tensors)
-            assert cached.last is kernel and kernel.native is not None and kernel.native_origin == origin, kernel.detail
-            label = "compiler" if origin == "compiler" else "saved model"
-            print(f"Lemma verified KV cache ({label} CUDA schedule, {result.dtype}, host inputs/outputs): {elapsed:.4f} ms")
-            return kernel, result
-
-        kernel, result = time_native("compiler")
-        schedule = proposal.with_name("transformer_replay_8.schedule")
-        target = Path(kernel.dir) / f"native-{native_schedule.key(kernel.native.flat)}"
-        (target / "candidate.schedule").write_bytes(schedule.read_bytes())
-        _, result = time_native("saved")
-        return result
+    raise SystemExit(
+        "The Lemma side of this benchmark is withdrawn. It timed CUDA that Lemma generated from a saved "
+        "loop rewrite, not CUDA an LLM wrote; that generator is deleted. It comes back when the LLM's "
+        "own CUDA for `replay` is proved and measured. Run --backend torch for the PyTorch figures.")
 
 
 def torch_run(inputs, weights):

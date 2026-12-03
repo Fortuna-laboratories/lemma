@@ -6,6 +6,7 @@ import pytest
 
 import lemma as lm
 from lemma import core, gpu, verify
+from proposal import square_cu
 
 
 def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
@@ -18,16 +19,14 @@ def test_gpu_runs_the_candidate_source_as_written(monkeypatch):
     first = lm.compile(square, model="test/model", effort="high")
     first(x)
     directory = Path(first.last.dir)
-    candidate = "// independent proposal\n" + (directory / "spec.cu").read_text()
+    candidate = "// independent proposal\n" + square_cu(2)
     (directory / "candidate.cu").write_text(candidate)
     built = []
 
-    def build(src, ir, *, cooperative):
-        assert not cooperative
+    def build(src, ir):
         built.append(src)
         def replay(inputs):
             return core.run(ir, inputs)
-        replay.cooperative_names = ()
         return replay
 
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")

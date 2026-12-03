@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
+import saved_cuda
 from lemma import core, cuda, prove, verify
 import lemma.nn.functional as F
 
@@ -76,7 +77,7 @@ def test_tensor_ids_match_the_proof_terms():
 
 def test_laws_for_a_verbatim_candidate():
     k = trace()
-    cand = cuda.lift(cuda.emit(k.ir), k.ir)
+    cand = cuda.lift(saved_cuda.for_program(k.ir), k.ir)
     l = prove.laws(k.ir, cand)
     assert l.names == [] and l.identical == ["ret"]
     assert "law " not in l.text
@@ -308,7 +309,7 @@ def test_no_bend_no_candidate(monkeypatch):
 def test_verbatim_candidate_needs_no_proof_text_but_needs_bend(monkeypatch):
     """No accept without Bend: "same equations" is Python's opinion until Bend derives the claim."""
     k = trace()
-    cand = cuda.lift(cuda.emit(k.ir), k.ir)
+    cand = cuda.lift(saved_cuda.for_program(k.ir), k.ir)
     r = prove.check(k.ir, cand, "")
     assert r.ok and r.laws == [] and r.identical == ["ret"] and r.claim == prove.claim(k.ir, cand).text
     monkeypatch.setenv("LEMMA_BEND", "/bin/false")
@@ -587,8 +588,7 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
 @needs_bend
 def test_verbatim_candidate_is_installed_without_a_proof(rng):
     k0 = trace()
-    with open(os.path.join(k0.dir, "spec.cu")) as fh:
-        install(k0, fh.read())
+    install(k0, saved_cuda.for_program(k0.ir))
     f = lm.compile(spec_fn, model="test/model", effort="high")
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
     for _ in range(2):

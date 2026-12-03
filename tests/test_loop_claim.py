@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from proposal import supply_agent
+from proposal import supply_rewrite
 import lemma as lm
 from examples import rolling_sum
 from lemma import control, control_frontend, loop_claim, nn, prove, relational, structured_proposal
@@ -408,7 +408,7 @@ def test_a_range_end_with_several_offsets_and_a_carried_total(monkeypatch):
 
 @needs_bend
 def test_rolling_sum_compiles_under_strict(monkeypatch, rng):
-    supply_agent(monkeypatch, lambda ir: json.dumps(PROPOSAL))
+    supply_rewrite(monkeypatch, lambda ir: json.dumps(PROPOSAL))
     monkeypatch.setenv("LEMMA_DEVICE", "cpu")
     monkeypatch.setenv("LEMMA_LLM", "1")
     monkeypatch.setenv("LEMMA_STRICT", "1")

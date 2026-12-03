@@ -239,4 +239,4 @@ def test_examples_do_not_write_next_to_themselves(capsys, tmp_path):
     cache = os.environ["LEMMA_CACHE"]
     made = os.listdir(cache)
     assert len(made) == 1 and made[0].startswith("step-")
-    assert {"spec.lm", "spec.cu", "report.txt"} <= set(os.listdir(os.path.join(cache, made[0])))
+    assert {"spec.lm", "report.txt"} <= set(os.listdir(os.path.join(cache, made[0])))

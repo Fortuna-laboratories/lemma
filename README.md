@@ -182,15 +182,17 @@ layer = TransformerLayer(features=16, head=8, hidden=32)
 outputs = replay(lm.rand(2, 8, 16), layer)
 ```
 
-The code above has an $O(N^3)$ complexity if compiled naively. The Lemma compiler however finds the optimization (KV-caching) and the verifier correctly verifies that the new $O(N^2)$ algorithm is a valid solution.
+The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find the optimization (KV-caching) and for the verifier to prove that the new $O(N^2)$ algorithm is a valid solution.
 
-| Test done on a 5090 | Time | Lemma speedup |
-|---|---:|---:|
-| Lemma | **0.172 ms** | — |
-| `torch.compile` | 0.382 ms | 2.2× |
-| PyTorch eager | 0.500 ms | 2.9× |
+> [!NOTE]
+> Not there yet. An earlier version of this section showed a Lemma time here (0.172 ms). It was measured on CUDA that Lemma generated itself from a saved loop rewrite, not on CUDA an LLM wrote, so it was withdrawn together with that generator. Today this function runs as written on the CPU, or with `loops=False` it is unrolled at the called shape for the LLM. The number comes back when the LLM's own CUDA for this loop is proved and measured.
 
-[Benchmark](examples/benchmark_transformer.py) code
+| Test done on a 5090 | Time |
+|---|---:|
+| `torch.compile` | 0.382 ms |
+| PyTorch eager | 0.500 ms |
+
+[Benchmark](examples/benchmark_transformer.py) code (PyTorch side only for now)
 
 ### Inference benchmarks
 

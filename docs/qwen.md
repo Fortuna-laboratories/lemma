@@ -28,7 +28,7 @@ New in the library for this: `Tensor.unflatten`, `F.embedding`, `F.silu` and `F.
 
 For each unit Claude wrote CUDA for the whole function, in an interactive session: over a day, with a profiler and many attempts, and with the changes to the verifier listed below made so that it could prove them. `lm.compile` did not ask its proposer for these kernels, and what it would find on its own has not been measured. The front end reads the CUDA back into equations, Bend derives the claim that they equal the specification's, and that text is what runs. [Candidates](../examples/.lemma/), in the directories `arrive-*`, `decode-*`, `logits-*`, `embed-*` and `block-*`.
 
-| Unit | Tensors in the specification | Launches, naive → LLM |
+| Unit | Tensors in the specification | Launches, one per tensor → the LLM's |
 |---|---:|---:|
 | `arrive`: one token's embedding and position rows | 7 | 7 → 1 |
 | `decode`: one block, one token against a 128-row cache | 71 | 71 → 9 |
@@ -78,12 +78,12 @@ The first call of a process traces each layer on the reference interpreter, prov
 
 RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyTorch alternating, and ends when the next token's id is a Python int on the host. Decode feeds the 24 prompt tokens and 24 generated ones through a 128-row cache, one at a time (141 timed steps per run); the prompt pass is 50 timed calls. [Benchmark](../examples/benchmark_qwen.py)
 
-| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|---:|
-| Decode, per token | **1.88 ms** | 24.4 ms | 1.95 ms | 5.05 ms | 4.97 ms |
-| 24-token prompt, one pass | 3.29 ms | 34.6 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
+| | Lemma, proved CUDA | `torch.compile` | PyTorch eager | Hugging Face |
+|---|---:|---:|---:|---:|
+| Decode, per token | **1.88 ms** | 1.95 ms | 5.05 ms | 4.97 ms |
+| 24-token prompt, one pass | 3.29 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
 
-`torch.compile` and PyTorch eager run the twin in `examples/torch_qwen.py`, with the same fixed-length cache as Lemma; the `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.02 and 1.95 ms per token, 3.19 and 3.10 ms for the prompt). Hugging Face is `transformers` with its own growing cache. The naive lowering is not proved against anything: it is the specification itself, one launch per tensor.
+`torch.compile` and PyTorch eager run the twin in `examples/torch_qwen.py`, with the same fixed-length cache as Lemma; the `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.02 and 1.95 ms per token, 3.19 and 3.10 ms for the prompt). Hugging Face is `transformers` with its own growing cache.
 
 
 **Decode.** One token is one row through the network, so the work is reading the weights: 60 MB per block and 545 MB for the output layer, 2 GB per token. What matters is the order of the sum. The first proved kernels had a lane add 32 consecutive terms, so the lanes of a row read places 128 bytes apart at each step, and they read at about 1 TB/s. With the thread on the fast index, neighbouring lanes read neighbouring floats, which is how cuBLAS reads: the output layer takes 0.33 ms for its 545 MB, 1.67 TB/s, where cuBLAS takes 0.34. That form needed the prover to exchange two sums.

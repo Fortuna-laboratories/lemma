@@ -60,8 +60,7 @@ class Case:
     model: Callable
     shapes: tuple[tuple[int, ...], ...]
     numpy_model: Callable
-    fuse: bool = False
-    proposal: str | None = None
+    keeps_loops: bool = False     # compiled with its loops kept: runs on the CPU interpreter
 
     def inputs(self, seed):
         rng = np.random.default_rng(seed)
@@ -73,10 +72,10 @@ class Case:
 
 def cases():
     return (
-        Case("linear_readout", linear_readout, ((4, 8), (8,)), _readout_reference, fuse=True),
+        Case("linear_readout", linear_readout, ((4, 8), (8,)), _readout_reference),
         Case("residual_mlp", residual_mlp, ((3, 4), (4, 7), (7,), (7, 4)), _mlp_reference),
         Case("attention_pool", attention_pool, ((6, 4), (4, 1)), _attention_reference),
         Case("temporal_conv", temporal_conv, ((2, 7, 4), (3, 4)), _conv_reference),
         Case("streaming_sum_pool", replay, ((2, 7, 4),), _rolling_sum_reference,
-             proposal="rolling_sum_loop.json"),
+             keeps_loops=True),
     )

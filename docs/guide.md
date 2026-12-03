@@ -294,7 +294,6 @@ A **compiled function is the unit that gets proven**. Everything you do outside 
 first call, new shapes                   later calls, same shapes
 ────────────────────────────────         ──────────────────────────
 trace  → the spec (equations)            run the verified kernel
-lower  → naive CUDA (the baseline)
 Pi     → check candidates and submit passing versions
 finish → verify and install the latest submission
 ```
@@ -304,7 +303,7 @@ What the compiler does for you:
 - **Captured tensors become inputs, re-assigned handles become outputs.** `model` and `opt` aren't arguments of `step`, but their tensors are read, so they're inputs. `opt.step()` re-assigns them, so they're outputs. The result is a pure function of (arguments + captured state), which is why `opt.step()` can look like PyTorch.
 - **It specializes.** One kernel per set of argument shapes and per Python-number value. `step(x, y)` with a batch of 8 compiles again; a call with the same shapes reuses the kernel.
 - **Pi can check and submit repeatedly.** The checker returns proof diagnostics. When Pi stops, Lemma installs the latest explicit submission. If Pi never submitted a passing kernel, the call raises `lemma.verify.Rejected`.
-- **Offline, it still works.** With `LEMMA_LLM=0` and no cached candidate, the function runs exactly as written on the reference interpreter.
+- **Offline, it still works.** With `LEMMA_LLM=0` and no cached candidate, the function runs exactly as written on the reference interpreter, on the CPU. Lemma has no CUDA of its own: the only CUDA that reaches a GPU is the LLM's, so with `LEMMA_DEVICE=gpu` the same call raises `lemma.verify.Rejected` instead.
 
 Poke at it:
 
@@ -312,7 +311,7 @@ Poke at it:
 |---|---|
 | `step.spec.text()` | the equations ([flat compilation](flat-compilation.md)) |
 | `step.status` / `step.last.detail` | `"verified"`, `"reference"` (no candidate) or `"rejected"`, and why |
-| `.lemma/step-<hash>/` | next to your file: `spec.lm`, `spec.cu`, `candidate.cu`, `PROOF.auto.bend`, `report.txt` |
+| `.lemma/step-<hash>/` | next to your file: `spec.lm`, `candidate.cu`, `PROOF.auto.bend`, `report.txt` |
 
 `lm.compile` is a plain decorator, so `fast = lm.compile(fn, model="openai/gpt-5.4", effort="high")` works too. Calling one compiled function from another just inlines it.
 
@@ -341,7 +340,7 @@ Two more rules:
 
 ## Loops
 
-Loops and recursion stay loops in the spec: they do not unroll into one giant graph. That matters, because the proof for a loop can cover every iteration count at once.
+Loops and recursion stay loops in the spec: they do not unroll into one giant graph. A function compiled this way runs as written on the CPU interpreter. The LLM is not asked for anything, because its CUDA is read only against a flat trace so far. To run a loop on the GPU today, compile with `loops=False`: the loop is unrolled at the called shape and the LLM writes CUDA for that trace.
 
 ```python
 import lemma as lm
@@ -382,7 +381,7 @@ def halve_until_small(x):
 print(halve_until_small(lm.ones(4)))   # tensor([0.25 0.25 0.25 0.25])
 ```
 
-The loop capture reads your function's source, so define compiled functions in a `.py` file (not in `python -c` or a bare REPL). Code the structural capture doesn't understand falls back to the flat tracer, which unrolls it (or force that with `lm.compile(fn, model="openai/gpt-5.4", effort="high", loops=False)`). More, including how a recompute-everything transformer loop becomes a KV cache: [loops.md](loops.md).
+The loop capture reads your function's source, so define compiled functions in a `.py` file (not in `python -c` or a bare REPL). Code the structural capture doesn't understand falls back to the flat tracer, which unrolls it (or force that with `lm.compile(fn, model="openai/gpt-5.4", effort="high", loops=False)`). More on loops, and on the provers that compare two loop programs: [loops.md](loops.md).
 
 ## Axis types
 

@@ -7,8 +7,8 @@ function read but did not create becomes an input, and every handle it
 re-assigned (`opt.step()`) becomes an output.  The result is a pure `Program`
 in the core calculus: the spec.
 
-The spec is lowered naively to the flat IR and written next to your code
-(`.lemma/<name>-<hash>/`). If `candidate.cu` is present, the compiler lifts it
+The spec is lowered to the flat IR and written next to your code
+(`.lemma/<name>-<hash>/`). Lemma writes no CUDA: an LLM does. The compiler lifts its `candidate.cu`
 to the same IR and derives a certificate for any changed equations. Bend
 checks the certificate before admission. Pi may check and submit repeatedly.
 Compilation uses the last explicit submission after the agent stops.
@@ -308,10 +308,9 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn, *, fuse=False, loops=True, options):
+    def __init__(self, fn, *, loops=True, options):
         self.pi_options = options
         self.fn = fn
-        self.fuse = fuse
         self.loops = loops
         self.checked = types.checked(fn)
         self.sig = inspect.signature(fn)
@@ -383,7 +382,7 @@ class Compiled:
 
     def _compile(self, args, kwargs, bound, cells):
         from . import control_compile, verify
-        general = control_frontend.capture(self.fn, bound, cells) if self.loops and not self.fuse else None
+        general = control_frontend.capture(self.fn, bound, cells) if self.loops else None
         if general is not None:
             previous = self.last
             kernel = (previous if isinstance(previous, ControlKernel) and previous.matches(general, bound)
@@ -412,7 +411,7 @@ class Compiled:
                 return kernel.run(bound), kernel
             return control_compile.install(self.fn, bound, kernel)
         out, k = self._trace(args, kwargs, bound, cells)
-        verify.attach(k, self.fn, fuse=self.fuse, options=self.pi_options)
+        verify.attach(k, self.fn, options=self.pi_options)
         return out, k
 
     @property
@@ -597,12 +596,12 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, fuse=False, loops=True):
+def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, loops=True):
     """Compile a function, preserving supported control flow unless loops=False.
     model and effort select the Pi model and thinking level for new proposals.
     token_budget optionally limits output tokens per session, checked between turns.
     """
     options = llm.Options(model, effort, token_budget)
     if fn is None:
-        return lambda function: Compiled(function, fuse=fuse, loops=loops, options=options)
-    return Compiled(fn, fuse=fuse, loops=loops, options=options)
+        return lambda function: Compiled(function, loops=loops, options=options)
+    return Compiled(fn, loops=loops, options=options)

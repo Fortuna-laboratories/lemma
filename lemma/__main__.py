@@ -46,14 +46,10 @@ def check_cupy():
         if n == 0:
             return MISSING, "cupy found no GPU"
         name = cp.cuda.runtime.getDeviceProperties(0)["name"].decode()
-        k = cp.RawKernel(r'extern "C" __global__ void k(float* o) { o[threadIdx.x] = 2.0f * threadIdx.x; }', "k")
-        out = cp.zeros(4, dtype=cp.float32)
-        k((1,), (4,), (out,))
-        if out.get().tolist() != [0.0, 2.0, 4.0, 6.0]:
-            return MISSING, f"{name}: a test kernel gave a wrong result"
-        return OK, f"cupy {cp.__version__}, {name}, NVRTC compiled and ran a test kernel"
+        # Nothing is compiled or run here: the only CUDA Lemma sends to a GPU is an LLM's.
+        return OK, f"cupy {cp.__version__}, {name}"
     except Exception as e:                                  # noqa: BLE001
-        return MISSING, f"cupy is installed but cannot run a kernel: {e}"
+        return MISSING, f"cupy is installed but cannot reach a GPU: {e}"
 
 
 def check_clang():
