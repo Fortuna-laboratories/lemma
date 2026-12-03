@@ -87,6 +87,7 @@ class Unit:
     launches: tuple          # (kernel, grid, block), in launch order: the numbers as written
     shapes: dict             # buffer -> declared layout as written, from `// lemma: shape NAME n n ...`
     sizes: dict              # name -> (input, axis), from `// lemma: size NAME INPUT AXIS`
+    updates: dict            # output -> the input it is, updated in place, from `// lemma: update OUTPUT INPUT`
 
 
 def available() -> bool:
@@ -105,6 +106,7 @@ _LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_
                      re.M)
 _SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
 _SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
+_UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
 
 
@@ -285,6 +287,7 @@ class _Reader:
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
+        self.who = "candidate"
         launches = tuple((m[1], m[2], m[3]) for m in _LAUNCH.finditer(self.src))
         shapes = {m[1]: tuple(m[2].split()) for m in _SHAPE.finditer(self.src)}
         sizes = {}
@@ -294,11 +297,16 @@ class _Reader:
             sizes[m[1]] = (m[2], int(m[3]))
         # A line that begins as one of ours and is none of them would be ignored, and the text
         # would then run with fewer launches or another layout than its author wrote.
-        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE) for m in pattern.finditer(self.src)}
+        updates = {}
+        for m in _UPDATE.finditer(self.src):
+            if m[1] in updates or m[2] in updates.values():
+                self.fail(f"`{m[0].strip()}`: {m[1]} or {m[2]} is already in an update line")
+            updates[m[1]] = m[2]
+        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE, _UPDATE) for m in pattern.finditer(self.src)}
         for m in _DIRECTIVE.finditer(self.src):
             if m.start() not in known:
-                self.fail(f"`{m[0].strip()}` is not a launch, shape or size line")
-        return Unit(functions, launches, shapes, sizes)
+                self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line")
+        return Unit(functions, launches, shapes, sizes, updates)
 
     def name(self, d: dict) -> str:
         name = base = d["name"]

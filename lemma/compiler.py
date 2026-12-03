@@ -249,6 +249,16 @@ class Kernel:
         self.executor = None        # callable(inputs: dict) -> dict of flat arrays, when verified
         self.candidate: Program | None = None
         self.first = None
+        # Arguments that the function returns with one row replaced (`F.put_row`). A call takes
+        # their storage for the result, whatever runs it, so that CUDA which writes the row in
+        # place is never the only reason a program stops working.
+        self.taken = _updated_arguments(spec, sources)
+
+    def take(self, bound: dict) -> None:
+        """After a call: the arguments whose updated copy it returned are spent."""
+        for name in self.taken:
+            v = bound[name]._v
+            v.moved, v._data, v.device = self.name, None, None
 
     @property
     def key(self) -> str:
@@ -372,9 +382,14 @@ class Compiled:
             if opaque is None:
                 self.kernels[key] = k
             self.last = k
+            if isinstance(k, Kernel):
+                k.take(bound)
             return out
         self.last = k
-        return k.run(bound)
+        out = k.run(bound)
+        if isinstance(k, Kernel):
+            k.take(bound)
+        return out
 
     def _discover(self, bound):
         """`discover`, reusing the last walk when every object it read is unchanged. Only
@@ -665,6 +680,28 @@ class Compiled:
         return out, k
 
 
+def _updated_arguments(spec: Program, sources: list) -> tuple:
+    """The arguments that an output of the program is, with one row replaced: an output
+    `out[r, ...] = select(r == position[...], new, x[r, ...])` where x is an argument."""
+    argument = {i.name: what for i, (how, what) in zip(spec.inputs, sources) if how == "arg" and i.kind == "real"}
+    index = {i.name for i in spec.inputs if i.kind == "index"}
+    by_name = {d.name: d for d in spec.defs}
+    taken = []
+    for name in spec.outputs:
+        d, seen = by_name.get(name), set()
+        # an output may be another tensor under a second name
+        while (d is not None and d.name not in seen and isinstance(d.body, Read) and d.body.tensor in by_name
+               and d.body.idx == tuple(core.IVar(v) for v in d.vars)):
+            seen.add(d.name)
+            d = by_name[d.body.tensor]
+        b = d.body if d is not None else None
+        if (isinstance(b, core.Select) and d.vars and b.i == core.IVar(d.vars[0])
+                and isinstance(b.j, IRead) and b.j.tensor in index and isinstance(b.b, Read)
+                and b.b.tensor in argument and b.b.idx == tuple(core.IVar(v) for v in d.vars)):
+            taken.append(argument[b.b.tensor])
+    return tuple(dict.fromkeys(taken))
+
+
 def _has_rand(e) -> bool:
     found = []
 
@@ -681,18 +718,71 @@ def _has_rand(e) -> bool:
 
 
 def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
-    """An index tensor used to look up an axis of size n holds values below n."""
+    """An index tensor used to look up an axis of size n holds values below n. So does one
+    that names a row of such an axis (`select(row == position, ...)`), and one that says up
+    to which row a sum or a maximum over it runs: the rows it counts have to exist.
+
+    This finds the bound a program needs. Whether every read is in bounds under it is
+    checked where the program is proved (`prove._wellformed`), and the bound itself is
+    enforced on the values of every call."""
     shapes = {i.name: i.shape for i in inputs} | {d.name: d.shape for d in defs}
     bound: dict[str, int] = {}
+
+    def put(tensor: str, n: int):
+        bound[tensor] = min(bound.get(tensor, n), n)
 
     def fr(r: Read):
         for e, n in zip(r.idx, shapes[r.tensor]):
             if isinstance(e, IRead):
-                bound[e.tensor] = min(bound.get(e.tensor, n), n)
+                put(e.tensor, n)
         return r
+
+    def offset(e, var: str):
+        """d where the index e is var + d."""
+        if e == core.IVar(var):
+            return 0
+        if isinstance(e, core.IBin) and e.op == "+":
+            for a, b in ((e.a, e.b), (e.b, e.a)):
+                if a == core.IVar(var) and isinstance(b, core.IConst):
+                    return b.value
+        return None
+
+    def walk(x, ranges: dict):
+        if isinstance(x, core.Select):
+            for var, other in ((x.i, x.j), (x.j, x.i)):
+                if isinstance(var, core.IVar) and var.name in ranges and isinstance(other, IRead):
+                    put(other.tensor, ranges[var.name])
+            walk(x.a, ranges)
+            walk(x.b, ranges)
+        elif isinstance(x, core.Reduction):
+            walk(x.init, ranges)
+            if isinstance(x.size, int):
+                walk(x.body, {**ranges, x.var: x.size})
+                return
+            # `position + c` terms: the term at the counter k reads row k + d of an axis of n rows
+            position, c = x.size, 0
+            if isinstance(position, core.IBin) and position.op == "+":
+                for a, b in ((position.a, position.b), (position.b, position.a)):
+                    if isinstance(a, IRead) and isinstance(b, core.IConst):
+                        position, c = a, b.value
+            if isinstance(position, IRead):
+                def rows(r: Read):
+                    for e, n in zip(r.idx, shapes[r.tensor]):
+                        d = offset(e, x.var)
+                        if d is not None:
+                            put(position.tensor, n - c - d + 1)
+                    return r
+                core.map_reads(x.body, rows, lambda r: r)
+            walk(x.body, ranges)
+        elif isinstance(x, (core.Add, core.Mul)):
+            walk(x.a, ranges)
+            walk(x.b, ranges)
+        elif isinstance(x, (core.Neg, core.Fn)):
+            walk(x.a, ranges)
 
     for d in defs:
         core.map_reads(d.body, fr, lambda r: r)
+        walk(d.body, dict(zip(d.vars, d.shape)))
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 

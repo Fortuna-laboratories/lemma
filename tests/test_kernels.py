@@ -1284,8 +1284,8 @@ def test_sizes_that_are_not_declared_or_not_there_are_refused():
         (("size n x 0", "size x x 0"), "takes the name of a buffer"),
         (("const float* part, int n)", "const float* part, int n, int m)"), "int m is not a size"),
         (("grid 1 block n", "grid 1 block n-6"), "goes below zero"),
-        (("grid 1 block n", "grid 1 block n n"), "not a launch, shape or size line"),
-        (("// lemma: shape part 2 n", "// lemma: shapes part 2 n"), "not a launch, shape or size line"),
+        (("grid 1 block n", "grid 1 block n n"), "not a launch, shape, size or update line"),
+        (("// lemma: shape part 2 n", "// lemma: shapes part 2 n"), "not a launch, shape, size or update line"),
     ]:
         with pytest.raises(clang.Reject, match=why):
             kernels.lift(SIZED.replace(*change), spec)

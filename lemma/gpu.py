@@ -12,6 +12,11 @@ _CHUNK = 16384                       # elements staged before their upload is st
 _DIRECT = 1 << 22                    # an input of this many elements is not mirrored on the host
 _ABSENT = object()
 _NUMBER = object()                   # in a launch's argument list: an `int` passed by value, not a buffer
+_UPDATED = object()                  # ... an input that the launches update in place: its storage is set per call
+
+
+class Consumed(RuntimeError):
+    """The elements were on the device and a later call updated them in place."""
 
 
 def available() -> bool:
@@ -25,14 +30,22 @@ def available() -> bool:
 class Resident:
     """The elements of one tensor that a compiled call left on the device: `n` elements
     of `alloc` from `offset` on. Nothing writes them again (each call's results get an
-    allocation of their own), so the next call can read them where they are."""
-    __slots__ = ("alloc", "offset", "n", "stream")
+    allocation of their own), so the next call can read them where they are.
+
+    The one exception is a call that updates an input in place: it writes one row of this
+    very memory, which then holds that call's output. The call marks this handle
+    `consumed`, and from then on it gives no pointer and no elements: every tensor that
+    held the old value through it fails loudly instead of reading the new one."""
+    __slots__ = ("alloc", "offset", "n", "stream", "consumed")
 
     def __init__(self, alloc, offset: int, n: int, stream):
         self.alloc, self.offset, self.n, self.stream = alloc, offset, n, stream
+        self.consumed = None         # what updated these elements in place, once something has
 
     @property
     def ptr(self) -> int:
+        if self.consumed:
+            raise Consumed(f"this tensor was updated in place by {self.consumed}: use the tensor that call returned")
         return self.alloc.data.ptr + self.offset * 4
 
     def download(self, shape, dtype) -> np.ndarray:
@@ -130,6 +143,11 @@ class GpuProgram:
         self.prog = prog
         self.source = src            # the text NVRTC compiles
         self.launches = []           # (name, the buffers it is passed, kernel, grid, block)
+        # Outputs that are an input updated in place (`// lemma: update OUTPUT INPUT`), as
+        # input -> output. Such an input never sits in the storage this program keeps
+        # between calls: every call gives it memory of its own, or updates it where an
+        # earlier call left it.
+        self.updates = {source: out for out, source in plan.updates.items()} if plan is not None else {}
         if plan is not None:
             # The candidate chose its own launches (`kernels.lift`): run exactly those.
             # Its text is compiled as it stands, as C++, and NVRTC is asked for each
@@ -155,7 +173,8 @@ class GpuProgram:
         # A launch argument is a buffer, by name, or the number a declared size is in this
         # call, which is passed by value as an `int`.
         read = {r for _, args, *_ in self.launches for r in args if isinstance(r, str)} | set(prog.outputs)
-        self.inputs = [i for i in prog.inputs if i.name in read]
+        self.inputs = [i for i in prog.inputs if i.name in read and i.name not in self.updates]
+        self.updated = {i.name: core._size(i.shape) for i in prog.inputs if i.name in self.updates}
         self.reals = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind != "index"}, np.float32,
                              direct={i.name for i in self.inputs if core._size(i.shape) >= _DIRECT})
         self.indices = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind == "index"}, np.int32)
@@ -165,8 +184,18 @@ class GpuProgram:
         self.uploaded: dict[str, object] = {}     # input -> the array whose elements the device holds
         self.pending = None          # an event after the last uploads `resident` queued from the host mirror
         buffers = {**self.reals.views, **self.indices.views, **self.scratch.views, **self.results.views}
-        self.calls = [(kernel, (grid,), (block,), tuple(buffers[a] if isinstance(a, str) else np.int32(a) for a in args))
+        # An updated input has no view here: `__call__` fills in the one of the call (None until then).
+        self.calls = [(kernel, (grid,), (block,),
+                       tuple(np.int32(a) if not isinstance(a, str) else None if a in self.updated else buffers[a]
+                             for a in args), args)
                       for _, args, kernel, grid, block in self.launches]
+        # Where each updated input lies in a call's own allocation, in elements, when the
+        # call has to bring it from the host.
+        self.fresh, total = {}, 0
+        for name, n in self.updated.items():
+            self.fresh[name] = total
+            total += n
+        self.fresh_total = total
         # For `resident`: where each launch argument lives, as (pack or None for the
         # results, offset in elements). Inputs may instead be found where a call left them.
         where = {}
@@ -176,7 +205,8 @@ class GpuProgram:
         for name, off in self.results.offset.items():
             where[name] = (None, off)
         self.arguments = [(kernel, (grid,), (block,),
-                           tuple((a, *where[a]) if isinstance(a, str) else (None, _NUMBER, a) for a in args))
+                           tuple((None, _NUMBER, a) if not isinstance(a, str) else
+                                 (a, _UPDATED, self.fresh[a]) if a in self.updated else (a, *where[a]) for a in args))
                           for _, args, kernel, grid, block in self.launches]
         self.direct = self._parameter_blocks()
 
@@ -203,6 +233,8 @@ class GpuProgram:
             for k, (name, pack, off) in enumerate(args):
                 if pack is _NUMBER:
                     values[k] = off      # an `int`, by value: the driver reads its four bytes from this slot
+                elif pack is _UPDATED:
+                    moving.append((k, name, _UPDATED))
                 elif pack is None:
                     moving.append((k, None, off * 4))
                 else:
@@ -220,13 +252,25 @@ class GpuProgram:
             stream.synchronize()         # queued copies still read the host mirror
             self.uploaded.clear()        # and what was staged but never queued is not on the device
             raise
-        for kernel, grid, block, args in self.calls:
-            kernel(grid, block, args)
+        own = None
+        if self.updated:
+            # The inputs this program updates in place: a copy of each in memory of this call.
+            own = self.cp.empty(max(self.fresh_total, 1), dtype=np.float32)
+            for name, n in self.updated.items():
+                self._bring(inputs[name], own.data.ptr + self.fresh[name] * 4, n, name)
+        for kernel, grid, block, views, names in self.calls:
+            if own is not None:
+                views = tuple(own[self.fresh[a]:self.fresh[a] + self.updated[a]] if v is None else v
+                              for v, a in zip(views, names))
+            kernel(grid, block, views)
         self.pending = None
         if stream.ptr:
             stream.synchronize()         # only the default stream makes the copy below wait
         self.results.copy(_TO_HOST)      # a blocking copy: every upload and every launch has finished
         out = {name: self.results.slot(name).copy() for name in self.results.sizes}
+        for name, n in self.updated.items():
+            stream.synchronize()
+            out[self.updates[name]] = self.cp.asnumpy(own[self.fresh[name]:self.fresh[name] + n])
         for name in self.prog.outputs:   # an output that is an input passed straight through
             if name not in out:
                 kind = self.reals if name in self.reals.sizes else self.indices
@@ -242,13 +286,24 @@ class GpuProgram:
         stream = cp.cuda.get_current_stream()
         found = {n: g.ptr for n, g in inputs.items() if isinstance(g, Resident)}
         try:
-            self._upload({n: g for n, g in inputs.items() if n not in found})
+            self._upload({n: g for n, g in inputs.items() if n not in found and n not in self.updated})
         except BaseException:
             stream.synchronize()
             self.uploaded.clear()
             raise
-        out = cp.empty(max(self.results.total, 1), dtype=np.float32)
+        # An updated input that an earlier call left on the device is updated where it is.
+        # One that comes from the host gets memory in this call's allocation, after the results.
+        brought = [n for n in self.updated if n not in found]
+        extra = self.fresh_total if brought else 0
+        out = cp.empty(max(self.results.total + extra, 1), dtype=np.float32)
         base = out.data.ptr
+        after = base + self.results.total * 4
+        for name in brought:
+            self._bring(inputs[name], after + self.fresh[name] * 4, self.updated[name], name)
+
+        def updated_at(name):
+            return found[name] if name in found else after + self.fresh[name] * 4
+
         if self.direct is not None:
             launch, ensure_context, blocks = self.direct
             if ensure_context is not None:
@@ -256,22 +311,41 @@ class GpuProgram:
             queue = stream.ptr
             for function, grid, block, values, _, params, moving in blocks:
                 for slot, name, where in moving:
-                    values[slot] = base + where if name is None else found.get(name, where)
+                    values[slot] = (base + where if name is None else
+                                    updated_at(name) if where is _UPDATED else found.get(name, where))
                 launch(function, grid, 1, 1, block, 1, 1, 0, queue, params, 0)
         else:
             for kernel, grid, block, args in self.arguments:
                 kernel(grid, block, tuple(np.int32(off) if pack is _NUMBER else
-                                          np.uint64(found[a] if a in found else
+                                          np.uint64(updated_at(a) if pack is _UPDATED else
+                                                    found[a] if a in found else
                                                     base + off * 4 if pack is None else
                                                     pack.device.data.ptr + off * pack.dtype.itemsize)
                                           for a, pack, off in args))
         self.pending = stream.record()   # nothing waited for the uploads: the next one must
         results = {name: Resident(out, off, self.results.sizes[name], stream)
                    for name, off in self.results.offset.items()}
+        for name, n in self.updated.items():
+            given = inputs[name]
+            if name in found:
+                # The same elements, now the output: the handle that held the input is spent.
+                results[self.updates[name]] = Resident(given.alloc, given.offset, n, stream)
+                given.consumed = "a later call"
+            else:
+                results[self.updates[name]] = Resident(out, self.results.total + self.fresh[name], n, stream)
         for name in self.prog.outputs:   # an output that is an input passed straight through
             if name not in results:
                 results[name] = inputs[name]
         return results
+
+    def _bring(self, given, address: int, n: int, name: str) -> None:
+        """Copy an updated input from the host to its place for this call. The copy has
+        finished when this returns."""
+        source = np.ascontiguousarray(given, dtype=np.float32).reshape(-1)
+        if source.size != n:
+            raise ValueError(f"{name}: {source.size} elements for a buffer of {n}")
+        if n:
+            self.cp.cuda.runtime.memcpy(address, source.ctypes.data, n * 4, _TO_DEVICE)
 
     def preload(self, inputs: dict[str, np.ndarray]) -> None:
         """Put these inputs on the device ahead of a call. With `immutable_inputs`, a

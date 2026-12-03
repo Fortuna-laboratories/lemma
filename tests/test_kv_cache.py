@@ -36,10 +36,13 @@ def spec_of(n, rng):
     return compiled.last.ir, compiled.last.inputs({"x": x, "layer": layer})
 
 
-def saved(n):
+def saved(n, capacity=None):
+    """A hand-written kernel of examples/proposals/kv_cache: replay at n tokens (or "n" for
+    the text that names its length), or another function with its size."""
     if os.environ.get("LEMMA_DEVICE") != "cpu":
         raise RuntimeError("CUDA that no LLM wrote is for CPU tests only: it must not reach a GPU")
-    return (SAVED / f"replay_{n}.cu").read_text()
+    name = f"replay_{n}.cu" if capacity is None else f"{n}_{capacity}.cu"
+    return (SAVED / name).read_text()
 
 
 @pytest.fixture
@@ -246,3 +249,245 @@ def test_compile_accepts_the_cache_for_replay(rng, monkeypatch, strict):
     monkeypatch.setenv("LEMMA_LLM", "0")
     compiled(lm.tensor(rng.normal(size=(2, 5, 16))), layer)
     assert compiled.status == "reference"
+
+
+# -- decode: one arriving token against a cache, its row written in place ----------------------
+
+
+def decode_spec(rng, position=3):
+    """The equations of `decode_at` for 2 sequences and a cache of 8 rows, and inputs for them."""
+    layer = transformer.TransformerLayer(16, 8, 32)
+    step = lm.compile(transformer.decode_at, loops=False, model="test/model", effort="high")
+    step(lm.tensor(rng.normal(size=(2, 16))), lm.zeros(8, 2, 8), lm.zeros(8, 2, 8), lm.tensor([position]), layer)
+    spec = step.last.ir
+    inputs = {i.name: (np.array([position]) if i.kind == "index" else rng.normal(size=i.shape)) for i in spec.inputs}
+    return spec, inputs
+
+
+def test_a_decode_step_with_a_cache_gives_the_rows_of_replay(rng):
+    """Token by token through a cache of fixed capacity, `decode_at` computes what `replay`
+    computes by running the whole layer on every prefix. The position is data: one function,
+    one set of equations, at every position."""
+    layer = transformer.TransformerLayer(16, 8, 32)
+    x = lm.tensor(rng.normal(size=(2, 6, 16)))
+    want = transformer.replay(x, layer)
+    step = lm.compile(transformer.decode_at, loops=False, model="test/model", effort="high")
+    keys, values = lm.zeros(8, 2, 8), lm.zeros(8, 2, 8)
+    kernels_used = set()
+    for t in range(6):
+        out, keys, values = step(x[:, t], keys, values, lm.tensor([t]), layer)
+        kernels_used.add(id(step.last))
+        np.testing.assert_allclose(out.numpy(), want[t].numpy(), rtol=1e-9, atol=1e-11)
+    assert len(kernels_used) == 1
+    text = step.last.ir.text()
+    assert "input position: index[1] < 8" in text
+    assert "select(v0 == position[0]" in text and "sum[v2:position[0] + 1]" in text and "max[v2:position[0]]" in text
+    with pytest.raises(IndexError, match="position"):
+        step(x[:, 0], keys, values, lm.tensor([8]), layer)
+
+
+def test_the_cache_that_goes_into_a_decode_step_is_spent(rng):
+    """A compiled function that returns an argument with one row replaced takes that
+    argument's storage, on every device and with or without CUDA: the row may then be
+    written in place, and no program works on one device and reads a changed cache on
+    another. Eagerly the argument is left alone."""
+    layer = transformer.TransformerLayer(16, 8, 32)
+    token = lm.tensor(rng.normal(size=(2, 16)))
+    keys, values, position = lm.zeros(8, 2, 8), lm.zeros(8, 2, 8), lm.tensor([0])
+    eager = transformer.decode_at(token, keys, values, position, layer)
+    assert keys.numpy().sum() == 0 and eager[1].numpy()[0].any()         # eagerly: a new tensor, the old one as it was
+    step = lm.compile(transformer.decode_at, loops=False, model="test/model", effort="high")
+    assert step(token, keys, values, position, layer)[1].numpy()[0].any()
+    assert step.last.taken == ("keys", "values")
+    for spent in (keys, values):
+        with pytest.raises(RuntimeError, match="passed to decode_at.*Use the tensor that call returned"):
+            spent.numpy()
+        with pytest.raises(RuntimeError, match="passed to decode_at"):
+            spent + 1.0
+    with pytest.raises(RuntimeError, match="passed to decode_at"):
+        step(token, keys, lm.zeros(8, 2, 8), lm.tensor([1]), layer)
+    out, keys, values = step(token, eager[1], eager[2], lm.tensor([1]), layer)     # the returned cache goes on
+    assert keys.numpy()[1].any() and not keys.numpy()[2:].any()
+
+
+@needs_bend
+def test_compile_accepts_a_decode_step_that_stores_its_row_in_place(rng, monkeypatch, strict):
+    """The whole route on the CPU: an agent submits the kernel with its update lines, the
+    reader and Bend admit it, and six tokens through the cache give the rows of replay."""
+    layer = transformer.TransformerLayer(16, 8, 32)
+    x = lm.tensor(rng.normal(size=(2, 6, 16)))
+    want = transformer.replay(x, layer)
+    monkeypatch.setenv("LEMMA_LLM", "1")
+    supply_agent(monkeypatch, lambda _: saved("decode_at", 8))
+    step = lm.compile(transformer.decode_at, loops=False, model="test/model", effort="high")
+    keys, values = lm.zeros(8, 2, 8), lm.zeros(8, 2, 8)
+    for t in range(6):
+        out, keys, values = step(x[:, t], keys, values, lm.tensor([t]), layer)
+        assert step.status == "verified", step.last.detail
+        np.testing.assert_allclose(out.numpy(), want[t].numpy(), rtol=1e-5, atol=1e-6)
+    assert step.last.candidate is not None and "select(v0 == position[0]" in step.last.candidate.text()
+    assert not keys.numpy()[6:].any() and keys.numpy()[:6].any()
+
+
+@needs_bend
+def test_a_cache_row_stored_in_place_is_read_and_proved(rng, strict):
+    spec, inputs = decode_spec(rng)
+    candidate, plan = kernels.lift(saved("decode_at", 8), spec)
+    assert plan.updates == {"ret1": "keys", "ret2": "values"} and "keys" not in plan.buffers
+    # the cache after the step: the stored row where the row index is the position, the input elsewhere
+    assert core.print_def(candidate.get("ret1")).startswith("def ret1[v0:8, v1:2, v2:8] = select(v0 == position[0], sum[")
+    assert core.print_def(candidate.get("ret1")).endswith(", keys[v0, v1, v2])")
+    # the attention launch runs after the store: it reads the updated cache
+    assert "ret1[v2, v0, v3]" in core.print_def(candidate.get("mixed"))
+    for position in (0, 3, 7):
+        at = {**inputs, "position": np.array([position])}
+        want, got = core.run(spec, at), core.run(candidate, at)
+        for name in spec.outputs:
+            np.testing.assert_allclose(got[name], want[name], rtol=1e-5, atol=1e-6)
+    result = prove.check(spec, candidate)
+    assert result.ok and result.claim, result.reason
+
+
+APPEND = "    keys[(p * 2 + b) * 8 + h] = k;\n"
+
+NOT_AN_UPDATE = {
+    "no update line for the buffer that is stored": (
+        ("// lemma: update ret1 keys\n", ""), "an input is read through a const pointer"),
+    "the storing launch reads the cache": (
+        (APPEND, APPEND + "    query[i] = q + keys[h];\n"), "reads nothing from it"),
+    "the storing launch reads the cache before the store": (
+        ("    query[i] = q;\n", "    query[i] = q + keys[h];\n"), "reads nothing from it"),
+    "a row that is not the position": (
+        (APPEND, "    keys[(3 * 2 + b) * 8 + h] = k;\n"), "the index is the row"),
+    "half of the row": (
+        (APPEND, "    if (i < 8) keys[(p * 2 + b) * 8 + h] = k;\n"), "several threads|every element of the row|skips or repeats"),
+    "the row after the position": (
+        (APPEND, "    keys[((p + 1) * 2 + b) * 8 + h] = k;\n"), "every element of the row once"),
+    "two stores into the cache": (
+        ("    ret0[i] = res[i] + s;\n}", "    ret0[i] = res[i] + s;\n}\n// lemma: launch again grid 1 block 16\n"
+         "__global__ void again(float* keys, const int* position) {\n    int p = position[0];\n"
+         "    keys[p * 16 + threadIdx.x] = 0.0f;\n}"), "one store, and it has one already"),
+    "an update of something that is not an input": (
+        ("// lemma: update ret1 keys", "// lemma: update ret1 query"), "a real input of the same shape"),
+    "an output named twice": (
+        ("// lemma: update ret2 values", "// lemma: update ret1 values"), "already in an update line"),
+}
+
+
+@pytest.mark.parametrize("what", NOT_AN_UPDATE)
+def test_what_is_not_one_row_stored_in_place_is_refused_by_the_reader(what, rng):
+    spec, _ = decode_spec(rng)
+    (old, new), why = NOT_AN_UPDATE[what]
+    source = saved("decode_at", 8)
+    assert source.count(old) == 1, what
+    with pytest.raises(clang.Reject, match=why):
+        kernels.lift(source.replace(old, new), spec)
+
+
+WRONG_DECODE = {
+    "the attention misses the row just stored":
+        ("for (int j = 0; j <= p; j++) {", "for (int j = 0; j < p; j++) {"),
+    "the key goes where the value belongs":
+        ("    keys[(p * 2 + b) * 8 + h] = k;\n    values[(p * 2 + b) * 8 + h] = v;",
+         "    keys[(p * 2 + b) * 8 + h] = v;\n    values[(p * 2 + b) * 8 + h] = k;"),
+    "the value of another sequence":
+        ("values[(j * 2 + b) * 8 + h];", "values[(j * 2 + 1 - b) * 8 + h];"),
+}
+
+
+@needs_bend
+@pytest.mark.parametrize("what", WRONG_DECODE)
+def test_a_wrong_decode_step_is_refused(what, rng, strict):
+    spec, _ = decode_spec(rng)
+    old, new = WRONG_DECODE[what]
+    source = saved("decode_at", 8)
+    assert source.count(old) == 1, what
+    try:
+        candidate, _ = kernels.lift(source.replace(old, new), spec)
+    except clang.Reject:
+        return                      # the reader may refuse it before the proof does
+    result = prove.check(spec, candidate)
+    assert not result.ok and result.claim is None
+
+
+@needs_bend
+def test_attention_before_the_store_reads_the_old_cache_and_is_not_proved(rng, strict):
+    """A launch before the storing one reads the input, not the updated cache: the row at
+    the position still holds what it held, and the equations say so."""
+    spec, _ = decode_spec(rng)
+    source = saved("decode_at", 8)
+    start, end = source.index("__device__ float score"), source.index("// lemma: launch residual")
+    attend = source[start:end]
+    head, tail = source[:start], source[end:]
+    first = head.index("// lemma: launch append")
+    # attend first (with a query it cannot have yet: give it the stored one from a launch of its own)
+    early = (head[:first] + "// lemma: launch ask grid 1 block 16\n"
+             "__global__ void ask(float* query, const float* token, const float* layer_q_weight) {\n"
+             "    int i = threadIdx.x;\n    int b = i / 8;\n    int h = i % 8;\n    float ss = 0.0f;\n"
+             "    for (int d = 0; d < 16; d++) ss += token[b * 16 + d] * token[b * 16 + d];\n"
+             "    float r = sqrtf(ss * 0.0625f + 1e-5f);\n    float q = 0.0f;\n"
+             "    for (int d = 0; d < 16; d++) q += layer_q_weight[h * 16 + d] * (token[b * 16 + d] / r);\n"
+             "    query[i] = q;\n}\n\n" + attend + head[first:].replace("    query[i] = q;\n", "").replace(
+                 "float* keys, float* values, float* query,", "float* keys, float* values,") + tail)
+    candidate, _ = kernels.lift(early, spec)
+    assert "keys[v2, v0, v3]" in core.print_def(candidate.get("mixed"))        # the input, as it came in
+    assert not prove.check(spec, candidate).ok
+
+
+def test_the_gpu_updates_the_cache_in_place_as_it_was_read(rng, monkeypatch):
+    """The reader says: the row at the position is stored, every other row keeps what the
+    input held, and the output is the input's own memory. The launcher has to make that
+    true. A hand-written kernel straight through `GpuProgram`, as the other tests of the
+    reader against hardware are: nothing here goes through `lm.compile`."""
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    spec, inputs = decode_spec(rng)
+    inputs = {n: (a if a.dtype.kind in "iu" else a.astype(np.float32)) for n, a in inputs.items()}
+    source = (SAVED / "decode_at_8.cu").read_text()
+    candidate, plan = kernels.lift(source, spec)
+    program = gpu.GpuProgram(source, candidate, plan=plan)
+    close = dict(rtol=2e-4, atol=2e-5)
+
+    # host in, host out: the arrays passed in are not written, the rows not stored come back as they went in
+    for position in (0, 3, 7):
+        at = {**inputs, "position": np.array([position])}
+        before = at["keys"].copy()
+        got, want = program(at), core.run(candidate, at)
+        for name in spec.outputs:
+            np.testing.assert_allclose(got[name].reshape(want[name].shape), want[name], **close)
+        np.testing.assert_array_equal(at["keys"], before)
+        kept = np.delete(got["ret1"].reshape(8, 2, 8), position, axis=0)
+        np.testing.assert_array_equal(kept, np.delete(before, position, axis=0))
+
+    # on the device: six tokens through one cache, each step writing its row where the last one left the cache
+    for direct in (True, False):
+        if not direct:
+            program.direct = None
+        assert (program.direct is not None) == direct
+        tokens = rng.normal(size=(6, 2, 16)).astype(np.float32)
+        keys = values = np.zeros((8, 2, 8), dtype=np.float32)
+        host_keys, host_values = keys.copy(), values.copy()
+        first = None
+        for t in range(6):
+            at = {**inputs, "token": tokens[t], "position": np.array([t])}
+            want = core.run(candidate, {**at, "keys": host_keys, "values": host_values})
+            out = program.resident({**at, "keys": keys, "values": values})
+            np.testing.assert_allclose(out["ret0"].download((2, 16), np.float32), want["ret0"], **close)
+            if t == 0:
+                first = out["ret1"]
+            else:
+                # the same memory as the cache that went in, whose handle is now spent
+                assert (out["ret1"].alloc is keys.alloc and out["ret1"].offset == keys.offset
+                        and out["ret1"].alloc is first.alloc)
+                with pytest.raises(gpu.Consumed, match="updated in place"):
+                    keys.ptr
+                with pytest.raises(gpu.Consumed):
+                    keys.download((8, 2, 8), np.float32)
+            keys, values = out["ret1"], out["ret2"]
+            host_keys, host_values = want["ret1"], want["ret2"]
+        np.testing.assert_allclose(keys.download((8, 2, 8), np.float32), host_keys, **close)
+        np.testing.assert_allclose(values.download((8, 2, 8), np.float32), host_values, **close)
+        assert not host_keys[6:].any() and host_keys[:6].any()          # six rows filled, two as they came

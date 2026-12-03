@@ -48,6 +48,16 @@ def decode(token, keys, values, layer):
     return layer.finish_layer(token, attention), k, v
 
 
+def decode_at(token, keys, values, position, layer):
+    """Process one arriving token against a cache of fixed capacity, whose rows before
+    `position` hold the tokens before it. Its key and value go into the row at `position`,
+    and it attends to the rows up to and including that one. Return its output and the cache."""
+    q, k, v = layer.project_qkv(token)
+    keys, values = F.put_row(keys, position, k), F.put_row(values, position, v)
+    attention = F.attention_upto(q, keys, values, position)
+    return layer.finish_layer(token, attention), keys, values
+
+
 def replay(x, layer):
     """Uncached inference: run the whole layer on every growing prefix."""
     outputs = []

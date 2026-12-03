@@ -30,7 +30,7 @@ def fresh(prefix: str = "a") -> str:
 class Value:
     """An immutable tensor value: a definition plus its evaluated elements."""
     __slots__ = ("name", "shape", "kind", "vars", "body", "parents", "_data", "device", "stop_gradient",
-                 "__weakref__")
+                 "moved", "__weakref__")
 
     def __init__(self, shape, kind, data, vars=None, body=None, parents=None, *, stop_gradient=False,
                  device=None):
@@ -39,6 +39,7 @@ class Value:
         self.kind = kind
         self._data = data
         self.device = device        # a gpu.Resident, when a compiled call left the elements on the GPU
+        self.moved = None           # the compiled function that took this value's storage for its result
         self.vars = vars
         self.body = body
         self.stop_gradient = stop_gradient
@@ -49,6 +50,9 @@ class Value:
     @property
     def data(self):
         """The elements on the host, downloaded the first time they are asked for."""
+        if self.moved is not None:
+            raise RuntimeError(f"this tensor was passed to {self.moved}, which returned it with a row replaced: "
+                               "the call took its storage. Use the tensor that call returned")
         if self._data is None and self.device is not None:
             self._data = self.device.download(self.shape, core.real_dtype())
         return self._data
@@ -147,6 +151,8 @@ class Tensor[*Axes]:
             self._v = other._v           # the tracer needs to see where the value came from
         else:
             # a value of its own, no history; elements left on the GPU stay there
+            if other._v.moved is not None:
+                other._v.data               # raises: its storage went to the call that updated it
             self._v = Value(other.shape, other.kind, other._v._data, device=other._v.device)
 
     def _with_axes(self, axes) -> "Tensor":

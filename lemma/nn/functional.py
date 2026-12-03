@@ -1,5 +1,7 @@
 """Neural-network functions over lemma tensors and their element equations."""
 
+import numpy as np
+
 from .. import core
 from ..tensor import Tensor, build, fresh
 from ..types import checked, einsum
@@ -117,6 +119,77 @@ def _maximum(a, b):
     left, right = a._v, b._v
     return Tensor(build(a.shape, lambda *i: core.Max("k", 1, core.Read(right.name, i), core.Read(left.name, i)),
                         [left, right], stop_gradient=True))
+
+
+def _row(position: Tensor, x: Tensor, what: str):
+    """The index tensor that names one row of x, and that row's number as an index expression."""
+    if position.kind != "index" or core._size(position.shape) != 1:
+        raise TypeError(f"{what} needs an index tensor with one element: the position of a row")
+    if x.ndim < 1:
+        raise ValueError(f"{what}: the tensor has no rows")
+    y = position._v
+    if y._data is not None and int(np.asarray(y._data).reshape(-1)[0]) >= x.shape[0]:
+        raise IndexError(f"{what}: position {int(np.asarray(y._data).reshape(-1)[0])} is past the {x.shape[0]} rows")
+    return y, core.IRead(y.name, (core.IConst(0),) * position.ndim)
+
+
+def put_row(x: Tensor, position: Tensor, row: Tensor) -> Tensor:
+    """x with one row replaced: out[r, *rest] = row[*rest] where r is the position, and
+    x[r, *rest] at every other row. A cache of fixed capacity takes one more entry this way.
+    `position` is an index tensor with one element, below the number of rows.
+
+    A compiled function that returns one of its arguments updated like this takes that
+    argument's storage for the result, so that the row can be written in place: after the
+    call the tensor that was passed in gives an error where it is read, and the tensor the
+    call returned is the cache. Called eagerly, the argument is left as it was."""
+    x._real("put_row")
+    row._real("put_row")
+    if row.shape != x.shape[1:]:
+        raise ValueError(f"put_row: a row of shape {row.shape} into rows of shape {x.shape[1:]}")
+    v, r = x._v, row._v
+    y, at = _row(position, x, "put_row")
+    return Tensor(build(x.shape, lambda *i: core.Select(i[0], at, core.Read(r.name, i[1:]), core.Read(v.name, i)),
+                        [v, r, y]))
+
+
+def sum_upto(x: Tensor, last: Tensor) -> Tensor:
+    """out[*rest] = x[0, *rest] + ... + x[last, *rest]: the sum of the rows up to and including
+    the one at `last`, an index tensor with one element. Rows after it are not read."""
+    x._real("sum_upto")
+    v = x._v
+    y, at = _row(last, x, "sum_upto")
+    count = core.IBin("+", at, core.IConst(1))
+
+    def g(*i):
+        k = fresh("k")
+        return core.Sum(k, count, core.Read(v.name, (core.IVar(k), *i)))
+
+    return Tensor(build(x.shape[1:], g, [v, y]))
+
+
+def max_upto(x: Tensor, last: Tensor) -> Tensor:
+    """The largest of the rows up to and including the one at `last`, element by element:
+    row 0, then the maximum with each of rows 1 .. last. Rows after it are not read."""
+    x._real("max_upto")
+    v = x._v
+    y, at = _row(last, x, "max_upto")
+
+    def g(*i):
+        k = fresh("k")
+        return core.Max(k, at, core.Read(v.name, (core.IBin("+", core.IVar(k), core.IConst(1)), *i)),
+                        core.Read(v.name, (core.IConst(0), *i)))
+
+    return Tensor(build(x.shape[1:], g, [v, y], stop_gradient=True))
+
+
+def attention_upto(query: Tensor, keys: Tensor, values: Tensor, last: Tensor) -> Tensor:
+    """Scaled dot-product attention of one query over the rows 0 .. last of a cache, with the
+    max-shifted softmax of `causal_attention_row`. The cache has its rows along the first
+    axis and a fixed capacity; rows after `last` hold whatever they hold and are not read."""
+    scale = query.shape[-1] ** -0.5
+    scores = (query * keys).sum(-1, keepdim=True) * scale
+    exps = (scores - max_upto(scores, last)).exp()
+    return sum_upto((exps / sum_upto(exps, last)) * values, last)
 
 
 def causal_attention_row(query, keys, values):

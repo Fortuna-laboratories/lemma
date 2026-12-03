@@ -44,6 +44,15 @@ The language:
   and proved again for every shape it runs at, with n the number it then is,
   so everything else on this page holds at that shape or the text is not used
   there.
+* Updates in place. Where an output of the spec is an input with one row
+  replaced (`select(v0 == position[0], new, old[v0, ...])`: a cache that takes
+  one more entry), `// lemma: update OUTPUT INPUT` declares that the output is
+  the input's own memory after the launches. One launch takes the input as
+  `float*` and stores the row there, at `position[0]` along the first axis and
+  every element of the row once: `keys[(p * B + b) * H + h] = k;` with
+  `int p = position[0];`. That launch reads nothing from the buffer. Launches
+  before it read the old tensor through a const pointer, launches after it the
+  updated one, and the rows it did not store keep what the input held.
 * Buffers. A kernel's parameters are `const float*`, `const int*` or
   `float*`, and each is named after the buffer it is bound to: an input of
   the spec (read through a const pointer), an output of the spec, or private
@@ -95,10 +104,14 @@ The language:
 What makes the reading sound:
 
 * The runtime gives every buffer its own storage, so two names never alias.
+  The one exception is declared: an output that is an input updated in place
+  is that input's storage, and the text has no other name for it.
 * A store defines a tensor only if its executions and the elements they write
   correspond one to one: the index is a row-major position of the variables
   that tell the executions apart. Each element then has exactly one writer.
-  An output is written once, whole, by one store.
+  An output is written once, whole, by one store. An output that is an input
+  updated in place is whole by its definition: the stored row where the row
+  index is the position, the input everywhere else.
 * `__syncthreads()` splits a kernel into phases, and it must be reached by
   every thread: at the top level of the kernel, outside branches, or at the
   top level of the body of a loop over tiles. A value is read only from a
@@ -175,6 +188,7 @@ class Plan:
     """How to run the candidate: its launches, and the memory it writes."""
     launches: tuple[Launch, ...]
     buffers: dict[str, int]        # every buffer a launch writes -> its length
+    updates: dict = field(default_factory=dict)   # output -> the input whose memory it is, updated in place
 
 
 @dataclass(frozen=True)
@@ -337,6 +351,15 @@ class _Lift:
             self.sizes[name] = shapes[source][axis]
         self.shapes = {name: tuple(clang.size_value(n, self.sizes, f"shape of {name}") for n in written)
                        for name, written in unit.shapes.items()}
+        # Inputs that an output is, updated in place: input -> output.
+        self.updates: dict[str, str] = {}
+        kinds = {i.name: i.kind for i in spec.inputs}
+        for out, source in unit.updates.items():
+            if out not in self.out_shapes or kinds.get(source) != "real" or shapes[source] != self.out_shapes[out]:
+                raise Reject(f"update {out} {source}: {out} is an output and {source} a real input of the same shape")
+            if not shapes[source]:
+                raise Reject(f"update {out} {source}: {source} has no rows")
+            self.updates[source] = out
 
     def fresh(self) -> str:
         self.counter += 1
@@ -369,16 +392,17 @@ class _Lift:
             thread = _Kernel(self, fn, grid, block, k)
             thread.run()
             launches.append(Launch(kernel, grid, block, thread.args))
+        updated = {out: source for source, out in self.updates.items()}
         for name in self.spec.outputs:
-            buf = self.buffers.get(name)
+            buf = self.buffers.get(updated.get(name, name))
             size = core._size(self.out_shapes[name])
-            if buf is None or [(r.lo, r.hi) for r in buf.regions] != [(0, size)]:
+            if buf is None or [(r.lo, r.hi) for r in buf.regions] != [(0, size)] or buf.regions[0].name != name:
                 raise Reject(f"no launch computes all of {name}")
         inputs = {i.name for i in self.spec.inputs}
         written = {b.name: b.size if b.size is not None else max((r.hi for r in b.regions), default=1)
                    for b in self.buffers.values() if b.name not in inputs and not b.shared}
         prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
-        return core.normalize(prog), Plan(tuple(launches), written)
+        return core.normalize(prog), Plan(tuple(launches), written, updated)
 
 
 class _Kernel:
@@ -466,8 +490,9 @@ class _Kernel:
                 if buf is None or buf.kind != kind or buf.shared:
                     self.fail(f"parameter {name} is not a {kind} input or a buffer written by an earlier launch")
             elif prm.type == "float*":
-                if target in {i.name for i in self.L.spec.inputs}:
-                    self.fail(f"parameter {name}: an input is read through a const pointer")
+                if target in {i.name for i in self.L.spec.inputs} and target not in self.L.updates:
+                    self.fail(f"parameter {name}: an input is read through a const pointer, unless an "
+                              f"`// lemma: update OUTPUT {name}` line says it is updated in place")
                 buf = self.L.buffers.get(target)
                 if buf is None:
                     size = core._size(self.L.out_shapes[target]) if target in self.L.out_shapes else None
@@ -908,6 +933,9 @@ class _Kernel:
         pending = []
         for s in self.stores:
             buf = self.L.buffers[s.buffer]
+            if buf.name in self.L.updates:
+                self.update(s, buf)
+                continue
             lo, order = self.cover(s)
             shape = tuple(n for _, n in order) or (1,)
             hi = lo + core._size(shape)
@@ -957,6 +985,51 @@ class _Kernel:
             buf.written = self.launch
         self.earlier.extend(load for load in self.loads if not self.L.buffers[load[0]].shared)
         self.stores, self.loads = [], []
+
+    def update(self, s: _Store, buf: Buffer):
+        """A store into an input that an `// lemma: update OUTPUT INPUT` line declared: one
+        row of it, the row named by an element of an index input, every element of that
+        row once. It defines the output: the stored value in that row, the input elsewhere.
+
+        The launch that stores reads nothing from the buffer, in any phase, so no thread
+        can see the row half written; and there is one such store for the buffer, so the
+        rows it does not touch hold the input from the first launch to the last."""
+        where, out = buf.name, self.L.updates[buf.name]
+        shape = self.L.out_shapes[out]
+        if buf.written is not None:
+            self.fail(f"{where} is updated in place by one store, and it has one already")
+        if any(name == where for name, _, _ in self.loads + self.earlier):
+            self.fail(f"the launch that stores a row of {where} reads nothing from it")
+        stride = core._size(shape[1:])
+        names = dict(s.domain)
+        rows = [m for m in s.index
+                if m != () and not (len(m) == 1 and isinstance(m[0], IVar) and m[0].name in names)]
+        atom = rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else None
+        if (not isinstance(atom, IRead) or s.index[rows[0]] != stride
+                or not all(isinstance(i, IConst) for i in atom.idx)):
+            self.fail(f"store to {where}: the index is the row, an element of an index input such as position[0], "
+                      f"times the {stride} elements of a row, plus the place in the row")
+        limit = self.L.bounds.get(atom.tensor)
+        if limit is None or limit > shape[0]:
+            self.fail(f"store to {where}: {atom.tensor} is not known to stay below its {shape[0]} rows")
+        inside = {m: c for m, c in s.index.items() if m != rows[0]}
+        lo, order = self.cover(_Store(s.buffer, inside, s.value, s.domain))
+        inner = tuple(n for _, n in order) or (1,)
+        if lo != 0 or core._size(inner) != stride:
+            self.fail(f"store to {where}: the launch writes every element of the row once, and nothing else")
+        d = Def(out, tuple(v for v, _ in order) or (self.L.fresh(),), inner, s.value)
+        rest = shape[1:] or (1,)
+        if rest != inner:
+            d = self.reshape(d, rest)
+        row = self.L.fresh()
+        kept = tuple(IVar(v) for v in d.vars) if shape[1:] else ()
+        body = core.Select(IVar(row), atom, d.body, Read(where, (IVar(row), *kept)))
+        vars = (row, *d.vars) if shape[1:] else (row,)
+        if not shape[1:]:
+            body = core.subst(body, {d.vars[0]: IConst(0)})
+        self.L.defs.append(Def(out, vars, shape, _tidy(body, dict(zip(vars, shape)), self.L.bounds, self.who)))
+        buf.regions = [Region(0, buf.size, out, shape, self.launch)]
+        buf.written = self.launch
 
     def cover(self, s: _Store) -> tuple[int, list[tuple[str, int]]]:
         """Check that the store's executions and the elements they write correspond
@@ -1743,6 +1816,8 @@ class _Kernel:
         lo, hi = flat.get((), 0), self.upper(flat)
         if buf.written == self.launch and self.grid > 1 and not buf.shared:
             self.fail(f"{where} is read in the launch that writes it, and blocks do not wait for each other")
+        if buf.written == self.launch and buf.name in self.L.updates:
+            self.fail(f"the launch that stores a row of {where} reads nothing from it")
         region = next((r for r in buf.regions if r.lo <= lo and hi < r.hi), None)
         if region is None:
             limit = buf.size if buf.size is not None else max((r.hi for r in buf.regions), default=0)
