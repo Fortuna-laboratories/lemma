@@ -37,13 +37,13 @@ But how do we trust the code they write? *Formal verification!*
 2. It gets compiled twice:
     - An inefficient intermediate representation (IR)
     - A CUDA kernel (written by the LLM)
-3. A proof checker makes sure that the two algorithms are equivalent
-4. If they are provably equivalent the code is sent to the gpu
+3. Pi calls `check_kernel` to verify a candidate against the IR. It can revise and check the CUDA as often as its budget allows.
+4. Pi calls `submit_kernel()` to save its latest passing candidate. It can keep working and submit again. When Pi stops, Lemma verifies and installs the last explicit submission.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.svg">
-    <img src="docs/pipeline-light.svg" alt="Lemma code is lowered naively to an inefficient IR; an LLM writes CUDA that is lifted to an efficient IR; the verifier proves the two equal; the LLM's CUDA then runs on the GPU as written." width="890">
+    <img src="docs/pipeline-light.svg" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
   </picture>
 </p>
 
