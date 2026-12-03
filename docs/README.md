@@ -14,7 +14,7 @@ Reference material behind the top-level [README](../README.md).
 ## Running
 
 ```bash
-uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python numpy pytest "cupy-cuda13x[ctk]"
+uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python -e ".[cuda,dev]"
 PYTHONPATH=. .venv/bin/python examples/untyped.py     # also typed.py, mixed.py
 PYTHONPATH=. .venv/bin/python examples/row_energy.py --benchmark  # needs CUDA and Bend
 PYTHONPATH=. .venv/bin/python -m pytest tests -q

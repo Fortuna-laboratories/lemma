@@ -51,6 +51,39 @@ In Lemma we use [Bend](https://github.com/bendlang/bend) as the programing langu
 
 Setup, design notes, the compilation pipeline and the trust boundaries are in [docs/](docs/README.md).
 
+# Get started
+
+You need Python 3.12 or newer, and an NVIDIA driver to run on a GPU.
+
+```bash
+pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+```
+
+`[cuda]` brings cupy with NVRTC and the CUDA runtime from pip, so no CUDA toolkit is needed. Use `[cuda12]` if your driver only supports CUDA 12, or leave it out for a CPU-only install.
+
+Lemma itself is plain Python on numpy. The rest of the pipeline is three programs outside Python:
+
+| Tool | What Lemma uses it for | Install |
+|---|---|---|
+| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | `sudo apt install clang` |
+| [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | `curl -fsSL https://bend-lang.com/install.sh \| sh` |
+| [Codex CLI](https://github.com/openai/codex) | The LLM that writes the CUDA | `npm install -g @openai/codex`, then `codex login` |
+
+Then ask Lemma what it found:
+
+```console
+$ lemma doctor
+  ✓ numpy  numpy 2.5.5
+  ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
+  ✓ clang  clang version 22.1.4
+  ✓ bend   bend 2.0.40 (/home/you/.bend/bin/bend)
+  ✓ codex  codex-cli 0.167.0, Logged in using ChatGPT
+```
+
+Anything missing is skipped, never trusted: the code still runs, on Lemma's own reference interpreter, and `lemma doctor` says how to install it.
+
+Save the training run below as `train.py` and run `python train.py`. The first call asks Codex for CUDA and proves it, which took 77 seconds here. The proved CUDA is cached in `.lemma/` next to your script, so later runs start at once, and `LEMMA_LLM=0` runs offline from that cache.
+
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
 
