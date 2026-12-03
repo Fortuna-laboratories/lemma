@@ -63,10 +63,14 @@ A decode step is 267 launches of proved kernels and 24 casts; the naive lowering
 **A prompt.** Each token chooses its own 8 experts, so there is no single weight matrix for the 24 rows to share. Kernels written like the ones for one token would read a matrix for every (token, expert) pair: 192 matrices where the block has 32. So `experts` applies every expert to every token, which reads each matrix once, and the mixture then reads the results at the chosen experts only:
 
 ```c
-for (int j = 0; j < 8; j++) total += t14[t * 8 + j] * ed[(t * 32 + chosen[t * 8 + j]) * 1024 + n];
+for (int j = 0; j < 8; j++) {
+    float s = 0.0f;
+    for (int p = 0; p < 2; p++) s += pd[p * 786432 + (t * 32 + chosen[t * 8 + j]) * 1024 + n];
+    total += t14[t * 8 + j] * s;
+}
 ```
 
-That is four times the arithmetic, for a sixth of the weights read (32 matrices in place of 192). Which of the two forms is faster has not been timed. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `ed` at `chosen[t, j]` and arrives at the specification's sum.
+`pd` holds the way back from every expert for every token, in two parts that this loop adds. That is four times the arithmetic, for a sixth of the weights read (32 matrices in place of 192). Which of the two forms is faster has not been timed. To the prover the results for the experts nobody chose are private values that nothing reads: it unfolds `pd` at `chosen[t, j]` and arrives at the specification's sum.
 
 Both products are tiled, the form [Qwen's page](qwen.md) describes: a block computes a 24 by 64 tile of one expert's outputs from half of the terms, with tiles of both operands in shared memory, and every thread keeps 24 sums of its own. For the hidden layer a second launch adds the two halves and applies SiLU. For the way back the mixture adds them, for the chosen experts only.
 

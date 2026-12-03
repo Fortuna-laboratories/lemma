@@ -25,9 +25,10 @@ The laws the gate obeys:
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
       is the product of two others); only for a candidate that sums in
-      blocks of b terms, or that takes a remainder by the length b of one
-      of its sums, `dm_b`: for r < b, position c * b + r has quotient c and
-      remainder r by b (so r % b is r, at c = 0); and, only for programs
+      blocks of b terms, or that takes the remainder of a variable by the
+      length b of one of its sums without also taking its quotient, `dm_b`:
+      for r < b, position c * b + r has quotient c and remainder r by b
+      (so r % b is r, at c = 0); and, only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
       times b plus its remainder (`_hypotheses`, `_block_lengths`,
       `_remainder_lengths`, `_digit_bases`). A gradient
@@ -422,8 +423,8 @@ def _hypotheses(em, spec):
     for b in sorted(_block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)):
         # Position c * b + r of a sum taken b terms at a time: its quotient by b is the
         # block c and its remainder is r. Stated only for a candidate that sums that way,
-        # or that takes a remainder by the length of one of its sums (at c = 0 it says
-        # that r % b is r for r < b).
+        # or that takes a variable's remainder by the length of one of its sums on its
+        # own, as a padded tile does (at c = 0 it says that r % b is r for r < b).
         size = f"n({_nat(em.sid[b])})"
         at = f"Nat.add(Nat.mul(c, {size}), r)"
         hyps.append((f"dm_{b}",
@@ -491,20 +492,11 @@ def _block_lengths(p: Program) -> set[int]:
 
 
 def _remainder_lengths(p: Program, sizes) -> set[int]:
-    """The lengths b of the sums in `p` by which `p` also takes a remainder of an index,
-    b being one of the program's sizes."""
+    """The lengths b of the sums in `p`, where a definition of `p` also takes the remainder
+    by b of one of its variables on its own: not next to that variable's quotient by b,
+    which is an index taken apart into two digits (`qr_b`). b is one of the program's sizes."""
     sums: set[int] = set()
     taken: set[int] = set()
-
-    def gi(i):
-        if isinstance(i, IBin):
-            if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
-                taken.add(i.b.value)
-            gi(i.a), gi(i.b)
-        elif isinstance(i, IRead):
-            for x in i.idx:
-                gi(x)
-        return i
 
     def walk(x):
         if isinstance(x, (Add, Mul, Select)):
@@ -517,7 +509,20 @@ def _remainder_lengths(p: Program, sizes) -> set[int]:
             walk(x.init), walk(x.body)
 
     for d in p.defs:
+        seen: dict[str, set] = {"//": set(), "%": set()}
+
+        def gi(i):
+            if isinstance(i, IBin):
+                if i.op in seen and isinstance(i.a, IVar) and isinstance(i.b, IConst) and i.b.value > 1:
+                    seen[i.op].add((i.a.name, i.b.value))
+                gi(i.a), gi(i.b)
+            elif isinstance(i, IRead):
+                for x in i.idx:
+                    gi(x)
+            return i
+
         core.map_index(d.body, gi)
+        taken |= {b for _, b in seen["%"] - seen["//"]}
         walk(d.body)
     return {b for b in sums & taken if b in sizes}
 

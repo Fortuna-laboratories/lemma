@@ -788,6 +788,10 @@ def test_tiles_with_a_slot_of_padding_in_every_row():
         "def ws[v0:2, v1:2, v2:3, v3:4, v4:5] = B[v2 * 4 + v4 % 4, v1 * 4 + v3]",
         "def C[v0:8, v1:8] = sum[v2:3](sum[v3:4](zs[v0 // 4, v1 // 4, v2, v0 % 4, v3] * "
         "ws[v0 // 4, v1 // 4, v2, v1 % 4, v3]))"]
+    # The claim may assume the block fact for 4 because of the padding. Tiles alone, whose indices
+    # are taken apart into two digits, do not bring it.
+    assert "dm_4" in prove.claim(product_spec(), cand).text
+    assert "dm_" not in prove.claim(product_spec(), kernels.lift(REGISTERS, product_spec())[0]).text
     bare = PADDED.replace("for (int e = threadIdx.x; e < 20; e += 4) zs[e] = A[(I * 4 + e / 5) * 12 + tile * 4 + e % 5 % 4];",
                           "for (int e = threadIdx.x; e < 16; e += 4) zs[(e / 4) * 5 + e % 4] = A[(I * 4 + e / 4) * 12 + tile * 4 + e % 4];")
     assert bare != PADDED
