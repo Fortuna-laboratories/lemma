@@ -103,3 +103,37 @@ def test_training_state_stays_on_the_gpu_between_steps(monkeypatch, candidate_ca
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-4)
     for got, want in ((opt.m[0], ref["opt"].m[0]), (opt.v[1], ref["opt"].v[1]), (opt.b2t, ref["opt"].b2t)):
         np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None, reason="bend is not installed")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(
+    not gpu.available(), reason="needs CuPy and a CUDA GPU"))])
+def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
+    """examples/transformer.py::replay runs the whole layer on every growing prefix. The
+    candidate shipped for it at [2, 8, 16] was written by pi (gpt-6.2-sol) inside lm.compile
+    on 2026-12-03: one launch in which every output row computes only its own attention over
+    the rows seen so far. Here it is read and proved again, with the LLM off, and run."""
+    from examples import transformer
+
+    monkeypatch.setenv("LEMMA_DEVICE", device)
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    cache = Path(os.environ["LEMMA_CACHE"])
+    for candidate in (Path(EXAMPLES) / ".lemma").glob("replay-*/candidate.cu"):
+        (cache / candidate.parent.name).mkdir(parents=True)
+        shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
+    layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    x = lm.tensor(rng.normal(size=(2, 8, 16)))
+    first = replay(x, layer)
+    kernel = replay.last
+    assert os.path.isfile(os.path.join(kernel.dir, "candidate.cu")), "the spec's hash changed: no candidate for it"
+    assert replay.status == "verified", kernel.detail
+    assert len(kernel.ir.defs) == 45 and len(kernel.candidate.defs) == 12
+    assert "sum[v3:v0 + 1]" in kernel.candidate.text()          # over the rows seen so far
+    if device == "gpu":
+        assert isinstance(kernel.executor, gpu.GpuProgram), kernel.detail
+    again = replay(lm.tensor(x.numpy()), layer)                 # this call runs the candidate
+    for rows in (first, again):
+        assert type(rows) is tuple and len(rows) == 8
+        for end, row in enumerate(rows, 1):
+            np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=2e-4, atol=2e-5)
