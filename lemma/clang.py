@@ -1,4 +1,5 @@
-"""Read CUDA with clang.
+"""Read CUDA with clang: the libclang library from PyPI (`libclang_tree`), or the clang
+program when LEMMA_CLANG names one or the library is not installed.
 
 clang parses the candidate's text and reports a typed syntax tree: macros
 expanded, names resolved to their declarations, every implicit conversion
@@ -32,6 +33,8 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
+
+from . import libclang_tree
 
 
 class Reject(Exception):
@@ -91,7 +94,19 @@ class Unit:
 
 
 def binary() -> str | None:
-    return os.environ.get("LEMMA_CLANG") or shutil.which("clang")
+    """The clang program, when LEMMA_CLANG names one or no libclang wheel is installed."""
+    if os.environ.get("LEMMA_CLANG"):
+        return os.environ["LEMMA_CLANG"]
+    return None if libclang_tree.available() else shutil.which("clang")
+
+
+def available() -> bool:
+    """Whether CUDA can be read: with the libclang wheel, or with the clang program."""
+    return binary() is not None or libclang_tree.available()
+
+
+_ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c++14",
+         "-Werror=implicit-function-declaration"]
 
 
 _LAUNCH = re.compile(r"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+(\d+)[ \t]+block[ \t]+(\d+)[ \t]*$", re.M)
@@ -147,7 +162,12 @@ def strip_comments(src: str) -> str:
 def _tree(src: str) -> dict:
     clang = binary()
     if clang is None:
-        raise Reject("clang is not installed, and this CUDA needs it to be read")
+        if not libclang_tree.available():
+            raise Reject("clang is not installed, and this CUDA needs it to be read")
+        try:
+            return libclang_tree.tree(src, PRELUDE, _ARGS)
+        except libclang_tree.Unreadable as e:
+            raise Reject(f"clang: {e}") from None
     with tempfile.TemporaryDirectory(prefix="lemma-clang-") as tmp:
         with open(os.path.join(tmp, "prelude.h"), "w") as f:
             f.write(PRELUDE)
@@ -155,9 +175,7 @@ def _tree(src: str) -> dict:
             f.write(src)
         try:
             r = subprocess.run(
-                [clang, "-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c++14",
-                 "-fsyntax-only", "-Werror=implicit-function-declaration", "-include", "prelude.h",
-                 "-Xclang", "-ast-dump=json", "candidate.cu"],
+                [clang, *_ARGS, "-fsyntax-only", "-include", "prelude.h", "-Xclang", "-ast-dump=json", "candidate.cu"],
                 cwd=tmp, capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Reject(f"could not run clang: {e}") from None

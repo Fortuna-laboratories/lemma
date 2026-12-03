@@ -9,7 +9,8 @@ description = "A tiny PyTorch-style ML library: an LLM writes the CUDA, Bend pro
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [{ name = "Francesco Sacco" }]
-dependencies = ["numpy>=2"]
+# libclang: clang as a library, which reads the LLM's CUDA into a syntax tree.
+dependencies = ["numpy>=2", "libclang>=18"]
 
 [project.optional-dependencies]
 # cupy compiles and runs the kernels. Lemma needs only NVRTC and the CUDA runtime from the

@@ -62,7 +62,7 @@ spec.cu:
 
 def propose(fn, ir, baseline, rejected=()):
     """CUDA for one specialization. `rejected` lists earlier (candidate, reason) pairs the verifier refused."""
-    if clang.binary() is None:
+    if not clang.available():
         # Without clang only the older format can be read back: one kernel per tensor.
         return _propose_kernels_per_tensor(fn, ir, baseline, rejected)
     try:

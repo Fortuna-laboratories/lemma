@@ -4,7 +4,7 @@ Lemma itself needs only numpy. Each tool below adds one stage of the pipeline, a
 without it that stage is skipped and the code still runs, on the reference interpreter:
 
   cupy + a GPU   compiles the CUDA with NVRTC and runs it
-  clang          reads the LLM's CUDA back into equations (only its syntax tree is used)
+  clang          reads the LLM's CUDA back into equations (libclang, from pip)
   bend           proves those equations equal to the spec
   pi             asks an LLM to write the CUDA
 """
@@ -19,7 +19,7 @@ OK, MISSING = "ok", "missing"
 
 HINTS = {
     "cupy": 'pip install cupy-cuda13x nvidia-cuda-nvrtc nvidia-cuda-runtime   (CUDA 12: the -cu12 ones)',
-    "clang": "install a recent clang, e.g. `sudo apt install clang`, or set LEMMA_CLANG",
+    "clang": "pip install libclang (a dependency of lemma), or set LEMMA_CLANG to a clang program",
     "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
     "pi": "curl -fsSL https://pi.dev/install.sh | sh, then run `pi` and /login\n"
           "         (or set an API key such as ANTHROPIC_API_KEY)",
@@ -57,15 +57,17 @@ def check_cupy():
 
 
 def check_clang():
-    from . import clang
+    from . import clang, libclang_tree
     path = clang.binary()
-    if path is None:
-        return MISSING, "not found; the LLM is asked for the older one-kernel-per-tensor format"
+    if path is None and not libclang_tree.available():
+        return MISSING, "neither the libclang wheel nor a clang program; CUDA cannot be read"
     try:
         clang._tree("__global__ void k(float* o) { o[threadIdx.x] = 1.0f; }")
     except clang.Reject as e:
-        hint = "" if "could not run" in str(e) else "; it needs the NVPTX target"
-        return MISSING, f"{path} cannot read CUDA ({e}){hint}"
+        return MISSING, f"cannot read CUDA ({e})"
+    if path is None:
+        from importlib.metadata import version
+        return OK, f"libclang {version('libclang')} (from pip)"
     return OK, f"{_run(path, '--version') or path}"
 
 

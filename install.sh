@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Francesco215/lemma/main/install.sh | sh
 #
-# Installs uv, Bend and pi with their own installers, and offers to install clang with
-# your package manager (the one step that needs sudo).
+# Installs uv, Bend and pi with their own installers, without sudo. Everything else,
+# clang included (as libclang), comes from PyPI with Lemma.
 # Lemma itself goes into your project with `uv add` (printed at the end).
 set -eu
 
@@ -41,22 +41,6 @@ ask() {
     read -r answer </dev/tty || return 1
     case "$answer" in n|N|no|NO) return 1 ;; esac
 }
-
-# clang: reads the LLM's CUDA into a syntax tree (any recent version, no CUDA SDK)
-step "clang"
-if have apt-get; then clang_cmd="sudo apt-get install -y clang"
-elif have dnf; then clang_cmd="sudo dnf install -y clang"
-elif have pacman; then clang_cmd="sudo pacman -S --noconfirm clang"
-elif have brew; then clang_cmd="brew install llvm"
-else clang_cmd=""
-fi
-if have clang; then
-    say "found $(clang --version | head -n 1)"
-elif [ -n "$clang_cmd" ] && ask "clang is missing. Install it with \`$clang_cmd\`?"; then
-    sh -c "$clang_cmd" || later "$clang_cmd"
-else
-    later "${clang_cmd:-install clang with your package manager}"
-fi
 
 # pi: asks the LLM of your choice to write the CUDA. Its own installer also offers to
 # install Node if needed, and at the end to start pi, where /login signs it in.

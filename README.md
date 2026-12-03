@@ -66,7 +66,7 @@ uv init my-project && cd my-project
 uv add "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
 ```
 
-`[cuda]` brings cupy, NVRTC and the CUDA runtime from pip (about 400 MB), so only an NVIDIA driver is needed. Use `[cuda12]` for a driver that only supports CUDA 12, or leave it out on a machine without a GPU. Lemma needs Python 3.12 or newer, which uv fetches if needed.
+Lemma brings numpy and [libclang](https://pypi.org/project/libclang/), the clang library that reads the LLM's CUDA. `[cuda]` adds cupy, NVRTC and the CUDA runtime (about 400 MB), so only an NVIDIA driver is needed. Use `[cuda12]` for a driver that only supports CUDA 12, or leave it out on a machine without a GPU. Lemma needs Python 3.12 or newer, which uv fetches if needed.
 
 What the script installs, if it is not there already:
 
@@ -75,7 +75,6 @@ What the script installs, if it is not there already:
 | [uv](https://docs.astral.sh/uv/) | Python, the environment, Lemma itself | yes |
 | [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | yes |
 | [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | yes, with pi's own installer, which also offers to install Node |
-| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | it asks, then uses your package manager (`sudo apt install clang`) |
 
 pi works with most providers. Its installer offers to start it, where `/login` signs in with a Claude, ChatGPT or Copilot subscription; an API key such as `ANTHROPIC_API_KEY` works too. `LEMMA_LLM_MODEL` picks the model, otherwise pi's default is used.
 
@@ -85,7 +84,7 @@ The script ends with `lemma doctor`, which you can run again any time (`uv run l
 $ uv run lemma doctor
   ✓ numpy  numpy 2.5.5
   ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
-  ✓ clang  clang version 22.1.4
+  ✓ clang  libclang 18.1.1 (from pip)
   ✓ bend   bend 2.0.40 (/home/you/.bend/bin/bend)
   ✓ pi     pi 1.7.0, asking its default model
 ```
