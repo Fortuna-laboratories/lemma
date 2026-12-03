@@ -156,10 +156,18 @@ Structured IR:
 def command() -> list[str]:
     """The pi command a proposal is asked with: print mode, no tools, nothing saved.
     pi picks the provider and model it is set up with; LEMMA_LLM_MODEL overrides the model."""
-    argv = ["pi", "-p", "--no-tools", "--no-session"]
+    # No context files, extensions or skills either: the model sees only the prompt.
+    argv = ["pi", "-p", "--no-tools", "--no-session", "--no-context-files", "--no-extensions", "--no-skills"]
     if os.environ.get("LEMMA_LLM_MODEL"):
         argv += ["--model", os.environ["LEMMA_LLM_MODEL"]]
-    return argv
+    # pi puts piped input before its first prompt, so the long prompt goes on stdin.
+    return argv + ["--", "Answer the request above exactly as it asks."]
+
+
+def name() -> str:
+    """Who wrote a proposal, for report.txt."""
+    model = os.environ.get("LEMMA_LLM_MODEL")
+    return f"pi ({model})" if model else "pi"
 
 
 def _request(prompt):
