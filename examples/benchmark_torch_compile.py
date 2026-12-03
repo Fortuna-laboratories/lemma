@@ -66,6 +66,16 @@ def timed(fn, args, synchronize=None):
     return output, (perf_counter_ns() - start) / 1e6
 
 
+def warm(fn, args, warmups, samples, synchronize=None):
+    """Median ms of back-to-back calls on the same arguments, nothing else run in
+    between. The interleaved figures leave host work (checks, uploads) between
+    calls, which evicts the call path from the CPU caches; this is the latency of
+    a model called in a loop."""
+    for _ in range(warmups):
+        fn(*args)
+    return median(timed(fn, args, synchronize)[1] for _ in range(samples))
+
+
 def prepare_flat(case, args, variant, candidate_dir):
     """Stage the chosen source after discovering this specialization offline."""
     import lemma as lm
@@ -169,6 +179,12 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
     results = {"host": median(times)}
     if resident:
         results["resident"] = median(resident)
+        args = tuple(lm.tensor(arr) for arr in arrays)
+        bound = dict(zip(compiled.sig.parameters, args, strict=True))
+        kernel.executor.preload(kernel.inputs(bound))
+        results["warm"] = warm(compiled, args, warmups, len(times))
+        if compiled.last is not kernel:
+            raise RuntimeError("model recompiled during measurement")
     return results, details
 
 
@@ -225,7 +241,12 @@ def torch_run(case, data, device, warmups, suite="historical", mode="compile"):
                     np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=2e-6, equal_nan=False)
                 if i > warmups:
                     times[mode].append(ms)
-    return {mode: median(samples) for mode, samples in times.items()}, {}
+        results = {mode: median(samples) for mode, samples in times.items()}
+        if gpu:
+            resident = tuple(arg.to("cuda") for arg in host)
+            results["warm"] = warm(compiled, resident, warmups, len(times["resident"]),
+                                   torch.cuda.synchronize)
+    return results, {}
 
 
 def main():

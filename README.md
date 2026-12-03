@@ -21,6 +21,11 @@
 > This is not a production-ready ML library, it's just a proof of concept I made for fun. Consult a priest before deploying Lemma code in your datacenter
 
 
+```bash
+# Code to install lemma
+pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+```
+
 ## The idea: LLMs as stochastic compilers
 
 Compilers are cool, but if you want to sqeeze as much compute from your hardware you need to write low-level code. 
@@ -101,15 +106,10 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 
 | Proved by Bend | Trusted: code and tools | Not covered |
 |---|---|---|
-| The CUDA's equations equal the spec's. A dropped term or a wrong index is rejected. Reordered sums and fused steps are accepted. | The CUDA reader (clang plus the ~1,800-line lifter), the translation to Bend, NVRTC, driver, hardware. | float32 rounding (a mismatch with the eager result only warns). Gradient rules (checked numerically, proved only for `pick`). Shapes it was not compiled for. Speed. |
+| CUDA equations match the spec, allowing reordered sums and fused steps. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
 
 
-# Get started
-
-```bash
-pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
-```
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
@@ -192,48 +192,24 @@ The code above has an $O(N^3)$ complexity if compiled naively. The Lemma compile
 
 [Benchmark](examples/benchmark_transformer.py) code
 
-### Example: small models
+### Inference benchmarks
 
-Four classifiers and four single layers, batch 1. The LLM writes CUDA for each whole function, Bend proves it equal to the Lemma code, and that CUDA is what runs. [The LLM's CUDA](examples/proposals/codex/) · [Benchmark](examples/benchmark_torch_compile.py)
+We tested eight small models and layers at batch size 1, plus Qwen2.5-0.5B and Granite 3.1 1B-A400M, on an RTX 5090. Times are in milliseconds.
 
-| Model | Lemma | `torch.compile` | PyTorch eager |
-|---|---:|---:|---:|
-| MNIST MLP | **0.023** | 0.052 | 0.026 |
-| LeNet-style CNN | **0.049** | 0.112 | 0.082 |
-| Small ResNet | **0.039** | 0.116 | 0.086 |
-| Transformer encoder | **0.055** | 0.154 | 0.116 |
-| Linear readout | 0.016 | 0.025 | **0.011** |
-| Residual MLP | **0.018** | 0.047 | 0.023 |
-| Attention pool | **0.018** | 0.040 | 0.021 |
-| Temporal conv | **0.018** | 0.028 | 0.023 |
-
-Median ms per call on the RTX 5090, FP32, with the input and weights already on the GPU. Lemma still copies the output back to the host; PyTorch doesn't. On models this small plain PyTorch is faster than `torch.compile`, and on the single linear layer it is faster than Lemma too.
-
-
-
-### Example: a real pretrained transformer
-
-[Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B), 494M parameters, with the weights from Hugging Face. The compiled unit is one transformer block: all 24 layers are the same Lemma code, so the LLM writes CUDA for one block, Bend proves it once, and every layer runs it. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
-
-| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|
-| Generating, per token | **1.88 ms** | 1.95 ms | 5.05 ms | 4.97 ms |
-| Reading a 24-token prompt | 3.29 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
-
-Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
-
-The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
-
-### Example: a pretrained mixture of experts
-
-[Granite 3.1 1B-A400M](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-base) from IBM, 1.33B parameters: every block has 32 experts and a router that picks 8 of them for each token. Picking the 8 highest scores happens in Python between two compiled functions, and the experts are read by their numbers like rows of an embedding. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
-
-| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|
-| Generating, per token | 2.74 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
-| Reading a 24-token prompt | 13.7 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
-
-Here `torch.compile` is ahead. Reading a prompt applies all 32 experts to every token, in two kernels that are not yet written as tiled matrix products. [The model](examples/granite.py) · [The LLM's CUDA](examples/.lemma/experts-c3a836ce4929/candidate.cu) · [Benchmark](examples/benchmark_granite.py) · [How it works and where the time goes](docs/granite.md)
+| Model | Workload | Lemma | `torch.compile` | PyTorch eager |
+|---|---|---:|---:|---:|
+| MNIST MLP<br>[model](examples/historical_mnist.py#L13) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.023** | 0.052 | 0.026 |
+| LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 |
+| Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 |
+| Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 |
+| Linear readout<br>[model](examples/small_architectures.py#L12) · [benchmark](examples/benchmark_torch_compile.py) | Per call | 0.016 | 0.025 | **0.011** |
+| Residual MLP<br>[model](examples/small_architectures.py#L17) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.047 | 0.023 |
+| Attention pool<br>[model](examples/small_architectures.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.040 | 0.021 |
+| Temporal conv<br>[model](examples/small_architectures.py#L27) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.028 | 0.023 |
+| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 |
+| | 24-token prompt | 3.29 | **3.10** | 4.87 |
+| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.74 | **2.31** | 6.31 |
+| | 24-token prompt | 13.7 | **5.37** | 6.89 |
 
 ## Open problems
 
