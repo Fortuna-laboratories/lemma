@@ -150,7 +150,7 @@ def test_numbers_become_indices_inside_the_axis():
     index = x.as_index(5)
     assert index.kind == "index" and index.numpy().tolist() == [[0, 3, 0, 4, 0, 4, 4]]
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="test/model", effort="high")
     def inside(v):
         return F.embedding(v, v.as_index(7))
 
@@ -170,11 +170,11 @@ def test_the_gpu_turns_numbers_into_indices_where_they_are(monkeypatch, tmp_path
     monkeypatch.setenv("LEMMA_CACHE", str(tmp_path))
     table = lm.tensor(np.arange(40.0, dtype=np.float32).reshape(8, 5))
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="test/model", effort="high")
     def numbers(v):
         return v * 2.0 + 0.4
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="test/model", effort="high")
     def rows(index):
         return F.embedding(table, index)
 
@@ -188,7 +188,7 @@ def test_the_gpu_turns_numbers_into_indices_where_they_are(monkeypatch, tmp_path
     assert index.numpy().tolist() == [0, 6, 2, 7, 0]
 
     # The device and the host round the same way, halves included, and both stay inside the axis.
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="test/model", effort="high")
     def halved(v):
         return v * 0.5
 
