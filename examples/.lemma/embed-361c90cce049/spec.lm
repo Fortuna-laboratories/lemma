@@ -1,0 +1,5 @@
+input head_embedding: real[49152,1024]
+input tokens: index[24] < 49152
+def t0[v0:24, v1:1024] = head_embedding[tokens[v0], v1]
+def ret[v0:24, v1:1024] = t0[v0, v1] * 12.0
+output ret
