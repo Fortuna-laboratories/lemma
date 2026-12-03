@@ -24,7 +24,7 @@ class LinearNet[In, Hid, Out](nn.Module):
 # Mul[C, H, W]: the single axis you get by flattening C, H and W.
 # Index[Cls, B]: integers in [0, Cls) with shape [B], i.e. class labels.
 # So the signature says: the model eats flattened images, and labels index its output.
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def step[B, C, H, W, Hid, Cls](
     model: LinearNet[Mul[C, H, W], Hid, Cls], opt: optim.Adam,
     x: Tensor[B, C, H, W], y: Index[Cls, B],
@@ -68,7 +68,7 @@ class LinearNet(nn.Module):
 model = LinearNet()
 opt = optim.Adam(model.parameters(), lr=0.001)
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def step[B](x: Tensor[B, Any, Any, Any], y: Index[Any, B]) -> Scalar:   # labels share x's batch axis
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)

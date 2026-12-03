@@ -5,7 +5,7 @@
 ```python
 import lemma as lm
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def filter_rows(x, state):
     rows = []
     for row in x:

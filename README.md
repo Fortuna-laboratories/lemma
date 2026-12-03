@@ -134,7 +134,7 @@ model = LinearNet()    # no .to(device): the llm figures out what device to use
 opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def step(x, y):
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)
@@ -171,7 +171,7 @@ As instructive example, here is a purpusly badly written transformer inference c
 import lemma as lm
 from examples.transformer import TransformerLayer
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def replay(x, layer):
     outputs = []
     for end in range(1, x.shape[1] + 1):

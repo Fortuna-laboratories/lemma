@@ -8,7 +8,7 @@ The compiled unit is one block. `Qwen` makes a compiled function per layer that 
 
 ```python
 def compiled_block(layer):
-    @lm.compile(model="openai/gpt-5.4", effort="high", loops=False)
+    @lm.compile(model="ai-lab/model", effort="high", loops=False)
     def decode(x, cos, sin, mask, slot, keys_a, keys_b, values):
         return layer.decode(x, cos, sin, mask, slot, keys_a, keys_b, values)
     ...
