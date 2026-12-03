@@ -59,7 +59,7 @@ One script installs what Lemma needs outside Python and checks it:
 curl -fsSL https://raw.githubusercontent.com/Francesco215/lemma/main/install.sh | sh
 ```
 
-Then add Lemma to a project with [uv](https://docs.astral.sh/uv/):
+Run it inside a uv project and it offers to add Lemma to it. Otherwise add Lemma to a project with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv init my-project && cd my-project
@@ -74,10 +74,10 @@ What the script installs, if it is not there already:
 |---|---|---|
 | [uv](https://docs.astral.sh/uv/) | Python, the environment, Lemma itself | yes |
 | [Bend](https://github.com/bendlang/bend) | Proves the CUDA's equations equal to your code's | yes |
-| [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | yes, with npm, if Node 22.19+ is there |
-| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | no, it prints the command (e.g. `sudo apt install clang`) |
+| [pi](https://pi.dev) | Asks the LLM of your choice to write the CUDA | yes, with pi's own installer, which also offers to install Node |
+| [clang](https://clang.llvm.org/) | Reads the LLM's CUDA into a syntax tree. Any recent version, no CUDA SDK needed | it asks, then uses your package manager (`sudo apt install clang`) |
 
-pi works with most providers. Set an API key such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or run `pi` once and `/login` with a Claude, ChatGPT or Copilot subscription. `LEMMA_LLM_MODEL` picks the model, otherwise pi's default is used.
+pi works with most providers. Its installer offers to start it, where `/login` signs in with a Claude, ChatGPT or Copilot subscription; an API key such as `ANTHROPIC_API_KEY` works too. `LEMMA_LLM_MODEL` picks the model, otherwise pi's default is used.
 
 The script ends with `lemma doctor`, which you can run again any time (`uv run lemma doctor`):
 

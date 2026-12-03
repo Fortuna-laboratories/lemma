@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Francesco215/lemma/main/install.sh | sh
 #
-# Installs uv, Bend and pi (when Node 22.19+ is there) for the current user, without sudo.
-# clang needs your package manager, so for it this script prints the command to run.
+# Installs uv, Bend and pi with their own installers, and offers to install clang with
+# your package manager (the one step that needs sudo).
 # Lemma itself goes into your project with `uv add` (printed at the end).
 set -eu
 
@@ -34,32 +34,38 @@ else
     curl -fsSL https://bend-lang.com/install.sh | sh
 fi
 
+# Ask on the terminal even when this script is piped into sh. With no terminal the answer is no.
+ask() {
+    ( : <>/dev/tty ) 2>/dev/null || return 1
+    printf '%s [Y/n] ' "$1" >/dev/tty
+    read -r answer </dev/tty || return 1
+    case "$answer" in n|N|no|NO) return 1 ;; esac
+}
+
 # clang: reads the LLM's CUDA into a syntax tree (any recent version, no CUDA SDK)
 step "clang"
+if have apt-get; then clang_cmd="sudo apt-get install -y clang"
+elif have dnf; then clang_cmd="sudo dnf install -y clang"
+elif have pacman; then clang_cmd="sudo pacman -S --noconfirm clang"
+elif have brew; then clang_cmd="brew install llvm"
+else clang_cmd=""
+fi
 if have clang; then
     say "found $(clang --version | head -n 1)"
-elif have apt-get; then later "sudo apt-get install -y clang"
-elif have dnf; then later "sudo dnf install -y clang"
-elif have pacman; then later "sudo pacman -S clang"
-elif have brew; then later "brew install llvm"
-else later "install clang with your package manager"
+elif [ -n "$clang_cmd" ] && ask "clang is missing. Install it with \`$clang_cmd\`?"; then
+    sh -c "$clang_cmd" || later "$clang_cmd"
+else
+    later "${clang_cmd:-install clang with your package manager}"
 fi
-have clang || say "not found: install it with the command printed at the end"
 
-# pi: asks the LLM of your choice to write the CUDA (needs Node 22.19 or newer).
-# Sign it in afterwards: an API key such as ANTHROPIC_API_KEY, or run `pi` and /login.
+# pi: asks the LLM of your choice to write the CUDA. Its own installer also offers to
+# install Node if needed, and at the end to start pi, where /login signs it in.
 step "pi"
-PI_PACKAGE="@earendil-works/pi-coding-agent"
 if have pi; then
     say "found pi $(pi --version)"
-elif have node && have npm && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 19) ? 0 : 1)'; then
-    if ! npm install -g --ignore-scripts "$PI_PACKAGE"; then
-        say "npm could not install globally without sudo"
-        later "sudo npm install -g --ignore-scripts $PI_PACKAGE"
-    fi
 else
-    say "needs Node 22.19 or newer: https://nodejs.org"
-    later "install Node 22.19+, then: npm install -g --ignore-scripts $PI_PACKAGE"
+    curl -fsSL https://pi.dev/install.sh | sh || later "curl -fsSL https://pi.dev/install.sh | sh"
+    PATH="$HOME/.pi/agent/bin:$HOME/.local/bin:$PATH"
 fi
 
 # Check everything from a throwaway environment; `uv add` later reuses the same downloads.
@@ -73,7 +79,12 @@ if [ -n "$todo" ]; then
     say "Still to do:$todo"
     say ""
 fi
-say "Add Lemma to a project and run it:
+if [ -f pyproject.toml ] && ask "Add Lemma to the project in $(pwd) with uv add?"; then
+    uv add "lemma$extra @ $LEMMA_SOURCE"
+    say "Done. Run your code with: uv run train.py"
+else
+    say "Add Lemma to a project and run it:
   uv init my-project && cd my-project
   uv add \"lemma$extra @ $LEMMA_SOURCE\"
   uv run train.py"
+fi
