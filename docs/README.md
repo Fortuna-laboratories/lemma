@@ -4,6 +4,7 @@ Reference material behind the top-level [README](../README.md).
 
 | Doc | Covers |
 |---|---|
+| [guide.md](guide.md) | **Start here.** How to write Lemma code: tensors, grad, modules, optimizers, `@lm.compile`, loops, axis types |
 | [design.md](design.md) | Governing principle, the PyTorch-style surface, the core calculus that gets formalized |
 | [typing.md](typing.md) | Optional static types: typed and mixed examples, axis rules, einops with types |
 | [flat-compilation.md](flat-compilation.md) | The six-stage flat pipeline (trace → lower → propose → lift → prove → execute), MLP and row-energy workloads |
