@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.svg">
-    <img src="docs/logo/flare-regular-light.svg" alt="Lemma" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.png">
+    <img src="docs/logo/flare-regular-light.png" alt="Lemma" width="360">
   </picture>
 </p>
 
@@ -42,8 +42,8 @@ But how do we trust the code they write? *Formal verification!*
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.svg">
-    <img src="docs/pipeline-light.svg" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.png">
+    <img src="docs/pipeline-light.png" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
   </picture>
 </p>
 
@@ -66,8 +66,8 @@ Both sides are translated into the same small language, the **IR**. An IR progra
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.svg">
-    <img src="docs/ir-translation-light.svg" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.png">
+    <img src="docs/ir-translation-light.png" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
   </picture>
 </p>
 
@@ -94,8 +94,8 @@ Right now we have to trust that both the compilation to the IR are correct
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.svg">
-    <img src="docs/trust-light.svg" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.png">
+    <img src="docs/trust-light.png" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
   </picture>
 </p>
 
