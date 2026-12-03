@@ -193,8 +193,9 @@ TORCH_MODES = ("compile", "compile-reduce-overhead", "compile-max-autotune", "ea
 
 def torch_run(case, data, device, warmups, suite="historical", mode="compile"):
     """mode: "eager", or torch.compile with inductor's default mode or one of its
-    named modes. reduce-overhead and max-autotune replay CUDA graphs, which cut
-    the per-call launch and Python cost that dominates models this small."""
+    named modes. reduce-overhead and max-autotune replay CUDA graphs; on these
+    batch-1 models their per-call bookkeeping costs more than the launches it
+    saves, so the default mode is the faster torch.compile baseline."""
     import torch
 
     gpu = device == "gpu"
