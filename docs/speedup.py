@@ -1,7 +1,7 @@
-"""Draw docs/speedup-{light,dark}.svg: an animated bar chart of Lemma against PyTorch.
+"""Draw docs/speedup-{light,dark}.svg comparing Lemma, PyTorch and JAX.
 
 It looks like terminal output in a GitHub code block: monospace text, solid bars
-in the text colour, the time after each bar and how much slower, or faster, PyTorch is.
+in the text colour, the time after each bar and how it compares with Lemma.
 Each slide is one benchmark from the README: the title on top changes and the
 bars slide to the new times. Pure SVG + CSS keyframes, so it animates inside a
 GitHub README <img>. Run: python docs/speedup.py
@@ -9,20 +9,20 @@ GitHub README <img>. Run: python docs/speedup.py
 from pathlib import Path
 
 # Median ms per call on the RTX 5090, FP32 (the README's tables).
-# (title, lemma, torch.compile, eager or None)
+# (title, Lemma, torch.compile, PyTorch eager, jax.jit)
 SLIDES = [
-    ("Training step, MLP on MNIST", 0.060, 0.188, 0.252),
-    ("Transformer inference loop", 0.172, 0.382, 0.500),
-    ("MNIST MLP", 0.023, 0.052, 0.026),
-    ("LeNet-style CNN", 0.049, 0.112, 0.082),
-    ("Small ResNet", 0.039, 0.116, 0.086),
-    ("Transformer encoder", 0.055, 0.154, 0.116),
-    ("Linear readout", 0.016, 0.025, 0.011),
-    ("Residual MLP", 0.018, 0.047, 0.023),
-    ("Attention pool", 0.018, 0.040, 0.021),
-    ("Temporal conv", 0.018, 0.028, 0.023),
+    ("Training step, MLP on MNIST", 0.060, 0.188, 0.252, 0.130),
+    ("Transformer inference loop", 0.172, 0.382, 0.500, 0.224),
+    ("MNIST MLP", 0.023, 0.052, 0.026, 0.044),
+    ("LeNet-style CNN", 0.049, 0.112, 0.082, 0.090),
+    ("Small ResNet", 0.039, 0.116, 0.086, 0.101),
+    ("Transformer encoder", 0.055, 0.154, 0.116, 0.097),
+    ("Linear readout", 0.016, 0.025, 0.011, 0.049),
+    ("Residual MLP", 0.018, 0.047, 0.023, 0.046),
+    ("Attention pool", 0.018, 0.040, 0.021, 0.043),
+    ("Temporal conv", 0.018, 0.028, 0.023, 0.035),
 ]
-ROWS = ["Lemma", "torch.compile", "PyTorch eager"]
+ROWS = ["Lemma", "torch.compile", "PyTorch eager", "jax.jit"]
 
 # GitHub's code-block colours
 THEMES = {
@@ -31,7 +31,7 @@ THEMES = {
 }
 MONO = "ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace"
 
-W, H = 640, 150
+W, H = 640, 174
 PAD = 24                        # text starts PAD from the card edge
 X0, BAR_W, BAR_H = 176, 230, 17  # bars start at X0; the slowest bar of a slide is BAR_W
 TITLE_Y, ROW_Y, LINE = 38, 72, 24
@@ -76,7 +76,7 @@ def ms(v):
 
 
 def against(v, lemma):
-    """How a PyTorch time compares with Lemma's, in words."""
+    """How a baseline time compares with Lemma's, in words."""
     if v >= lemma:
         return f"{v / lemma:.1f}× slower"
     return f"{lemma / v:.1f}× faster"
@@ -89,25 +89,27 @@ def svg(c, freeze=None):
            f"text {{ font-family: {MONO}; font-size: 14px; white-space: pre; }}"]
     if freeze is not None:  # a still frame at `freeze` seconds, for checking the animation
         css.append(f"* {{ animation-play-state: paused !important; animation-delay: -{freeze}s !important; }}")
-    css += [moving_kf(f"b{r}", lambda i, r=r: scale(i, r), lambda s: f"transform: scaleX({s:.4f})") for r in range(3)]
-    css += [f"#b{r} {{ animation-name: b{r}; }}" for r in range(3)]
+    for r in range(len(ROWS)):
+        css.append(moving_kf(f"b{r}", lambda i, r=r: scale(i, r), lambda s: f"transform: scaleX({s:.4f})"))
+        css.append(f"#b{r} {{ animation-name: b{r}; }}")
     css += [moving_kf("e", lambda i: 1 if vals(i)[2] is not None else 0.4, lambda o: f"opacity: {o}"),
             "#e { animation-name: e; }"]
 
-    body = []
-    for i, (title, *_) in enumerate(SLIDES):
+    body, descriptions = [], []
+    for i, (title, *times) in enumerate(SLIDES):
         css += [show_kf(f"t{i}", i, 0), show_kf(f"v{i}", i, MOVE - 0.1),
                 f".t{i} {{ animation-name: t{i}; }} .v{i} {{ animation-name: v{i}; }}"]
         body.append(f'<text class="s t{i}" x="{PAD}" y="{TITLE_Y}" fill="{c["dim"]}"># {title}</text>')
-        v = vals(i)
-        for r in range(3):
+        values = ", ".join(f"{row} {ms(value)}" for row, value in zip(ROWS, times, strict=True) if value is not None)
+        descriptions.append(f"{title} ({values}).")
+        for r, value in enumerate(times):
             y = ROW_Y + r * LINE
-            if v[r] is None:
+            if value is None:
                 body.append(f'<text class="s v{i}" x="{X0}" y="{y}" fill="{c["dim"]}">not measured</text>')
                 continue
             x = X0 + scale(i, r) * BAR_W + 10
-            slower = f'<tspan fill="{c["dim"]}">   ({against(v[r], v[0])})</tspan>' if r else ""
-            body.append(f'<text class="s v{i}" x="{x:.1f}" y="{y}" fill="{c["ink"]}">{ms(v[r])}{slower}</text>')
+            slower = f'<tspan fill="{c["dim"]}">   ({against(value, times[0])})</tspan>' if r else ""
+            body.append(f'<text class="s v{i}" x="{x:.1f}" y="{y}" fill="{c["ink"]}">{ms(value)}{slower}</text>')
 
     rows = []
     for r, name in enumerate(ROWS):
@@ -116,11 +118,9 @@ def svg(c, freeze=None):
         rows.append(f'<text{eid} x="{PAD}" y="{y}" fill="{c["ink"]}">{name}</text>')
         rows.append(f'<rect id="b{r}" class="bar" x="{X0}" y="{y - 13}" width="{BAR_W}" height="{BAR_H}" fill="{c["ink"]}"/>')
 
-    desc = "; ".join(f"{s[0]}: Lemma {ms(s[1])}, torch.compile {ms(s[2])}"
-                     + (f", PyTorch eager {ms(s[3])}" if s[3] else "") for s in SLIDES)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img">\n'
-            f'<title>Lemma against PyTorch</title>\n'
-            f'<desc>Median time per call on an RTX 5090 in FP32. {desc}.</desc>\n'
+            f'<title>Lemma, PyTorch and JAX</title>\n'
+            f'<desc>Median time per call on an RTX 5090 in FP32. {" ".join(descriptions)}</desc>\n'
             f'<style>\n' + "\n".join(css) + '\n</style>\n'
             f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="6" fill="{c["bg"]}" stroke="{c["border"]}"/>\n'
             + "\n".join(body) + "\n" + "\n".join(rows) + "\n</svg>\n")

@@ -74,12 +74,14 @@ Starting up is slow for a prompt: the first call traces each of the 24 blocks on
 
 ## Timings
 
-RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyTorch alternating, one process at a time, and ends when the next token's id is a Python int on the host. Decode feeds the 24 prompt tokens and 24 generated ones through a 128-row cache, one at a time (141 timed steps per run); the prompt pass is 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
+RTX 5090, FP32, TF32 off. Each entry is the median of three run medians. Lemma and PyTorch ran in alternating processes, and JAX 0.10.1 ran separately on the same GPU. Each timed call ends when the next token ID reaches the host. Decode generates 24 tokens after the 24-token prompt using a 128-row cache (47 steps per sequence, 141 timed steps per run). The prompt pass uses 50 timed calls. [Benchmark](../examples/benchmark_granite.py)
 
-| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|---:|
-| Decode, per token | 2.74 ms | 17.4 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
-| 24-token prompt, one pass | 13.7 ms | 32.5 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
+| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face | `jax.jit` |
+|---|---:|---:|---:|---:|---:|---:|
+| Decode, per token | 2.74 ms | 17.4 ms | 2.31 ms | 6.31 ms | 11.7 ms | **2.12 ms** |
+| 24-token prompt, one pass | 13.7 ms | 32.5 ms | **5.37 ms** | 6.89 ms | 19.1 ms | 5.52 ms |
+
+The JAX baseline compiles routing, expert evaluation and greedy token selection together. Decode gathers the eight selected experts and updates one row of the KV cache. The prompt pass evaluates all 32 experts. [JAX implementation](../examples/jax_decoder.py)
 
 `torch.compile` and PyTorch eager run the twin in `examples/torch_granite.py`, with the same fixed-length cache as Lemma. The `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.44 and 2.31 ms per token, 5.50 and 5.37 ms for the prompt). For one token the twin gathers the 8 chosen experts' matrices; applying all 32 instead is slower there (4.04 ms compiled, 6.79 eager). For a prompt it applies all 32. Hugging Face is `transformers`' own implementation, which loops over the experts that some token chose.
 

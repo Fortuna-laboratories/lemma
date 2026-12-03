@@ -1,13 +1,13 @@
-"""Time the historical classifiers or the small suite in separate Lemma and PyTorch environments.
+"""Time the historical classifiers or small layers in Lemma, PyTorch or jax.jit.
 
 --suite small times the small layers (examples/small_architectures.py) against
-their PyTorch twins (examples/torch_small.py). Their Lemma side stages the same
+their PyTorch and JAX twins. Their Lemma side stages the same
 offline candidates as the small-suite tests: emitted kernels, built-in fusion or
 the saved loop proposal. With --variant model --candidate-dir DIR, a layer that
 has DIR/<case name>.cu replays that CUDA instead, as the classifiers do.
 
 Run --backend lemma --variant emitted, --backend lemma --variant model
---candidate-dir DIR, and --backend torch on the same --device. Model replay
+--candidate-dir DIR, --backend torch, and --backend jax on the same --device. Model replay
 reads the exact CUDA replies from DIR/<case name>.cu. Omit --candidate-dir
 with --variant model to call the compiler's live CUDA optimizer. Use --run-cache DIR to
 keep each Lemma run's proposals, compiler reports and proof artifacts.
@@ -156,7 +156,7 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
             details["path"] = path
             if isinstance(kernel.executor, gpu.GpuProgram):
                 details["cuda_launches"] = len(kernel.executor.launches)
-            elif kernel.native is not None:
+            elif getattr(kernel, "native", None) is not None:
                 details["cuda_launches"] = 1
         elif i == 0:
             kernel = compiled.last
@@ -191,6 +191,50 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
 TORCH_MODES = ("compile", "compile-reduce-overhead", "compile-max-autotune", "eager")
 
 
+def measure_inference(data, warmups, host_call, to_numpy, *, upload=None, resident_call=None, synchronize=None):
+    """Interleave host-to-host and resident calls on identical fixtures, then time a hot loop."""
+    times = {"host": []}
+    if upload is not None:
+        times["resident"] = []
+    for i, (host, expected) in enumerate(data):
+        for mode in (reversed(times) if i % 2 else times):
+            if mode == "resident":
+                resident = upload(host)
+                output, ms = timed(resident_call, resident, synchronize)
+            else:
+                output, ms = timed(host_call, host)
+            for out, reference in zip(as_tuple(output), as_tuple(expected), strict=True):
+                actual = to_numpy(out)
+                assert actual.dtype == np.float32
+                assert actual.shape == reference.shape and np.isfinite(actual).all()
+                np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=2e-6, equal_nan=False)
+            if i > warmups:
+                times[mode].append(ms)
+    results = {mode: median(samples) for mode, samples in times.items()}
+    if upload is not None:
+        results["warm"] = warm(resident_call, upload(host), warmups, len(times["resident"]), synchronize)
+    return results, {}
+
+
+def jax_run(case, data, device, warmups):
+    import jax
+    from examples.jax_architectures import MODELS
+
+    compiled = jax.jit(MODELS[case.name])
+
+    def host_call(*arrays):
+        return jax.device_get(compiled(*arrays))
+
+    def upload(arrays):
+        return jax.block_until_ready(jax.device_put(arrays, device))
+
+    def resident_call(*arrays):
+        return jax.block_until_ready(compiled(*arrays))
+
+    return measure_inference(data, warmups, host_call, np.asarray,
+                             upload=upload if device.platform == "gpu" else None, resident_call=resident_call)
+
+
 def torch_run(case, data, device, warmups, suite="historical", mode="compile"):
     """mode: "eager", or torch.compile with inductor's default mode or one of its
     named modes. reduce-overhead and max-autotune replay CUDA graphs; on these
@@ -214,45 +258,23 @@ def torch_run(case, data, device, warmups, suite="historical", mode="compile"):
         else:
             compiled = graphed
 
+    def upload(host):
+        return tuple(arg.to("cuda", non_blocking=True) for arg in host)
+
     def transfer(*host):
-        output = compiled(*(arg.to("cuda", non_blocking=True) for arg in host))
+        output = compiled(*upload(host))
         return tuple(out.cpu() for out in output) if isinstance(output, tuple) else output.cpu()
 
-    times = {"host": []}
-    if gpu:
-        times["resident"] = []
+    hosts = ((tuple(torch.from_numpy(arr) for arr in arrays), expected) for arrays, expected in data)
     with torch.inference_mode():
-        for i, (arrays, expected) in enumerate(data):
-            host = tuple(torch.from_numpy(arr) for arr in arrays)
-            modes = list(times)
-            if i % 2:
-                modes.reverse()
-            for mode in modes:
-                if mode == "resident":
-                    resident = tuple(arg.to("cuda", non_blocking=True) for arg in host)
-                    output, ms = timed(compiled, resident, torch.cuda.synchronize)
-                else:
-                    output, ms = timed(transfer if gpu else compiled, host)
-                outputs, references = as_tuple(output), as_tuple(expected)
-                assert len(outputs) == len(references), "output signature differs"
-                for out, reference in zip(outputs, references, strict=True):
-                    actual = out.cpu().numpy()
-                    assert actual.dtype == np.float32
-                    assert actual.shape == reference.shape and np.isfinite(actual).all()
-                    np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=2e-6, equal_nan=False)
-                if i > warmups:
-                    times[mode].append(ms)
-        results = {mode: median(samples) for mode, samples in times.items()}
-        if gpu:
-            resident = tuple(arg.to("cuda") for arg in host)
-            results["warm"] = warm(compiled, resident, warmups, len(times["resident"]),
-                                   torch.cuda.synchronize)
-    return results, {}
+        return measure_inference(hosts, warmups, transfer if gpu else compiled, lambda out: out.cpu().numpy(),
+                                 upload=upload if gpu else None, resident_call=compiled,
+                                 synchronize=torch.cuda.synchronize if gpu else None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("lemma", "torch"), required=True)
+    parser.add_argument("--backend", choices=("lemma", "torch", "jax"), required=True)
     parser.add_argument("--variant", choices=("emitted", "model"), default="emitted",
                         help="CUDA proposal to admit on the Lemma backend")
     parser.add_argument("--candidate-dir", type=Path, help="replay <case name>.cu instead of live model generation")
@@ -272,13 +294,16 @@ def main():
         parser.error("warmups must be nonnegative and samples must be positive")
     if args.candidate_dir is not None and args.variant != "model":
         parser.error("--candidate-dir requires --variant model")
-    if args.backend == "torch" and (args.variant != "emitted" or args.run_cache):
+    if args.backend != "lemma" and (args.variant != "emitted" or args.run_cache):
         parser.error("CUDA proposal selection and --run-cache apply to the Lemma backend")
 
     with tempfile.TemporaryDirectory() as cache:
-        # Both backends draw their inputs through the same Case.inputs fixture.
+        # All backends draw their inputs through the same Case.inputs fixture.
         os.environ["LEMMA_DTYPE"] = "float32"
-        if args.backend == "torch":
+        if args.backend == "jax":
+            from examples.jax_benchmark import configure
+            jax_device = configure(args.device)
+        elif args.backend == "torch":
             import torch
             torch.set_num_threads(1)
             torch.set_float32_matmul_precision("highest")
@@ -313,6 +338,8 @@ def main():
                 if args.backend == "lemma":
                     results, details = lemma_run(case, data, args.device, args.warmups,
                                                  args.variant, args.candidate_dir, args.suite)
+                elif args.backend == "jax":
+                    results, details = jax_run(case, data, jax_device, args.warmups)
                 else:
                     results, details = torch_run(case, data, args.device, args.warmups, args.suite,
                                                  mode=args.torch_mode)
