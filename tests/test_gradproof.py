@@ -1,4 +1,4 @@
-"""loss.backward(prove=True): Bend derives that the gradients are the derivative.
+"""grad.py against a proof: for real losses, Bend derives that the gradients are the derivative.
 
 The accepts show the claim is derived for real losses. The refusals are the
 point: break any reverse rule, any row of the derivative table, the scatter,
@@ -51,7 +51,7 @@ def classifier():
 
 def test_a_classifier_loss_is_proved(results):
     model, loss = classifier()
-    loss.backward(prove=True)
+    gradproof.backward(loss)
     assert len(results) == 1 and derived(results[0])
     # the claim is about the two scalars, for every input and every direction
     assert "law same0" in results[0].claim
@@ -60,7 +60,7 @@ def test_a_classifier_loss_is_proved(results):
 def test_every_scalar_function_is_proved(results):
     h = nn.Module()
     h.a = T([0.6, 1.1, 1.7, 0.9])
-    (h.a.exp() * h.a.log() + h.a.sqrt() - 1.0 / h.a + (h.a - 1.0).relu()).sum().backward(prove=True)
+    gradproof.backward((h.a.exp() * h.a.log() + h.a.sqrt() - 1.0 / h.a + (h.a - 1.0).relu()).sum())
     assert derived(results[0])
 
 
@@ -69,9 +69,9 @@ def test_a_parameter_read_twice_and_a_second_pass_are_proved(results):
     h.w = T([[0.5, -1.0], [2.0, 0.25]])
     x = T([[1.0, 2.0], [3.0, -1.0]])
     loss = ((x @ h.w) @ h.w * h.w).sum()
-    loss.backward(prove=True)
+    gradproof.backward(loss)
     first = h.w.grad.numpy()
-    loss.backward(prove=True)                 # accumulates; the claim is about this pass's gradients
+    gradproof.backward(loss)                 # accumulates; the claim is about this pass's gradients
     assert [derived(r) for r in results] == [True, True]
     np.testing.assert_allclose(h.w.grad.numpy(), 2 * first)
 
@@ -80,18 +80,18 @@ def test_label_lookup_and_held_fixed_tensors_are_proved(results):
     h = nn.Module()
     h.x = T([[0.1, 0.4, -0.3], [0.9, -0.2, 0.5]])
     labels = lm.tensor([2, 0])
-    F.cross_entropy(h.x, labels).backward(prove=True)     # its row maximum is held fixed
-    (h.x.pick(labels) * T([2.0, -3.0])).sum().backward(prove=True)
+    gradproof.backward(F.cross_entropy(h.x, labels))     # its row maximum is held fixed
+    gradproof.backward((h.x.pick(labels) * T([2.0, -3.0])).sum())
     assert [derived(r) for r in results] == [True, True]
 
 
 def test_the_gradient_of_a_gradient_is_proved(results):
     h = nn.Module()
     h.a = T([0.5, 1.0, 1.5, 2.0])
-    (h.a * h.a * h.a).sum().backward(prove=True)
+    gradproof.backward((h.a * h.a * h.a).sum())
     g = h.a.grad
     h.a.grad = None
-    (g * g).sum().backward(prove=True)
+    gradproof.backward((g * g).sum())
     assert [derived(r) for r in results] == [True, True]
     np.testing.assert_allclose(h.a.grad.numpy(), 36 * np.array([0.5, 1.0, 1.5, 2.0]) ** 3)
 
@@ -99,9 +99,9 @@ def test_the_gradient_of_a_gradient_is_proved(results):
 def test_degenerate_losses(results):
     h = nn.Module()
     h.w = T(2.0)
-    h.w.backward(prove=True)                  # d w / d w = 1
+    gradproof.backward(h.w)                  # d w / d w = 1
     assert derived(results[0]) and h.w.grad.item() == 1.0
-    T([1.0, 2.0]).sum().backward(prove=True)  # no parameter: nothing to claim
+    gradproof.backward(T([1.0, 2.0]).sum())  # no parameter: nothing to claim
     assert results[1].ok and results[1].claim is None
 
 
@@ -110,7 +110,7 @@ def test_proved_while_tracing(results):
 
     @lm.compile
     def derivative(x):
-        model(x).relu().sum().backward(prove=True)
+        gradproof.backward(model(x).relu().sum())
         return model.weight.grad
 
     x = T([[1.0, 2.0]])
@@ -128,7 +128,7 @@ def test_the_statement_for_a_small_loss(monkeypatch):
     stated = []
     pair = gradproof.pair
     monkeypatch.setattr(gradproof, "pair", lambda *a: stated.append(pair(*a)) or stated[-1])
-    loss.backward(prove=True)
+    gradproof.backward(loss)
     names: dict[str, str] = {}
 
     def stable(program):
@@ -171,7 +171,7 @@ def test_a_read_at_a_constant_index_is_proved_from_a_stated_bound(results):
     h = nn.Module()
     h.taps = T([[0.5, -1.0], [2.0, 0.25], [1.5, 0.75]])
     x = T(np.arange(20.0).reshape(2, 5, 2))
-    (x[:, :-2] * h.taps[0] + x[:, 1:-1] * h.taps[1] + x[:, 2:] * h.taps[2]).sum().backward(prove=True)
+    gradproof.backward((x[:, :-2] * h.taps[0] + x[:, 1:-1] * h.taps[1] + x[:, 2:] * h.taps[2]).sum())
     assert derived(results[0])
     # index 1 and index 2 of the three taps: stated, and nothing else of the kind
     stated = sorted(set(re.findall(r"~(below_\d+_\d+):", results[0].claim)))
@@ -184,7 +184,7 @@ def test_a_transformer_layer_is_proved(results):
 
     layer = TransformerLayer(4, 2, 6)
     first, second = layer(T(np.linspace(-1.0, 1.0, 16).reshape(2, 2, 4)))
-    ((first * first).sum() + (second * second).sum()).backward(prove=True)
+    gradproof.backward(((first * first).sum() + (second * second).sum()))
     assert derived(results[0])
     assert all(p.grad is not None for p in layer.parameters())
 
@@ -192,8 +192,8 @@ def test_a_transformer_layer_is_proved(results):
 def test_a_read_that_needs_a_bound_is_refused_not_checked_otherwise():
     h = nn.Module()
     h.a = T(np.arange(8.0).reshape(2, 4))
-    with pytest.raises(grad.Unproved, match="in-bounds"):
-        (h.a.flatten() * T(np.arange(8.0))).sum().backward(prove=True)
+    with pytest.raises(gradproof.Unproved, match="in-bounds"):
+        gradproof.backward((h.a.flatten() * T(np.arange(8.0))).sum())
     assert h.a.grad is None
 
 
@@ -201,8 +201,8 @@ def test_a_read_that_needs_a_bound_is_refused_not_checked_otherwise():
 
 
 def refused(loss, parameters):
-    with pytest.raises(grad.Unproved) as caught:
-        loss.backward(prove=True)
+    with pytest.raises(gradproof.Unproved) as caught:
+        gradproof.backward(loss)
     assert all(p.grad is None for p in parameters)
     return caught.value.result
 
@@ -254,7 +254,7 @@ def every_rule():
 
 def test_the_loss_used_for_the_refusals_is_proved(results):
     h, loss = every_rule()
-    loss.backward(prove=True)
+    gradproof.backward(loss)
     assert derived(results[0])
 
 

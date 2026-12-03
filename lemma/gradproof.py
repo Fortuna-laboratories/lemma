@@ -1,6 +1,13 @@
-"""Prove a backward pass: Bend derives that the gradients are the derivative.
+"""Test grad.py against a proof: Bend derives that one pass's gradients are the derivative.
 
-The statement, for one `loss.backward()`. Give every parameter p a direction
+The gradient rules are proved once, for every expression, in bend/Grad.bend
+(`reverse` for the rules of `grad.adjoints`, `scatter` for the rule of
+`grad._contribution`). Those theorems are about the rules as written in Bend.
+This module is the other half, used by the test suite only: it takes the
+gradients the Python in grad.py actually produced for a loss and has Bend
+derive that they are the derivative. Nothing here runs when a model runs.
+
+The statement, for one backward pass. Give every parameter p a direction
 d_p, a tensor of p's shape that may hold anything. Then
 
     the derivative of the loss along the directions
@@ -1080,3 +1087,26 @@ def check(root, cells, updates, trace, timeout: float = 600) -> prove.Result:
         return prove.Result(False, "bend rejected the derivation of the claim", output=output)
     return prove.Result(True, "ALL PROOFS CHECK", list(claim.names), output=output, certificate=derivation,
                         claim=claim.text)
+
+
+class Unproved(RuntimeError):
+    """Bend did not derive that the gradients are the derivative of the loss."""
+
+    def __init__(self, reason, result):
+        super().__init__(f"the gradients were not proved: {reason}")
+        self.result = result
+
+
+def backward(loss) -> prove.Result:
+    """`loss.backward()`, committing the gradients only if Bend derives their claim.
+    For tests of grad.py: it is not part of the surface and nothing calls it at run time."""
+    from . import grad
+    verdict = []
+
+    def gate(root, cells, updates, trace):
+        verdict.append(check(root, cells, updates, trace))
+        if not verdict[-1].ok:
+            raise Unproved(verdict[-1].reason, verdict[-1])
+
+    grad.backward(loss, _gate=gate)
+    return verdict[-1]

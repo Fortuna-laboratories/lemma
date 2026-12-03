@@ -112,21 +112,14 @@ def _rename(e: Expr, vars: tuple[str, ...]) -> tuple[Expr, tuple[str, ...], dict
     return body, tuple(m[v].name for v in vars), m
 
 
-class Unproved(RuntimeError):
-    """Bend did not derive that the gradients are the derivative of the loss."""
-
-    def __init__(self, reason, result):
-        super().__init__(f"the gradients were not proved: {reason}")
-        self.result = result
-
-
-def backward(loss: Tensor, *, check: bool = False, prove: bool = False) -> None:
+def backward(loss: Tensor, *, check: bool = False, _gate=None) -> None:
     """Accumulate d loss / d p into p.grad for every parameter p the loss depends on.
 
     A parameter is a tensor held by an `nn.Module`. With check=True, compare
     two forward directional derivatives before committing the new gradients.
-    With prove=True, commit them only if Bend proves that they are the
-    derivative of the loss (`lemma.gradproof`); a refusal raises `Unproved`.
+    `_gate` is for the test suite (`lemma.gradproof.backward`): it is handed
+    this pass's gradients and a record of how they were made before they are
+    committed, and may raise.
     """
     if loss.shape != () or loss.kind != "real":
         raise ValueError("backward() needs a real scalar")
@@ -163,15 +156,13 @@ def backward(loss: Tensor, *, check: bool = False, prove: bool = False) -> None:
     if check:
         from .gradcheck import check_backward
     trace = None
-    if prove:
+    if _gate is not None:
         from . import gradproof
         trace = gradproof.Trace()
 
     def proved(updates):
-        if prove:
-            result = gradproof.check(root, cells, updates, trace)
-            if not result.ok:
-                raise Unproved(result.reason, result)
+        if _gate is not None:
+            _gate(root, cells, updates, trace)
     if root.name in cells:                       # d p / d p = 1
         p = cells[root.name]
         one = Tensor(build((), lambda: core.ONE, []))
