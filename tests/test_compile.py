@@ -1194,9 +1194,10 @@ def test_last_explicit_submission_wins_when_the_session_ends(monkeypatch, resubm
         assert compiled.status == "verified"
     assert len(sessions) == 1
     directory = Path(compiled.last.dir)
-    header, _, source = (directory / "candidate.cu").read_text().partition("\n")
-    assert directory / header.removeprefix("// Pi session: ") == sessions[0] / "transcript" / "session.jsonl"
-    assert source == ("// second\n" if resubmit else "") + square_cu()
+    # The cached text is the submission byte for byte; the session is recorded beside it.
+    assert (directory / "candidate.cu").read_text() == ("// second\n" if resubmit else "") + square_cu()
+    session = (directory / "candidate.session").read_text().strip()
+    assert directory / session == sessions[0] / "transcript" / "session.jsonl"
 
 
 @pytest.mark.parametrize("outcome", ["answer", "failed_check", "passing_check", "timeout"])
@@ -1246,7 +1247,7 @@ def test_a_refused_cached_candidate_can_be_repaired(monkeypatch):
     compiled = lm.compile(square, model="test/model", effort="high")
     close(compiled(T([2.])), [4.])
     assert compiled.status == "verified"
-    assert cached.read_text().startswith("// Pi session:")
+    assert cached.read_text() == square_cu() and (directory / "candidate.session").is_file()
 
 
 SCALE = 2.0

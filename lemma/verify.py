@@ -4,7 +4,8 @@ Each traced function gets a directory next to the file that defines it:
 
     .lemma/<function>-<hash of the spec>/
         spec.lm          the spec, in the core calculus
-        candidate.cu     CUDA written by an LLM            (optional)
+        candidate.cu     CUDA written by an LLM, exactly as it submitted it   (optional)
+        candidate.session  the pi session that wrote it, if Lemma asked for it  (optional)
         rejected-1.cu    a refused cached candidate        (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
@@ -191,16 +192,18 @@ def attach(kernel, fn, *, candidate_path=None, options) -> None:
             from . import agent_workspace
             try:
                 src, session = agent_workspace.propose(d, options, fn, kernel, refused)
-                src = f"// Pi session: {session}\n{src}"
-                lines.append(f"submitted by pi ({options.model})")
+                lines.append(f"submitted by pi ({options.model}), session {session}")
                 kernel.rejection = None
                 certificate = _candidate(kernel, d, src, device, lines)
                 if kernel.status == "verified":
-                    # Publish exactly the verified submission, including the generating session.
+                    # Publish exactly the verified submission: candidate.cu is the text pi
+                    # checked and profiled, byte for byte, and nothing is added to it. Which
+                    # session wrote it is recorded beside it.
                     try:
                         with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
                             draft.write(src)
                         os.replace(draft.name, os.path.join(d, "candidate.cu"))
+                        _write(os.path.join(d, "candidate.session"), session + "\n")
                     except OSError as e:
                         lines.append(f"could not cache generated candidate: {e}")
                 else:
@@ -234,6 +237,11 @@ def attach(kernel, fn, *, candidate_path=None, options) -> None:
     if kernel.status == "rejected":
         raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
 
+
+NO_CLAIM = ("Bend did not derive the claim that this CUDA equals the spec. The only proof found compares the "
+            "two programs element by element at this shape, after Python has evaluated them, and that is "
+            "not accepted. Keep each sum the spec has as one loop, and give a private buffer that holds a "
+            "tensor of spec.lm that tensor's name and shape, so that the proof can be split there.")
 
 # Accepted (specification, candidate) pairs of this process, per prover. Functions that
 # trace to the same specification and read the same candidate, such as the layers of one
@@ -277,6 +285,13 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         kernel.rejection = _explain(spec, cand, r)
         lines.append(r.output)
+        return
+    if r.claim is None:
+        # Bend accepted equations that Python worked out from the two programs, not the
+        # statement that the programs are equal. That is not a proof of this candidate.
+        kernel.status, kernel.detail = "reference", f"candidate not proven: {NO_CLAIM}"
+        kernel.rejection = NO_CLAIM
+        lines.append(f"  bend: {r.reason}, but the claim itself was not derived")
         return
     lines.append(f"  bend: {r.reason}")
     kernel.candidate = cand

@@ -563,7 +563,8 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
     """The gate is the proof. An accepted candidate is still run on the first call's inputs
     and compared with what the function returned, but only to warn: here the verdict is
     forged, for a candidate that drops a term, and the candidate is installed with a warning."""
-    monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
+    monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], [],
+                                                                         claim="(forged)"))
     k0 = trace()
     install(k0, DROPPED)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))

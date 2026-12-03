@@ -77,6 +77,8 @@ def check_source(spec, first, src):
     result = prove.check(spec, cand)
     if not result.ok:
         raise ValueError(f"candidate not proven: {result.reason}\n{verify._explain(spec, cand, result) or ''}")
+    if result.claim is None:                 # nothing is timed, submitted or run without the derived claim
+        raise ValueError(f"candidate not proven: {verify.NO_CLAIM}")
     use_gpu = os.environ.get("LEMMA_DEVICE") != "cpu" and gpu.available()
     run = gpu.GpuProgram(src, cand, plan=plan) if use_gpu else lambda x: core.run(cand, x)
     # The proof decides. A numeric difference on the tracing inputs is reported, not refused.

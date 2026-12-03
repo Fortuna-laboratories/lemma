@@ -141,9 +141,11 @@ class GpuProgram:
                 self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),
                                       launch.grid, launch.block))
         else:
-            # One kernel per tensor, named after it: thread i computes element i.
-            self.module = cp.RawModule(code='extern "C" {\n' + src + "\n}\n", options=("--std=c++14",))
+            # One kernel per tensor, named after it: thread i computes element i. The text is
+            # compiled as it stands here too, and NVRTC is asked for each kernel's linked name.
             self.sigs = cuda.signatures(src)
+            names = tuple(name for name, _, _ in self.sigs)
+            self.module = cp.RawModule(code=src, options=("--std=c++14",), name_expressions=names)
             produced = {name: n for name, _, n in self.sigs}
             for name, reads, n in self.sigs:
                 kernel = self.module.get_function(name)

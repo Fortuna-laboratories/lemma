@@ -29,7 +29,7 @@ def test_only_the_gpu_runner_compiles_cuda_and_only_text_it_is_given():
     users = sorted(p.name for p in PACKAGE.glob("**/*.py") if compiling.search(p.read_text()))
     assert users == ["gpu.py"]
     calls = re.findall(r"RawModule\(code=([^,]+),", (PACKAGE / "gpu.py").read_text())
-    assert calls == ["src", "'extern \"C\" {\\n' + src + \"\\n}\\n\""]
+    assert calls == ["src", "src"]              # the text as given, with nothing around it
     assert "RawKernel(" not in (PACKAGE / "gpu.py").read_text().replace("a RawKernel wraps", "")
 
 

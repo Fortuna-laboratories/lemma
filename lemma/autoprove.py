@@ -2,8 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 
 from . import core, prove
+
+
+# How many nodes one definition may unfold to before the proof writer gives up. Unfolding is
+# how a claim is derived when the candidate names no tensor of the spec; a deep program
+# unfolds to a large tree, and a larger tree only costs time. LEMMA_UNFOLD overrides it.
+UNFOLD = int(os.environ.get("LEMMA_UNFOLD", 4_000_000))
 
 
 class _Expander:
@@ -14,7 +21,7 @@ class _Expander:
         self.remaining = 0
 
     def expand(self, d: core.Def) -> core.Expr:
-        self.remaining = 16_384
+        self.remaining = UNFOLD
         env = {name: core.IVar(f"v{i}") for i, name in enumerate(d.vars)}
         return self._expr(d.body, env, 0)
 

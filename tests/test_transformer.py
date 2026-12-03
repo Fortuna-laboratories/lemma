@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import control, core, gpu, prove, verify
+from lemma import control, core, cuda, prove, verify
 from lemma.compiler import Compiled
 from examples import transformer as block
 from conftest import HAVE_BEND, close
@@ -64,7 +64,7 @@ def test_default_replay_uses_each_visible_prefix_and_live_weights(layer_type, rn
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
-@pytest.mark.parametrize("length", [1, 3, 8, 16])
+@pytest.mark.parametrize("length", [1, 3, 8])
 def test_prove_one_layer(length, rng, monkeypatch):
     # CPU only: the candidate is saved text that no LLM wrote (tests/saved_cuda.py), so it
     # is read and proved here and never sent to a GPU.
@@ -243,40 +243,43 @@ def _compile_saved_replay(source, x, layer):
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
-@pytest.mark.parametrize(("renamed", "device"), [
-    (False, "cpu"), (True, "cpu"),
-    pytest.param(False, "gpu", marks=pytest.mark.skipif(not gpu.available(), reason="needs CUDA")),
-])
-def test_saved_cuda_proves_only_observable_results(renamed, device, monkeypatch, rng):
-    monkeypatch.setenv("LEMMA_DEVICE", device)
+def test_a_layer_too_large_for_the_derivation_is_refused(rng, monkeypatch):
+    """At 16 tokens the two programs have 3,305 definitions and Bend's machine stack overflows
+    on the derivation of the claim. The fixed-shape route still checks every element, but it
+    derives no claim, so nothing is installed: the compiler refuses, it does not fall back."""
+    x, layer = _inputs(16, rng)
+    with pytest.raises(verify.Rejected, match="did not derive the claim"):
+        compile_proposal(block.parallel, block.cached, (x, layer), monkeypatch)
 
+
+@pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
+@pytest.mark.parametrize("renamed", [False, True])
+def test_saved_cuda_proved_only_element_by_element_is_refused(renamed, rng):
+    """This saved candidate drops token zero's query and its one-term softmax. The proof writer
+    does not find that rewrite, and only the fixed-shape route, which compares the programs
+    element by element after Python has evaluated them, accepts it. That derives no claim,
+    so the compiler refuses the candidate. The prover library still says what it checked."""
     source = (Path(__file__).parents[1] / "examples/proposals/transformer_replay_3.cu").read_text()
     source = _module_parameter_names(source)
     if renamed:
         private = set(re.findall(r"__global__ void (\w+)\(", source)) - {"ret0", "ret1", "ret2"}
         source = re.sub(r"\b\w+\b", lambda m: "local_" + m[0] if m[0] in private else m[0], source)
     x, layer = _inputs(3, rng)
-    compiled = _compile_saved_replay(source, x, layer)
-    assert compiled.status == "verified", compiled.last.detail
-    kernel = compiled.last
-    if device == "gpu":
-        assert isinstance(kernel.executor, gpu.GpuProgram)
-    directory = Path(kernel.dir)
-    certificate = (directory / "PROOF.auto.bend").read_text()
-    claims = (directory / "LAWS.bend").read_text()
-    assert set(re.findall(r"^law (\w+):", claims, re.M)) == {
-        f"eq_ret{t}_at_{feature}" for t in range(3) for feature in range(4)
-    }
-    assert prove.check(kernel.ir, kernel.candidate, certificate).ok
-    if not renamed and device == "cpu":
-        # Token zero dropped the query and its singleton softmax. Reflexivity
-        # alone does not establish that algebraic rewrite.
+    with pytest.raises(verify.Rejected, match="did not derive the claim") as e:
+        _compile_saved_replay(source, x, layer)
+    kernel = e.value.kernel
+    assert kernel.executor is None and kernel.candidate is None
+    candidate = cuda.lift(source, kernel.ir)
+    checked = prove.check(kernel.ir, candidate)
+    assert checked.ok and checked.claim is None
+    assert set(checked.laws) == {f"eq_ret{t}_at_{feature}" for t in range(3) for feature in range(4)}
+    certificate = checked.certificate
+    assert prove.check(kernel.ir, candidate, certificate).ok
+    if not renamed:
+        # Reflexivity alone does not establish the rewrite of token zero.
         broken = re.sub(r"(def L\.eq_ret0_at_0\([^\n]*\):\n)  [^\n]+", r"\1  {==}", certificate)
         assert broken != certificate
-        assert not prove.check(kernel.ir, kernel.candidate, broken).ok
-    fresh = lm.tensor(rng.normal(size=x.shape))
-    for got, expected in zip(compiled(fresh, layer), _oracle(fresh, layer)[:3], strict=True):
-        close(got, expected, rtol=2e-5, atol=2e-6)
+        assert not prove.check(kernel.ir, candidate, broken).ok
 
 
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
