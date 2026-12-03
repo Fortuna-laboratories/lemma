@@ -7,10 +7,11 @@ import subprocess
 
 import pytest
 
+from proposal import supply_agent
 import lemma as lm
 from examples import transformer
 
-from lemma import control, llm, prove, relational_terms as rt, sequence_certificate as scope, sequence_order, structured_proposal
+from lemma import control, prove, relational_terms as rt, sequence_certificate as scope, sequence_order, structured_proposal
 from lemma.relational_eval import Evaluator, Rows
 from lemma.source import Unsupported
 from conftest import HAVE_BEND
@@ -112,8 +113,8 @@ def test_installed_normalization_certificates_replay(tmp_path, monkeypatch):
     saved = Path(transformer.__file__).with_name('proposals') / 'transformer_replay_loop.json'
     monkeypatch.setenv('LEMMA_LLM', '1')
     monkeypatch.setenv('LEMMA_CACHE', str(tmp_path))
-    monkeypatch.setattr(llm, 'propose_control', lambda ir: saved.read_text())
-    compiled = lm.compile(transformer.replay)
+    supply_agent(monkeypatch, lambda ir: saved.read_text())
+    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
     compiled(lm.zeros(1, 3, 4), transformer.TransformerLayer(4, 3, 6))
     assert compiled.status == 'verified', compiled.last.detail
     directory = Path(compiled.last.dir)

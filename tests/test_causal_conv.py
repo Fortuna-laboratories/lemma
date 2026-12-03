@@ -201,7 +201,7 @@ def test_three_tap_prefix_replay_versus_online_decode(rng):
     older, previous = lm.zeros(), lm.zeros()
     pending, following = lm.zeros(), lm.zeros()
     expected = np.convolve(x, weights)[:n]
-    parallel, step = lm.compile(conv.fir_parallel, loops=False), lm.compile(conv.fir_step, loops=False)
+    parallel, step = lm.compile(conv.fir_parallel, loops=False, model="test/model", effort="high"), lm.compile(conv.fir_step, loops=False, model="test/model", effort="high")
     replay_cost, decode_cost = 0, 0
     for end, token in enumerate(tokens, 1):
         prefix = parallel(tokens[:end], taps, older, previous)

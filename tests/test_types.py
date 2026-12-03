@@ -62,7 +62,7 @@ YS = [2, 0, 1, 2]
 @pytest.fixture(params=["checked", "compiled"])
 def typed_step(request):
     """The typed README step, both as a plain checked function and under @lm.compile."""
-    return types.checked(step) if request.param == "checked" else lm.compile(step)
+    return types.checked(step) if request.param == "checked" else lm.compile(step, model="test/model", effort="high")
 
 
 def test_checks_are_active():

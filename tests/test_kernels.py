@@ -1118,14 +1118,14 @@ def test_fused_candidates_derive_their_claim(case, FUSED, monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     source = (FUSED / f"{case.name}.cu").read_text()
     args = case.inputs(3)
-    probe = lm.compile(case.model, loops=False)
+    probe = lm.compile(case.model, loops=False, model="test/model", effort="high")
     probe(*args)
     cand, plan = kernels.lift(source, probe.last.ir)
     assert len(plan.launches) < len(probe.last.ir.defs)
     result = prove.check(probe.last.ir, cand)
     assert result.ok and result.claim, result.reason
     Path(probe.last.dir, "candidate.cu").write_text(source)
-    compiled = lm.compile(case.model, loops=False)
+    compiled = lm.compile(case.model, loops=False, model="test/model", effort="high")
     for seed in (3, 4):
         args = case.inputs(seed)
         check_outputs(compiled(*args), case.expected(*args), rtol=2e-5, atol=2e-6)
@@ -1143,7 +1143,7 @@ def test_the_gpu_runs_the_text_that_was_read(case, FUSED, monkeypatch):
     monkeypatch.setenv("LEMMA_DTYPE", "float32")
     source = (FUSED / f"{case.name}.cu").read_text()
     args = case.inputs(5)
-    probe = lm.compile(case.model, loops=False)
+    probe = lm.compile(case.model, loops=False, model="test/model", effort="high")
     probe(*args)
     kernel = probe.last
     cand, plan = kernels.lift(source, kernel.ir)

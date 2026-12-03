@@ -103,15 +103,15 @@ class Head(nn.Module):
 
 
 def compiled_block(layer):
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def attend(x, cos, sin, mask):
         return layer.attend(x, cos, sin, mask)
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def attend_decode(x, cos, sin, mask, slot, keys_a, keys_b, values):
         return layer.attend_decode(x, cos, sin, mask, slot, keys_a, keys_b, values)
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def experts(x, z, scores, chosen):
         return layer.experts(x, z, scores, chosen)
 
@@ -119,11 +119,11 @@ def compiled_block(layer):
 
 
 def compiled_head(head):
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def embed(tokens):
         return head.embed(tokens)
 
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def logits(x):
         return head(x)
 
@@ -131,7 +131,7 @@ def compiled_head(head):
 
 
 def compiled_arrive(head, positions):
-    @lm.compile(loops=False)
+    @lm.compile(loops=False, model="openai/gpt-5.4", effort="high")
     def arrive(token, position):
         return (head.embed(token), *positions(position))
 

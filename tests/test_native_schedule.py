@@ -6,7 +6,7 @@ import pytest
 
 import lemma as lm
 from examples.transformer import TransformerLayer, replay
-from lemma import core, cuda, gpu, native_schedule, prove
+from lemma import core, cuda, gpu, native_schedule, prove, verify
 from conftest import HAVE_BEND
 
 PROPOSALS = Path(__file__).parents[1] / "examples" / "proposals"
@@ -38,18 +38,18 @@ def test_native_model_schedule_runs_fresh_inputs_and_weights(monkeypatch, rng):
     monkeypatch.setenv('LEMMA_DEVICE', 'gpu')
     layer = TransformerLayer(16, 8, 32)
     x = lm.tensor(rng.normal(size=(2, 8, 16)))
-    ref = lm.compile(replay)
+    ref = lm.compile(replay, model="test/model", effort="high")
     ref(x, layer)
     directory = Path(ref.last.dir)
     (directory / 'candidate.loop.json').write_bytes((PROPOSALS / 'transformer_replay_loop.json').read_bytes())
     # First compilation discovers the concrete equations and their cache address.
-    compiler = lm.compile(replay)
+    compiler = lm.compile(replay, model="test/model", effort="high")
     compiler(x, layer)
     assert compiler.last.native_origin == 'compiler', compiler.last.detail
     path = directory / ('native-' + native_schedule.key(compiler.last.native.flat))
     text = (PROPOSALS / 'transformer_replay_8.schedule').read_text()
     (path / 'candidate.schedule').write_text(text)
-    model = lm.compile(replay)
+    model = lm.compile(replay, model="test/model", effort="high")
     for _ in range(2):
         layer.k.weight.assign(lm.tensor(rng.normal(scale=.25, size=layer.k.weight.shape)))
         x = lm.tensor(rng.normal(size=x.shape))
@@ -62,6 +62,6 @@ def test_native_model_schedule_runs_fresh_inputs_and_weights(monkeypatch, rng):
     # A complete permutation with the barriers in reverse order cannot run.
     waves = text.splitlines()
     (path / 'candidate.schedule').write_text('\n'.join([waves[0], *reversed(waves[1:-1]), waves[-1]]))
-    bad = lm.compile(replay)
-    bad(lm.zeros(*x.shape), layer)
-    assert bad.last.native_origin == 'compiler' and 'schedule rejected' in bad.last.detail
+    bad = lm.compile(replay, model="test/model", effort="high")
+    with pytest.raises(verify.Rejected, match='schedule rejected'):
+        bad(lm.zeros(*x.shape), layer)

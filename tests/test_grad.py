@@ -410,7 +410,7 @@ def test_sharing_a_value_inside_a_compiled_function_is_refused_by_backward():
     w = np.array([1.0, 2.0, 3.0])
     m1, m2 = Holder(w=w), Holder(w=np.zeros(3))
 
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def f(x):
         m2.w.assign(m1.w)
         loss = (m2.w * m2.w * x).sum()
@@ -522,7 +522,7 @@ def test_training_parameters_in_a_list_compiled_equals_uncompiled(rng):
     m1, plain = build()
     m2, traced = build()
     start = [p.numpy() for p in m1.parameters()]
-    step = lm.compile(traced)
+    step = lm.compile(traced, model="test/model", effort="high")
     for _ in range(3):
         np.testing.assert_allclose(step(x).item(), plain(x).item(), rtol=1e-10)
         for p, q in zip(m1.parameters(), m2.parameters()):

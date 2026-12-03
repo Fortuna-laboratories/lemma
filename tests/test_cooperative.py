@@ -77,7 +77,7 @@ def test_new_shape_generates_fusion_without_a_candidate(shape, rng):
 
 
 def test_unmatched_program_with_fusion_enabled_uses_reference():
-    @lm.compile(fuse=True)
+    @lm.compile(fuse=True, model="test/model", effort="high")
     def square(x):
         return x * x
 
@@ -92,13 +92,13 @@ def test_fusion_respects_an_existing_candidate():
         return (x * x).sum(1)
 
     x = lm.rand(4, 8)
-    first = lm.compile(energy)
+    first = lm.compile(energy, model="test/model", effort="high")
     first(x)
     cache = Path(first.last.dir)
     # A user has deliberately chosen the original two kernels for this shape.
     original = cuda.emit(first.last.ir)
     (cache / "candidate.cu").write_text(original)
-    fused = lm.compile(energy, fuse=True)
+    fused = lm.compile(energy, fuse=True, model="test/model", effort="high")
     fused(x)
     assert fused.status == "verified", fused.last.detail
     assert len(fused.last.candidate.defs) == 2

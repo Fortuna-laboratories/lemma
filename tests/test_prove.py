@@ -25,7 +25,7 @@ def spec_fn(a, b):
 
 
 def trace(fn=spec_fn, *args):
-    c = lm.compile(fn)
+    c = lm.compile(fn, model="test/model", effort="high")
     c(*(args or (lm.rand(3, 4), lm.rand(4))))
     return c.last
 
@@ -466,7 +466,7 @@ def run_with(candidate, rng):
     """Trace to find the cache directory, supply just CUDA, then compile again."""
     k0 = trace()
     install(k0, candidate)
-    f = lm.compile(spec_fn)
+    f = lm.compile(spec_fn, model="test/model", effort="high")
     results = []
     for _ in range(3):
         a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
@@ -496,7 +496,7 @@ def test_unproven_candidate_is_refused(src, rng):
     k0 = trace()
     install(k0, src)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    k = refused(lm.compile(spec_fn), T(a), T(b))
+    k = refused(lm.compile(spec_fn, model="test/model", effort="high"), T(a), T(b))
     assert k.dir == k0.dir and k.status == "rejected" and "candidate not proven" in k.detail
     assert k.executor is None and k.candidate is None
     directory = Path(k.dir)
@@ -523,7 +523,7 @@ def test_changed_candidate_regenerates_its_own_certificate(rng):
     assert certificate.read_text() != old
     assert user_proof.read_text() == old
     install(fresh, WRONG_OPERAND)
-    rejected = refused(lm.compile(spec_fn), lm.rand(3, 4), lm.rand(4))
+    rejected = refused(lm.compile(spec_fn, model="test/model", effort="high"), lm.rand(3, 4), lm.rand(4))
     assert rejected.status == "rejected" and rejected.executor is None
     assert not certificate.exists() and user_proof.read_text() == old
 
@@ -535,14 +535,14 @@ def test_all_outputs_must_be_proved_even_if_the_trace_sample_agrees():
     a, b = lm.zeros(3, 4), lm.zeros(4)
     first = trace(pair, a, b)
     install(first, FUSED.replace("void ret(", "void ret0(") + DROPPED.replace("void ret(", "void ret1("))
-    k = refused(lm.compile(pair), a, b)
+    k = refused(lm.compile(pair, model="test/model", effort="high"), a, b)
     assert k.executor is None and "candidate not proven" in k.detail
 
 
 def test_generated_certificate_requires_an_independent_verdict(monkeypatch, rng):
     monkeypatch.setenv("LEMMA_BEND", "/bin/true")
     install(trace(), FUSED)
-    k = refused(lm.compile(spec_fn), T(rng.normal(size=(3, 4))), T(rng.normal(size=(4,))))
+    k = refused(lm.compile(spec_fn, model="test/model", effort="high"), T(rng.normal(size=(3, 4))), T(rng.normal(size=(4,))))
     assert k.executor is None and "bend rejected the proof" in k.detail
     assert not (Path(k.dir) / "PROOF.auto.bend").exists()
 
@@ -551,7 +551,7 @@ def test_candidate_outside_the_subset_never_runs(rng):
     bad = FUSED.replace("    out[i] =", "    out[0] = 0.0f;\n    out[i] =")
     k0 = trace()
     install(k0, bad)
-    f = lm.compile(spec_fn)
+    f = lm.compile(spec_fn, model="test/model", effort="high")
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
     for _ in range(2):                    # nothing is cached: the second call is refused again
         k = refused(f, T(a), T(b))
@@ -566,7 +566,7 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
     k0 = trace()
     install(k0, DROPPED)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
-    f = lm.compile(spec_fn)
+    f = lm.compile(spec_fn, model="test/model", effort="high")
     with pytest.warns(verify.NumericMismatch, match="ret differs"):
         f(T(a), T(b))
     k = f.last
@@ -576,7 +576,7 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
     # the same forged verdict for a candidate that does compute the function installs it quietly
     k1 = trace(spec_fn, lm.rand(2, 4), lm.rand(4))
     install(k1, FUSED.replace("i >= 12", "i >= 8"))
-    g = lm.compile(spec_fn)
+    g = lm.compile(spec_fn, model="test/model", effort="high")
     a, b = rng.normal(size=(2, 4)), rng.normal(size=(4,))
     recwarn.clear()
     close(g(T(a), T(b)), (a + b) * a)
@@ -589,7 +589,7 @@ def test_verbatim_candidate_is_installed_without_a_proof(rng):
     k0 = trace()
     with open(os.path.join(k0.dir, "spec.cu")) as fh:
         install(k0, fh.read())
-    f = lm.compile(spec_fn)
+    f = lm.compile(spec_fn, model="test/model", effort="high")
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
     for _ in range(2):
         close(f(T(a), T(b)), (a + b) * a)
@@ -633,7 +633,7 @@ def test_a_stored_output_may_be_used_again_by_the_thread_that_stored_it(monkeypa
     monkeypatch.setenv("LEMMA_STRICT", "1")
     g, m = lm.rand(1024), lm.rand(1024)
     install(trace(moment, g, m), REUSE % reused)
-    f = lm.compile(moment)
+    f = lm.compile(moment, model="test/model", effort="high")
     if ok:
         f(g, m)
         assert f.status == "verified", f.last.detail

@@ -50,7 +50,7 @@ def _specialize(program, graph, bound, captures, *, evidence=None):
     def evaluate(x):
         return control.run(graph, (x, *(None for _ in params[1:])), cells)
 
-    _, kernel = Compiled(evaluate, loops=False)._trace((x,), {}, {'x': x}, list(cells.items()))
+    _, kernel = Compiled(evaluate, loops=False, options=None)._trace((x,), {}, {'x': x}, list(cells.items()))
     if type(kernel.ret) is not int or not kernel.ret:
         raise _OutsideDomain('expected a nonempty tuple of outputs')
     flat = kernel.spec

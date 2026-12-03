@@ -63,7 +63,7 @@ def no_flat(monkeypatch):
 def test_scan_induction_and_partial_unroll_across_lengths(monkeypatch, rng):
     no_flat(monkeypatch)
     group_iterations(monkeypatch, 3)
-    f = lm.compile(filter_rows)
+    f = lm.compile(filter_rows, model="test/model", effort="high")
     certs = []
     kernels = []
     for n in (0, 1, 8, 257):
@@ -91,7 +91,7 @@ def test_scan_induction_and_partial_unroll_across_lengths(monkeypatch, rng):
 def test_while_rechecks_live_guard_in_each_copy(monkeypatch):
     no_flat(monkeypatch)
     group_iterations(monkeypatch, 4)
-    f = lm.compile(until_small)
+    f = lm.compile(until_small, model="test/model", effort="high")
     for x, steps in ((0.75, 0), (16., 4), (19., 5), (2., 1)):
         n, out = f(lm.tensor(x))
         close(n, steps)
@@ -103,14 +103,14 @@ def test_while_rechecks_live_guard_in_each_copy(monkeypatch):
 
 def test_calls_retain_recursive_definitions_and_continuations(monkeypatch):
     no_flat(monkeypatch)
-    deep = lm.compile(tail)
+    deep = lm.compile(tail, model="test/model", effort="high")
     close(deep(lm.tensor(3.), 2000), 2003)
     assert len(deep.spec.functions) == 1
     assert any(i.op == 'tail' for i in deep.last.executor.code)
-    tree = lm.compile(fibonacci)
+    tree = lm.compile(fibonacci, model="test/model", effort="high")
     close(tree(lm.tensor(3.), 8), 63)
     assert sum(i.op == 'call' for i in tree.last.executor.code) == 2
-    parity = lm.compile(even)
+    parity = lm.compile(even, model="test/model", effort="high")
     for n in (0, 1, 2001):
         close(parity(lm.tensor(4.), lm.tensor(6.), n), 4 if n % 2 == 0 else 6)
     assert len(parity.spec.functions) == 2
@@ -127,7 +127,7 @@ def test_different_programs_and_wrong_candidates(monkeypatch):
         return k, a
 
     group_iterations(monkeypatch, 3)
-    a, b = lm.compile(until_small), lm.compile(half_until)
+    a, b = lm.compile(until_small, model="test/model", effort="high"), lm.compile(half_until, model="test/model", effort="high")
     a(lm.tensor(0.))
     b(lm.tensor(0.))
     assert prove.check(a.spec, b.spec).ok
@@ -144,7 +144,7 @@ def test_different_programs_and_wrong_candidates(monkeypatch):
 
 def test_nested_loops_loop_else_break_continue_and_simultaneous_assignment(monkeypatch):
     no_flat(monkeypatch)
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def run(x, n):
         a, b = x, x + 1
         for i in range(n, -1, -2):
@@ -171,7 +171,7 @@ def test_unproved_unroll_uses_structured_reference(monkeypatch):
     no_flat(monkeypatch)
     monkeypatch.setenv('LEMMA_BEND', '/nonexistent/lemma-test-bend')
     group_iterations(monkeypatch, 2)
-    f = lm.compile(until_small)
+    f = lm.compile(until_small, model="test/model", effort="high")
     result, x = f(lm.tensor(10.))
     assert f.status == 'reference' and f.last.candidate is None
     assert f.last.executor == control.lower(f.spec)
@@ -182,7 +182,7 @@ def test_unproved_unroll_uses_structured_reference(monkeypatch):
 def test_live_closure_and_lazy_branch(monkeypatch):
     no_flat(monkeypatch)
     weight = lm.tensor(1.0)
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def summed(x, n):
         for i in range(n):
             x = x + (weight if i == 0 or i > 0 else 1 / 0)
@@ -195,7 +195,7 @@ def test_live_closure_and_lazy_branch(monkeypatch):
 
 
 def test_observable_list_alias_keeps_python_semantics():
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def aliases(x):
         rows = []
         alias = rows
@@ -211,7 +211,7 @@ def test_local_lists_preserve_aliases_and_snapshot_starred_operands(monkeypatch)
     def extend(rows, x):
         rows += [x]
         return x
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def snapshot(x):
         rows = [x]
         alias = rows
@@ -229,7 +229,7 @@ def test_modules_specialize_methods_and_read_current_linear_parameters(monkeypat
             self.shift = shift
         def __call__(self, x):
             return self.linear(x) + self.shift
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def apply_layers(x, first, second):
         for i in range(2):
             x = second(first(x))
@@ -262,8 +262,8 @@ def repeated_add_recursive(state, increment, remaining):
 @needs_bend
 def test_while_and_tail_recursion_prove_the_same_input_output_function(monkeypatch):
     no_flat(monkeypatch)
-    a = lm.compile(repeated_add)
-    b = lm.compile(repeated_add_recursive)
+    a = lm.compile(repeated_add, model="test/model", effort="high")
+    b = lm.compile(repeated_add_recursive, model="test/model", effort="high")
     inputs = lm.tensor(2.), lm.tensor(3.), 7
     close(a(*inputs), 23.)
     close(b(*inputs), 23.)
@@ -276,7 +276,7 @@ def test_while_and_tail_recursion_prove_the_same_input_output_function(monkeypat
             after = x + delta
             return stale(x, delta, n - 1)
         return x
-    wrong = lm.compile(stale)
+    wrong = lm.compile(stale, model="test/model", effort="high")
     close(wrong(lm.tensor(0.), lm.tensor(0.), 7), 0.)
     assert not prove.check(a.spec, wrong.spec).ok
 
@@ -285,7 +285,7 @@ def test_while_and_tail_recursion_prove_the_same_input_output_function(monkeypat
 def test_structured_control_on_gpu(monkeypatch, rng):
     monkeypatch.setenv('LEMMA_DEVICE', 'gpu')
     no_flat(monkeypatch)
-    f = lm.compile(filter_rows)
+    f = lm.compile(filter_rows, model="test/model", effort="high")
     a = rng.normal(size=(11, 3))
     out = f(lm.tensor(a), lm.ones(3))
     assert f.last.device is not None
@@ -293,7 +293,7 @@ def test_structured_control_on_gpu(monkeypatch, rng):
     for got, row in zip(out, a, strict=True):
         state = state * 0.5 + row
         close(got, state)
-    g = lm.compile(until_small)
+    g = lm.compile(until_small, model="test/model", effort="high")
     steps, value = g(lm.tensor(33.))
     close(steps, 6)
     close(value, 33. / 64)
@@ -301,7 +301,7 @@ def test_structured_control_on_gpu(monkeypatch, rng):
 
 def test_local_recursion_lifts_captured_tensor(monkeypatch):
     no_flat(monkeypatch)
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def prefix_sum(x):
         def total(n):
             if n == 0:
@@ -315,7 +315,7 @@ def test_local_recursion_lifts_captured_tensor(monkeypatch):
 
 def test_typed_loop_checks_input_and_result_shapes(monkeypatch):
     no_flat(monkeypatch)
-    @lm.compile
+    @lm.compile(model="test/model", effort="high")
     def add_rows[N, D](x: lm.Tensor[N, D], initial: lm.Tensor[D]) -> lm.Tensor[D]:
         for i in range(x.shape[0]):
             initial = initial + x[i]
@@ -327,7 +327,7 @@ def test_typed_loop_checks_input_and_result_shapes(monkeypatch):
 
 def test_invalid_graph_edges_are_rejected(monkeypatch):
     no_flat(monkeypatch)
-    f = lm.compile(until_small)
+    f = lm.compile(until_small, model="test/model", effort="high")
     f(lm.tensor(4.))
     graph = f.last.executor
     head = replace(graph.code[0], edges=(-1,))
@@ -344,7 +344,7 @@ def divide_sum(x):
 
 def test_divide_and_conquer_retains_two_calls_at_every_input_size(monkeypatch, rng):
     no_flat(monkeypatch)
-    f = lm.compile(divide_sum)
+    f = lm.compile(divide_sum, model="test/model", effort="high")
     for n in (0, 1, 23, 128):
         x = rng.normal(size=(n, 3))
         close(f(lm.tensor(x)), x.sum(0))
@@ -357,10 +357,10 @@ def test_divide_and_conquer_retains_two_calls_at_every_input_size(monkeypatch, r
 def test_supplied_cuda_is_still_checked_for_a_general_loop(flat_dir):
     x = lm.ones(3, 2)
     state = lm.zeros(2)
-    f = lm.compile(filter_rows, loops=not flat_dir)
+    f = lm.compile(filter_rows, loops=not flat_dir, model="test/model", effort="high")
     f(x, state)
     (Path(f.last.dir) / 'candidate.cu').write_text('invalid CUDA')
-    checked = lm.compile(filter_rows)
+    checked = lm.compile(filter_rows, model="test/model", effort="high")
     with pytest.raises(verify.Rejected) as e:
         checked(x, state)
     assert 'front-end' in e.value.kernel.detail
@@ -371,7 +371,7 @@ def test_supplied_cuda_is_still_checked_for_a_general_loop(flat_dir):
 def test_bend_checks_the_actual_step_table(tmp_path, monkeypatch):
     import subprocess
     group_iterations(monkeypatch, 2)
-    f = lm.compile(until_small)
+    f = lm.compile(until_small, model="test/model", effort="high")
     f(lm.tensor(9.))
     path = Path(f.last.dir)
     text = (path / 'Equivalence.bend').read_text()

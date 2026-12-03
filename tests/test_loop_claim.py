@@ -15,9 +15,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from proposal import supply_agent
 import lemma as lm
 from examples import rolling_sum
-from lemma import control, control_frontend, llm, loop_claim, nn, prove, relational, structured_proposal
+from lemma import control, control_frontend, loop_claim, nn, prove, relational, structured_proposal
 from lemma.source import Unsupported
 from conftest import HAVE_BEND, close
 
@@ -407,11 +408,11 @@ def test_a_range_end_with_several_offsets_and_a_carried_total(monkeypatch):
 
 @needs_bend
 def test_rolling_sum_compiles_under_strict(monkeypatch, rng):
-    monkeypatch.setattr(llm, "propose_control", lambda ir: json.dumps(PROPOSAL))
+    supply_agent(monkeypatch, lambda ir: json.dumps(PROPOSAL))
     monkeypatch.setenv("LEMMA_DEVICE", "cpu")
     monkeypatch.setenv("LEMMA_LLM", "1")
     monkeypatch.setenv("LEMMA_STRICT", "1")
-    compiled = lm.compile(rolling_sum.replay)
+    compiled = lm.compile(rolling_sum.replay, model="test/model", effort="high")
     for n in (0, 1, 2, 3, 4, 11):
         x = lm.tensor(rng.normal(size=(2, n, 3)))
         got = compiled(x)

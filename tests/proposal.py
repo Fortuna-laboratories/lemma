@@ -7,8 +7,18 @@ import lemma as lm
 from lemma import control, control_compile, core, cuda, llm, verify
 
 
+def supply_agent(monkeypatch, candidate):
+    """Drive the public check/submit lifecycle without contacting a model."""
+    def run(work, options, prompt, tools, *, workspace):
+        (work / "transcript" / "fixture.jsonl").write_text("{}\n")
+        ok, _ = tools.call("check_kernel", candidate(prompt))
+        if ok:
+            assert tools.call("submit_kernel")[0]
+    monkeypatch.setattr(llm, "_run_pi", run)
+
+
 def trace_program(fn, args):
-    compiled = lm.compile(fn, loops=False)
+    compiled = lm.compile(fn, loops=False, model="test/model", effort="high")
     compiled(*args)
     return compiled
 
@@ -36,13 +46,12 @@ def compile_proposal(reference, streaming, args, monkeypatch):
     source = candidate_source(streaming, args)
     with monkeypatch.context() as patch:
         patch.setenv("LEMMA_LLM", "1")
-        patch.setattr(llm, "propose", lambda fn, ir, baseline, rejected=(): source)
+        supply_agent(patch, lambda _: source)
         return trace_program(reference, args)
 
 
 def refused_proposal(reference, streaming, args, monkeypatch):
-    """Like `compile_proposal` for a reply the verifier must refuse: every attempt
-    gets the same reply, the call raises, and the refused specialization is returned."""
+    """Return the refused specialization after a session ends without a passing check."""
     with pytest.raises(verify.Rejected) as e:
         compile_proposal(reference, streaming, args, monkeypatch)
     return e.value.kernel

@@ -617,7 +617,7 @@ def test_signatures_reads_the_text_the_same_way():
 # -- emit ---------------------------------------------------------------------------------------------
 
 def traced(fn, *args):
-    c = lm.compile(fn)
+    c = lm.compile(fn, model="test/model", effort="high")
     c(*args)
     return c.last
 

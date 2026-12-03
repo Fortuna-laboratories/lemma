@@ -16,7 +16,7 @@ from examples.small_architectures import cases as small_cases
 def prepare(case, args):
     """Stage an offline candidate in the caller's isolated LEMMA_CACHE."""
     if not case.fuse:
-        probe = lm.compile(case.model)
+        probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
         probe(*args)
         directory = Path(probe.last.dir)
         if case.proposal:
@@ -24,7 +24,7 @@ def prepare(case, args):
             (directory / "candidate.loop.json").write_bytes(source.read_bytes())
         else:
             (directory / "candidate.cu").write_text(cuda.emit(probe.last.ir))
-    return lm.compile(case.model, fuse=case.fuse)
+    return lm.compile(case.model, fuse=case.fuse, model="openai/gpt-5.4", effort="high")
 
 
 def check_outputs(actual, expected, *, rtol, atol):

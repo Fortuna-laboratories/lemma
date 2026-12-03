@@ -58,7 +58,7 @@ The verifier is the heart of this project.
 
 In Lemma we use [Bend](https://github.com/bendlang/bend) as the programming language to formally verify the equivalence of two different scripts. Proofs are over real ($\mathbb{R}$) arithmetic, not floating point arithmetic. What stays trusted is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
 
-The verifier proves that the LLM's CUDA computes the same function as your Lemma code, for the shapes it was compiled with. If it cannot prove it, the kernel never runs and the LLM is asked again.
+The verifier proves that the LLM's CUDA computes the same function as your Lemma code, for the shapes it was compiled with. Pi can check kernels and submit passing versions throughout a session. When Pi stops, Lemma installs the last explicit submission. If Pi finishes without one, compilation raises `lemma.verify.Rejected`.
 
 ### How it does it
 
@@ -134,7 +134,7 @@ model = LinearNet()    # no .to(device): the llm figures out what device to use
 opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
-@lm.compile
+@lm.compile(model="openai/gpt-5.4", effort="high")
 def step(x, y):
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)
@@ -171,7 +171,7 @@ As instructive example, here is a purpusly badly written transformer inference c
 import lemma as lm
 from examples.transformer import TransformerLayer
 
-@lm.compile
+@lm.compile(model="openai/gpt-5.4", effort="high")
 def replay(x, layer):
     outputs = []
     for end in range(1, x.shape[1] + 1):

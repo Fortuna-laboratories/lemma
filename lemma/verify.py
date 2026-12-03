@@ -6,7 +6,7 @@ Each traced function gets a directory next to the file that defines it:
         spec.lm          the spec, in the core calculus
         spec.cu          its naive lowering to CUDA (what a candidate must beat)
         candidate.cu     CUDA written by an LLM            (optional)
-        rejected-N.cu    a refused attempt, kept to read   (optional)
+        rejected-1.cu    a refused cached or built-in candidate   (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
@@ -14,11 +14,8 @@ Each traced function gets a directory next to the file that defines it:
 A candidate runs only if the front-end can lift it and Bend accepts the
 proof.  Its numbers on the tracing inputs are compared with the eager result
 as a cross-check that can only warn (`NumericMismatch`).  A rejected
-candidate never runs: the reason goes back to the LLM,
-which gets LEMMA_LLM_ATTEMPTS tries (default 3) in all, and if none is
-proved the call raises `Rejected`.  Only a function with no candidate at all
-(LEMMA_LLM=0 and nothing cached, or a spec with no CUDA lowering) runs as
-written.
+candidate never runs. A Pi session can check candidates within its budget.
+It must explicitly submit the last passing check or compilation raises Rejected.
 """
 from __future__ import annotations
 
@@ -151,7 +148,7 @@ def llm_ready() -> bool:
     return llm_missing() is None
 
 
-def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
+def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
     """Find, verify and install a candidate for a freshly traced kernel."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
@@ -162,13 +159,15 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         return
     lines = [f"{fn.__name__}: {len(spec.defs)} tensors, cost {core.cost(spec):,} scalar ops"]
     d = kernel_dir(fn, kernel)
+    failure = None
     try:
         os.makedirs(d, exist_ok=True)
         _write(os.path.join(d, "spec.lm"), spec.text())
         baseline = cuda.emit(spec)
         _write(os.path.join(d, "spec.cu"), baseline)
     except (OSError, cuda.Reject) as e:
-        lines.append(f"cache unavailable ({e})")
+        failure = f"cache unavailable ({e})"
+        lines.append(failure)
         d = None
     kernel.dir = d
 
@@ -184,64 +183,49 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append("proposed elementwise-to-sum fusion")
             except cuda.Reject as e:
                 lines.append(f"could not lower fusion: {e}")
-    ask = d is not None and os.environ.get("LEMMA_LLM", "1") != "0" and llm_ready()
-    budget = int(os.environ.get("LEMMA_LLM_ATTEMPTS", 3))
-    rejected: list[tuple[str, str]] = []      # (candidate, why the verifier refused it)
-    asked = 0
-    generated = False
     certificate = None
-    failure = None
-    while True:
-        if src is None:
-            if not ask or asked >= budget:
-                break
-            from . import llm
-            asked += 1
-            try:
-                src = llm.propose(fn, spec.text(), baseline, rejected)
-                if not src:
-                    raise ValueError("empty model response")
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                failure = f"LLM generation failed: {e}"
-                lines.append(failure)
-                break
-            generated, own = True, False
-            lines.append(f"proposed by {llm.name()} (attempt {asked} of {budget})")
-        kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
+    refused = None
+    if src is not None:
+        kernel.rejection = None
         certificate = _candidate(kernel, d, src, device, lines, own=own)
-        if kernel.status == "verified":
-            break
-        reason = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
-        rejected.append((src, reason))
-        lines.append(f"rejected: {kernel.detail}")
-        if d:                        # kept for diagnosis; never read back as a candidate
+        if kernel.status != "verified":
+            failure = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
+            refused = src, failure
+            lines.append(f"rejected: {failure}")
             try:
-                _write(os.path.join(d, f"rejected-{len(rejected)}.cu"), src)
+                _write(os.path.join(d, "rejected-1.cu"), src)
             except OSError:
                 pass
-        src, generated, certificate = None, False, None
-    if kernel.status == "verified":
-        if generated:
-            # Publish only a complete, verified file. It replaces a cached candidate that was refused.
+
+    online = os.environ.get("LEMMA_LLM", "1") != "0"
+    if kernel.status != "verified" and online and d is not None:
+        if not llm_ready():
+            failure = f"no CUDA was written: {llm_missing()}"
+        else:
+            from . import agent_workspace
             try:
-                with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
-                    draft.write(src)
-                os.replace(draft.name, os.path.join(d, "candidate.cu"))
-            except OSError as e:
-                lines.append(f"could not cache generated candidate: {e}")
-    elif rejected or failure:
-        why = "; ".join(r.split("\n", 1)[0] for _, r in rejected) or failure
-        if failure and rejected:
-            why += f"; {failure}"
-        kernel.status, kernel.detail = "rejected", f"no candidate was proved ({why})"
-    elif device == "gpu" and gpu.available():
-        kernel.status, kernel.detail = "reference", "no candidate"
-        _install(kernel, spec, "gpu", lines, "naive kernels")
-    elif os.environ.get("LEMMA_LLM", "1") != "0" and not llm_ready():
-        kernel.status, kernel.detail = "rejected", (
-            f"no CUDA was written: {llm_missing()}")
-    else:
-        kernel.status, kernel.detail = "reference", "no candidate"
+                src, session = agent_workspace.propose(d, options, fn, kernel, baseline, refused)
+                src = f"// Pi session: {session}\n{src}"
+                lines.append(f"submitted by pi ({options.model})")
+                kernel.rejection = None
+                certificate = _candidate(kernel, d, src, device, lines)
+                if kernel.status == "verified":
+                    # Publish exactly the verified submission, including the generating session.
+                    try:
+                        with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
+                            draft.write(src)
+                        os.replace(draft.name, os.path.join(d, "candidate.cu"))
+                    except OSError as e:
+                        lines.append(f"could not cache generated candidate: {e}")
+                else:
+                    failure = f"submitted kernel rejected: {kernel.detail}"
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                failure = str(e)
+    if kernel.status != "verified":
+        if online or refused:
+            kernel.status, kernel.detail = "rejected", failure or "no kernel was submitted"
+        elif device == "gpu" and gpu.available():
+            _install(kernel, spec, "gpu", lines, "naive kernels")
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -387,8 +371,7 @@ def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False
             run = lambda inputs: core.run(prog, inputs)
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
         lines.append(f"  could not build: {e}")
-        if where == "gpu" and prog is not kernel.ir:
-            return _install(kernel, prog, "cpu", lines, what, source=source, cooperative=cooperative, plan=plan)
+        kernel.status, kernel.detail = "reference", f"{what} could not build ({e})"
         return
     # The gate is the proof, and it is about the reals. Running the candidate once on the
     # tracing inputs and comparing with what the function returned is a cross-check: float32

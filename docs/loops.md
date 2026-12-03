@@ -5,7 +5,7 @@
 ```python
 import lemma as lm
 
-@lm.compile
+@lm.compile(model="openai/gpt-5.4", effort="high")
 def filter_rows(x, state):
     rows = []
     for row in x:
@@ -33,7 +33,7 @@ The compiler keeps the loop over `end`, the loop over query positions inside the
 
 ### The loop proposal
 
-With a fresh cache, the structured optimizer can ask the LLM, through pi, for a replacement loop, an alignment between the two loops, and an invariant for each carried list. It sends the structured IR and proposal instructions. The reply is parsed as restricted syntax that can call existing IR helpers. Set `LEMMA_LLM=0` to run offline; a saved `candidate.loop.json` can still be checked in that mode.
+With a fresh cache, the structured optimizer can ask the LLM, through pi, for a replacement loop, an alignment between the two loops, and an invariant for each carried list. It sends the structured IR and proposal instructions. The checker parses each proposed rewrite as restricted syntax that can call existing IR helpers. Pi can revise, check and submit throughout the session. Lemma uses its last explicit submission when the session finishes. A session without a submission raises `lemma.verify.Rejected`. Set `LEMMA_LLM=0` to run offline; a saved `candidate.loop.json` can still be checked in that mode.
 
 In one live proposal, the model computed Q, K and V for each new token and appended K and V to their lists. It proposed that every cached key and value equals the corresponding projection of its input row. At eight tokens this reduces the projected rows per sequence from 36 to 8 for each of K and V. [Actual optimizer reply](../examples/proposals/transformer_replay_loop.json)
 
