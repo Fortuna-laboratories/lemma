@@ -19,7 +19,7 @@ OK, MISSING = "ok", "missing"
 
 HINTS = {
     "cupy": 'pip install cupy-cuda13x nvidia-cuda-nvrtc nvidia-cuda-runtime   (CUDA 12: the -cu12 ones)',
-    "clang": "pip install libclang (a dependency of lemma), or set LEMMA_CLANG to a clang program",
+    "clang": "pip install libclang (a dependency of lemma)",
     "bend": "curl -fsSL https://bend-lang.com/install.sh | sh   (or set LEMMA_BEND)",
     "pi": "curl -fsSL https://pi.dev/install.sh | sh, then run `pi` and /login\n"
           "         (or set an API key such as ANTHROPIC_API_KEY)",
@@ -57,18 +57,15 @@ def check_cupy():
 
 
 def check_clang():
-    from . import clang, libclang_tree
-    path = clang.binary()
-    if path is None and not libclang_tree.available():
-        return MISSING, "neither the libclang wheel nor a clang program; CUDA cannot be read"
+    from importlib.metadata import version
+    from . import clang
+    if not clang.available():
+        return MISSING, "the libclang wheel does not load; CUDA cannot be read"
     try:
         clang._tree("__global__ void k(float* o) { o[threadIdx.x] = 1.0f; }")
     except clang.Reject as e:
         return MISSING, f"cannot read CUDA ({e})"
-    if path is None:
-        from importlib.metadata import version
-        return OK, f"libclang {version('libclang')} (from pip)"
-    return OK, f"{_run(path, '--version') or path}"
+    return OK, f"libclang {version('libclang')}"
 
 
 def check_bend():

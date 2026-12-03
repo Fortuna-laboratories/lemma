@@ -1,12 +1,16 @@
 """libclang (the wheel from PyPI) reads CUDA exactly as the clang program does.
 
-`lemma.libclang_tree` rebuilds clang's JSON syntax tree from the library. It is part of
-the trusted reader, so it is checked here against the program itself: every CUDA file
-in the repository and a list of edge cases must give the same tree, or both be refused.
+Lemma reads CUDA only through `lemma.libclang_tree`, which rebuilds the clang program's
+JSON syntax tree from the library. It is part of the trusted reader, so it is checked
+here against the program itself, when one is installed: every CUDA file in the
+repository and a list of edge cases must give the same tree, or both be refused.
 """
 import glob
+import json
 import os
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -115,16 +119,29 @@ FILES = [
 ]
 
 
+def _program_tree(src):
+    """The syntax tree as the clang program dumps it: what libclang_tree imitates."""
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "prelude.h").write_text(clang.PRELUDE)
+        Path(tmp, "candidate.cu").write_text(src)
+        r = subprocess.run([PROGRAM, *clang._ARGS, "-fsyntax-only", "-include", "prelude.h",
+                            "-Xclang", "-ast-dump=json", "candidate.cu"],
+                           cwd=tmp, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise clang.Reject("clang: " + next((line for line in r.stderr.splitlines() if "error" in line), r.stderr))
+    return json.loads(r.stdout)
+
+
 def _read(src, program, monkeypatch):
-    if program:
-        monkeypatch.setenv("LEMMA_CLANG", PROGRAM)
-    else:
-        monkeypatch.delenv("LEMMA_CLANG", raising=False)
     clang._tree.cache_clear()
+    if program:
+        monkeypatch.setattr(clang, "_tree", _program_tree)
     try:
         return "read", clang.parse(src)
     except clang.Reject as e:
         return "refused", str(e)
+    finally:
+        monkeypatch.undo()
 
 
 def _same(src, monkeypatch):

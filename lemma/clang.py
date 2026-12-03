@@ -1,5 +1,4 @@
-"""Read CUDA with clang: the libclang library from PyPI (`libclang_tree`), or the clang
-program when LEMMA_CLANG names one or the library is not installed.
+"""Read CUDA with clang, through the libclang library from PyPI (`libclang_tree`).
 
 clang parses the candidate's text and reports a typed syntax tree: macros
 expanded, names resolved to their declarations, every implicit conversion
@@ -25,12 +24,8 @@ Every value carries its C type: "int", "uint", "bool", "float", "float*",
 """
 from __future__ import annotations
 
-import json
 import os
 import re
-import shutil
-import subprocess
-import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -93,16 +88,9 @@ class Unit:
     shapes: dict             # buffer -> declared layout, from `// lemma: shape NAME n n ...`
 
 
-def binary() -> str | None:
-    """The clang program, when LEMMA_CLANG names one or no libclang wheel is installed."""
-    if os.environ.get("LEMMA_CLANG"):
-        return os.environ["LEMMA_CLANG"]
-    return None if libclang_tree.available() else shutil.which("clang")
-
-
 def available() -> bool:
-    """Whether CUDA can be read: with the libclang wheel, or with the clang program."""
-    return binary() is not None or libclang_tree.available()
+    """Whether CUDA can be read: whether the libclang wheel loads."""
+    return libclang_tree.available()
 
 
 _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c++14",
@@ -160,32 +148,13 @@ def strip_comments(src: str) -> str:
 
 @lru_cache(maxsize=64)
 def _tree(src: str) -> dict:
-    clang = binary()
-    if clang is None:
-        if not libclang_tree.available():
-            raise Reject("clang is not installed, and this CUDA needs it to be read")
-        try:
-            return libclang_tree.tree(src, PRELUDE, _ARGS)
-        except libclang_tree.Unreadable as e:
-            raise Reject(f"clang: {e}") from None
-    with tempfile.TemporaryDirectory(prefix="lemma-clang-") as tmp:
-        with open(os.path.join(tmp, "prelude.h"), "w") as f:
-            f.write(PRELUDE)
-        with open(os.path.join(tmp, "candidate.cu"), "w") as f:
-            f.write(src)
-        try:
-            r = subprocess.run(
-                [clang, *_ARGS, "-fsyntax-only", "-include", "prelude.h", "-Xclang", "-ast-dump=json", "candidate.cu"],
-                cwd=tmp, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise Reject(f"could not run clang: {e}") from None
-    if r.returncode != 0:
-        first = next((line for line in r.stderr.splitlines() if "error" in line), r.stderr.strip()[:200])
-        raise Reject(f"clang: {first.strip()}")
+    """clang's syntax tree of the candidate, in the shape of `clang -ast-dump=json`."""
+    if not libclang_tree.available():
+        raise Reject("libclang is not installed, and this CUDA needs it to be read")
     try:
-        return json.loads(r.stdout)
-    except ValueError as e:
-        raise Reject(f"clang produced an unreadable syntax tree: {e}") from None
+        return libclang_tree.tree(src, PRELUDE, _ARGS)
+    except libclang_tree.Unreadable as e:
+        raise Reject(f"clang: {e}") from None
 
 
 def parse(src: str) -> Unit:

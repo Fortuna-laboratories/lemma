@@ -84,7 +84,7 @@ The script ends with `lemma doctor`, which you can run again any time (`uv run l
 $ uv run lemma doctor
   ✓ numpy  numpy 2.5.5
   ✓ cupy   cupy 14.2.0, NVIDIA GeForce RTX 5090, NVRTC compiled and ran a test kernel
-  ✓ clang  libclang 18.1.1 (from pip)
+  ✓ clang  libclang 18.1.1
   ✓ bend   bend 2.0.40 (/home/you/.bend/bin/bend)
   ✓ pi     pi 1.7.0, asking its default model
 ```
