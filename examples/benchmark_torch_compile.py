@@ -172,13 +172,30 @@ def lemma_run(case, data, device, warmups, variant, candidate_dir, suite="histor
     return results, details
 
 
-def torch_run(case, data, device, warmups, suite="historical", eager=False):
+TORCH_MODES = ("compile", "compile-reduce-overhead", "compile-max-autotune", "eager")
+
+
+def torch_run(case, data, device, warmups, suite="historical", mode="compile"):
+    """mode: "eager", or torch.compile with inductor's default mode or one of its
+    named modes. reduce-overhead and max-autotune replay CUDA graphs, which cut
+    the per-call launch and Python cost that dominates models this small."""
     import torch
 
     gpu = device == "gpu"
-    compiled = torch_models(suite)[case.name]
-    if not eager:
-        compiled = torch.compile(compiled, backend="inductor", fullgraph=True, dynamic=False)
+    model = torch_models(suite)[case.name]
+    if mode == "eager":
+        compiled = model
+    else:
+        options = {} if mode == "compile" else {"mode": mode.removeprefix("compile-")}
+        graphed = torch.compile(model, backend="inductor", fullgraph=True, dynamic=False, **options)
+        if options:
+            def compiled(*args):
+                # Each call is a new step: the previous output is no longer read,
+                # so the graph may reuse its memory.
+                torch.compiler.cudagraph_mark_step_begin()
+                return graphed(*args)
+        else:
+            compiled = graphed
 
     def transfer(*host):
         output = compiled(*(arg.to("cuda", non_blocking=True) for arg in host))
@@ -222,8 +239,9 @@ def main():
     parser.add_argument("--case", choices=[case.name for suite in SUITES for case in cases(suite)],
                         action="append",
                         help="run a selected architecture (repeatable)")
-    parser.add_argument("--torch", choices=("compile", "eager"), default="compile", dest="torch_mode",
-                        help="torch backend: time torch.compile (the default) or plain eager PyTorch")
+    parser.add_argument("--torch", choices=TORCH_MODES, default="compile", dest="torch_mode",
+                        help="torch backend: torch.compile in inductor's default mode (the default), "
+                             "in its reduce-overhead or max-autotune mode (CUDA graphs), or plain eager PyTorch")
     parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu")
     parser.add_argument("--warmups", type=int, default=10)
     parser.add_argument("--samples", type=int, default=51)
@@ -245,8 +263,9 @@ def main():
             torch.backends.cudnn.allow_tf32 = False
             if args.device == "gpu" and not torch.cuda.is_available():
                 parser.error("PyTorch cannot access CUDA")
+            mode = args.torch_mode.removeprefix("compile-") if args.torch_mode != "compile" else "default"
             print(f"PyTorch {torch.__version__}, " + ("eager" if args.torch_mode == "eager" else
-                                                         "backend=inductor, mode=default, fullgraph=True"))
+                                                         f"backend=inductor, mode={mode}, fullgraph=True"))
             if args.device == "gpu":
                 print(torch.cuda.get_device_name())
         else:
@@ -274,7 +293,7 @@ def main():
                                                  args.variant, args.candidate_dir, args.suite)
                 else:
                     results, details = torch_run(case, data, args.device, args.warmups, args.suite,
-                                                 eager=args.torch_mode == "eager")
+                                                 mode=args.torch_mode)
             except (OSError, ValueError, RuntimeError, AssertionError) as error:
                 print(f"{case.name:20} FAILED: {error}", flush=True)
                 failures.append(case.name)
