@@ -1,0 +1,77 @@
+input values: real[128,8,64]
+input layer_ln1: real[1024]
+input x: real[1,1024]
+input layer_v_weight: real[512,1024]
+input slot: real[128,1,1]
+input mask: real[1,128]
+input keys_b: real[128,8,32]
+input sin: real[1,32]
+input layer_k_weight: real[512,1024]
+input cos: real[1,32]
+input layer_q_weight: real[1024,1024]
+input keys_a: real[128,8,32]
+input layer_o_weight: real[1024,1024]
+input layer_ln2: real[1024]
+input layer_router: real[32,1024]
+def t0[v0:1, v1:1024] = x[0, v1] * x[0, v1]
+def t1[v0:1, v1:1] = sum[v2:1024](t0[0, v2])
+def t2[v0:1, v1:1] = t1[0, 0] * 0.0009765625
+def t3[v0:1, v1:1] = t2[0, 0] + 9.999999974752427e-07
+def t4[v0:1, v1:1] = sqrt(t3[0, 0])
+def t5[v0:1, v1:1024] = x[0, v1] / t4[0, 0]
+def t6[v0:1, v1:1024] = t5[0, v1] * layer_ln1[v1]
+def t7[v0:1, v1:512] = sum[v2:1024](layer_v_weight[v1, v2] * t6[0, v2])
+def t8[v0:1, v1:8, v2:64] = t7[0, v1 * 64 + v2]
+def t9[v0:128, v1:8, v2:64] = t8[0, v1, v2] - values[v0, v1, v2]
+def t10[v0:128, v1:8, v2:64] = slot[v0, 0, 0] * t9[v0, v1, v2]
+def ret5[v0:128, v1:8, v2:64] = values[v0, v1, v2] + t10[v0, v1, v2]
+def t11[v0:1, v1:512] = sum[v2:1024](layer_k_weight[v1, v2] * t6[0, v2])
+def t12[v0:1, v1:8, v2:64] = t11[0, v1 * 64 + v2]
+def t13[v0:1, v1:8, v2:32] = t12[0, v1, v2]
+def t14[v0:1, v1:8, v2:32] = t13[0, v1, v2] * sin[0, v2]
+def t15[v0:1, v1:8, v2:32] = t12[0, v1, v2 + 32]
+def t16[v0:1, v1:8, v2:32] = t15[0, v1, v2] * cos[0, v2]
+def t17[v0:1, v1:8, v2:32] = t16[0, v1, v2] + t14[0, v1, v2]
+def t18[v0:128, v1:8, v2:32] = t17[0, v1, v2] - keys_b[v0, v1, v2]
+def t19[v0:128, v1:8, v2:32] = slot[v0, 0, 0] * t18[v0, v1, v2]
+def ret4[v0:128, v1:8, v2:32] = keys_b[v0, v1, v2] + t19[v0, v1, v2]
+def t20[v0:1, v1:1024] = sum[v2:1024](layer_q_weight[v1, v2] * t6[0, v2])
+def t21[v0:1, v1:8, v2:2, v3:64] = t20[0, v1 * 128 + v2 * 64 + v3]
+def t22[v0:1, v1:8, v2:2, v3:32] = t21[0, v1, v2, v3]
+def t23[v0:1, v1:8, v2:2, v3:32] = t22[0, v1, v2, v3] * sin[0, v3]
+def t24[v0:1, v1:8, v2:2, v3:32] = t21[0, v1, v2, v3 + 32]
+def t25[v0:1, v1:8, v2:2, v3:32] = t24[0, v1, v2, v3] * cos[0, v3]
+def t26[v0:1, v1:8, v2:2, v3:32] = t25[0, v1, v2, v3] + t23[0, v1, v2, v3]
+def t27[v0:8, v1:2, v2:1, v3:128] = sum[v4:32](t26[0, v0, v1, v4] * ret4[v3, v0, v4])
+def t28[v0:1, v1:8, v2:32] = t15[0, v1, v2] * sin[0, v2]
+def t29[v0:1, v1:8, v2:32] = t13[0, v1, v2] * cos[0, v2]
+def t30[v0:1, v1:8, v2:32] = t29[0, v1, v2] - t28[0, v1, v2]
+def t31[v0:128, v1:8, v2:32] = t30[0, v1, v2] - keys_a[v0, v1, v2]
+def t32[v0:128, v1:8, v2:32] = slot[v0, 0, 0] * t31[v0, v1, v2]
+def ret3[v0:128, v1:8, v2:32] = keys_a[v0, v1, v2] + t32[v0, v1, v2]
+def t33[v0:1, v1:8, v2:2, v3:32] = t24[0, v1, v2, v3] * sin[0, v3]
+def t34[v0:1, v1:8, v2:2, v3:32] = t22[0, v1, v2, v3] * cos[0, v3]
+def t35[v0:1, v1:8, v2:2, v3:32] = t34[0, v1, v2, v3] - t33[0, v1, v2, v3]
+def t36[v0:8, v1:2, v2:1, v3:128] = sum[v4:32](t35[0, v0, v1, v4] * ret3[v3, v0, v4])
+def t37[v0:8, v1:2, v2:1, v3:128] = t36[v0, v1, 0, v3] + t27[v0, v1, 0, v3]
+def t38[v0:8, v1:2, v2:1, v3:128] = t37[v0, v1, 0, v3] * 0.015625
+def t39[v0:8, v1:2, v2:1, v3:128] = t38[v0, v1, 0, v3] + mask[0, v3]
+def t40[v0:8, v1:2, v2:1, v3:1] = max[v4:128](init=t39[v0, v1, 0, 0], t39[v0, v1, 0, v4])
+def t41[v0:8, v1:2, v2:1, v3:128] = t39[v0, v1, 0, v3] - t40[v0, v1, 0, 0]
+def t42[v0:8, v1:2, v2:1, v3:128] = exp(t41[v0, v1, 0, v3])
+def t43[v0:8, v1:2, v2:1, v3:1] = sum[v4:128](t42[v0, v1, 0, v4])
+def t44[v0:8, v1:2, v2:1, v3:128] = t42[v0, v1, 0, v3] / t43[v0, v1, 0, 0]
+def t45[v0:1, v1:8, v2:2, v3:64] = sum[v4:128](t44[v1, v2, 0, v4] * ret5[v4, v1, v3])
+def t46[v0:1, v1:1024] = t45[0, v1 // 128, v1 // 64 % 2, v1 % 64]
+def t47[v0:1, v1:1024] = sum[v2:1024](layer_o_weight[v1, v2] * t46[0, v2])
+def t48[v0:1, v1:1024] = t47[0, v1] * 0.2199999988079071
+def ret0[v0:1, v1:1024] = x[0, v1] + t48[0, v1]
+def t49[v0:1, v1:1024] = ret0[0, v1] * ret0[0, v1]
+def t50[v0:1, v1:1] = sum[v2:1024](t49[0, v2])
+def t51[v0:1, v1:1] = t50[0, 0] * 0.0009765625
+def t52[v0:1, v1:1] = t51[0, 0] + 9.999999974752427e-07
+def t53[v0:1, v1:1] = sqrt(t52[0, 0])
+def t54[v0:1, v1:1024] = ret0[0, v1] / t53[0, 0]
+def ret1[v0:1, v1:1024] = t54[0, v1] * layer_ln2[v1]
+def ret2[v0:1, v1:32] = sum[v2:1024](layer_router[v1, v2] * ret1[0, v2])
+output ret0, ret1, ret2, ret3, ret4, ret5

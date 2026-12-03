@@ -1,11 +1,18 @@
 """The mixture-of-experts model of examples/granite.py at toy size, against an independent NumPy model."""
+import os
+from pathlib import Path
+import shutil
+
 import numpy as np
 import pytest
 
 import lemma as lm
+from lemma import clang
 import lemma.nn.functional as F
 from examples.granite import Granite, highest
 from examples.granite_weights import Config, random_weights
+
+from conftest import HAVE_BEND
 
 CONFIG = Config(vocab=37, width=24, layers=2, heads=6, kv_heads=2, hidden=10, experts=7, chosen=3)
 TOKENS = [3, 14, 15, 9, 2, 6]
@@ -149,3 +156,34 @@ def test_lookups_in_tables_of_any_shape(rng):
     np.testing.assert_array_equal(lm.tensor(scores).pick(lm.tensor(index[:, 0])).numpy(), scores[[0, 1], index[:, 0]])
     with pytest.raises(ValueError, match="must begin with"):
         lm.tensor(scores).pick(lm.tensor(index[:1]))
+
+
+@pytest.mark.skipif(not HAVE_BEND or clang.binary() is None, reason="admission needs Bend and clang")
+def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
+    """The CUDA next to examples/granite.py, for the real widths and vocabulary: every unit of the
+    decode path finds its candidate (so the traced specifications still have the shipped hashes)
+    and Bend derives its claim."""
+    shipped = Path(__file__).resolve().parents[1] / "examples/.lemma"
+    cache = Path(os.environ["LEMMA_CACHE"])
+    for unit in ("arrive", "attend_decode", "experts", "logits"):
+        for candidate in shipped.glob(f"{unit}-*/candidate.cu"):
+            (cache / candidate.parent.name).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
+    monkeypatch.delenv("LEMMA_DTYPE", raising=False)
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+
+    config = Config(layers=1)
+    weights = random_weights(Config(vocab=32, layers=1), seed=3)
+    table = np.zeros((config.vocab, config.width), dtype=np.float32)
+    table[:32] = weights["model.embed_tokens.weight"]
+    weights["model.embed_tokens.weight"] = table
+    model = Granite(config, weights)
+    model.decode(7, 0, model.empty_cache(128))
+    units = {"arrive": (model.arrive(128), 1), "attend_decode": (model.blocks[0][1], 7),
+             "experts": (model.blocks[0][2], 3), "logits": (model.logits, 2)}
+    for name, (unit, launches) in units.items():
+        for kernel in unit.kernels.values():
+            assert kernel.status == "verified", f"{name}: {kernel.detail}"
+            assert (shipped / Path(kernel.dir).name / "candidate.cu").is_file()
+            assert f"{launches} kernels" in kernel.detail
+    assert len(model.blocks[0][1].last.ir.defs) == 61 and len(model.blocks[0][2].last.ir.defs) == 18

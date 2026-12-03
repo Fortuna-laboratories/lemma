@@ -1,0 +1,16 @@
+input head_embedding: real[49152,1024]
+input token: index[1] < 49152
+input positions_cos: real[128,32]
+input position: index[1] < 128
+input positions_sin: real[128,32]
+input positions_causal: real[128,128]
+input positions_slots: real[128,128]
+def t0[v0:1, v1:1024] = head_embedding[token[0], v1]
+def ret0[v0:1, v1:1024] = t0[0, v1] * 12.0
+def ret1[v0:1, v1:32] = positions_cos[position[0], v1]
+def ret2[v0:1, v1:32] = positions_sin[position[0], v1]
+def ret3[v0:1, v1:128] = positions_causal[position[0], v1]
+def t1[v0:1, v1:128] = positions_slots[position[0], v1]
+def t2[v0:128] = t1[0, v0]
+def ret4[v0:128, v1:1, v2:1] = t2[v0]
+output ret0, ret1, ret2, ret3, ret4

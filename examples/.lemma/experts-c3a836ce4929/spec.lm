@@ -1,0 +1,25 @@
+input z: real[1,1024]
+input layer_gate_up: real[32,1024,1024]
+input chosen: index[1,8] < 32
+input layer_down: real[32,1024,512]
+input scores: real[1,32]
+input x: real[1,1024]
+def t0[v0:1, v1:8, v2:1024] = sum[v3:1024](layer_gate_up[chosen[0, v1], v2, v3] * z[0, v3])
+def t1[v0:1, v1:8, v2:512] = t0[0, v1, v2 + 512]
+def t2[v0:1, v1:8, v2:512] = t0[0, v1, v2]
+def t3[v0:1, v1:8, v2:512] = -t2[0, v1, v2]
+def t4[v0:1, v1:8, v2:512] = exp(t3[0, v1, v2])
+def t5[v0:1, v1:8, v2:512] = 1.0 + t4[0, v1, v2]
+def t6[v0:1, v1:8, v2:512] = t2[0, v1, v2] / t5[0, v1, v2]
+def t7[v0:1, v1:8, v2:512] = t6[0, v1, v2] * t1[0, v1, v2]
+def t8[v0:1, v1:8, v2:1024] = sum[v3:512](layer_down[chosen[0, v1], v2, v3] * t7[0, v1, v3])
+def t9[v0:1, v1:8] = scores[0, chosen[0, v1]]
+def t10[v0:1, v1:1] = max[v2:8](init=t9[0, 0], t9[0, v2])
+def t11[v0:1, v1:8] = t9[0, v1] - t10[0, 0]
+def t12[v0:1, v1:8] = exp(t11[0, v1])
+def t13[v0:1, v1:1] = sum[v2:8](t12[0, v2])
+def t14[v0:1, v1:8] = t12[0, v1] / t13[0, 0]
+def t15[v0:1, v1:1024] = sum[v2:8](t14[0, v2] * t8[0, v2, v1])
+def t16[v0:1, v1:1024] = t15[0, v1] * 0.2199999988079071
+def ret[v0:1, v1:1024] = x[0, v1] + t16[0, v1]
+output ret
