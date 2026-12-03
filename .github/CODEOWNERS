@@ -1,0 +1,15 @@
+# Default: everything is Trusted Computing Base (Tier 2) and requires maintainer review.
+* @Francesco215
+
+# Tier 1: Untrusted proof search, Bend lemma libraries, and false-negative regression tests.
+# Soundness is enforced mechanically by Bend (`bend --check-only`) under `LEMMA_STRICT=1`
+# plus the static audit in `scripts/check_tier1_pr.py`.
+/lemma/autoprove.py
+/lemma/normal.py
+/lemma/algebra.py
+/lemma/sumproof.py
+/lemma/glue.py
+/lemma/loop_glue.py
+/lemma/bend/Lemmas.bend
+/lemma/bend/LoopLemmas.bend
+/tests/false_negatives/

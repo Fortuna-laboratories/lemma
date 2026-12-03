@@ -1,0 +1,147 @@
+name: Tier 1 PR Notify
+
+on:
+  workflow_run:
+    workflows: ["Tier 1 Verifier"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  label-and-notify:
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verdict artifact
+        uses: actions/github-script@v7
+        id: verdict
+        with:
+          script: |
+            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.payload.workflow_run.id,
+            });
+            const match = artifacts.data.artifacts.find(a => a.name === 'tier1-verdict');
+            if (!match) {
+              core.setFailed('tier1-verdict artifact not found');
+              return;
+            }
+            const dl = await github.rest.actions.downloadArtifact({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              artifact_id: match.id,
+              archive_format: 'zip',
+            });
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+            fs.writeFileSync('/tmp/verdict.zip', Buffer.from(dl.data));
+            execFileSync('unzip', ['-o', '/tmp/verdict.zip', '-d', '/tmp/verdict']);
+            const data = JSON.parse(fs.readFileSync('/tmp/verdict/verdict.json', 'utf8'));
+            core.setOutput('pr_number', String(data.pr_number));
+            core.setOutput('head_sha', String(data.head_sha));
+            core.setOutput('tier', String(data.tier));
+            core.setOutput('tier1_eligible', String(data.tier1_eligible));
+
+      - name: Label PR and notify maintainer
+        uses: actions/github-script@v7
+        env:
+          NOTIFY_HANDLE: ${{ vars.TIER1_NOTIFY_HANDLE || 'Francesco215' }}
+        with:
+          script: |
+            const prNumber = Number('${{ steps.verdict.outputs.pr_number }}');
+            const expectedSha = '${{ steps.verdict.outputs.head_sha }}';
+            const tier = '${{ steps.verdict.outputs.tier }}';
+            const eligible = '${{ steps.verdict.outputs.tier1_eligible }}' === 'true';
+
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.data.state !== 'open') {
+              core.info(`PR #${prNumber} is not open; skipping.`);
+              return;
+            }
+            if (pr.data.head.sha !== expectedSha) {
+              core.info(`PR #${prNumber} head moved since verification; skipping.`);
+              return;
+            }
+
+            // Defense in depth: re-verify changed file list directly from GitHub API.
+            const tier1Exact = new Set([
+              'lemma/autoprove.py',
+              'lemma/normal.py',
+              'lemma/algebra.py',
+              'lemma/sumproof.py',
+              'lemma/glue.py',
+              'lemma/loop_glue.py',
+              'lemma/bend/Lemmas.bend',
+              'lemma/bend/LoopLemmas.bend',
+            ]);
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            const filenames = files.map(f => f.filename);
+            const allTier1 = filenames.length > 0 && filenames.every(name =>
+              tier1Exact.has(name) ||
+              (name.startsWith('tests/false_negatives/') && name.endsWith('.py'))
+            );
+
+            const isTier1Verified = tier === '1' && eligible && allTier1;
+            const label = isTier1Verified ? 'tier-1-verified' : 'tier-2-tcb-review';
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              labels: [label],
+            });
+
+            // Avoid posting duplicate notifications for the same commit SHA.
+            const marker = `<!-- lemma-tier-verdict:${expectedSha} -->`;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            if (comments.some(c => c.body && c.body.includes(marker))) {
+              core.info(`Already notified for ${expectedSha}; skipping comment.`);
+              return;
+            }
+
+            const notifyHandle = (process.env.NOTIFY_HANDLE || 'Francesco215').replace(/^@/, '');
+            const fileList = filenames.map(f => `- \`${f}\``).join('\n');
+            const body = isTier1Verified
+              ? [
+                  marker,
+                  `@${notifyHandle} **Tier 1 PR ready for review** (\`${expectedSha.slice(0, 7)}\`)`,
+                  '',
+                  '- Touches only untrusted prover / Bend lemma / `tests/false_negatives/` files',
+                  '- Passed static soundness audit (`scripts/check_tier1_pr.py` from base branch)',
+                  '- Passed `LEMMA_STRICT=1` Bend soundness & proof suite',
+                  '',
+                  '**Changed files:**',
+                  fileList,
+                ].join('\n')
+              : [
+                  marker,
+                  `@${notifyHandle} **Tier 2 (TCB) PR — manual security audit required** (\`${expectedSha.slice(0, 7)}\`)`,
+                  '',
+                  'This PR passed CI tests, but modifies files outside the Tier 1 untrusted prover boundary.',
+                  '',
+                  '**Changed files:**',
+                  fileList,
+                ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body,
+            });
+            core.info(`Labeled PR #${prNumber} as ${label} and notified @${notifyHandle}.`);

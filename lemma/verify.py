@@ -219,7 +219,13 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     if not os.environ.get("LEMMA_QUIET"):
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
     if kernel.status == "rejected":
-        raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
+        raise Rejected(
+            f"{fn.__name__}: {kernel.detail}\n"
+            f"Artifacts saved in {d}. If you believe this is a verifier false negative "
+            "(valid, equivalent code that Lemma could not prove), please open a Tier 1 PR "
+            "with a fix and regression test — see CONTRIBUTING.md.",
+            kernel,
+        )
 
 
 def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:

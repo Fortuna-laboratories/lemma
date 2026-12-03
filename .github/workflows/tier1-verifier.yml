@@ -1,0 +1,82 @@
+name: Tier 1 Verifier
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest
+
+      - name: Install Bend 2
+        run: |
+          curl -fsSL https://bend-lang.com/install.sh | sh
+          echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Bend is available
+        run: bend version
+
+      - name: Run Tier 1 classification and static soundness audit (from base branch)
+        id: tier
+        run: |
+          git show "origin/${{ github.base_ref }}:scripts/check_tier1_pr.py" > /tmp/check_tier1_pr.py
+          python /tmp/check_tier1_pr.py \
+            --base "origin/${{ github.base_ref }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Run strict Bend soundness & proof gate (LEMMA_STRICT=1)
+        env:
+          PYTHONPATH: .
+          LEMMA_STRICT: "1"
+          LEMMA_DEVICE: cpu
+          LEMMA_LLM: "0"
+        run: |
+          pytest \
+            tests/false_negatives \
+            tests/test_tier1_pr_checker.py \
+            tests/test_kernel_claim.py \
+            tests/test_loop_claim.py \
+            tests/test_autoprove.py \
+            tests/test_normal.py \
+            tests/test_prove.py \
+            tests/test_fold_soundness.py \
+            tests/test_specialization_soundness.py \
+            -q
+
+      - name: Write verdict artifact
+        run: |
+          mkdir -p /tmp/verdict
+          cat > /tmp/verdict/verdict.json <<EOF
+          {
+            "pr_number": ${{ github.event.pull_request.number }},
+            "head_sha": "${{ github.event.pull_request.head.sha }}",
+            "tier": "${{ steps.tier.outputs.tier }}",
+            "tier1_eligible": "${{ steps.tier.outputs.tier1_eligible }}"
+          }
+          EOF
+
+      - name: Upload verdict artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier1-verdict
+          path: /tmp/verdict/verdict.json
+          retention-days: 1
