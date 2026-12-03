@@ -62,7 +62,8 @@ class _Expander:
             # their siblings were reordered. v0, ... are reserved for free axes.
             var = f"j{depth}"
             body = self._expr(x.body, {**env, x.var: core.IVar(var)}, depth + 1)
-            return type(x)(var, x.size, body, self._expr(x.init, env, depth))
+            size = core.map_size(x.size, lambda n: self._index(n, env))
+            return type(x)(var, size, body, self._expr(x.init, env, depth))
         if isinstance(x, core.Select):
             return core.Select(self._index(x.i, env), self._index(x.j, env),
                                self._expr(x.a, env, depth), self._expr(x.b, env, depth))
@@ -139,7 +140,7 @@ class _Prover:
             proof = self._term(left.body, right.body, axes + [var])
             if proof is None:
                 return None
-            size = self.emitter.i(core.IConst(left.size))
+            size = self.emitter.i(core.size_expr(left.size))
             return (f"Lem.sum_cong(~R, ~{self.emitter.combine(left)}, ~({self.render(left.init)}), "
                     f"~(+{var} => {self.render(left.body)}), ~(+{var} => {self.render(right.body)}), "
                     f"~(+{var} => {proof}), {size})")

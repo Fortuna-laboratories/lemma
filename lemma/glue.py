@@ -149,7 +149,7 @@ class _Glue:
                 return None
             return (f"K.sum_ext(~R, ~{em.combine(x)}, ~({em.e(x.init, a)}), ~({em.e(x.init, b)}), "
                     f"~(+{x.var} => {em.e(x.body, a)}), ~(+{x.var} => {em.e(x.body, b)}), "
-                    f"~({pi or '{==}'}), ~(+{x.var} => {pb or '{==}'}), {em.i(core.IConst(x.size))})")
+                    f"~({pi or '{==}'}), ~(+{x.var} => {pb or '{==}'}), {em.i(core.size_expr(x.size))})")
         return None
 
     def lemma(self, key, vars, lhs, rhs, body):

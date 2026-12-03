@@ -207,7 +207,7 @@ class _Emitter:
             return self.operation(x, self.e(x.a, side))
         if isinstance(x, core.Reduction):
             return (f"P.sum(~R, ~{self.combine(x)}, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
-                    f"{self.i(IConst(x.size))})")
+                    f"{self.i(core.size_expr(x.size))})")
         raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
 
     def read(self, name: str, idx: list[str], side: str) -> str:
@@ -362,6 +362,16 @@ def _wellformed(p: Program, side: str) -> None:
             if x.name not in FN_CODE:
                 fail(f"unknown function {x.name!r}")
             walk(x.a, env)
+        elif type(x) in (Sum, core.Max) and not isinstance(x.size, int):
+            # The first `size` terms, where `size` is an index expression over the variables
+            # outside the reduction. The variable ranges below the largest size, so every
+            # term any element counts is in bounds. With no terms the value is `init`, in the
+            # interpreter and in the model alike.
+            if not isinstance(x.size, core.IExpr):
+                fail(f"reduction size {x.size!r}")
+            count = span(x.size, env)
+            walk(x.init, env)
+            walk(x.body, {**env, x.var: (0, count[1] - 1) if count is not None and count[1] > 0 else None})
         elif type(x) in (Sum, core.Max):
             # An empty maximum has no value: the interpreter and the model disagree on it.
             size = natural(x.size, "reduction size", 1 if isinstance(x, core.Max) else 0)
@@ -479,7 +489,7 @@ def _block_lengths(p: Program) -> set[int]:
             walk(x.a, sums)
         elif isinstance(x, core.Reduction):
             walk(x.init, sums)
-            walk(x.body, sums + [(x.size, x.var)] if isinstance(x, Sum) else sums)
+            walk(x.body, sums + [(x.size, x.var)] if isinstance(x, Sum) and isinstance(x.size, int) else sums)
 
     for d in p.defs:
         walk(d.body, [])
@@ -551,7 +561,11 @@ def _match(p: Expr, x: Expr, holes: set, sub: dict, alpha: dict, ranges: dict) -
         return (_match_i(p.i, x.i, holes, sub, alpha, ranges) and _match_i(p.j, x.j, holes, sub, alpha, ranges)
                 and _match(p.a, x.a, holes, sub, alpha, ranges) and _match(p.b, x.b, holes, sub, alpha, ranges))
     if isinstance(p, core.Reduction):
-        return (p.size == x.size and _match(p.init, x.init, holes, sub, alpha, ranges)
+        if isinstance(p.size, int) or isinstance(x.size, int):
+            same = p.size == x.size
+        else:
+            same = _match_i(p.size, x.size, holes, sub, alpha, ranges)
+        return (same and _match(p.init, x.init, holes, sub, alpha, ranges)
                 and _match(p.body, x.body, holes, sub, {**alpha, p.var: x.var}, ranges))
     return False
 
@@ -738,10 +752,16 @@ class _Reifier:
                 self.fail(d, f"unknown function {x.name!r}")
             return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here)}}}"
         if isinstance(x, core.Reduction) and type(x) in (Sum, core.Max):
-            least = 1 if isinstance(x, core.Max) else 0     # an empty maximum has no value
-            if type(x.size) is not int or not least <= x.size < MAX_LITERAL:
-                self.fail(d, f"reduction over {x.size!r} elements")
-            return (f"K.{type(x).__name__}{{{self.index(d, IConst(x.size), scope)}, "
+            if isinstance(x.size, core.IExpr):
+                # The first `size` terms: the size is read in the scope outside the reduction,
+                # as K.Sum and K.Max read it, and with no terms the value is `init`.
+                size = self.index(d, x.size, scope)
+            else:
+                least = 1 if isinstance(x, core.Max) else 0     # an empty maximum has no value
+                if type(x.size) is not int or not least <= x.size < MAX_LITERAL:
+                    self.fail(d, f"reduction over {x.size!r} elements")
+                size = self.index(d, IConst(x.size), scope)
+            return (f"K.{type(x).__name__}{{{size}, "
                     f"{self.expr(d, x.init, scope, here)}, {self.expr(d, x.body, [x.var] + scope, here)}}}")
         if isinstance(x, Select):
             return (f"K.Sel{{{self.index(d, x.i, scope)}, {self.index(d, x.j, scope)}, "

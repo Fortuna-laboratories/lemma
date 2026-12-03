@@ -340,7 +340,7 @@ def _inlined(p, name, given, depth=6):
             return expand(d.body, dict(zip(d.vars, at)), left - 1)
         if isinstance(x, core.Reduction):
             v = next(fresh)
-            return type(x)(v, x.size, expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
+            return type(x)(v, core.map_size(x.size, idx), expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
         if isinstance(x, (core.Add, core.Mul)):
             return type(x)(expand(x.a, m, left), expand(x.b, m, left))
         if isinstance(x, core.Neg):

@@ -93,7 +93,7 @@ class _Normalizer:
         em = self.em
         body, pb = self.norm(x.body, axes + [x.var])
         init, pi = self.norm(x.init, axes)
-        size, combine = em.i(core.IConst(x.size)), em.combine(x)
+        size, combine = em.i(core.size_expr(x.size)), em.combine(x)
 
         def f(e):
             return f"~(+{x.var} => {self.render(e)})"
@@ -139,6 +139,8 @@ class _Normalizer:
         inner = outer.body
         if not (isinstance(inner, core.Sum) and inner.init == core.ZERO and outer.init == core.ZERO):
             return outer, None
+        if not (isinstance(outer.size, int) and isinstance(inner.size, int)):
+            return outer, None           # a varying number of terms is not a sum taken in blocks
         turned = self.exchange(outer, axes)
         if turned is not None:
             return turned
@@ -219,6 +221,8 @@ class _Normalizer:
         such index grouped that way and the proof, or None when there is none."""
         inner = outer.body
         a, b, c, r = outer.size, inner.size, outer.var, inner.var
+        if not (isinstance(a, int) and isinstance(b, int)):
+            return None
         em = self.em
         stride = IBin("*", IVar(c), IConst(b))
         u = "grouped"
@@ -285,6 +289,8 @@ class _Normalizer:
         not of this form."""
         inner = outer.body
         r, b, c, a = outer.var, outer.size, inner.var, inner.size
+        if not (isinstance(a, int) and isinstance(b, int)):
+            return None
         em = self.em
         stride = IBin("*", IVar(c), IConst(b))
         lanes, blocks = IBin("+", IVar(r), stride), IBin("+", stride, IVar(r))
@@ -417,7 +423,8 @@ def _rename(x, depth: int):
     def g(x, m, depth):
         if isinstance(x, core.Reduction):
             var = f"j{depth}"
-            return type(x)(var, x.size, g(x.body, {**m, x.var: IVar(var)}, depth + 1), g(x.init, m, depth))
+            size = core.map_size(x.size, lambda n: core.subst_i(n, m))
+            return type(x)(var, size, g(x.body, {**m, x.var: IVar(var)}, depth + 1), g(x.init, m, depth))
         if isinstance(x, core.Const):
             return x
         if isinstance(x, core.Read):

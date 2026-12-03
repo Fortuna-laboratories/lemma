@@ -104,9 +104,13 @@ class Fn(Expr):
 
 @dataclass(frozen=True, slots=True)
 class Reduction(Expr):
-    """Fold a bounded index range from an initial value."""
+    """Fold a bounded index range from an initial value: `var` runs over 0 .. size - 1.
+
+    `size` is a literal, or an index expression over the variables in scope outside the
+    reduction: `sum[j: t + 1](...)` adds the first t + 1 terms, a different number for each
+    t. It never mentions `var` itself."""
     var: str
-    size: int
+    size: "int | IExpr"
     body: Expr
     init: Expr
 
@@ -138,6 +142,21 @@ class Rand(Expr):
 
 
 ZERO, ONE = Const(0.0), Const(1.0)
+
+
+def literal(size) -> "int | IExpr":
+    """A reduction's size in its one spelling: an int when it is a constant."""
+    return size.value if isinstance(size, IConst) else size
+
+
+def size_expr(size) -> IExpr:
+    """A reduction's size as an index expression."""
+    return IConst(size) if isinstance(size, int) else size
+
+
+def map_size(size, f) -> "int | IExpr":
+    """Apply `f` to a size that is an index expression; a literal stays as it is."""
+    return size if isinstance(size, int) else literal(f(size))
 
 
 # Smart constructors.  They only drop additions of 0 and multiplications by
@@ -276,7 +295,7 @@ def subst(e: Expr, m: dict[str, IExpr]) -> Expr:
         return Fn(e.name, subst(e.a, m))
     if isinstance(e, Reduction):
         inner = {k: v for k, v in m.items() if k != e.var} if e.var in m else m
-        return type(e)(e.var, e.size, subst(e.body, inner), subst(e.init, m))
+        return type(e)(e.var, map_size(e.size, lambda n: subst_i(n, m)), subst(e.body, inner), subst(e.init, m))
     if isinstance(e, Select):
         return Select(subst_i(e.i, m), subst_i(e.j, m), subst(e.a, m), subst(e.b, m))
     if isinstance(e, Rand):
@@ -309,7 +328,7 @@ def map_reads(e, fr, fi):
         if isinstance(x, Fn):
             return Fn(x.name, g(x.a))
         if isinstance(x, Reduction):
-            return type(x)(x.var, x.size, g(x.body), g(x.init))
+            return type(x)(x.var, map_size(x.size, gi), g(x.body), g(x.init))
         if isinstance(x, Select):
             return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
         if isinstance(x, Rand):
@@ -376,7 +395,11 @@ def ints_of(e: Expr) -> set[int]:
         elif isinstance(x, (Neg, Fn)):
             g(x.a)
         elif isinstance(x, Reduction):
-            out.add(x.size); g(x.body); g(x.init)
+            if isinstance(x.size, int):
+                out.add(x.size)
+            else:
+                gi(x.size)
+            g(x.body); g(x.init)
         elif isinstance(x, Select):
             gi(x.i); gi(x.j); g(x.a); g(x.b)
         elif isinstance(x, Rand):
@@ -404,7 +427,8 @@ def canon(d: Def) -> Def:
         if isinstance(x, Reduction):
             init = g(x.init, m)
             v = fresh()
-            return type(x)(v, x.size, g(x.body, {**m, x.var: IVar(v)}), init)
+            size = map_size(x.size, lambda n: subst_i(n, m))
+            return type(x)(v, size, g(x.body, {**m, x.var: IVar(v)}), init)
         if isinstance(x, Const):
             return x
         if isinstance(x, Read):
@@ -464,9 +488,9 @@ def pe(e: Expr, prec: int = 0) -> str:
     if isinstance(e, Fn):
         return f"{e.name}({pe(e.a)})"
     if isinstance(e, Max):
-        return f"max[{e.var}:{e.size}](init={pe(e.init)}, {pe(e.body)})"
+        return f"max[{e.var}:{pi(size_expr(e.size))}](init={pe(e.init)}, {pe(e.body)})"
     if isinstance(e, Sum):
-        head = f"sum[{e.var}:{e.size}]({pe(e.body)})"
+        head = f"sum[{e.var}:{pi(size_expr(e.size))}]({pe(e.body)})"
         if e.init != ZERO:
             return f"({pe(e.init, 1)} + {head})" if prec > 0 else f"{pe(e.init, 1)} + {head}"
         return head
@@ -552,9 +576,19 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
         if len(idx) != arr.ndim:
             raise ValueError(f"{name} has {arr.ndim} axes, read with {len(idx)} indices")
         vals = tuple(gi(x, depth) for x in idx)
+        # Inside a reduction over the first `size` terms, the terms past an element's own
+        # size are computed and thrown away: only the terms that count must be in bounds.
+        counted = None
+        for m in masks:
+            counted = m if counted is None else counted & m
+        clipped = []
         for v, n in zip(vals, arr.shape):
-            if xp.any(xp.asarray(v) < 0) or xp.any(xp.asarray(v) >= n):
+            v = xp.asarray(v)
+            outside = (v < 0) | (v >= n)
+            if xp.any(outside if counted is None else outside & counted):
                 raise IndexError(f"out-of-bounds read of {name}")
+            clipped.append(v if counted is None else xp.clip(v, 0, max(n - 1, 0)))
+        vals = tuple(clipped)
         return arr[vals] if vals else arr[()]
 
     def gi(x: IExpr, depth: int):
@@ -591,6 +625,30 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
         if isinstance(x, Fn):
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 return _elementary(x.name, g(x.a, depth), xp, dtype)
+        if isinstance(x, Reduction) and not isinstance(x.size, int):
+            # The first `size` terms, a different number for each element in scope: every
+            # element is given the terms of the longest one, and its own are picked out.
+            init = g(x.init, depth)
+            sizes = xp.asarray(gi(x.size, depth))
+            if xp.any(sizes < 0):
+                raise IndexError("a reduction over a negative number of terms")
+            longest = int(sizes.max()) if sizes.size else 0
+            if longest == 0:
+                return init
+            var = xp.arange(longest, dtype=xp.intp).reshape((longest,) + (1,) * depth)
+            counted = var < sizes
+            saved = ienv.get(x.var)
+            ienv[x.var] = var
+            masks.append(counted)
+            r = xp.asarray(g(x.body, depth + 1), dtype=dtype)
+            masks.pop()
+            if saved is None:
+                del ienv[x.var]
+            else:
+                ienv[x.var] = saved
+            if isinstance(x, Max):
+                return xp.fmax(init, xp.fmax.reduce(xp.where(counted, r, -xp.inf), axis=0))
+            return init + xp.where(counted, r, dtype(0)).sum(axis=0)
         if isinstance(x, Reduction):
             init = g(x.init, depth)
             saved = ienv.get(x.var)
@@ -616,6 +674,7 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
         raise TypeError(x)
 
     rank = len(d.vars)
+    masks: list = []            # which terms count, for each reduction over a varying number of terms being evaluated
     ienv: dict[str, np.ndarray] = {
         v: xp.arange(n, dtype=xp.intp).reshape((n,) + (1,) * k)
         for k, (v, n) in enumerate(zip(d.vars, d.shape))
@@ -648,24 +707,56 @@ def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 # --------------------------------------------------------------------------
 
 
-def cost_expr(e: Expr) -> int:
+def iupper(e: IExpr, ranges: dict[str, int], bounds: dict | None = None) -> int:
+    """The largest value an index expression can take when each variable v is below
+    ranges[v] and each index input is below its bound. An estimate from above."""
+    if isinstance(e, IVar):
+        return max(ranges[e.name] - 1, 0)
+    if isinstance(e, IConst):
+        return e.value
+    if isinstance(e, IBin):
+        a, b = iupper(e.a, ranges, bounds), iupper(e.b, ranges, bounds)
+        if e.op == "+":
+            return a + b
+        if e.op == "*":
+            return a * b
+        if e.op == "//":
+            return a // e.b.value if isinstance(e.b, IConst) and e.b.value > 0 else a
+        if e.op == "%":
+            return min(a, b - 1) if b > 0 else a
+        raise ValueError(e.op)
+    if isinstance(e, IRead):
+        bound = (bounds or {}).get(e.tensor)
+        if bound is None:
+            raise ValueError(f"index tensor {e.tensor} has no bound")
+        return max(bound - 1, 0)
+    raise TypeError(e)
+
+
+def cost_expr(e: Expr, ranges: dict[str, int] | None = None, bounds: dict | None = None) -> int:
+    """Scalar operations of one element. A reduction over a varying number of terms is
+    counted at its longest."""
+    ranges = ranges or {}
     if isinstance(e, (Const,)):
         return 0
     if isinstance(e, (Read, Rand)):
         return 1
     if isinstance(e, (Add, Mul)):
-        return 1 + cost_expr(e.a) + cost_expr(e.b)
+        return 1 + cost_expr(e.a, ranges, bounds) + cost_expr(e.b, ranges, bounds)
     if isinstance(e, (Neg, Fn)):
-        return 1 + cost_expr(e.a)
+        return 1 + cost_expr(e.a, ranges, bounds)
     if isinstance(e, Reduction):
-        return cost_expr(e.init) + e.size * (1 + cost_expr(e.body))
+        n = e.size if isinstance(e.size, int) else iupper(e.size, ranges, bounds)
+        return cost_expr(e.init, ranges, bounds) + n * (1 + cost_expr(e.body, {**ranges, e.var: n}, bounds))
     if isinstance(e, Select):
-        return 1 + cost_expr(e.a) + cost_expr(e.b)
+        return 1 + cost_expr(e.a, ranges, bounds) + cost_expr(e.b, ranges, bounds)
     raise TypeError(e)
 
 
 def cost(p: Program) -> int:
-    return sum(int(np.prod(d.shape, dtype=np.int64)) * max(1, cost_expr(d.body)) for d in p.defs)
+    bounds = {i.name: i.bound for i in p.inputs if i.kind == "index"}
+    return sum(int(np.prod(d.shape, dtype=np.int64)) * max(1, cost_expr(d.body, dict(zip(d.vars, d.shape)), bounds))
+               for d in p.defs)
 
 
 # --------------------------------------------------------------------------
@@ -794,7 +885,7 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
             if isinstance(x, Sum) and x.size == 1:
                 return add(g(x.init, m), g(x.body, {**m, x.var: IConst(0)}))
             inner = {k: v for k, v in m.items() if k != x.var}
-            return type(x)(x.var, x.size, g(x.body, inner), g(x.init, m))
+            return type(x)(x.var, map_size(x.size, lambda n: gi(n, m)), g(x.body, inner), g(x.init, m))
         if isinstance(x, Select):
             i, j = gi(x.i, m), gi(x.j, m)
             if i == j:
@@ -826,7 +917,7 @@ def map_index(e: Expr, f) -> Expr:
     if isinstance(e, Fn):
         return Fn(e.name, map_index(e.a, f))
     if isinstance(e, Reduction):
-        return type(e)(e.var, e.size, map_index(e.body, f), map_index(e.init, f))
+        return type(e)(e.var, map_size(e.size, f), map_index(e.body, f), map_index(e.init, f))
     if isinstance(e, Select):
         return Select(f(e.i), f(e.j), map_index(e.a, f), map_index(e.b, f))
     if isinstance(e, Rand):
