@@ -85,6 +85,8 @@ RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyT
 
 `torch.compile` and PyTorch eager run the twin in `examples/torch_qwen.py`, with the same fixed-length cache as Lemma; the `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.03 and 1.95 ms per token, 3.19 and 3.11 ms for the prompt). Hugging Face is `transformers` with its own growing cache. The naive lowering is not proved against anything: it is the specification itself, one launch per tensor.
 
+Measured again the same way after inputs and outputs got index lists in the proof format, which leaves the CUDA text as it was: decode 1.89 ms against 1.95 for `torch.compile`, prompt pass 3.68 against 3.11. The same within noise.
+
 **Decode.** One token is one row through the network, so the work is reading the weights: 60 MB per block and 545 MB for the output layer, 2 GB per token. What matters is the order of the sum. The first proved kernels had a lane add 32 consecutive terms, so the lanes of a row read places 128 bytes apart at each step, and they read at about 1 TB/s. With the thread on the fast index, neighbouring lanes read neighbouring floats, which is how cuBLAS reads: the output layer takes 0.33 ms for its 545 MB, 1.67 TB/s, where cuBLAS takes 0.34. That form needed the prover to exchange two sums.
 
 How decode got here, per token: 3.76 ms with all of attention in one block of 1,024 threads, where a single thread's 128-term loops set the pace (64 microseconds per layer); 2.54 ms with attention spread over many blocks (25 microseconds); 2.18 ms with neighbouring lanes reading neighbouring weights; 1.87 ms with launches handed straight to the driver. The GPU is now the limit: the host queues a token's 219 launches in 1.2 ms.
