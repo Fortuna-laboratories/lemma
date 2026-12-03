@@ -282,21 +282,17 @@ def test_while_and_tail_recursion_prove_the_same_input_output_function(monkeypat
 
 
 @pytest.mark.skipif(not gpu.available(), reason='needs CUDA')
-def test_structured_control_on_gpu(monkeypatch, rng):
+def test_a_loop_that_stays_a_loop_does_not_reach_the_gpu(monkeypatch, rng):
+    """A recurrence is not read as equations yet, so no LLM writes its CUDA and Lemma writes
+    none: with the GPU asked for the call raises, on a machine that has one."""
     monkeypatch.setenv('LEMMA_DEVICE', 'gpu')
     no_flat(monkeypatch)
     f = lm.compile(filter_rows, model="test/model", effort="high")
-    a = rng.normal(size=(11, 3))
-    out = f(lm.tensor(a), lm.ones(3))
-    assert f.last.device is not None
-    state = np.ones(3)
-    for got, row in zip(out, a, strict=True):
-        state = state * 0.5 + row
-        close(got, state)
+    with pytest.raises(verify.Rejected, match="loops"):
+        f(lm.tensor(rng.normal(size=(11, 3))), lm.ones(3))
     g = lm.compile(until_small, model="test/model", effort="high")
-    steps, value = g(lm.tensor(33.))
-    close(steps, 6)
-    close(value, 33. / 64)
+    with pytest.raises(verify.Rejected, match="loops"):
+        g(lm.tensor(33.))
 
 
 def test_local_recursion_lifts_captured_tensor(monkeypatch):

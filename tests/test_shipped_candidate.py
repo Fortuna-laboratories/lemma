@@ -74,3 +74,32 @@ def test_verified_adam_step_at_large_common_logit_offsets(device, monkeypatch, c
             # At a bias of 1000, one float32 ulp is roughly 6e-5.
             expected = w - opt.lr * g / (np.abs(g) + opt.eps)
             np.testing.assert_allclose(p.numpy(), expected, rtol=0, atol=5e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None or not gpu.available(), reason="needs Bend, CuPy and a CUDA GPU")
+def test_training_state_stays_on_the_gpu_between_steps(monkeypatch, candidate_cache, capsys):
+    """The weights and the moments a step returns are read in place by the next step, and
+    come back to the host only when asked for, with the values the interpreter gives. A
+    loss an earlier step returned is not overwritten by a later one. The CUDA is the
+    candidate shipped for the example: no other text reaches the GPU here."""
+    def run(device):
+        monkeypatch.setenv("LEMMA_DEVICE", device)
+        lm.manual_seed(0)
+        demo = runpy.run_path(os.path.join(EXAMPLES, "untyped.py"))
+        assert demo["step"].status == "verified", demo["step"].last.detail
+        return demo, [demo["step"](demo["x"], demo["y"]) for _ in range(3)]
+
+    ref, ref_losses = run("cpu")
+    demo, losses = run("gpu")
+    step, model, opt = demo["step"], demo["model"], demo["opt"]
+    assert isinstance(step.last.executor, gpu.GpuProgram), step.last.detail
+    for t in (model.l1.weight, model.l2.bias, opt.m[0], opt.b1t, losses[0], losses[-1]):
+        assert t._v.device is not None and t._v._data is None      # nothing downloaded yet
+    for got, want in zip(losses, ref_losses, strict=True):
+        np.testing.assert_allclose(got.item(), want.item(), rtol=2e-4, atol=2e-5)
+    for name in ("l1", "l2"):
+        for got, want in ((getattr(model, name).weight, getattr(ref["model"], name).weight),
+                          (getattr(model, name).bias, getattr(ref["model"], name).bias)):
+            np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-4)
+    for got, want in ((opt.m[0], ref["opt"].m[0]), (opt.v[1], ref["opt"].v[1]), (opt.b2t, ref["opt"].b2t)):
+        np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-5)
