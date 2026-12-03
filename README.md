@@ -12,7 +12,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
-    <img src="docs/speedup-light.svg" alt="Median FP32 latency for six benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit. The tables below give the timings." width="640">
+    <img src="docs/speedup-light.svg" alt="Median FP32 latency for nine benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit. The tables below give the timings." width="640">
   </picture>
 </p>
 
@@ -198,10 +198,15 @@ These times include uploading the input and weights and bringing the output back
 
 ### Inference benchmarks
 
-Median latency in milliseconds on an RTX 5090, in FP32. Each timed call ends when the next token ID reaches the host. The eight small models and layers at batch size 1 are left out: their kernels take a few microseconds, so the time per call there measures each framework's host-side overhead more than the GPU code. [`examples/benchmark_torch_compile.py`](examples/benchmark_torch_compile.py) still times them.
+Median latency in milliseconds on an RTX 5090, in FP32, at batch size 1. For the three small models, inputs and weights are already on the GPU; Lemma returns the output to the host, while JAX and PyTorch leave it on the GPU and synchronize. For Qwen and Granite each timed call ends when the next token ID reaches the host.
+
+Five smaller models and layers are left out: the MNIST MLP, a linear readout, a residual MLP, an attention pool and a temporal convolution. In PyTorch their GPU kernels take 1 to 6 microseconds a call, so those timings mostly measure each framework's per-call host overhead. The three kept here run 20 to 41 microseconds of kernels a call. [`examples/benchmark_torch_compile.py`](examples/benchmark_torch_compile.py) still times all of them.
 
 | Model | Workload | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
 |---|---|---:|---:|---:|---:|
+| LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 | 0.090 |
+| Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 | 0.101 |
+| Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 | 0.097 |
 | Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 | 2.13 |
 | | 24-token prompt | 3.29 | 3.10 | 4.87 | **2.78** |
 | Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.74 | 2.31 | 6.31 | **2.12** |
