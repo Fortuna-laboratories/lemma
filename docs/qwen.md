@@ -26,7 +26,7 @@ New in the library for this: `Tensor.unflatten`, `F.embedding`, `F.silu` and `F.
 
 ## The CUDA and its proof
 
-For each unit an LLM (Claude, here) wrote CUDA for the whole function. The front end reads it back into equations, Bend derives the claim that they equal the specification's, and that text is what runs. [Candidates](../examples/.lemma/), in the directories `arrive-*`, `decode-*`, `logits-*`, `embed-*` and `block-*`.
+For each unit Claude wrote CUDA for the whole function, in an interactive session: over a day, with a profiler and many attempts, and with the changes to the verifier listed below made so that it could prove them. `lm.compile` did not ask its proposer for these kernels, and what it would find on its own has not been measured. The front end reads the CUDA back into equations, Bend derives the claim that they equal the specification's, and that text is what runs. [Candidates](../examples/.lemma/), in the directories `arrive-*`, `decode-*`, `logits-*`, `embed-*` and `block-*`.
 
 | Unit | Tensors in the specification | Launches, naive → LLM |
 |---|---:|---:|

@@ -213,27 +213,29 @@ Median ms per call on the RTX 5090, FP32, with the input and weights already on 
 
 ### Example: a real pretrained transformer
 
-[Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B), 494M parameters, with the weights from Hugging Face. The compiled unit is one transformer block: all 24 layers are the same Lemma code, so the LLM writes CUDA for one block, Bend proves it once, and every layer runs it. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
+[Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B), 494M parameters, with the weights from Hugging Face. The compiled unit is one transformer block: all 24 layers are the same Lemma code, so the CUDA for one block is written once, Bend proves it once, and every layer runs it. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
 
-| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
+| Test done on a 5090 | Lemma, CUDA written in a session | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|
 | Generating, per token | **1.88 ms** | 1.95 ms | 5.05 ms | 4.97 ms |
 | Reading a 24-token prompt | 3.29 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
 
-Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
+Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without that CUDA, Lemma's own naive lowering takes 24 ms per token.
 
-The CUDA here was written by Claude: 219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The LLM's CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
+**These kernels did not come from the compiler.** `lm.compile` did not ask its proposer for them: Claude wrote them in an interactive session, over a day, with a profiler and many attempts, and the verifier was extended along the way so that it could prove them. Bend proves each one and that text is what runs, so the table shows what proved CUDA reaches on this model. What the compiler finds on its own here has not been measured.
+
+219 kernel launches per token instead of 1,720. [The model](examples/qwen.py) · [The CUDA](examples/.lemma/decode-c09f7328d604/candidate.cu) · [Benchmark](examples/benchmark_qwen.py) · [How it works and where the time goes](docs/qwen.md)
 
 ### Example: a pretrained mixture of experts
 
 [Granite 3.1 1B-A400M](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-base) from IBM, 1.33B parameters: every block has 32 experts and a router that picks 8 of them for each token. Picking the 8 highest scores happens in Python between two compiled functions, and the experts are read by their numbers like rows of an embedding. Lemma generates exactly the tokens that Hugging Face's own implementation generates.
 
-| Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
+| Test done on a 5090 | Lemma, CUDA written in a session | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|
 | Generating, per token | 2.74 ms | **2.31 ms** | 6.31 ms | 11.7 ms |
 | Reading a 24-token prompt | 13.7 ms | **5.37 ms** | 6.89 ms | 19.1 ms |
 
-Here `torch.compile` is ahead. Reading a prompt applies all 32 experts to every token, in two kernels that are not yet written as tiled matrix products. [The model](examples/granite.py) · [The LLM's CUDA](examples/.lemma/experts-c3a836ce4929/candidate.cu) · [Benchmark](examples/benchmark_granite.py) · [How it works and where the time goes](docs/granite.md)
+Here `torch.compile` is ahead. Reading a prompt applies all 32 experts to every token, in two kernels that are not yet written as tiled matrix products. As for Qwen, this CUDA was written by Claude in an interactive session and proved by Bend; the compiler's proposer was not asked for it. [The model](examples/granite.py) · [The CUDA](examples/.lemma/experts-c3a836ce4929/candidate.cu) · [Benchmark](examples/benchmark_granite.py) · [How it works and where the time goes](docs/granite.md)
 
 ## Open problems
 
