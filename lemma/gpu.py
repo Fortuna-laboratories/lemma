@@ -9,6 +9,7 @@ from .core import Program
 BLOCK = 256
 _TO_DEVICE, _TO_HOST = 1, 2          # cudaMemcpyKind
 _CHUNK = 16384                       # elements staged before their upload is started
+_DIRECT = 1 << 22                    # an input of this many elements is not mirrored on the host
 _ABSENT = object()
 
 
@@ -44,31 +45,56 @@ class Resident:
 
 class _Packed:
     """Buffers of one element type, side by side in a single device allocation,
-    with a page-locked host mirror. One copy moves all of them."""
+    with a page-locked host mirror. One copy moves all of them.
 
-    def __init__(self, cp, sizes: dict[str, int], dtype):
+    The buffers named in `direct` have no place in the mirror: they are the large
+    inputs, a model's weights, which reach the device once, straight from the
+    array they are in (`put`). A mirror of them would be a second copy of the
+    model in host memory, and page-locked. They lie after the mirrored buffers."""
+
+    def __init__(self, cp, sizes: dict[str, int], dtype, direct=frozenset()):
         self.cp, self.dtype = cp, np.dtype(dtype)
+        self.direct = frozenset(direct) & set(sizes)
         self.offset, total = {}, 0
         for name, n in sizes.items():
-            self.offset[name] = total
-            total += n
+            if name not in self.direct:
+                self.offset[name] = total
+                total += n
+        self.mirrored = total
+        for name, n in sizes.items():
+            if name in self.direct:
+                self.offset[name] = total
+                total += n
         self.sizes, self.total = dict(sizes), total
         self.nbytes = total * self.dtype.itemsize
         # A kernel never sees a null pointer, even for an empty program interface.
         self.device = cp.empty(max(total, 1), dtype=self.dtype)
-        self.pinned = cp.cuda.alloc_pinned_memory(max(self.nbytes, self.dtype.itemsize))
-        self.host = np.frombuffer(self.pinned, dtype=self.dtype, count=max(total, 1))
+        self.pinned = cp.cuda.alloc_pinned_memory(max(self.mirrored, 1) * self.dtype.itemsize)
+        self.host = np.frombuffer(self.pinned, dtype=self.dtype, count=max(self.mirrored, 1))
         self.views = {name: self.device[off:off + sizes[name]] for name, off in self.offset.items()}
 
     def slot(self, name: str) -> np.ndarray:
+        if name in self.direct:
+            raise KeyError(f"{name} has no host mirror")
         off = self.offset[name]
         return self.host[off:off + self.sizes[name]]
 
+    def put(self, name: str, values: np.ndarray) -> None:
+        """Copy a buffer without a mirror to the device, from the array it is in. The
+        copy has finished when this returns; the caller sees to it that nothing queued
+        on the device still reads the old contents."""
+        source = np.ascontiguousarray(values, dtype=self.dtype).reshape(-1)
+        if source.size != self.sizes[name]:
+            raise ValueError(f"{name}: {source.size} elements for a buffer of {self.sizes[name]}")
+        item = self.dtype.itemsize
+        self.cp.cuda.runtime.memcpy(self.device.data.ptr + self.offset[name] * item, source.ctypes.data,
+                                    source.size * item, _TO_DEVICE)
+
     def copy(self, kind: int, span: tuple[int, int] | None = None, stream: int | None = None) -> None:
-        """Move the elements in `span` (all of them by default) to the device or back.
-        With a `stream` the copy is only queued there: the host mirror is page-locked,
-        so it must stay as it is until that stream has caught up."""
-        lo, hi = (0, self.total) if span is None else span
+        """Move the mirrored elements in `span` (all of them by default) to the device or
+        back. With a `stream` the copy is only queued there: the host mirror is
+        page-locked, so it must stay as it is until that stream has caught up."""
+        lo, hi = (0, self.mirrored) if span is None else span
         if hi > lo:
             item = self.dtype.itemsize
             src, dst = self.host.ctypes.data + lo * item, self.device.data.ptr + lo * item
@@ -137,7 +163,8 @@ class GpuProgram:
 
         read = {r for _, args, *_ in self.launches for r in args} | set(prog.outputs)
         self.inputs = [i for i in prog.inputs if i.name in read]
-        self.reals = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind != "index"}, np.float32)
+        self.reals = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind != "index"}, np.float32,
+                             direct={i.name for i in self.inputs if core._size(i.shape) >= _DIRECT})
         self.indices = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind == "index"}, np.int32)
         self.results = _Packed(cp, {name: produced[name] for name in prog.outputs if name in produced}, np.float32)
         self.scratch = _Packed(cp, {name: n for name, n in produced.items() if name not in self.results.sizes},
@@ -207,7 +234,8 @@ class GpuProgram:
         for name in self.prog.outputs:   # an output that is an input passed straight through
             if name not in out:
                 kind = self.reals if name in self.reals.sizes else self.indices
-                out[name] = kind.slot(name).astype(np.float32)
+                held = np.asarray(self.uploaded[name]).reshape(-1) if name in kind.direct else kind.slot(name)
+                out[name] = held.astype(np.float32)
         return out
 
     def resident(self, inputs: dict) -> dict:
@@ -278,6 +306,12 @@ class GpuProgram:
             if self.pending is not None:  # the host mirror may still be on its way to the device
                 self.pending.synchronize()
                 self.pending = None
+            if i.name in pack.direct:
+                # A large input: no mirror. Nothing queued may still be reading the buffer.
+                self.cp.cuda.get_current_stream().synchronize()
+                pack.put(i.name, np.asarray(given))
+                self.uploaded[i.name] = given
+                continue
             a = np.asarray(given)
             if i.kind == "index" and i.bound is not None and a.size and (a.min() < 0 or a.max() >= i.bound):
                 raise IndexError(f"input {i.name}: values must be in [0, {i.bound})")

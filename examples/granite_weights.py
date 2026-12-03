@@ -3,13 +3,14 @@
 Shared by the Lemma model (examples/granite.py) and its PyTorch twin
 (examples/torch_granite.py), so both start from the same float32 values.
 """
+from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
+import struct
 
 import numpy as np
-
-from examples.qwen_weights import read_safetensors
 
 REPO = "ibm-granite/granite-3.1-1b-a400m-base"
 
@@ -95,13 +96,50 @@ def find_weights() -> list[str]:
     return [str(f) for f in found]
 
 
-def read_weights(files=None) -> dict[str, np.ndarray]:
-    """Every tensor of the checkpoint as float32, under the model's current names."""
-    out = {}
-    for path in files or find_weights():
-        for name, values in read_safetensors(path).items():
-            for old, new in RENAMED.items():
-                if name.endswith(old):
-                    name = name[:-len(old)] + new
-            out[name] = values
-    return out
+class Checkpoint(Mapping):
+    """The tensors of the checkpoint's safetensors files as float32, under the model's
+    current names. A tensor is widened when it is read and is not kept: the model is 5.3 GB
+    in float32, and a reader that held all of it beside the model's own copy would take
+    twice that of host memory.
+
+    A safetensors file is eight bytes of header length, a JSON header, then the raw
+    tensors. The checkpoint stores bfloat16, which is the upper half of a float32: widening
+    it is exact."""
+
+    def __init__(self, files):
+        self.entries = {}
+        for path in files:
+            with open(path, "rb") as f:
+                (length,) = struct.unpack("<Q", f.read(8))
+                header = json.loads(f.read(length))
+            data = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + length)
+            for name, entry in header.items():
+                if name == "__metadata__":
+                    continue
+                for old, new in RENAMED.items():
+                    if name.endswith(old):
+                        name = name[:-len(old)] + new
+                self.entries[name] = (data, entry)
+
+    def __getitem__(self, name):
+        data, entry = self.entries[name]
+        lo, hi = entry["data_offsets"]
+        raw = data[lo:hi]
+        if entry["dtype"] == "BF16":
+            values = (raw.view("<u2").astype(np.uint32) << 16).view(np.float32)
+        elif entry["dtype"] == "F32":
+            values = np.array(raw.view("<f4"))
+        else:
+            raise ValueError(f"{name}: unsupported dtype {entry['dtype']}")
+        return values.reshape(entry["shape"])
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+
+def read_weights(files=None) -> Checkpoint:
+    """The checkpoint, read one tensor at a time."""
+    return Checkpoint(files or find_weights())
