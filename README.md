@@ -211,6 +211,8 @@ We tested eight small models and layers at batch size 1, plus Qwen2.5-0.5B and G
 | Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.74 | **2.31** | 6.31 |
 | | 24-token prompt | 13.7 | **5.37** | 6.89 |
 
+Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with profiling. These benchmarks used that CUDA after Bend verified it. The `lm.compile` proposer was not used for either model, so the timings do not measure what it finds on its own. [Qwen details](docs/qwen.md) · [Granite details](docs/granite.md)
+
 ## Open problems
 
 - A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,800 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.

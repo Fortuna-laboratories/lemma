@@ -29,7 +29,7 @@ New in the library for this: `F.routed_linear`, a linear layer picked by index f
 
 ## The CUDA and its proof
 
-As for Qwen, Claude wrote CUDA for each whole function; the front end reads it back into equations and Bend derives the claim that they equal the specification's. [Candidates](../examples/.lemma/), in the directories `arrive-b67d*`, `attend_decode-*`, `experts-*`, `logits-0f4e*` and `logits-c79f*`, `embed-361c*` and `attend-*`.
+As for Qwen, Claude wrote CUDA for each whole function in an interactive session; `lm.compile` did not ask its proposer for it, and what it would find on its own has not been measured. The front end reads the CUDA back into equations and Bend derives the claim that they equal the specification's. [Candidates](../examples/.lemma/), in the directories `arrive-b67d*`, `attend_decode-*`, `experts-*`, `logits-0f4e*` and `logits-c79f*`, `embed-361c*` and `attend-*`.
 
 | Unit | Tensors in the specification | Launches, naive → LLM |
 |---|---:|---:|
