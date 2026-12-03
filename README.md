@@ -157,8 +157,8 @@ Median ms per call on the RTX 5090, FP32, with the input and weights already on 
 
 | Test done on a 5090 | Lemma | `torch.compile` | PyTorch eager | Hugging Face |
 |---|---:|---:|---:|---:|
-| Generating, per token | **1.87 ms** | 1.95 ms | 5.05 ms | 4.99 ms |
-| Reading a 24-token prompt | 3.66 ms | **3.11 ms** | 4.96 ms | 5.78 ms |
+| Generating, per token | **1.89 ms** | 1.95 ms | 5.08 ms | 5.06 ms |
+| Reading a 24-token prompt | 3.36 ms | **3.11 ms** | 4.91 ms | 5.75 ms |
 
 Generating a token is mostly reading 2 GB of weights, and the proved kernels read them as fast as cuBLAS does. Reading a whole prompt is a matrix product, where PyTorch is still ahead. Without the LLM's CUDA, Lemma's own naive lowering takes 24 ms per token.
 
@@ -166,7 +166,7 @@ The CUDA here was written by Claude: 219 kernel launches per token instead of 1,
 
 ## Open problems
 
-- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,550 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
+- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,800 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
 - Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: the prover knows that a number is its quotient times the divisor plus its remainder, and little else about them.
 - Verified autodiff: proving an optimized backward pass equals the gradient of the spec.
 - Above the kernel: fusion across ops and memory planning.
@@ -175,5 +175,5 @@ The CUDA here was written by Claude: 219 kernel launches per token instead of 1,
 
 ## Next experiment
 
-A tiled matrix multiplication is now read and proved, over a row of strips and over a two-dimensional grid of tiles: tiles of both operands in shared memory, a barrier inside the loop over tiles, threads addressed by the row and column of their lane ([how](docs/qwen.md)). At 24 tokens it is slower than the kernels above. The next step is tensors sharded across devices, which have the same shape: device c holds positions `c * b + r`.
+A tiled matrix multiplication is now read and proved, over a row of strips and over a two-dimensional grid of tiles: tiles of both operands in shared memory, a barrier inside the loop over tiles, threads addressed by the row and column of their lane, and several outputs kept in each thread's own array ([how](docs/qwen.md)). One product of the prompt pass now runs that way. At 256 rows, timed alone, it takes 103 microseconds where cuBLAS takes 68 to 90; a prompt that long has not been run yet. The next step is tensors sharded across devices, which have the same shape: device c holds positions `c * b + r`.
  
