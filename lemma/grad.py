@@ -112,11 +112,14 @@ def _rename(e: Expr, vars: tuple[str, ...]) -> tuple[Expr, tuple[str, ...], dict
     return body, tuple(m[v].name for v in vars), m
 
 
-def backward(loss: Tensor, *, check: bool = False) -> None:
+def backward(loss: Tensor, *, check: bool = False, _gate=None) -> None:
     """Accumulate d loss / d p into p.grad for every parameter p the loss depends on.
 
     A parameter is a tensor held by an `nn.Module`. With check=True, compare
     two forward directional derivatives before committing the new gradients.
+    `_gate` is for the test suite (`lemma.gradproof.backward`): it is handed
+    this pass's gradients and a record of how they were made before they are
+    committed, and may raise.
     """
     if loss.shape != () or loss.kind != "real":
         raise ValueError("backward() needs a real scalar")
@@ -152,16 +155,26 @@ def backward(loss: Tensor, *, check: bool = False) -> None:
     root = loss._v
     if check:
         from .gradcheck import check_backward
+    trace = None
+    if _gate is not None:
+        from . import gradproof
+        trace = gradproof.Trace()
+
+    def proved(updates):
+        if _gate is not None:
+            _gate(root, cells, updates, trace)
     if root.name in cells:                       # d p / d p = 1
         p = cells[root.name]
         one = Tensor(build((), lambda: core.ONE, []))
         if check:
             check_backward(root, cells, {root.name: one._v})
+        proved({root.name: one._v})
         p.grad = one if p.grad is None else p.grad + one
         return
     if not visit(root):
         if check:
             check_backward(root, cells, {})
+        proved({})
         return
     want = {n for n, b in needs.items() if b}
     values = {v.name: v for v in order}
@@ -184,6 +197,8 @@ def backward(loss: Tensor, *, check: bool = False) -> None:
             return e
 
         s = build(gs[0].shape, f, gs)
+        if trace is not None:
+            trace.totals[name] = (list(gs), s)
         grads[name] = [s]
         return s
 
@@ -197,14 +212,19 @@ def backward(loss: Tensor, *, check: bool = False) -> None:
         shadow.vars, shadow.body, shadow.parents, shadow.data = vars, body, v.parents, v.data
         found: list = []
         adjoints(body, core.ONE, (), want, found)
+        made = []
         for read, adj, binders in found:
             target = values[read.tensor]
-            grads.setdefault(read.tensor, []).append(
-                _contribution(shadow, gout, read, adj, binders, target))
+            contribution = _contribution(shadow, gout, read, adj, binders, target)
+            grads.setdefault(read.tensor, []).append(contribution)
+            made.append((read, adj, binders, contribution))
+        if trace is not None:
+            trace.steps.append((v, vars, body, gout, made))
 
     updates = {name: total(name) for name in grads if name in cells}
     if check:
         check_backward(root, cells, updates)
+    proved(updates)
     for name, g in updates.items():
         p = cells[name]
         t = Tensor(g)
