@@ -185,7 +185,7 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 lines.append(failure)
                 break
             generated, own = True, False
-            lines.append(f"proposed by the LLM (attempt {asked} of {budget})")
+            lines.append(f"proposed by {llm.name()} (attempt {asked} of {budget})")
         kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
         certificate = _candidate(kernel, d, src, device, lines, own=own)
         if kernel.status == "verified":

@@ -156,19 +156,31 @@ Structured IR:
 def command() -> list[str]:
     """The pi command a proposal is asked with: print mode, no tools, nothing saved.
     pi picks the provider and model it is set up with; LEMMA_LLM_MODEL overrides the model."""
-    argv = ["pi", "-p", "--no-tools", "--no-session"]
+    # No context files, extensions or skills either: the model sees only the prompt.
+    argv = ["pi", "-p", "--no-tools", "--no-session", "--no-context-files", "--no-extensions", "--no-skills"]
     if os.environ.get("LEMMA_LLM_MODEL"):
         argv += ["--model", os.environ["LEMMA_LLM_MODEL"]]
-    return argv
+    # pi puts piped input before its first prompt, so the long prompt goes on stdin.
+    return argv + ["--", "Answer the request above exactly as it asks."]
+
+
+def name() -> str:
+    """Who wrote a proposal, for report.txt."""
+    model = os.environ.get("LEMMA_LLM_MODEL")
+    return f"pi ({model})" if model else "pi"
 
 
 def _request(prompt):
     # Run in an empty directory, so the agent finds no project to read.
     with tempfile.TemporaryDirectory() as work:
-        reply = subprocess.run(
-            command(), input=prompt, text=True, cwd=work, capture_output=True, check=True,
-            timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
-        ).stdout.strip()
+        try:
+            reply = subprocess.run(
+                command(), input=prompt, text=True, cwd=work, capture_output=True, check=True,
+                timeout=float(os.environ.get("LEMMA_LLM_TIMEOUT", 300)),      # seconds a proposal may take
+            ).stdout.strip()
+        except subprocess.CalledProcessError as e:
+            # pi says why on stderr: no sign-in, an unknown model, a provider error.
+            raise ValueError(f"pi failed ({e.returncode}): {(e.stderr or '').strip()[-500:]}") from e
     # Models asked for bare code often wrap it in one Markdown fence anyway.
     lines = reply.splitlines()
     if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
