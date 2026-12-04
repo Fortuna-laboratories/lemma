@@ -582,7 +582,7 @@ class _Lower:
         x = args[0]
         if not isinstance(x, Ten) or len(tagged) != 1 or tagged[0] is not x:
             raise Unsupported(f"{op} with a prefix as an operand")
-        if op in ("neg", "sqrt", "exp", "log", "relu"):
+        if op in ("neg", "sqrt", "exp", "log", "relu", "step"):
             return dict(x.lengths)
         if op in ("linear", "affine"):
             if x.tensor.ndim - 1 in x.lengths:

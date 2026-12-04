@@ -26,6 +26,7 @@ def benchmark(fn, inputs, synchronize=lambda: None):
 
 def reference_layer(weights):
     import lemma as lm
+    from examples.transformer import TransformerLayer
 
     head, features = weights["q"].shape
     layer = TransformerLayer(features, head, weights["up"].shape[0])
@@ -60,6 +61,17 @@ def lemma_run(inputs, weights, model, effort):
     # the first call and stay on the device, since the arrays a tensor holds never change.
     host = benchmark(run, list(inputs))
     print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, host input/outputs, weights on the GPU): {host:.4f} ms")
+    # The kernels alone: the input already on the device, the result left there.
+    program = kernel.executor
+    stream = program.cp.cuda.get_current_stream()
+
+    def launches(_):
+        for launch, grid, block, views, _names in program.calls:
+            launch(grid, block, views)
+        stream.synchronize()
+
+    alone = benchmark(launches, list(inputs))
+    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, kernel alone, data on the device): {alone:.4f} ms")
     return first
 
 
@@ -136,6 +148,7 @@ def jax_run(inputs, weights):
     import jax.numpy as jnp
     import lemma as lm
     from examples.jax_benchmark import configure
+    from examples.transformer import replay
 
     device = configure()
 
