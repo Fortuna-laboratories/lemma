@@ -315,6 +315,20 @@ def test_a_wrong_cumulative_sum_is_refused(what, rng, strict):
     assert not r.ok and r.claim is None
 
 
+@needs_bend
+def test_a_refused_carried_loop_is_explained_with_its_recurrence(rng, strict):
+    """What the LLM reads after a refusal names the equation that failed and shows the
+    recurrence its CUDA was read as, not the IR's own objects."""
+    from lemma import verify
+    spec = cumsum_spec()
+    candidate, _ = kernels.lift(kernel(CARRIED.replace("float s = 0.0f;", "float s = 1.0f;")), spec)
+    r = prove.check(spec, candidate)
+    assert not r.ok
+    said = verify._explain(spec, candidate, r)
+    assert said and "Scan(" not in said and "Prev(" not in said
+    assert "Your CUDA, as read back:" in said and "where  def " in said and "recur(row 0:" in said
+
+
 # -- through lm.compile ---------------------------------------------------------------------------
 
 SAVED = Path(__file__).parent.parent / "examples" / "proposals" / "recurrence"

@@ -376,11 +376,22 @@ def _explain(spec, cand, r, limit=2000) -> str | None:
                 "output and every tensor you named after the spec is taken as given, so the right side must "
                 "reach the left by algebra alone (associativity, commutativity, distributivity, the usual "
                 "laws of exp, log, recip and relu): no inequalities, no floating-point reasoning.\n"
-                f"The spec:  {core.print_def(theirs)[:limit]}\n"
-                f"Your CUDA, as read back:  {core.print_def(mine)[:limit]}")
+                f"The spec:  {_shown(spec, theirs, limit)}\n"
+                f"Your CUDA, as read back:  {_shown(cand, mine, limit)}")
     if r.output:
         parts.append("Bend said (end of its message):\n" + r.output[-limit:])
     return "\n\n".join(parts) or None
+
+
+def _shown(p, d, limit) -> str:
+    """A definition as text, followed by the recurrences it reads: those are not written out
+    in it (a value carried through a loop is a tensor of its own, `recur(...)`)."""
+    defs = {x.name: x for x in p.defs}
+    lines = [core.print_def(d)[:limit]]
+    for name in dict.fromkeys(core.reads_of(d.body)):
+        if name in defs and isinstance(defs[name].body, core.Scan):
+            lines.append("    where  " + core.print_def(defs[name])[:limit])
+    return "\n".join(lines)
 
 
 def _inlined(p, name, given, depth=6):
@@ -396,8 +407,8 @@ def _inlined(p, name, given, depth=6):
         if isinstance(x, core.Read):
             at = tuple(map(idx, x.idx))
             d = defs.get(x.tensor)
-            if d is None or x.tensor in given or left == 0:
-                return core.Read(x.tensor, at)
+            if d is None or x.tensor in given or left == 0 or isinstance(d.body, core.Scan):
+                return core.Read(x.tensor, at)          # a recurrence is read, not written out
             return expand(d.body, dict(zip(d.vars, at)), left - 1)
         if isinstance(x, core.Reduction):
             v = next(fresh)
