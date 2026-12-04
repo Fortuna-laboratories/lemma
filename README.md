@@ -23,7 +23,7 @@
 
 ```bash
 # Code to install lemma
-pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+pip install "lemma[cuda] @ git+https://github.com/Fortuna-laboratories/lemma"
 ```
 
 ## The idea: LLMs as stochastic compilers

@@ -25,7 +25,7 @@ dev = ["pytest>=8"]
 lemma = "lemma.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/Francesco215/lemma"
+Homepage = "https://github.com/Fortuna-laboratories/lemma"
 
 [tool.hatch.build.targets.wheel]
 packages = ["lemma"]
