@@ -2,7 +2,8 @@
 
 Two functions over the rows of x, [rows, channels]: `cumsum`, every running total written
 as its own sum, and `smooth`, a running filter that carries its state through a Python
-loop. A call is timed host to host: the input goes up, the rows come down."""
+loop. A call is timed twice: the kernel alone, with the data already on the device, and
+host to host, where the input goes up and the rows come down."""
 import argparse
 import statistics
 import time
@@ -63,6 +64,16 @@ def lemma_run(name, inputs, state, model, effort):
     fixed = {"state": state} if "state" in names else {}
     whole = benchmark(lambda x: program({"x": x, **fixed}), list(inputs))
     print(f"Lemma {name}, CUDA written by the LLM ({inputs.dtype}, host input, one host buffer out): {whole:.4f} ms")
+    # The kernels alone: the input already on the device, the result left there.
+    stream = program.cp.cuda.get_current_stream()
+
+    def launches(_):
+        for launch, grid, block, views, _names in program.calls:
+            launch(grid, block, views)
+        stream.synchronize()
+
+    alone = benchmark(launches, list(inputs))
+    print(f"Lemma {name}, CUDA written by the LLM ({inputs.dtype}, kernel alone, data on the device): {alone:.4f} ms")
     return first
 
 
@@ -105,6 +116,9 @@ def torch_run(name, inputs, state):
                 result = out
                 host = benchmark(host_to_host, host_inputs)
                 print(f"{kind} {name}, {label} ({inputs.dtype}, host input/outputs): {host:.4f} ms")
+                device_inputs = [x.cuda() for x in host_inputs]
+                alone = benchmark(lambda x: f(x, held), device_inputs, torch.cuda.synchronize)
+                print(f"{kind} {name}, {label} ({inputs.dtype}, kernel alone, data on the device): {alone:.4f} ms")
     return result
 
 
