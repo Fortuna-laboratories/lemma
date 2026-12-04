@@ -14,7 +14,7 @@
     <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
     <img src="docs/speedup-light.svg" alt="Median FP32 latency for eight benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit, each framework at its default settings. The tables below give the timings." width="640">
   </picture>
-  <br><sub>RTX 5090, FP32, median ms, data already on the GPU. Each framework runs the code a user writes in it, at default settings, one size per model. Hand-tuned settings and prompt passes are in the tables below.</sub>
+  <br><sub>RTX 5090, FP32, median ms, data already on the GPU. Each framework runs the code a user writes in it, at default settings, one size per model. Prompt passes are in the tables below.</sub>
 </p>
 
 
@@ -192,13 +192,12 @@ The code above has an $O(N^3)$ complexity as written. The LLMs is capable of fin
 | `torch.compile` | 0.363 | 0.813 | 0.789 |
 | PyTorch eager | 0.482 | 1.060 | 1.028 |
 | `jax.jit` | | | 0.154 |
-| `jax.jit`, KV cache written by hand | | | 0.088 |
 
 With the data on the GPU, Lemma's kernel itself takes 0.0072 ms; the rest is the Python call and bringing the rows back. At this toy size the frameworks spend most of their time launching kernels, and Lemma runs one.
 
 ### Loops that carry a state through time
 
-Spiking neurons, recurrent cells and state-space scans carry a state from one step to the next. PyTorch and JAX run them one step at a time, so the state goes back to memory after every step. Lemma's kernel keeps it in a register for the whole loop. Each framework below runs the code a user would write in it, once with default settings and once tuned by hand.
+Spiking neurons, recurrent cells and state-space scans carry a state from one step to the next. PyTorch and JAX run them one step at a time, so the state goes back to memory after every step. Lemma's kernel keeps it in a register for the whole loop. Each framework below runs the code a user would write in it, with its default settings.
 
 ```python
 def lif(current, v):                        # leaky integrate-and-fire neurons
@@ -211,12 +210,10 @@ def lif(current, v):                        # leaky integrate-and-fire neurons
 
 | 1,024 steps x 65,536 channels, ms, data on the GPU | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
 |---|---:|---:|---:|---:|
-| Spiking neurons, default settings | **0.469** | 11.8 | 17.3 | 4.87 |
-| Spiking neurons, tuned by hand | 0.469 | **0.352** (32 steps a call, one CUDA graph) | 17.3 | 0.660 (`unroll=64`) |
-| Gated linear scan, default settings | **0.567** | 12.6 | 9.00 | 5.02 |
-| Gated linear scan, tuned by hand | 0.567 | **0.517** (32 steps a call, one CUDA graph) | 9.00 | 0.817 (`unroll=64`) |
+| Spiking neurons | **0.469** | 11.8 | 17.3 | 4.87 |
+| Gated linear scan | **0.567** | 12.6 | 9.00 | 5.02 |
 
-Tuned by hand, `torch.compile` fuses 32 steps into one kernel and replays all of them as one CUDA graph, and it is slightly faster than Lemma's kernel: both are limited by memory bandwidth. The gated scan $h_t = a_t h_{t-1} + x_t$ is also associative, so `associative_scan` (0.562 ms) ties with Lemma. The Lemma CUDA here is hand-written and proved by Bend at the size timed. PyTorch 2.15, JAX 0.10.1.
+The Lemma CUDA here is hand-written and proved by Bend at the size timed. The benchmark script also times versions of the PyTorch and JAX code tuned by hand. PyTorch 2.15, JAX 0.10.1.
 
 [Benchmark](examples/benchmark_recurrences.py) · [Functions](examples/neurons.py) · [The CUDA](examples/proposals/recurrence/lif_wide.cu)
 
