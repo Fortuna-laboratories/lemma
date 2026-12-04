@@ -194,24 +194,41 @@ class _Prover:
         """A second try at `left == right`, after writing each sum of a + 1 terms as the sum
         of its first a terms plus the term at a. A kernel that carries a running value adds
         one term to what it had, where the spec sums the first t + 1 terms again. Needs the
-        value of the literal 1 (`lit_1`)."""
+        value of the literal 1 (`lit_1`). The shorter sums are then read once more for
+        variables that their new bounds leave only 0 to be (`_pinned`)."""
         if "lit_1" not in self._known():
             return None
         a, pa = self.peel(left)
         b, pb = self.peel(right)
         if pa is None and pb is None:
             return None
-        body = self.body(a, b, axes) if a != b else None
-        if body is None and a != b:
+        saved, self.pins_only = self.pins_only, True
+        try:
+            a0, qa = self.strip(a, axes)
+            b0, qb = self.strip(b, axes)
+        finally:
+            self.pins_only = saved
+        middle = self.body(a0, b0, axes) if a0 != b0 else None
+        if middle is None and a0 != b0:
             return None
-        if pa is not None:
-            body = pa if body is None else (f"Equal.trans(R, {self.render(left)}, {self.render(a)}, "
-                                            f"{self.render(b)}, {pa}, {body})")
-        if pb is not None:
-            back = f"Equal.sym(R, {self.render(right)}, {self.render(b)}, {pb})"
-            body = back if body is None else (f"Equal.trans(R, {self.render(left)}, {self.render(b)}, "
-                                              f"{self.render(right)}, {body}, {back})")
-        return body
+        return self.chain([left, a, a0, b0, b, right],
+                          [pa, qa, middle, self.sym(b, b0, qb), self.sym(right, b, pb)])
+
+    def sym(self, a, b, p):
+        """From a proof of {a == b}, one of {b == a}; None stays None (the same term)."""
+        return None if p is None else f"Equal.sym(R, {self.render(a)}, {self.render(b)}, {p})"
+
+    def chain(self, terms, proofs):
+        """A proof of {terms[0] == terms[-1]} from proofs of each step; a step whose proof is
+        None is between two spellings of one term. None if every step is."""
+        last, out, right = terms[-1], None, terms[-1]
+        for left, p in zip(reversed(terms[:-1]), reversed(proofs)):
+            if p is None:
+                continue
+            out = p if out is None else (f"Equal.trans(R, {self.render(left)}, {self.render(right)}, "
+                                         f"{self.render(last)}, {p}, {out})")
+            right = left
+        return out
 
     def peel(self, x):
         """`x` with every sum of a + 1 terms outside other reductions peeled, and a proof of

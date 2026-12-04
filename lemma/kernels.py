@@ -69,7 +69,7 @@ The language:
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
-* Loops are `for (int k = start; k < stop; k += step)`, of five kinds. A
+* Loops are `for (int k = start; k < stop; k += step)`, of six kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
   between constant bounds. Such a loop may also run from a constant, in steps
@@ -90,7 +90,14 @@ The language:
   array is then one expression of the position: it can be read at any index,
   the counters of the loops around a store among them, which is how a thread
   keeps several outputs. Inside a sum or a loop over tiles, `c[...] += e`
-  adds a term to each element, as `s += e` does to a float. Any other loop is
+  adds a term to each element, as `s += e` does to a float. A loop around
+  stores may also carry floats from one iteration to the next: `float s =
+  0.0f; for (int t = 0; t < n; t++) { s += x[t * 16 + c]; out[t * 16 + c] =
+  s; }`. It runs between constants, and each float it carries is declared
+  just outside it and assigned at the top level of its body, where the update
+  of one does not read another. Such a float is a recurrence: a tensor with
+  one row more than the loop has iterations, whose row t is what the float
+  held on entry to iteration t (`core.Scan`). Any other loop is
   executed iteration by iteration if it has at most 64 of them.
 * Branches. `if (index < constant)` splits the threads; the index is the
   thread's position (`blockIdx.x * blockDim.x + threadIdx.x`), or its lane
@@ -132,6 +139,16 @@ What makes the reading sound:
   reads no array that it writes, and it assigns nothing else declared
   outside it. A loop that does not meet this is executed iteration by
   iteration, or refused if it is long.
+* A float carried through a loop belongs to its thread: nothing else can read
+  or change it, so what an iteration finds in it is what the iteration before
+  left, and what the first finds is what it held before the loop. The loop is
+  read once, for an iteration that stands for all of them, with the float's
+  value on entry as an unknown: what the body makes of it is the step of the
+  recurrence. Every thread that reaches the loop runs all its iterations (the
+  bounds are constants), and nothing else is carried: an integer, a pointer
+  or a thread's own array changed in the body is refused, a float is assigned
+  only where every iteration assigns it, and memory the loop stores is not
+  read in the same phase, as everywhere.
 * Every load is shown in bounds by interval arithmetic, for every thread,
   whether or not its value is used, and no index arithmetic overflows.
 * Integers are natural numbers throughout, which is also why unsigned
@@ -213,6 +230,7 @@ class _Frame:
     deltas: dict = field(default_factory=dict)
     counter: str | None = None     # 'each': the variable that stands for the loop's counter
     adds: dict = field(default_factory=dict)     # 'sum': array -> what the loop adds to its elements
+    carried: set = field(default_factory=set)    # 'domain': the floats this loop carries between its iterations
     reads: set = field(default_factory=set)      # arrays declared outside that the loop has read
     writes: set = field(default_factory=set)     # ... and that it has written
 
@@ -244,6 +262,31 @@ class _Split(Reject):
 
 _POISON = object()
 _UNSET = object()
+_MARK = "%carried#"         # while a loop that carries floats is read: what one held on entry to the iteration
+_PLACE = "%place"           # ... and the thread's place among the threads that reach the loop
+
+
+def _unmark(x: Expr, values: dict) -> Expr:
+    """`x` with each mark in `values` replaced by its value."""
+    if isinstance(x, Read):
+        return values.get(x.tensor, x)
+    if isinstance(x, (Const, core.Prev)):
+        return x
+    if isinstance(x, (Add, Mul)):
+        return type(x)(_unmark(x.a, values), _unmark(x.b, values))
+    if isinstance(x, Neg):
+        return Neg(_unmark(x.a, values))
+    if isinstance(x, Fn):
+        return Fn(x.name, _unmark(x.a, values))
+    if isinstance(x, core.Reduction):
+        return type(x)(x.var, x.size, _unmark(x.body, values), _unmark(x.init, values))
+    if isinstance(x, Select):
+        return Select(x.i, x.j, _unmark(x.a, values), _unmark(x.b, values))
+    raise TypeError(x)
+
+
+def _MARKED(x: Expr) -> bool:
+    return any(name.startswith(_MARK) for name in core.reads_of(x))
 
 
 def _sub(p: dict, q: dict, who: str) -> dict:
@@ -291,6 +334,8 @@ def _tidy(x: Expr, ranges: dict, bounds: dict, who: str) -> Expr:
             return type(x)(x.var, size, body, init)
         if isinstance(x, Select):
             return Select(canon(x.i), canon(x.j), g(x.a), g(x.b))
+        if isinstance(x, core.Prev):
+            return core.Prev(tuple(canon(i) for i in x.idx))
         raise TypeError(x)
 
     return g(x)
@@ -377,6 +422,15 @@ class _Lift:
         self.taken.add(name)
         return name
 
+    def private(self, base: str) -> str:
+        """A name for a tensor that no buffer holds: a float carried through a loop."""
+        name, k = base, 1
+        while name in self.taken or name in self.buffers:
+            k += 1
+            name = f"{base}_{k}"
+        self.taken.add(name)
+        return name
+
     def run(self) -> tuple[Program, Plan]:
         if not self.unit.launches:
             raise Reject("no `// lemma: launch KERNEL grid G block B` line")
@@ -401,6 +455,9 @@ class _Lift:
         inputs = {i.name for i in self.spec.inputs}
         written = {b.name: b.size if b.size is not None else max((r.hi for r in b.regions), default=1)
                    for b in self.buffers.values() if b.name not in inputs and not b.shared}
+        for d in self.defs:
+            if _MARKED(d.body):         # cannot happen: a mark is replaced where its loop ends
+                raise Reject(f"{d.name} reads a value carried through a loop outside that loop")
         prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
         return core.normalize(prog), Plan(tuple(launches), written, updated)
 
@@ -427,6 +484,8 @@ class _Kernel:
         self.calls = 0
         self.summing = 0            # loops being read as sums around the current statement
         self.phased: str | None = None      # the counter of the loop with barriers being read
+        self.carrying: str | None = None    # the counter of the loop that carries floats being read
+        self.places: list = []              # ... for each store made in it: its number, and the thread's place then
         self.arrays: list[_Array] = []      # every array the thread has declared, and every copy of one
 
     def fail(self, why: str):
@@ -605,6 +664,9 @@ class _Kernel:
             elif frame.kind == "sum":
                 raise _Unroll(f"{self.who}: {name} is overwritten inside a loop; a loop may only accumulate "
                               "with += or -=")
+            elif name in frame.carried:
+                # At the top level of a loop that carries it: every iteration runs this, in order.
+                self.env[name] = value if op == "=" else self.combine(op, self.read(name), value)
             else:
                 self.fail(f"{name} is assigned inside a loop around stores, or under a condition on the thread")
         elif target.type in ("int", "uint"):
@@ -676,6 +738,8 @@ class _Kernel:
             flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+        if self.carrying is not None:
+            self.places.append((len(self.stores) - 1, self.env[_PLACE]))
 
     def write(self, array: _Array, index: dict, op: str, value: Expr):
         """`array[index] op value` for a thread's own array.
@@ -1110,7 +1174,9 @@ class _Kernel:
             return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
         try:
-            if stores:
+            if stores and any(isinstance(self.env.get(t), Expr) for t in self._targets(body)):
+                self.carried_loop(name, a, stride, trip, body)      # refused until this rule: see `assign`
+            elif stores:
                 self.domain_loop(name, start, stop, stride, trip, body)
             elif self._indexes_an_array(body, name):
                 try:
@@ -1217,11 +1283,13 @@ class _Kernel:
         arrays = {id(a): (a, list(a), a.at, a.each) for a in self.arrays}
         return (dict(self.env), arrays, dict(self.ranges), list(self.domain), len(self.stores), len(self.loads),
                 [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}, f.counter,
-                  {k: list(v) for k, v in f.adds.items()}, set(f.reads), set(f.writes)) for f in self.frames],
-                self.nested, self.uniform, self.exited)
+                  {k: list(v) for k, v in f.adds.items()}, set(f.reads), set(f.writes), set(f.carried))
+                 for f in self.frames],
+                self.nested, self.uniform, self.exited, len(self.L.defs))
 
     def restore(self, saved):
-        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited = saved
+        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs = saved
+        del self.L.defs[defs:]              # the recurrences of loops read since then: they are read again
         self.env = dict(env)
         for array, elements, at, each in arrays.values():
             array[:] = elements
@@ -1229,8 +1297,8 @@ class _Kernel:
         self.ranges, self.domain = dict(ranges), list(domain)
         del self.stores[stores:], self.loads[loads:]
         self.frames = [_Frame(kind, set(local), {k: list(v) for k, v in deltas.items()}, counter,
-                              {k: list(v) for k, v in adds.items()}, set(reads), set(writes))
-                       for kind, local, deltas, counter, adds, reads, writes in frames]
+                              {k: list(v) for k, v in adds.items()}, set(reads), set(writes), set(carried))
+                       for kind, local, deltas, counter, adds, reads, writes, carried in frames]
 
     def _effects(self, body: Node) -> tuple[bool, bool]:
         """Whether a statement may store into a buffer, and whether it holds a barrier."""
@@ -1349,6 +1417,114 @@ class _Kernel:
             self.nested -= 1
             self.frames.pop()
         self.env, self.ranges, self.domain = outer_env, outer_ranges, outer_domain
+
+    def carried_loop(self, name, start, stride, trip, body):
+        """A loop around stores that carries floats from one iteration to the next:
+        `float s = 0.0f; for (int t = 0; t < n; t++) { s += x[...]; out[...] = s; }`.
+
+        The loop is read once, for an iteration k that stands for all of them. On entry
+        each carried float is an unknown, the value the iteration before left in it; at the
+        end of the body it is an expression of that unknown, of k and of what the thread
+        loads. That is a recurrence (`core.Scan`): a tensor with a row for every iteration
+        and one more, over the variables that tell the threads apart. Row 0 is what the
+        float held before the loop, row k + 1 is the body's expression read over row k,
+        and the last row is what it holds after the loop. Whatever else the body computes
+        or stores reads the unknown as row k of that tensor, like any other tensor.
+
+        What makes that reading sound. The float is the thread's own, so only the
+        thread's own statements change it, in order. Every iteration runs for every thread
+        that reaches the loop: the bounds are constants. A float is assigned only at the
+        top level of the body, where `assign` lets it be, so every iteration assigns it the
+        same way: under a condition on the thread, in a sum, in a loop around stores inside
+        this one, the assignment is refused. Nothing else passes from one iteration to the
+        next: an integer, a pointer or a thread's own array changed in the body is refused
+        where it is changed, and memory the loop stores is not read in the same phase.
+        The update of one carried float does not read another, so each is a recurrence over
+        its own rows alone."""
+        if trip is None:
+            self.fail("a loop that carries a value from one iteration to the next runs between constants")
+        if trip < 2:
+            raise _Unroll(f"{self.who}: a loop of one iteration")      # executed as it stands
+        if self.carrying is not None or self.phased is not None or self.summing:
+            self.fail("a loop that carries a value is not inside another such loop, a sum or a loop over tiles")
+        frame = self.frames[-1]
+        floats = [t for t in sorted(self._targets(body)) if isinstance(self.env.get(t), Expr)]
+        for t in floats:
+            if t not in frame.local:
+                self.fail(f"{t.split('#')[0]} is carried through a loop, and declared outside the loop or the "
+                          "branch around it")
+        counter = self.variable(trip)
+        k = next(iter(counter))[0].name
+        # The thread's place among those that reach the loop: the row-major position of the
+        # variables that tell them apart. It is kept with the thread's variables, so a change
+        # of variables inside the loop (a position taken apart at a store) rewrites it too.
+        entry = [(v, self.ranges[v]) for v in self.domain]
+        self.env[_PLACE] = self._row_major(entry)
+        marks = {t: Read(f"{_MARK}{i}", ()) for i, t in enumerate(floats)}
+        for t in floats:
+            self.env[f"%before#{t}"] = self.env[t]      # in scope, so a change of variables reaches it
+            self.env[t] = marks[t]
+        self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
+        self.domain.append(k)
+        first = len(self.stores)
+        self.frames.append(_Frame("domain", {name}, carried=set(floats)))
+        self.nested += 1
+        self.carrying, self.places = k, []
+        try:
+            self.block_(body)
+        except _Unroll as reason:
+            raise Reject(f"{reason} (in a loop that carries a value from one iteration to the next)") from None
+        finally:
+            self.nested -= 1
+            self.frames.pop()
+            self.carrying = None
+        places, self.places = dict(self.places), []
+        self.env.pop(name, None)
+        # The variables that tell the threads apart now. They may be other variables than on
+        # entry (digits of a position), naming the same threads in the same order.
+        inner = [(v, self.ranges[v]) for v in self.domain if v != k]
+        if (self.env.pop(_PLACE) != self._row_major(inner)
+                or core._size(n for _, n in inner) != core._size(n for _, n in entry)):
+            self.fail("the variables that tell the threads apart are regrouped inside a loop that carries a value")
+        here = tuple(IVar(v) for v, _ in inner)
+        shape = (trip + 1, *(n for _, n in inner))
+        ranges = dict(inner)
+        names = {}
+        for t in floats:
+            step, base = self.env[t], self.env.pop(f"%before#{t}")
+            others = {m.tensor for u, m in marks.items() if u != t}
+            if others & set(core.reads_of(step)):
+                self.fail(f"the update of {t.split('#')[0]} reads another value the loop carries")
+            if _MARKED(base):
+                self.fail(f"{t.split('#')[0]} is carried through two loops at once")
+            names[t] = self.L.private(t.split("#")[0])
+            body_ = core.Scan(_tidy(base, ranges, self.L.bounds, self.who),
+                              _tidy(_unmark(step, {marks[t].tensor: core.Prev(here)}), {**ranges, k: trip},
+                                    self.L.bounds, self.who))
+            self.L.defs.append(Def(names[t], (k, *(v for v, _ in inner)), shape, body_))
+        # What the body stored reads each unknown as row k of its tensor, at the thread's
+        # own place: in the variables the store was recorded under, which may be older ones.
+        for number in range(first, len(self.stores)):
+            st = self.stores[number]
+            if places[number] == self._row_major([(v, n) for v, n in st.domain if v != k]):
+                at = tuple(IVar(v) for v, _ in st.domain if v != k)
+            else:
+                at = core.unflat_index(ipoly.expr(places[number]), shape[1:])
+            rows = {marks[t].tensor: Read(names[t], (IVar(k), *at)) for t in floats}
+            st.value = _tidy(_unmark(st.value, rows), dict(st.domain), self.L.bounds, self.who)
+        self.domain = [d for d in self.domain if d != k]
+        del self.ranges[k]
+        for t in floats:
+            self.env[t] = Read(names[t], (IConst(trip), *here))
+
+    @staticmethod
+    def _row_major(variables) -> dict:
+        """The row-major position of variables with the given ranges, as a polynomial."""
+        position, stride = {}, 1
+        for v, n in reversed(list(variables)):
+            position = ipoly.add(position, {(IVar(v),): stride})
+            stride *= n
+        return position
 
     def sum_loop(self, name, start, stride, trip, body, stop=None):
         """A loop that only accumulates is a sum, or a maximum.
@@ -1874,6 +2050,8 @@ class _Kernel:
         outer_env, outer_who = self.env, self.who
         self.env = {p.value: v for p, v in zip(params, values, strict=True)}
         self.env["%lane"], self.env["%block"] = outer_env["%lane"], outer_env["%block"]
+        if _PLACE in outer_env:             # a store made by the function, in a loop that carries floats
+            self.env[_PLACE] = outer_env[_PLACE]
         self.frames.append(_Frame("top", {p.value for p in params}))
         self.calls += 1
         self.nested += 1

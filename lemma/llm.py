@@ -89,6 +89,13 @@ What the proof can follow, and what it cannot yet:
   as the last statement of its body. Read the tile position exactly as `tile * b + q`. Give
   each such array a shape with an axis for each part of the block number the kernel uses,
   then the tile, then its own two.
+- A running value need not be computed again for every row. Where spec.lm has a sum over
+  the first v0 + 1 terms for every v0 (`sum[v2:v0 + 1](...)` in a tensor with the axis v0),
+  a thread may carry the total through a loop over the rows and store it at each one:
+  `float s = 0.0f; for (int t = 0; t < n; t++) {{ s += x[t * 16 + c]; ret[t * 16 + c] = s; }}`.
+  That is n additions where a sum for every row takes n * (n + 1) / 2. The loop runs
+  between constants or sizes, the float is declared just before it and assigned at the top
+  level of its body, and the update of one carried float does not read another.
 - A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
   `threadIdx.x % 4` as a column) and store at the index those parts give.
 - A thread may keep several outputs in an array of its own. Write every element in a loop
