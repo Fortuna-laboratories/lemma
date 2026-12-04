@@ -419,6 +419,16 @@ class _Reader:
 
     # -- values --------------------------------------------------------------
 
+    unsure = 0      # how many expressions around this one C++ evaluates only on a condition
+
+    def maybe(self, e: dict) -> Node:
+        """The value of an arm of `?:`, or of the right side of `&&` or `||`."""
+        self.unsure += 1
+        try:
+            return self.value(e)
+        finally:
+            self.unsure -= 1
+
     def value(self, e: dict, place: bool = False) -> Node:
         kind = e.get("kind")
         kids = e.get("inner", [])
@@ -469,10 +479,11 @@ class _Reader:
             op = e.get("opcode")
             if op not in ("+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "<<", ">>"):
                 self.fail(f"unsupported operator {op}")
-            a, b = self.value(kids[0]), self.value(kids[1])
+            a = self.value(kids[0])
+            b = self.maybe(kids[1]) if op in ("&&", "||") else self.value(kids[1])
             return Node("binary", ctype, op, (a, b))
         if kind == "ConditionalOperator":
-            c, a, b = (self.value(k) for k in kids)
+            c, a, b = self.value(kids[0]), self.maybe(kids[1]), self.maybe(kids[2])
             return Node("select", ctype, kids=(c, a, b))
         if kind == "CallExpr":
             callee, *args = kids
@@ -489,6 +500,11 @@ class _Reader:
                 # NVRTC knows functions clang was not shown. An argument of exactly the
                 # parameter's type cannot be a better match for one of those.
                 self.fail(f"call of {name}: pass each argument with its parameter's own type (no int/float conversion)")
+            if who == "user" and self.unsure and any(v.type.endswith("*") and not v.type.startswith("const ")
+                                                     for v in values):
+                # The equations take both arms of `c ? a : b` and both sides of `&&` and `||`
+                # as values. C++ runs only one arm, so a store made there may not happen.
+                self.fail(f"call of {name} where C++ may not evaluate it: it is passed memory it can write")
             return Node("call", result, name, (Node(who), *values))
         self.fail(f"unsupported expression {kind}")
 
