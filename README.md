@@ -227,6 +227,17 @@ Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](
 
 The token and position go up, the output comes down, the cache and weights stay on the GPU. [Benchmark](examples/benchmark_decode.py)
 
+A value carried from one iteration of a loop to the next, a running total or a running filter, is proved by induction over the loop, at any length. For a cumulative sum over 16,384 rows of 256 channels, pi (`openai-codex/gpt-6.2-astra`, effort xhigh) wrote one launch that adds up chunks of rows in shared memory and then carries a total through each chunk. Bend proved it at 64, 256 and 1,024 rows. At 4,096 and 16,384 rows the same text was timed only: proving it there again is heavy for the CPU. Kernel alone, the data already on the GPU:
+
+| Test done on a 5090, ms per call, 256 channels | 1,024 rows | 4,096 rows | 16,384 rows |
+|---|---:|---:|---:|
+| Lemma, CUDA written by pi and proved | **0.010** | **0.019** | **0.058** |
+| `torch.compile` | 0.018 | 0.032 | 0.088 |
+| `jax.jit` | 0.031 | 0.045 | 0.067 |
+| PyTorch eager | 0.137 | 0.530 | 2.105 |
+
+[Function](examples/running.py) · [Benchmark](examples/benchmark_running.py) · [The LLM's CUDA](examples/proposals/recurrence/cumsum_astra.cu)
+
 ### Inference benchmarks
 
 Median latency in milliseconds on an RTX 5090, in FP32, at batch size 1. For the three small models, inputs and weights are already on the GPU; Lemma returns the output to the host, while JAX and PyTorch leave it on the GPU and synchronize. For Qwen and Granite each timed call ends when the next token ID reaches the host.
@@ -238,10 +249,10 @@ Five smaller models and layers are left out: the MNIST MLP, a linear readout, a 
 | LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 | 0.090 |
 | Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 | 0.101 |
 | Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 | 0.097 |
-| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 | 2.13 |
-| | 24-token prompt | 3.29 | 3.10 | 4.87 | **2.78** |
-| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | **2.04** | 2.31 | 6.32 | 2.12 |
-| | 24-token prompt | 6.16 | **5.36** | 6.91 | 5.52 |
+| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.93** | 1.94 | 5.03 | 2.06 |
+| | 24-token prompt | 2.80 | 3.10 | 4.93 | **2.74** |
+| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.10 | 2.31 | 6.19 | **2.07** |
+| | 24-token prompt | 5.86 | **5.37** | 6.93 | 5.49 |
 
 The JAX figures are the median of three separate runs of JAX 0.10.1 with the highest matmul precision. [Reproduce the benchmarks](docs/README.md#running)
 
