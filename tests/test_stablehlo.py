@@ -92,6 +92,7 @@ AGREE = {
     "max over axes": (lambda a: a.max(axis=(0, 2)) + a.max(), {"a": R(2, 3, 4)}),
     "max from a number": (lambda a: jnp.max(a, axis=1, initial=0.5), {"a": R(3, 4)}),
     "softmax": (lambda a: jax.nn.softmax(a, axis=-1), {"a": R(3, 4)}),
+    "dot_product_attention": (jax.nn.dot_product_attention, {"q": R(4, 2, 3), "k": R(4, 2, 3), "v": R(4, 2, 3)}),
     "matrix product": (lambda a, b: a @ b, {"a": R(3, 4), "b": R(4, 5)}),
     "batched product": (lambda a, b: jnp.einsum("bij,bjk->bik", a, b), {"a": R(2, 3, 4), "b": R(2, 4, 5)}),
     "outer product": (lambda a, b: jnp.einsum("i,j->ij", a, b), {"a": R(3), "b": R(4)}),
@@ -146,6 +147,24 @@ AGREE = {
         slice_sizes=(1, 1, 4), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(3, 6, 4), "y": Ix(6, 2)}),
     "reduce from a number": (lambda a: lax.reduce(a, np.float32(1.5), lax.add, (1,))
                              + lax.reduce(a, np.float32(0.5), lax.max, (1,)), {"a": R(3, 4)}),
+    "convolution": (lambda x, k: lax.conv_general_dilated(x, k, (1, 1), "VALID", dimension_numbers=("NCHW", "OIHW", "NCHW")),
+                    {"x": R(2, 3, 7, 6), "k": R(4, 3, 3, 2)}),
+    "convolution with stride and dilation": (
+        lambda x, k: lax.conv_general_dilated(x, k, (2, 1), "VALID", rhs_dilation=(1, 2),
+                                              dimension_numbers=("NCHW", "OIHW", "NCHW")),
+        {"x": R(1, 2, 9, 8), "k": R(3, 2, 3, 3)}),
+    "convolution in channels-last layout": (
+        lambda x, k: lax.conv_general_dilated(x, k, (1, 1), "VALID", dimension_numbers=("NHWC", "HWIO", "NHWC")),
+        {"x": R(1, 6, 5, 3), "k": R(3, 2, 3, 4)}),
+    "convolution in one dimension": (
+        lambda x, k: lax.conv_general_dilated(x, k, (1,), "VALID", dimension_numbers=("NCH", "OIH", "NCH")),
+        {"x": R(2, 3, 9), "k": R(2, 3, 4)}),
+    "average pooling": (lambda x: lax.reduce_window(x, 0.0, lax.add, (1, 1, 2, 2), (1, 1, 2, 2), "VALID") * 0.25,
+                        {"x": R(1, 2, 6, 8)}),
+    "max pooling, overlapping": (lambda x: lax.reduce_window(x, -jnp.inf, lax.max, (1, 3, 3), (1, 2, 2), "VALID"),
+                                 {"x": R(2, 7, 9)}),
+    "a window sum from a number, dilated": (
+        lambda x: lax.reduce_window(x, 1.0, lax.add, (2, 2), (1, 1), "VALID", window_dilation=(1, 2)), {"x": R(5, 6)}),
     "a loop that updates a row in place": (
         lambda b: lax.fori_loop(0, 3, lambda t, b: lax.dynamic_update_slice(b, (b[t] * 2.0)[None], (t, 0)), b),
         {"b": R(4, 3)}),
@@ -205,6 +224,19 @@ REFUSED = {
                                                       scatter_dims_to_operand_dims=(1,)),
         mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(3, 6, 4), "y": Ix(6, 2), "v": R(2, 4)},
         "an inserted axis that no index places"),
+    "convolution with padding": (
+        lambda x, k: lax.conv_general_dilated(x, k, (1, 1), "SAME", dimension_numbers=("NCHW", "OIHW", "NCHW")),
+        {"x": R(1, 2, 5, 5), "k": R(3, 2, 3, 3)}, "only VALID windows"),
+    "a depthwise convolution": (
+        lambda x, k: lax.conv_general_dilated(x, k, (1, 1), "VALID", feature_group_count=2,
+                                              dimension_numbers=("NCHW", "OIHW", "NCHW")),
+        {"x": R(1, 2, 5, 5), "k": R(2, 1, 3, 3)}, "grouped or depthwise"),
+    "a transposed convolution": (
+        lambda x, k: lax.conv_general_dilated(x, k, (1, 1), ((0, 0), (0, 0)), lhs_dilation=(2, 2),
+                                              dimension_numbers=("NCHW", "OIHW", "NCHW")),
+        {"x": R(1, 2, 4, 4), "k": R(3, 2, 2, 2)}, "dilates its input"),
+    "pooling with padding": (lambda x: lax.reduce_window(x, 0.0, lax.add, (2, 2), (2, 2), "SAME"),
+                             {"x": R(5, 5)}, "only VALID windows"),
     "overwrite at several indices": (lambda x, y, v: x.at[y].set(v),
                                      {"x": R(6, 4), "y": Ix(6, 3), "v": R(3, 4)}, "several indices"),
     "an index with no bound": (lambda w, y: w[y], {"w": R(10, 4), "y": Ix(None, 3)}, "give the index input a bound"),

@@ -25,7 +25,8 @@ two indices (`one_hot`), which the calculus has (`Select`).
                not, convert (maximum, minimum, compare and clamp only where the intervals decide them)
     layout     broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (read
                only at a constant position along the joined axis)
-    reductions reduce (add, or maximum), dot_general
+    reductions reduce (add, or maximum), dot_general, convolution (VALID, one group),
+               reduce_window (add, or maximum; VALID)
     lookups    gather, dynamic_update_slice, scatter (add, or one overwrite)
     control    func.call (inlined), while (a counted loop: see `_Reader.loop`)
 
@@ -222,6 +223,10 @@ _ATTRS = {
     "stablehlo.compare": {"comparison_direction", "compare_type"},
     "stablehlo.reduce": {"dimensions"},
     "stablehlo.dot_general": {"dot_dimension_numbers", "precision_config"},
+    "stablehlo.convolution": {"dimension_numbers", "window_strides", "padding", "lhs_dilation", "rhs_dilation",
+                              "window_reversal", "feature_group_count", "batch_group_count", "precision_config"},
+    "stablehlo.reduce_window": {"window_dimensions", "window_strides", "base_dilations", "window_dilations",
+                                "padding"},
     "stablehlo.gather": {"dimension_numbers", "slice_sizes", "indices_are_sorted"},
     "stablehlo.scatter": {"scatter_dimension_numbers", "indices_are_sorted", "unique_indices"},
     "stablehlo.while": set(),
@@ -403,6 +408,10 @@ class _Reader:
             return [self.reduce(op, args, shape)]
         if name == "stablehlo.dot_general":
             return [self.dot(op, args[0], args[1], shape)]
+        if name == "stablehlo.convolution":
+            return [self.convolution(op, args[0], args[1], shape)]
+        if name == "stablehlo.reduce_window":
+            return [self.reduce_window(op, args, shape)]
         if name == "stablehlo.gather":
             return [self.gather(op, args[0], args[1], shape)]
         if name == "stablehlo.scatter":
@@ -814,11 +823,7 @@ class _Reader:
         dn = stablehlo.DotDimensionNumbers(op.attributes["dot_dimension_numbers"])
         lb, rb = list(dn.lhs_batching_dimensions), list(dn.rhs_batching_dimensions)
         lc, rc = list(dn.lhs_contracting_dimensions), list(dn.rhs_contracting_dimensions)
-        if "precision_config" in op.attributes:
-            for p in ir.ArrayAttr(op.attributes["precision_config"]):
-                if stablehlo.PrecisionAttr(p).value != "HIGHEST":
-                    raise Reject("dot_general at precision DEFAULT or HIGH, which lets XLA round FP32 inputs "
-                                 "(TF32 on NVIDIA GPUs): lower under jax.default_matmul_precision('highest')")
+        _highest(op)
         if len(lb) != len(rb) or len(lc) != len(rc):
             raise Reject("dot_general: unpaired dimensions")
         lfree = [d for d in range(len(lhs.shape)) if d not in lb and d not in lc]
@@ -844,6 +849,104 @@ class _Reader:
             e = mul(lhs.at(tuple(li)), rhs.at(tuple(ri)))
             for k, a in reversed(list(zip(ks, lc))):
                 e = Sum(k, lhs.shape[a], e)
+            return e
+
+        return self.result(op, shape, at)
+
+    def convolution(self, op, lhs, rhs, shape):
+        """A convolution layer's cross-correlation,
+
+            out[b, o, y...] = sum over i, k... of lhs[b, i, y * stride + k * dilation...] * rhs[o, i, k...]
+
+        at any layout of the axes, with no padding, no dilation of the input, no reversed
+        window and one group: what `lax.conv_general_dilated(..., "VALID")` lowers to."""
+        ir, stablehlo = _mlir()[:2]
+        if not isinstance(lhs, _Real) or not isinstance(rhs, _Real):
+            raise Reject("convolution of indices")
+        _highest(op)
+        dn = stablehlo.ConvDimensionNumbers(op.attributes["dimension_numbers"])
+        ib, ifeat, isp = dn.input_batch_dimension, dn.input_feature_dimension, list(dn.input_spatial_dimensions)
+        ki, ko, ksp = dn.kernel_input_feature_dimension, dn.kernel_output_feature_dimension, list(dn.kernel_spatial_dimensions)
+        ob, ofeat, osp = dn.output_batch_dimension, dn.output_feature_dimension, list(dn.output_spatial_dimensions)
+        n = len(isp)
+        strides = _window(op, "window_strides", n, 1)
+        dilation = _window(op, "rhs_dilation", n, 1)
+        if _window(op, "lhs_dilation", n, 1) != [1] * n:
+            raise Reject("convolution that dilates its input (a transposed convolution)")
+        if "window_reversal" in op.attributes and any(bool(v) for v in op.attributes["window_reversal"]):
+            raise Reject("convolution with a reversed window")
+        _no_padding(op, "convolution")
+        for attr in ("feature_group_count", "batch_group_count"):
+            if attr in op.attributes and ir.IntegerAttr(op.attributes[attr]).value != 1:
+                raise Reject(f"convolution with {attr} > 1 (grouped or depthwise)")
+        if (len(ksp) != n or len(osp) != n or len(lhs.shape) != n + 2 or len(rhs.shape) != n + 2
+                or lhs.shape[ifeat] != rhs.shape[ki] or shape[ob] != lhs.shape[ib] or shape[ofeat] != rhs.shape[ko]):
+            raise Reject("convolution: dimension numbers that do not fit the shapes")
+        for d in range(n):
+            span = (rhs.shape[ksp[d]] - 1) * dilation[d] + 1
+            if strides[d] < 1 or dilation[d] < 1 or shape[osp[d]] != (lhs.shape[isp[d]] - span) // strides[d] + 1 \
+                    or lhs.shape[isp[d]] < span:
+                raise Reject("convolution: result shape")
+
+        def at(idx):
+            c, ks = self.var(), [self.var() for _ in range(n)]
+            li, ri = [None] * (n + 2), [None] * (n + 2)
+            li[ib], li[ifeat] = idx[ob], IVar(c)
+            ri[ko], ri[ki] = idx[ofeat], IVar(c)
+            for d in range(n):
+                li[isp[d]] = iadd(imul(idx[osp[d]], IConst(strides[d])), imul(IVar(ks[d]), IConst(dilation[d])))
+                ri[ksp[d]] = IVar(ks[d])
+            e = mul(lhs.at(tuple(li)), rhs.at(tuple(ri)))
+            for d in reversed(range(n)):
+                e = Sum(ks[d], rhs.shape[ksp[d]], e)
+            return Sum(c, lhs.shape[ifeat], e)
+
+        return self.result(op, shape, at)
+
+    def reduce_window(self, op, args, shape):
+        """A sum or a maximum over a window at each position, as pooling layers compute,
+
+            out[y...] = init (+ or max) over k... of x[y * stride + k * dilation...]
+
+        with no padding and no dilation of the input."""
+        if len(args) != 2:
+            raise Reject("reduce_window of several tensors at once")
+        x, init = args
+        combiner = _combiner(op.regions[0])
+        if not isinstance(x, _Real) or combiner not in ("stablehlo.add", "stablehlo.maximum"):
+            raise Reject(f"reduce_window with {combiner}: only sums and maxima of numbers are read")
+        if init.splat is None or (not math.isfinite(init.splat) and not (combiner == "stablehlo.maximum"
+                                                                          and init.splat == -math.inf)):
+            raise Reject("reduce_window from an initial value that is not a real constant")
+        rank = len(x.shape)
+        sizes = _window(op, "window_dimensions", rank, None)
+        strides = _window(op, "window_strides", rank, 1)
+        dilation = _window(op, "window_dilations", rank, 1)
+        if _window(op, "base_dilations", rank, 1) != [1] * rank:
+            raise Reject("reduce_window that dilates its input")
+        _no_padding(op, "reduce_window")
+        for d in range(rank):
+            span = (sizes[d] - 1) * dilation[d] + 1
+            if sizes[d] < 1 or strides[d] < 1 or dilation[d] < 1 or x.shape[d] < span \
+                    or shape[d] != (x.shape[d] - span) // strides[d] + 1:
+                raise Reject("reduce_window: result shape")
+        summed = [d for d in range(rank) if sizes[d] > 1]
+
+        def at(idx):
+            ks = {d: self.var() for d in summed}
+            e = x.at(tuple(iadd(imul(idx[d], IConst(strides[d])), imul(IVar(ks[d]), IConst(dilation[d])))
+                           if d in ks else imul(idx[d], IConst(strides[d])) for d in range(rank)))
+            if not summed:
+                if combiner == "stablehlo.add":
+                    return add(init.at(()), e)
+                return e if init.splat == -math.inf else Max(self.var(), 1, e, init.at(()))
+            for n_, d in enumerate(reversed(summed)):
+                outer = n_ == len(summed) - 1
+                if combiner == "stablehlo.add":
+                    e = Sum(ks[d], sizes[d], e, init.at(()) if outer else Const(0.0))
+                else:
+                    first = core.subst(e, {ks[d]: IConst(0)})
+                    e = Max(ks[d], sizes[d], e, init.at(()) if outer and init.splat != -math.inf else first)
             return e
 
         return self.result(op, shape, at)
@@ -1172,6 +1275,36 @@ def _combiner(region, overwrite=False) -> str:
     if ops[0].operation.attributes and len(ops[0].operation.attributes):
         raise Reject("a reduction body with attributes")
     return ops[0].operation.name
+
+
+def _highest(op) -> None:
+    """Refuse a product at a precision that lets XLA round FP32 inputs."""
+    ir, stablehlo = _mlir()[:2]
+    if "precision_config" in op.attributes:
+        for p in ir.ArrayAttr(op.attributes["precision_config"]):
+            if stablehlo.PrecisionAttr(p).value != "HIGHEST":
+                raise Reject(f"{op.name} at precision DEFAULT or HIGH, which lets XLA round FP32 inputs "
+                             "(TF32 on NVIDIA GPUs): lower under jax.default_matmul_precision('highest')")
+
+
+def _window(op, attr: str, n: int, default) -> list[int]:
+    """A per-axis window attribute, or its default when absent."""
+    if attr not in op.attributes:
+        if default is None:
+            raise Reject(f"{op.name} without {attr}")
+        return [default] * n
+    values = _ints(op.attributes[attr])
+    if len(values) != n:
+        raise Reject(f"{op.name}: {attr} for {len(values)} axes, not {n}")
+    return values
+
+
+def _no_padding(op, what: str) -> None:
+    if "padding" not in op.attributes:
+        return
+    pad = op.attributes["padding"]
+    if not (pad.is_splat and pad.get_splat_value().value == 0):
+        raise Reject(f"{what} with padding: only VALID windows are read")
 
 
 def _exact_reciprocal(c: float) -> float | None:

@@ -41,7 +41,7 @@ tuple of rows (`running.smooth`) is matched by a JAX function that returns those
 
 ## What is trusted
 
-- **The reader** (`lemma/stablehlo.py`, about 1,000 lines of code). It is a whitelist: any
+- **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any
   operation, attribute or element type it does not list is refused, with the reason.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
@@ -57,7 +57,7 @@ inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other pre
 | Numbers | constants (one number repeated), add, subtract, multiply, divide, negate, exp, log, sqrt, rsqrt, logistic, log1p, expm1, maximum (`max(x, 0)` is `relu`), select, convert |
 | Indices | iota, add, multiply, compare, select, clamp, maximum, minimum, and, or, not |
 | Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
-| Reductions | reduce with add or maximum, dot_general |
+| Reductions | reduce with add or maximum, dot_general, convolution (VALID, one group, any layout, stride and kernel dilation), reduce_window with add or maximum (pooling, VALID) |
 | Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |
 | Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`) |
 
@@ -84,6 +84,8 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Constant tables, meaning a constant tensor whose elements differ.
 - Concatenating numbers, pad, reverse, sort, argmax (a reduce over two tensors), and
   custom_call.
+- Padded (SAME) convolutions and pooling, grouped or depthwise convolutions, and transposed
+  convolutions (an input dilation).
 - Loops whose condition depends on data, nested loops, and two carried values that read each
   other.
 - Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
@@ -92,10 +94,32 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Integers turned into numbers or numbers into integers. Integers other than int32 (FP32
   only also means `jax_enable_x64` off).
 
-## Equal reals, different forms
+## Same reals, or refused
 
-Bend proves equality over the reals. A JAX function that computes the same reals as the spec
-in a different form may still be refused. For example, `jnp.mean(x)` divides by `n`, while
-Lemma's `mean` multiplies by the FP32 number nearest `1/n`. For a power of two the two are
-the same number, and the reader reads `x / 4` as `x * 0.25`. For `n = 3` they are not the same
-real, so the candidate is refused. Write `x.sum() * (1 / 3)` in JAX to match.
+Bend proves equality over the reals, so a JAX function must compute exactly the reals the spec
+does, not numbers that are only close. `jnp.mean(x)` divides by `n`, while Lemma's `mean`
+multiplies by the FP32 number nearest `1/n`. For a power of two the two are the same number,
+and the reader reads `x / 4` as `x * 0.25`. For `n = 3` they are different reals, so the
+candidate is refused, rightly. Write `x.sum() * (1 / 3)` in JAX to match.
+
+A refusal can also be the proof search giving up on a candidate that is right. The search
+takes at most 2,048 steps per equation (`LEMMA_SEARCH` changes it). A JAX candidate names
+none of the spec's tensors, so its whole output is one equation, and a deep model can need
+more steps.
+
+## The repository's models
+
+[test_xla_architectures.py](../tests/test_xla_architectures.py) compiles each Lemma model of
+the benchmarks against its JAX version in
+[jax_architectures.py](../examples/jax_architectures.py):
+
+| Model | As written | Why |
+|---|---|---|
+| linear_readout, residual_mlp, attention_pool, temporal_conv, streaming_sum_pool, mnist_mlp, lenet_mnist | proved | |
+| image_resnet | refused | `jnp.mean` over a 6x6 map divides by 36; the Lemma model multiplies twice by FP32(1/6). With the means written as Lemma writes them: proved |
+| transformer_encoder | refused | `jnp.mean` over 192 features divides by 192. With the means written as Lemma writes them and the attention spelled with einsum: proved with 100 times the default search (24 s) |
+
+Each proof takes under a second except the last. `jax.nn.dot_product_attention` is read
+correctly (it is checked against XLA in test_stablehlo.py), but the encoder written with it
+was not proved within 13 minutes at 100 times the default search. That is a limit of the
+proof search, not a reading that is wrong.

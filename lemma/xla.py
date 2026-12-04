@@ -20,7 +20,8 @@ same lowered module with XLA; later calls at those shapes run it. A candidate th
 proved raises `verify.Rejected`: nothing unproved runs in its place.
 
 The JAX function names its parameters after the spec's inputs: the arguments of the Lemma
-function, and `self.w`-style captured tensors as `self_w`. Real inputs are FP32 arrays, index
+function, and `self.w`-style captured tensors as `self_w`, each as the tracer names it (an
+argument `k1` is the input `k1_`, and either name binds it). Real inputs are FP32 arrays, index
 inputs int32 arrays. It returns what the Lemma function returns, in the same order.
 
 What the proof covers is the StableHLO that JAX emits. XLA's passes run after it, and are
@@ -56,6 +57,9 @@ def lower(fn, spec: Program, params: list[str] | None = None):
 
     params = list(inspect.signature(fn).parameters) if params is None else list(params)
     inputs = {i.name: i for i in spec.inputs}
+    # A parameter named like the Lemma function's argument is that input, under the name the
+    # tracer gives it (`k1` is `k1_`, as k1 looks like a name Lemma generates).
+    params = [p if p in inputs else compiler._ident(p) for p in params]
     unknown = [p for p in params if p not in inputs]
     if unknown:
         raise verify.Rejected(f"{fn.__name__} takes {', '.join(unknown)}, which the spec has no input for; "

@@ -13,6 +13,10 @@ from .core import IBin, IConst, IVar
 # how a claim is derived when the candidate names no tensor of the spec; a deep program
 # unfolds to a large tree, and a larger tree only costs time. LEMMA_UNFOLD overrides it.
 UNFOLD = int(os.environ.get("LEMMA_UNFOLD", 4_000_000))
+# How many steps the proof search may take for one equation before it reports the goal open.
+# A candidate that names no tensor of the spec (a JAX one, say) is one equation for the whole
+# output, which can need more. LEMMA_SEARCH overrides it; a refusal then takes longer.
+SEARCH = int(os.environ.get("LEMMA_SEARCH", 2048))
 
 
 class _Expander:
@@ -669,7 +673,7 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     prover = _Prover(em, laws)
     definitions = []
     for name in laws.names:
-        prover.remaining = 2048
+        prover.remaining = SEARCH
         if name in laws.binders:
             try:
                 body = (_closed_form_law if name.startswith("rec") else _lockstep_law)(name, laws, s, c, prover)
