@@ -21,8 +21,10 @@ two indices (`one_hot`), which the calculus has (`Select`).
     reals      constant (one number repeated), add, subtract, multiply, divide, negate,
                exponential, log, sqrt, rsqrt, logistic, log_plus_one, exponential_minus_one,
                maximum, select, convert (FP32 to FP32, boolean to FP32)
-    indices    constant, iota, add, multiply, compare, select, clamp, and, or, not, convert
-    layout     broadcast_in_dim, reshape, transpose, slice, dynamic_slice
+    indices    constant, iota, add, multiply, maximum, minimum, compare, select, clamp, and, or,
+               not, convert (maximum, minimum, compare and clamp only where the intervals decide them)
+    layout     broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (read
+               only at a constant position along the joined axis)
     reductions reduce (add, or maximum), dot_general
     lookups    gather, dynamic_update_slice, scatter (add, or one overwrite)
     control    func.call (inlined), while (a counted loop: see `_Reader.loop`)
@@ -71,6 +73,8 @@ class _Int:
     at: Callable[[tuple], IExpr]
     lo: int                             # every element is in [lo, hi]
     hi: int
+    wraps: bool = False                 # it may pass 2^31 - 1: refused wherever it is used
+    per: tuple | None = None            # (axis, [(lo, hi), ...]): the interval at each position of an axis
 
 
 @dataclass(eq=False)
@@ -85,8 +89,22 @@ def _remap(v, shape, f):
     if isinstance(v, _Real):
         return _Real(shape, lambda idx: v.at(f(idx)), v.splat)
     if isinstance(v, _Int):
-        return _Int(shape, lambda idx: v.at(f(idx)), v.lo, v.hi)
+        return _Int(shape, lambda idx: v.at(f(idx)), v.lo, v.hi, v.wraps)
     return _Bool(shape, lambda idx: v.at(f(idx)), v.known)
+
+
+def _use(*values):
+    """Refuse an index that may have wrapped around, where its value matters."""
+    for v in values:
+        if isinstance(v, _Int) and v.wraps:
+            raise Reject("arithmetic on indices that may pass 2^31 - 1, where a 32 bit integer wraps around")
+
+
+def _interval(v: "_Int", axis: int, k: int) -> tuple[int, int]:
+    """The interval of the elements at position k of an axis."""
+    if v.per is not None and v.per[0] == axis:
+        return v.per[1][k]
+    return v.lo, v.hi
 
 
 def _real_splat(shape, value: float) -> _Real:
@@ -154,6 +172,8 @@ def _type(t) -> tuple[str, tuple[int, ...]]:
         kind = "int"
     else:
         raise Reject(f"type {t}: Lemma reads FP32 numbers and 32 or 64 bit integers only")
+    if any(n < 1 for n in t.shape):
+        raise Reject(f"type {t}: an empty tensor")
     return kind, tuple(int(n) for n in t.shape)
 
 
@@ -194,9 +214,10 @@ _ATTRS = {
     "stablehlo.slice": {"start_indices", "limit_indices", "strides"},
     "stablehlo.dynamic_slice": {"slice_sizes"},
     "stablehlo.dynamic_update_slice": set(),
+    "stablehlo.concatenate": {"dimension"},
     "stablehlo.convert": set(),
     "stablehlo.add": set(), "stablehlo.subtract": set(), "stablehlo.multiply": set(),
-    "stablehlo.divide": set(), "stablehlo.maximum": set(), "stablehlo.select": set(),
+    "stablehlo.divide": set(), "stablehlo.maximum": set(), "stablehlo.minimum": set(), "stablehlo.select": set(),
     "stablehlo.clamp": set(), "stablehlo.and": set(), "stablehlo.or": set(), "stablehlo.not": set(),
     "stablehlo.compare": {"comparison_direction", "compare_type"},
     "stablehlo.reduce": {"dimensions"},
@@ -361,6 +382,9 @@ class _Reader:
             return [self.transpose(args[0], _ints(op.attributes["permutation"]), shape)]
         if name == "stablehlo.slice":
             return [self.slice(args[0], op, shape)]
+        if name == "stablehlo.concatenate":
+            d = _mlir()[0].IntegerAttr(op.attributes["dimension"]).value
+            return [self.concatenate(args, d, shape)]
         if name == "stablehlo.dynamic_slice":
             return [self.dynamic_slice(args[0], args[1:], _ints(op.attributes["slice_sizes"]), shape)]
         if name == "stablehlo.dynamic_update_slice":
@@ -513,12 +537,46 @@ class _Reader:
         return _remap(x, shape, lambda idx: tuple(iadd(imul(i, IConst(st)), IConst(s))
                                                   for i, s, st in zip(idx, start, strides)))
 
+    def concatenate(self, parts, d, shape):
+        """Parts joined along axis d, read only at a constant position along it: the index
+        vectors of a lookup at several indices (`w[y, z]`) are joined this way."""
+        if len({type(p) for p in parts}) != 1 or not 0 <= d < len(shape):
+            raise Reject("concatenate of different kinds of values")
+        offsets, at_ = [], 0
+        for p in parts:
+            if len(p.shape) != len(shape) or any(p.shape[k] != shape[k] for k in range(len(shape)) if k != d):
+                raise Reject("concatenate: parts that do not fit")
+            offsets.append(at_)
+            at_ += p.shape[d]
+        if at_ != shape[d]:
+            raise Reject("concatenate: parts that do not fit")
+
+        def at(idx):
+            k = idx[d]
+            if not isinstance(k, IConst):
+                raise Reject("concatenate is read only where the position along the joined axis is a constant "
+                             "(as in the index vectors of a lookup)")
+            for p, off in zip(parts, offsets):
+                if off <= k.value < off + p.shape[d]:
+                    return p.at(idx[:d] + (IConst(k.value - off),) + idx[d + 1:])
+            raise Reject("concatenate: a position past the parts")
+
+        if isinstance(parts[0], _Int):
+            per = (d, tuple((p.lo, p.hi) for p in parts)) if all(p.shape[d] == 1 for p in parts) else None
+            return _Int(shape, at, min(p.lo for p in parts), max(p.hi for p in parts),
+                        any(p.wraps for p in parts), per)
+        if isinstance(parts[0], _Bool):
+            known = parts[0].known if all(p.known == parts[0].known for p in parts) else None
+            return _Bool(shape, at, known)
+        return _Real(shape, at)
+
     def starts(self, starts, sizes, operand_shape, what):
         """The start of a window along each axis, as indices that need no clamping."""
         out = []
         for d, (s, n) in enumerate(zip(starts, sizes)):
             if not isinstance(s, _Int) or s.shape != ():
                 raise Reject(f"{what}: a start that is not a scalar index")
+            _use(s)
             if n == operand_shape[d]:
                 out.append(IConst(0))       # XLA clamps the start to 0: the whole axis
                 continue
@@ -540,9 +598,6 @@ class _Reader:
         if len(starts) != len(shape):
             raise Reject("dynamic_update_slice: a start for every axis")
         first = self.starts(starts, update.shape, shape, "dynamic_update_slice")
-        if isinstance(x, _Slot):
-            # a row written into a value the loop carries: a stack, if the loop returns it
-            return _StackWrite(shape, _unread, slot=x.slot, update=update, starts=tuple(first))
         rows = [d for d in range(len(shape)) if update.shape[d] != shape[d]]
         if any(update.shape[d] != 1 for d in rows):
             raise Reject("dynamic_update_slice: an update that is neither a whole axis nor one row of it")
@@ -554,7 +609,12 @@ class _Reader:
                 e = Select(idx[d], first[d], e, x.at(idx))
             return e
 
-        return self.define(shape, at)
+        value = self.define(shape, at)
+        if isinstance(x, _Slot):
+            # A row written into a value the loop carries: a stack, if the loop returns it and
+            # reads nothing else of it; otherwise this ordinary reading, as a recurrence.
+            return _StackWrite(shape, value.at, slot=x.slot, update=update, starts=tuple(first))
+        return value
 
     # -- arithmetic -------------------------------------------------------------------------
 
@@ -562,6 +622,7 @@ class _Reader:
         if isinstance(x, _Real) and kind == "real":
             return x
         if isinstance(x, _Int) and kind == "int":
+            _use(x)
             if x.hi > INT_MAX:
                 raise Reject("convert: an index that may not fit")
             return x
@@ -613,19 +674,28 @@ class _Reader:
     def integer(self, name, args, shape) -> _Int:
         if any(not isinstance(a, _Int) for a in args):
             raise Reject(f"{name}: indices mixed with other values")
+        a, b = args
+        if name in ("stablehlo.maximum", "stablehlo.minimum"):
+            _use(a, b)
+            larger, smaller = (a, b) if a.lo >= b.hi else (b, a) if b.lo >= a.hi else (None, None)
+            if larger is None:
+                raise Reject(f"{name} of indices whose ranges overlap: [{a.lo}, {a.hi}] and [{b.lo}, {b.hi}]")
+            return larger if name == "stablehlo.maximum" else smaller
         if name == "stablehlo.add":
-            a, b = args
-            return _Int(shape, lambda idx: iadd(a.at(idx), b.at(idx)), a.lo + b.lo, a.hi + b.hi)
-        if name == "stablehlo.multiply":
-            a, b = args
-            return _Int(shape, lambda idx: imul(a.at(idx), b.at(idx)), a.lo * b.lo, a.hi * b.hi)
-        raise Reject(f"{name} of indices: only add and multiply keep them natural numbers")
+            lo, hi, f = a.lo + b.lo, a.hi + b.hi, iadd
+        elif name == "stablehlo.multiply":
+            lo, hi, f = a.lo * b.lo, a.hi * b.hi, imul
+        else:
+            raise Reject(f"{name} of indices: only add and multiply keep them natural numbers")
+        wraps = a.wraps or b.wraps or hi > INT_MAX
+        return _Int(shape, _wrapped if wraps else (lambda idx: f(a.at(idx), b.at(idx))), lo, hi, wraps)
 
     def compare(self, op, a, b, shape) -> _Bool:
         ir, stablehlo = _mlir()[:2]
         direction = stablehlo.ComparisonDirectionAttr(op.attributes["comparison_direction"]).value
         if not isinstance(a, _Int) or not isinstance(b, _Int):
             raise Reject(f"compare {direction} of numbers: only comparisons of indices are read")
+        _use(a, b)
         if "compare_type" in op.attributes:
             ctype = stablehlo.ComparisonTypeAttr(op.attributes["compare_type"]).value
             if ctype not in ("SIGNED", "UNSIGNED", "NOTYPE"):
@@ -692,6 +762,7 @@ class _Reader:
         lo, x, hi = args
         if not all(isinstance(v, _Int) for v in args):
             raise Reject("clamp of numbers")
+        _use(*args)
         if lo.hi <= x.lo and x.hi <= hi.lo:
             return x                        # never moves an element
         raise Reject(f"clamp that may move an index: [{x.lo}, {x.hi}] into [{lo.hi}, {hi.lo}]")
@@ -813,9 +884,11 @@ class _Reader:
         if "indices_are_sorted" in op.attributes and _flag(op.attributes["indices_are_sorted"]) \
                 and core._size(start.shape) > vector:
             raise Reject("gather that promises sorted indices: Lemma cannot check the promise")
-        for d in index_map:
-            if not 0 <= start.lo <= start.hi <= x.shape[d] - sizes[d]:
-                raise Reject(f"gather: the indices range over [{start.lo}, {start.hi}], so XLA would clamp them "
+        _use(start)
+        for k, d in enumerate(index_map):
+            lo, hi = _interval(start, ivd, k)
+            if not 0 <= lo <= hi <= x.shape[d] - sizes[d]:
+                raise Reject(f"gather: the indices range over [{lo}, {hi}], so XLA would clamp them "
                              f"into [0, {x.shape[d] - sizes[d]}]; give the index input a bound")
 
         def at(idx):
@@ -843,6 +916,8 @@ class _Reader:
         if not isinstance(x, _Real) or not isinstance(start, _Int) or not isinstance(update, _Real):
             raise Reject("scatter: numbers written at indices are read")
         combiner = _combiner(op.regions[0], overwrite=True)
+        if combiner not in ("overwrite", "stablehlo.add"):
+            raise Reject(f"scatter with {combiner}: only adding and overwriting are read")
         dn = stablehlo.ScatterDimensionNumbers(op.attributes["scatter_dimension_numbers"])
         window, inserted = list(dn.update_window_dims), list(dn.inserted_window_dims)
         ibatch, sbatch = list(dn.input_batching_dims), list(dn.scatter_indices_batching_dims)
@@ -862,11 +937,13 @@ class _Reader:
                     raise Reject("scatter: a window that starts at an index and is wider than one")
             elif update.shape[w] != shape[d]:
                 raise Reject("scatter: a window that covers part of an axis")
-        for d in index_map:
+        _use(start)
+        for k, d in enumerate(index_map):
             if d not in inserted and d not in operand_window:
                 raise Reject("scatter: dimension numbers")
-            if not 0 <= start.lo <= start.hi <= shape[d] - 1:
-                raise Reject(f"scatter: the indices range over [{start.lo}, {start.hi}], outside the axis of "
+            lo, hi = _interval(start, ivd, k)
+            if not 0 <= lo <= hi <= shape[d] - 1:
+                raise Reject(f"scatter: the indices range over [{lo}, {hi}], outside the axis of "
                              f"{shape[d]}; give the index input a bound")
         many = core._size(start.shape) // max(vector, 1)
         for flag in ("indices_are_sorted", "unique_indices"):
@@ -972,22 +1049,24 @@ class _Reader:
         self.inline += 1
         try:
             out = self.block(body, inner, env)
-            stacks, steps = {}, {}
-            for p in names:
-                v = out[p]
-                if isinstance(v, _StackWrite) and v.slot == (id(op), p):
-                    stacks[p] = self.stack_row(args[p], v.update, v.starts, n)
-                elif isinstance(v, _StackWrite):
-                    raise Reject("a loop writes one value's rows into another")
-                else:
-                    rest = tuple(IVar(f"v{k}") for k in range(1, len(v.shape) + 1))
-                    steps[p] = v.at(rest)
-            stack_names = {names[p] for p in stacks}
-            for p in stacks:
-                vars_ = tuple(IVar(f"v{k}") for k in range(len(args[p].shape)))
-                _reads_none(stacks[p](vars_), stack_names)
+            # A stack: the loop returns a row written into what it carries (the row of its
+            # iteration, every row once), and nothing the loop computes reads that value.
+            # Every other value of numbers it carries is a recurrence.
+            rows = {p: self.stack_row(args[p], out[p], n) for p in names
+                    if isinstance(out[p], _StackWrite) and out[p].slot == (id(op), p)}
+            stacks = {p for p, row in rows.items() if row is not None}
+            while True:
+                written = {p: rows[p](tuple(IVar(f"v{k}") for k in range(len(args[p].shape)))) for p in stacks}
+                steps = {p: out[p].at(tuple(IVar(f"v{k}") for k in range(1, len(args[p].shape) + 1)))
+                         for p in names if p not in stacks}
+                read = set().union(*(_reads(e) for e in list(written.values()) + list(steps.values())))
+                demoted = {p for p in stacks if names[p] in read}
+                if not demoted:
+                    break
+                stacks -= demoted
         finally:
             self.inline -= 1
+        stack_names = {names[p] for p in stacks}
         results = []
         for p, (a, role) in enumerate(zip(args, roles)):
             if role == "same":
@@ -1005,22 +1084,19 @@ class _Reader:
                 results.append(None)
         for p in stacks:
             name = self.outputs.pop(op.results[p], None)
-            results[p] = self.define(args[p].shape, stacks[p], name)
+            results[p] = self.define(args[p].shape, rows[p], name)
         for p in steps:
             if op.results[p] in self.outputs:
                 results[p] = self.result_copy(op.results[p], results[p])
         return results
 
-    def stack_row(self, stack, update, starts, n):
-        """What iteration v0 writes into row v0 of a stack, as a function of the stack's index."""
-        if not isinstance(update, _Real) or len(starts) != len(stack.shape) or not stack.shape:
-            raise Reject("a loop writes its stack in a way that is not read")
-        if stack.shape[0] != n or update.shape[0] != 1 or update.shape[1:] != stack.shape[1:]:
-            raise Reject(f"a loop of {n} iterations writes rows of a stack of {stack.shape[0]}: every row is "
-                         "written once, one row per iteration")
-        first = starts[0]
-        if not isinstance(first, IExpr) or first != IVar("v0"):
-            raise Reject("a loop writes its stack at a row that is not its iteration")
+    def stack_row(self, stack, write, n):
+        """What iteration v0 writes into row v0 of a stack, as a function of the stack's index,
+        or None where the write is not one whole row at the row of the iteration."""
+        update, starts = write.update, write.starts
+        if (not stack.shape or len(starts) != len(stack.shape) or stack.shape[0] != n
+                or update.shape[0] != 1 or update.shape[1:] != stack.shape[1:] or starts[0] != IVar("v0")):
+            return None
         return lambda idx: update.at((IConst(0), *idx[1:]))
 
 
@@ -1038,16 +1114,19 @@ class _StackWrite(_Real):
     starts: tuple = ()
 
 
-def _reads_none(e: Expr, names: set) -> None:
+def _reads(e: Expr) -> set:
+    """The tensors an expression reads."""
+    found = set()
+
     def fr(r):
-        if r.tensor in names:
-            raise Reject("a loop reads the stack it writes one row of at a time")
+        found.add(r.tensor)
         return r
     core.map_reads(e, fr, lambda i: i)
+    return found
 
 
-def _unread(idx):
-    raise Reject("a loop reads the stack it writes one row of at a time")
+def _wrapped(idx):
+    raise Reject("arithmetic on indices that may pass 2^31 - 1, where a 32 bit integer wraps around")
 
 
 def _key(value):
@@ -1135,7 +1214,13 @@ def lift(text: str, spec: Program, params: list[str] | None = None) -> Program:
     `params` names the spec input that each argument of @main is, in order (by default the
     spec's inputs in their order). The results of @main are the spec's outputs, in order."""
     module, context = parse(text)
-    with context:
-        program = _Reader(module, spec, params).run()
+    try:
+        with context:
+            program = _Reader(module, spec, params).run()
+    except Reject:
+        raise
+    except Exception as e:
+        # Whatever the reader did not foresee is a refusal, never a reading.
+        raise Reject(f"the reader failed on this text ({type(e).__name__}: {e})") from e
     # the clean-up every program gets before it is compared: sums over one value and the like
     return core.normalize(program)

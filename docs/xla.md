@@ -1,0 +1,99 @@
+# XLA candidates
+
+Lemma can prove a JAX function equal to a Lemma function, then run the JAX function as XLA
+compiles it. The candidate is the StableHLO that `jax.jit` lowers, read back into Lemma's IR
+the way the CUDA reader reads CUDA.
+
+```python
+import jax
+import lemma.nn.functional as F
+from lemma import xla
+
+def mlp(x, w, b, v):                                   # the spec, in Lemma
+    return F.softmax((x @ w + b).relu() @ v)
+
+def mlp_jax(x, w, b, v):                               # the candidate, in JAX
+    return jax.nn.softmax(jax.nn.relu(x @ w + b) @ v)
+
+fast = xla.compile(mlp, mlp_jax)
+fast(x, w, b, v)
+```
+
+The first call at a shape traces `mlp`, lowers `mlp_jax` at the same shapes, and asks Bend
+for the claim that both compute the same reals. Then XLA compiles that same lowered module,
+and later calls run it. A candidate that is not proved raises `verify.Rejected`. Nothing
+unproved runs in its place.
+
+`xla.prove(spec, jax_fn)` does the proof alone, against a traced program
+(`compiled.last.ir`). `stablehlo.lift(text, spec, params)` reads StableHLO text you already
+have.
+
+Install with `pip install "lemma-ml[xla]"`. For XLA on an NVIDIA GPU, also install JAX's own
+CUDA extra.
+
+## Interface
+
+The JAX function's parameters are named after the spec's inputs. A Lemma function's arguments
+keep their names. Captured tensors use their path with `_` for `.`, so `self.fc.weight` becomes
+`self_fc_weight`. Real inputs are FP32 arrays and index inputs are int32 arrays. The function
+returns what the Lemma function returns, in the same order. A Lemma function that returns one
+tuple of rows (`running.smooth`) is matched by a JAX function that returns those rows stacked.
+
+## What is trusted
+
+- **The reader** (`lemma/stablehlo.py`, about 1,000 lines of code). It is a whitelist: any
+  operation, attribute or element type it does not list is refused, with the reason.
+- **MLIR's parser** from jaxlib, which turns the text into operations.
+- **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
+  passes run after it, the way nvcc runs after the CUDA reader.
+
+`xla.lower` lowers matrix products at precision HIGHEST. Without it, XLA may round FP32
+inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other precision.
+
+## What is read
+
+| Kind | Operations |
+|---|---|
+| Numbers | constants (one number repeated), add, subtract, multiply, divide, negate, exp, log, sqrt, rsqrt, logistic, log1p, expm1, maximum (`max(x, 0)` is `relu`), select, convert |
+| Indices | iota, add, multiply, compare, select, clamp, maximum, minimum, and, or, not |
+| Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
+| Reductions | reduce with add or maximum, dot_general |
+| Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |
+| Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`) |
+
+Indices are natural numbers with an interval. An index input of the spec ranges over
+`[0, bound)`. That lets the reader decide JAX's negative-index fix-up, and check that XLA's
+clamping of a lookup never moves an index. A lookup whose index may leave the axis is
+refused, and at run time an index input outside its bound raises `IndexError`, as on the CUDA
+path. An index computation that could pass 2^31 - 1 (where int32 wraps) is refused.
+
+A counted loop has the condition `counter < N`. Every value it carries is passed through, is
+another counter, or is numbers. The reader reads numbers in one of two ways:
+
+- A **stack**: `scan` writes the row for each iteration and never reads it back. Row t is
+  what iteration t wrote.
+- A **recurrence** (`core.Scan`): row t is the value on entry to iteration t.
+
+The body is read once, for an iteration that stands for all of them. Bend proves a JAX
+`scan` equal to a Lemma loop by induction.
+
+## What is refused
+
+- Comparisons of numbers, such as `jnp.where(x > 0, ...)`. The calculus has only `step`.
+- tanh, sine, cosine, abs, power, minimum of numbers.
+- Constant tables, meaning a constant tensor whose elements differ.
+- Concatenating numbers, pad, reverse, sort, argmax (a reduce over two tensors), and
+  custom_call.
+- Loops whose condition depends on data, nested loops, and two carried values that read each
+  other.
+- Lookups that promise sorted or unique indices, which Lemma cannot check.
+- Overwriting scatters at several indices.
+- Integers turned into numbers or numbers into integers.
+
+## Equal reals, different forms
+
+Bend proves equality over the reals. A JAX function that computes the same reals as the spec
+in a different form may still be refused. For example, `jnp.mean(x)` divides by `n`, while
+Lemma's `mean` multiplies by the FP32 number nearest `1/n`. For a power of two the two are
+the same number, and the reader reads `x / 4` as `x * 0.25`. For `n = 3` they are not the same
+real, so the candidate is refused. Write `x.sum() * (1 / 3)` in JAX to match.

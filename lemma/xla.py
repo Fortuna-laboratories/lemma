@@ -65,7 +65,8 @@ def lower(fn, spec: Program, params: list[str] | None = None):
     structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.float32 if inputs[p].kind == "real" else jnp.int32)
                for p in params]
     with jax.default_matmul_precision("highest"):
-        return jax.jit(fn).lower(*structs), params
+        # keep_unused: every parameter stays an argument of @main, even one fn does not read
+        return jax.jit(fn, keep_unused=True).lower(*structs), params
 
 
 def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
@@ -95,10 +96,21 @@ def install(kernel, fn) -> Proved:
         kernel.status, kernel.detail = "reference", str(e)
         raise verify.Rejected(str(e), kernel) from e
     executable, params, outputs = proved.executable, proved.params, kernel.ir.outputs
-    kinds = {i.name: i.kind for i in kernel.ir.inputs}
+    given = {i.name: i for i in kernel.ir.inputs}
+
+    def argument(name, value):
+        if given[name].kind == "real":
+            return np.asarray(value, dtype=np.float32)
+        # The proof reads index inputs as natural numbers below their bound, where XLA's
+        # clamping of lookups never acts: any other index is refused, as the CUDA path does.
+        a = np.asarray(value)
+        top = given[name].bound if given[name].bound is not None else 2**31
+        if a.size and (a.min() < 0 or a.max() >= top):
+            raise IndexError(f"input {name}: values must be in [0, {top})")
+        return a.astype(np.int32)
 
     def executor(inputs: dict) -> dict:
-        args = [np.asarray(inputs[p], dtype=np.float32 if kinds[p] == "real" else np.int32) for p in params]
+        args = [argument(p, inputs[p]) for p in params]
         out = executable(*args)
         out = out if isinstance(out, (tuple, list)) else (out,)
         return {name: np.asarray(value) for name, value in zip(outputs, out, strict=True)}
