@@ -349,6 +349,21 @@ def test_compile_proves_once_then_runs_xla(rng):
 
 
 @needs_bend
+def test_compile_runs_a_scan_for_a_function_that_keeps_its_loop(rng):
+    from examples import running
+
+    def smooth_jax(x, state):
+        return lax.scan(lambda s, xt: (0.5 * s + xt, 0.5 * s + xt), state, x)[1]
+
+    f = xla.compile(running.smooth, smooth_jax)
+    x, state = rng.standard_normal((5, 3)).astype(np.float32), rng.standard_normal(3).astype(np.float32)
+    f(lm.tensor(x), lm.tensor(state))
+    assert f.status == "verified", f.last.detail
+    rows = f(lm.tensor(x), lm.tensor(state))          # the XLA executable
+    np.testing.assert_allclose(np.stack([r.numpy() for r in rows]), np.asarray(smooth_jax(x, state)), rtol=1e-6)
+
+
+@needs_bend
 def test_compile_names_captured_tensors_by_path(rng):
     class Net(lm.nn.Module):
         def __init__(self):
