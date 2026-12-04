@@ -98,11 +98,13 @@ The language:
   stores may also carry floats from one iteration to the next: `float s =
   0.0f; for (int t = 0; t < n; t++) { s += x[t * 16 + c]; out[t * 16 + c] =
   s; }`. It runs between constants, and each float it carries is declared
-  just outside it and assigned at the top level of its body, where the update
-  of one does not read another. Such a float is a recurrence: a tensor with
-  one row more than the loop has iterations, whose row t is what the float
-  held on entry to iteration t (`core.Scan`). Any other loop is
-  executed iteration by iteration if it has at most 64 of them.
+  just outside it and assigned at the top level of its body; the update of one
+  may read another in one direction (a running sum rescaled by a running
+  maximum), not both ways. Such a float is a recurrence: a tensor with one row
+  more than the loop has iterations, whose row t is what the float held on
+  entry to iteration t (`core.Scan`). A loop that stores nothing and carries
+  floats is read the same way when it has more than 64 iterations. Any other
+  loop is executed iteration by iteration if it has at most 64 of them.
 * Branches. `if (index < constant)` splits the threads; the index is the
   thread's position (`blockIdx.x * blockDim.x + threadIdx.x`), or its lane
   `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
@@ -1193,6 +1195,12 @@ class _Kernel:
                 self.sum_loop(name, a, stride, trip, body, stop)
         except _Unroll as reason:
             if trip is None or trip > UNROLL:
+                self.restore(saved)
+                if not stores and trip is not None and any(isinstance(self.env.get(t), Expr)
+                                                           for t in self._targets(body)):
+                    # A long loop that stores nothing and carries floats, as a running maximum
+                    # and sum do: read as recurrences, of which the floats hold the last rows.
+                    return self.carried_loop(name, a, stride, trip, body)
                 raise Reject(f"{reason} (and the loop is too long to execute iteration by iteration)") from None
             self.restore(saved)
             for k in range(trip):
@@ -1444,8 +1452,12 @@ class _Kernel:
         this one, the assignment is refused. Nothing else passes from one iteration to the
         next: an integer, a pointer or a thread's own array changed in the body is refused
         where it is changed, and memory the loop stores is not read in the same phase.
-        The update of one carried float does not read another, so each is a recurrence over
-        its own rows alone."""
+        The update of one carried float may read another, in one direction only: a running
+        sum rescaled by a running maximum reads the maximum, which reads nothing back. Each is
+        then a recurrence whose step reads its own row before and the rows of those it reads,
+        defined before it; floats that read each other both ways are refused. A loop that
+        stores nothing and carries floats is read the same way when it is too long to be
+        executed iteration by iteration."""
         if trip is None:
             self.fail("a loop that carries a value from one iteration to the next runs between constants")
         if trip < 2:
@@ -1508,16 +1520,26 @@ class _Kernel:
         here = tuple(IVar(v) for v in axes)                 # in a definition: its own indices
         mine = core.unflat_index(whole, sizes) if digits else here       # in the thread's variables: its place
         shape = (trip + 1, *sizes)
+        # Which carried floats the update of each reads (as they were on entry to the
+        # iteration, or as updated before it in the body): those are defined first.
+        reads = {t: {u for u in floats if u != t and marks[u].tensor in set(core.reads_of(self.env[t]))}
+                 for t in floats}
+        order: list = []
+        while len(order) < len(floats):
+            ready = [t for t in floats if t not in order and reads[t] <= set(order)]
+            if not ready:
+                cycle = sorted(t.split("#")[0] for t in floats if t not in order)
+                self.fail(f"the updates of {', '.join(cycle)} read each other in a loop that carries them")
+            order.extend(ready)
         names = {}
-        for t in floats:
+        for t in order:
+            names[t] = self.L.private(t.split("#")[0])
+        for t in order:
             step, base = self.env[t], self.env.pop(f"%before#{t}")
-            others = {m.tensor for u, m in marks.items() if u != t}
-            if others & set(core.reads_of(step)):
-                self.fail(f"the update of {t.split('#')[0]} reads another value the loop carries")
             if _MARKED(base):
                 self.fail(f"{t.split('#')[0]} is carried through two loops at once")
-            names[t] = self.L.private(t.split("#")[0])
-            step = core.subst(_unmark(step, {marks[t].tensor: core.Prev(here)}), digits)
+            rows = {marks[u].tensor: Read(names[u], (IVar(k), *here)) for u in reads[t]}
+            step = core.subst(_unmark(step, {marks[t].tensor: core.Prev(here), **rows}), digits)
             body_ = core.Scan(_tidy(core.subst(base, digits), ranges, self.L.bounds, self.who),
                               _tidy(step, {**ranges, k: trip}, self.L.bounds, self.who))
             self.L.defs.append(Def(names[t], (k, *axes), shape, body_))

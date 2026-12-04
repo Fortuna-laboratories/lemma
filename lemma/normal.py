@@ -87,7 +87,14 @@ class _Normalizer:
             first = self.cong(lambda u: em.operation(x, u, self.render(x.b)), x.a, a, pa)
             second = self.cong(lambda u: em.operation(x, self.render(a), u), x.b, b, pb)
             p = self.trans(x, mid, y, first, second)
-            return (y, p) if isinstance(x, core.Select) else self.ring(x, y, p, axes)
+            if isinstance(x, core.Select):
+                return y, p
+            y, p = self.ring(x, y, p, axes)
+            if isinstance(y, core.Mul):
+                z, pz = self.exps(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
+            return y, p
         if isinstance(x, core.Reduction):
             return self._reduction(x, axes)
         raise TypeError(x)
@@ -245,6 +252,72 @@ class _Normalizer:
                 return y, None
             p = self.trans(y, regrouped, new, self.prover.named(y, regrouped, axes, order), p)
         return new, self.prover.named(y, new, axes, p)
+
+    # -- exponentials, as an online softmax rescales them ----------------------------------
+
+    def exps(self, x, axes):
+        """`x` is a product in normal form. Its exponentials are one exponential of the sum
+        of their arguments (`exp_add`, read backwards), and an exponential that multiplies
+        a sum whose terms hold one moves into it (`Lem.sum_scale`, backwards), where it
+        joins theirs: exp(E_j - m) * exp(m - X) is exp(E_j - X). That is how a sum kept
+        relative to a running maximum is the same sum relative to the next one. Return the
+        new form and its proof, or (x, None)."""
+        if not self.linear and not self.expand:
+            return x, None
+        factors = _factors(x)
+        exps = [f for f in factors if _is_exp(f)]
+        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _has_exp(f.body)]
+        if exps and sums:
+            return self.absorb(x, factors, exps, sums[0], axes)
+        if len(exps) < 2:
+            return x, None
+        a, b = exps[0], exps[1]
+        rest = [f for f in factors if f is not a and f is not b]
+        grouped = core.Mul(core.Mul(a, b), _product(rest)) if rest else core.Mul(a, b)
+        p = None
+        if grouped != x:
+            steps = algebra.proof(x, grouped, self.render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(x, grouped, axes, steps)
+        joined = core.Fn("exp", core.Add(a.a, b.a))
+        ra, rb = self.render(a.a), self.render(b.a)
+        add = f"Equal.sym(R, fn(0n, add({ra}, {rb})), mul({self.render(a)}, {self.render(b)}), exp_add({ra}, {rb}))"
+        after = core.Mul(joined, _product(rest)) if rest else joined
+        if rest:
+            add = f"Equal.cong(R, R, u => mul(u, {self.render(_product(rest))}), {self.render(core.Mul(a, b))}, {self.render(joined)}, {add})"
+        p = self.trans(x, grouped, after, p, add)
+        y, py = self.norm(after, axes)
+        return y, self.trans(x, after, y, p, py)
+
+    def absorb(self, x, factors, exps, s, axes):
+        """`exps` times the sum `s`, among `factors`: the exponentials that do not read the
+        sum's variable move inside it."""
+        outside = [f for f in exps if s.var not in _free(f)]
+        if not outside:
+            return x, None
+        k = _product(outside)
+        rest = [f for f in factors if f is not s and not any(f is o for o in outside)]
+        grouped = core.Mul(core.Mul(k, s), _product(rest)) if rest else core.Mul(k, s)
+        p = None
+        if grouped != x:
+            steps = algebra.proof(x, grouped, self.render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(x, grouped, axes, steps)
+        inner = _rename(k, self.depth(axes + [s.var]))
+        moved = core.Sum(s.var, s.size, core.Mul(inner, s.body))
+        size = self.em.i(core.size_expr(s.size))
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"~(+{s.var} => {self.render(s.body)}), {size}, {self.render(k)})")
+        into = f"Equal.sym(R, {self.render(moved)}, {self.render(core.Mul(k, s))}, {scale})"
+        after = core.Mul(moved, _product(rest)) if rest else moved
+        if rest:
+            into = (f"Equal.cong(R, R, u => mul(u, {self.render(_product(rest))}), {self.render(core.Mul(k, s))}, "
+                    f"{self.render(moved)}, {into})")
+        p = self.trans(x, grouped, after, p, into)
+        y, py = self.norm(after, axes)
+        return y, self.trans(x, after, y, p, py)
 
     def finish(self, outer, axes):
         """A sum from zero whose terms are in normal form: taken in blocks it is one sum
@@ -792,6 +865,14 @@ def _free(x) -> set:
 
     g(x, set())
     return out
+
+
+def _is_exp(x) -> bool:
+    return isinstance(x, core.Fn) and x.name == "exp"
+
+
+def _has_exp(x) -> bool:
+    return any(_is_exp(f) for f in _factors(x))
 
 
 def _factors(x) -> list:

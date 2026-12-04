@@ -94,13 +94,24 @@ def _next(expr, path, expand, render):
         return local(ZERO, "add_neg", a)
     elif a == Neg(b):
         return commute()
+    elif isinstance(b, Add) and b.a == Neg(a):
+        # x + (-x + r): the pair is (x + -x) + r, which is 0 + r
+        first = Add(Add(a, b.a), b.b)
+        return [rule(path, expr, first, "add_assoc", a, b.a, b.b, backward=True),
+                rule(path + (0,), first.a, ZERO, "add_neg", a)]
 
     if isinstance(a, op):
         return local(op(a.a, op(a.b, b)), name + "_assoc", a.a, a.b, b)
     # Right-associated chains are sorted by adjacent transpositions. Expose
     # the first two operands as a pair, swap them, then restore association.
+    def key(x):
+        """Sums are sorted with a negation next to what it negates, so the two cancel."""
+        if op is Add and isinstance(x, Neg):
+            return (render(x.a), 1)
+        return (render(x), 0)
+
     if isinstance(b, op):
-        if render(a) > render(b.a):
+        if key(a) > key(b.a):
             first = op(op(a, b.a), b.b)
             second = op(op(b.a, a), b.b)
             return [
@@ -108,7 +119,7 @@ def _next(expr, path, expand, render):
                 rule(path + (0,), first.a, second.a, name + "_comm", a, b.a),
                 rule(path, second, op(b.a, op(a, b.b)), name + "_assoc", b.a, a, b.b),
             ]
-    elif render(a) > render(b):
+    elif key(a) > key(b):
         return commute()
     return []
 

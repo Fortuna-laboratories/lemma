@@ -225,10 +225,10 @@ NOT_READ = {
     "the float is assigned under a condition on the iteration": (
         ("        s += x[t * 3 + c];\n", "        if (t < 3) { s += x[t * 3 + c]; }\n"),
         "assigned inside a loop around stores, or under a condition on the thread"),
-    "a second float's update reads the first": (
+    "two floats whose updates read each other": (
         ("    float s = 0.0f;\n", "    float s = 0.0f;\n    float u = 0.0f;\n"),
-        ("        ret[t * 3 + c] = s;\n", "        u = u + s;\n        ret[t * 3 + c] = u;\n"),
-        "reads another value the loop carries"),
+        ("        ret[t * 3 + c] = s;\n", "        u = u + s;\n        s = s + u;\n        ret[t * 3 + c] = u;\n"),
+        "read each other"),
     "a thread's own array is written in the body": (
         ("    float s = 0.0f;\n", "    float s = 0.0f;\n    float a[2];\n    a[0] = 0.0f;\n    a[1] = 0.0f;\n"),
         ("        ret[t * 3 + c] = s;\n", "        a[0] = s;\n        ret[t * 3 + c] = s + a[1];\n"),
@@ -521,7 +521,7 @@ def test_a_value_carried_through_shared_memory_is_not_this_rule():
 
 
 def test_a_loop_that_carries_a_float_and_stores_nothing_is_read_as_before(rng):
-    """Short, it is executed iteration by iteration; long, it is refused. As it was."""
+    """Short, it is executed iteration by iteration, as it was."""
     x = Input("x", (N, K))
     spec = Program([x], [Def("ret", ("c",), (K,), Read("x", (IConst(0), C)))], ["ret"])     # only its interface is used
     fold = ("    float s = 0.0f;\n    for (int t = 0; t < 6; t++) {\n        s = 0.5f * s + x[t * 3 + c];\n    }\n"
@@ -533,9 +533,30 @@ def test_a_loop_that_carries_a_float_and_stores_nothing_is_read_as_before(rng):
     for t in range(N):
         s = 0.5 * s + xs[t]
     np.testing.assert_allclose(core.run(candidate, {"x": xs})["ret"], s, rtol=1e-5, atol=1e-5)
+    # Long, it is read as a recurrence, of which the float holds the last row.
     long = Program([Input("x", (100, K))], spec.defs, ["ret"])
-    with pytest.raises(clang.Reject, match="too long to execute iteration by iteration"):
-        kernels.lift(kernel(fold.replace("t < 6", "t < 100")), long)
+    candidate, _ = kernels.lift(kernel(fold.replace("t < 6", "t < 100")), long)
+    assert "recur(" in candidate.text()
+    xs = rng.normal(size=(100, K))
+    s = np.zeros(K)
+    for t in range(100):
+        s = 0.5 * s + xs[t]
+    np.testing.assert_allclose(core.run(candidate, {"x": xs})["ret"], s, rtol=1e-5, atol=1e-5)
+
+
+def test_a_float_carried_beside_another_may_read_it_one_way(rng):
+    """A running sum may read a running value the same loop carries, defined before it."""
+    body = ("    float s = 0.0f;\n    float u = 0.0f;\n    for (int t = 0; t < 6; t++) {\n"
+            "        s += x[t * 3 + c];\n        u = 0.5f * u + s;\n        ret[t * 3 + c] = u;\n    }\n")
+    candidate, _ = kernels.lift(kernel(body), cumsum_spec())
+    assert candidate.text().count("recur(") == 2
+    xs = rng.normal(size=(N, K))
+    s, u, want = np.zeros(K), np.zeros(K), []
+    for t in range(N):
+        s = s + xs[t]
+        u = 0.5 * u + s
+        want.append(u.copy())
+    np.testing.assert_allclose(core.run(candidate, {"x": xs})["ret"], np.array(want), rtol=1e-5, atol=1e-5)
 
 
 # -- on the GPU ------------------------------------------------------------------------------------
