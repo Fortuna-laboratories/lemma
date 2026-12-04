@@ -310,7 +310,7 @@ _PRIMITIVES = {**_BINARY, **_INPLACE, 'neg': operator.neg, 'pos': operator.pos, 
                'concat': lambda *parts: tuple(chain.from_iterable(parts)),
                'tensor': tensor, 'zeros': zeros, 'ones': ones,
                'shape': operator.attrgetter('shape'), 'ndim': operator.attrgetter('ndim')}
-METHODS = frozenset(('sum', 'mean', 'sqrt', 'relu', 'exp', 'log', 'flatten', 'select', 'narrow', 'pick', 'item'))
+METHODS = frozenset(('sum', 'mean', 'sqrt', 'relu', 'step', 'exp', 'log', 'flatten', 'select', 'narrow', 'pick', 'item'))
 
 
 def _apply(name, args, keywords):

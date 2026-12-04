@@ -11,16 +11,17 @@ from pathlib import Path
 # Median ms per call on the RTX 5090, FP32 (the README's tables).
 # (title, Lemma, torch.compile, PyTorch eager, jax.jit)
 SLIDES = [
+    ("Transformer inference loop, 16 tokens", 0.0072, 0.779, 1.033, 0.088),
     ("Training step, MLP on MNIST", 0.060, 0.188, 0.252, 0.130),
-    ("Transformer inference loop", 0.172, 0.382, 0.500, 0.224),
+    ("Spiking neurons, 1,024 steps x 65,536", 0.469, 1.328, 16.96, 0.721),
     ("LeNet-style CNN", 0.049, 0.112, 0.082, 0.090),
     ("Small ResNet", 0.039, 0.116, 0.086, 0.101),
     ("Transformer encoder", 0.055, 0.154, 0.116, 0.097),
     ("Qwen2.5-0.5B, generating a token", 1.88, 1.95, 5.05, 2.13),
-    ("Qwen2.5-0.5B, 24-token prompt", 3.29, 3.10, 4.87, 2.78),
-    ("Granite 3.1 1B-A400M, generating a token", 2.74, 2.31, 6.31, 2.12),
-    ("Granite 3.1 1B-A400M, 24-token prompt", 13.7, 5.37, 6.89, 5.52),
+    ("Granite 3.1 1B-A400M, generating a token", 2.04, 2.31, 6.32, 2.12),
 ]
+# Each framework at its best setting (README tables): for the spiking neurons that is the
+# compiled step in one CUDA graph and lax.scan with unroll=32.
 ROWS = ["Lemma", "torch.compile", "PyTorch eager", "jax.jit"]
 
 # GitHub's code-block colours
@@ -71,7 +72,7 @@ def show_kf(name, i, delay):
 
 
 def ms(v):
-    return f"{v:.3f} ms" if v < 1 else f"{v:.2f} ms" if v < 10 else f"{v:.1f} ms"
+    return f"{v:.4f} ms" if v < 0.01 else f"{v:.3f} ms" if v < 1 else f"{v:.2f} ms" if v < 10 else f"{v:.1f} ms"
 
 
 def against(v, lemma):

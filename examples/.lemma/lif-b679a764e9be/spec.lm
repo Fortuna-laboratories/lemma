@@ -1,0 +1,11 @@
+input current: real[1024,65536]
+input v: real[65536]
+def t0[v0:1025, v1:65536] = recur(row 0: v[v1]; row v0 + 1: 0.8999999761581421 * prev[v1] + current[v0, v1] - step(prev[v1] + (-1.0)))
+def t1[v0:1024, v1:65536] = t0[v0, v1] + (-1.0)
+def t2[v0:1024, v1:65536] = step(t1[v0, v1])
+def t3[v0:1024, v1:65536] = current[v0, v1]
+def t4[v0:1024, v1:65536] = 0.8999999761581421 * t0[v0, v1]
+def t5[v0:1024, v1:65536] = t4[v0, v1] + t3[v0, v1]
+def t6[v0:1024, v1:65536] = t5[v0, v1] - t2[v0, v1]
+def ret[v0:1024, v1:65536] = t6[v0, v1]
+output ret
