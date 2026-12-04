@@ -1486,9 +1486,23 @@ class _Kernel:
         if (self.env.pop(_PLACE) != self._row_major(inner)
                 or core._size(n for _, n in inner) != core._size(n for _, n in entry)):
             self.fail("the variables that tell the threads apart are regrouped inside a loop that carries a value")
-        here = tuple(IVar(v) for v, _ in inner)
-        shape = (trip + 1, *(n for _, n in inner))
-        ranges = dict(inner)
+        # The axes of the recurrences after the row: the variables that tell the threads apart.
+        # Where that is one position and the carried values take it apart with / and %, its
+        # digits are the axes instead, as for private memory (`_digits`): any layout of the
+        # threads is a correct one, and this one lets a read at `b * 4 + c` be a read at (b, c).
+        axes, sizes, digits = [v for v, _ in inner], tuple(n for _, n in inner), {}
+        if len(inner) == 1:
+            for t in floats:
+                for held in (self.env[t], self.env[f"%before#{t}"]):
+                    layout = _digits(Def("_", (axes[0],), sizes, held))
+                    if layout is not None and not digits:
+                        names_ = [self.L.fresh() for _ in layout]
+                        digits = {axes[0]: core.flat_index(tuple(IVar(v) for v in names_), layout)}
+                        whole, axes, sizes = IVar(axes[0]), names_, layout
+        ranges = dict(zip(axes, sizes))
+        here = tuple(IVar(v) for v in axes)                 # in a definition: its own indices
+        mine = core.unflat_index(whole, sizes) if digits else here       # in the thread's variables: its place
+        shape = (trip + 1, *sizes)
         names = {}
         for t in floats:
             step, base = self.env[t], self.env.pop(f"%before#{t}")
@@ -1498,24 +1512,24 @@ class _Kernel:
             if _MARKED(base):
                 self.fail(f"{t.split('#')[0]} is carried through two loops at once")
             names[t] = self.L.private(t.split("#")[0])
-            body_ = core.Scan(_tidy(base, ranges, self.L.bounds, self.who),
-                              _tidy(_unmark(step, {marks[t].tensor: core.Prev(here)}), {**ranges, k: trip},
-                                    self.L.bounds, self.who))
-            self.L.defs.append(Def(names[t], (k, *(v for v, _ in inner)), shape, body_))
+            step = core.subst(_unmark(step, {marks[t].tensor: core.Prev(here)}), digits)
+            body_ = core.Scan(_tidy(core.subst(base, digits), ranges, self.L.bounds, self.who),
+                              _tidy(step, {**ranges, k: trip}, self.L.bounds, self.who))
+            self.L.defs.append(Def(names[t], (k, *axes), shape, body_))
         # What the body stored reads each unknown as row k of its tensor, at the thread's
         # own place: in the variables the store was recorded under, which may be older ones.
         for number in range(first, len(self.stores)):
             st = self.stores[number]
-            if places[number] == self._row_major([(v, n) for v, n in st.domain if v != k]):
+            if not digits and places[number] == self._row_major([(v, n) for v, n in st.domain if v != k]):
                 at = tuple(IVar(v) for v, _ in st.domain if v != k)
             else:
-                at = core.unflat_index(ipoly.expr(places[number]), shape[1:])
+                at = core.unflat_index(ipoly.expr(places[number]), sizes)
             rows = {marks[t].tensor: Read(names[t], (IVar(k), *at)) for t in floats}
             st.value = _tidy(_unmark(st.value, rows), dict(st.domain), self.L.bounds, self.who)
         self.domain = [d for d in self.domain if d != k]
         del self.ranges[k]
         for t in floats:
-            self.env[t] = Read(names[t], (IConst(trip), *here))
+            self.env[t] = self.tidy(Read(names[t], (IConst(trip), *mine)))
 
     @staticmethod
     def _row_major(variables) -> dict:

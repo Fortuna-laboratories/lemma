@@ -298,3 +298,32 @@ def test_a_function_read_this_way_still_returns_what_python_computes(rng):
         assert compiled.status == "reference" and len(rows) == n
         for end, row in enumerate(rows, 1):
             np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
+
+
+def rebinds_what_it_runs_over(x):
+    outputs = []
+    for row in x:                   # the rows of x as it was before the loop
+        x = x * 2.0
+        outputs.append(row + x[0])
+    return tuple(outputs)
+
+
+def reads_all_of_its_state(x, state):
+    outputs = []
+    for row in x:
+        state = 0.5 * state + state.sum() * row
+        outputs.append(state)
+    return tuple(outputs)
+
+
+@pytest.mark.parametrize("fn, extra", [(rebinds_what_it_runs_over, 0), (reads_all_of_its_state, 1)])
+def test_a_carried_value_read_where_python_reads_it(fn, extra, rng):
+    """A loop runs over the tensor it was given, whatever its name is bound to afterwards;
+    and a step may read the row before at other indices than its own."""
+    x = lm.tensor(rng.normal(size=(4, 3)))
+    more = [lm.tensor(rng.normal(size=(3,))) for _ in range(extra)]
+    program, data, want = lowered(fn, x, *more)
+    rows = core.run(program, data)["ret"]
+    for got, expected in zip(rows, want):
+        np.testing.assert_allclose(got, expected.numpy(), rtol=1e-5, atol=1e-6)
+    assert program.text().count("recur(") == 1

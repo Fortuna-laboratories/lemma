@@ -412,3 +412,146 @@ def test_a_wrong_running_filter_is_refused(what, rng, monkeypatch, strict):
     assert not np.allclose(core.run(candidate, inputs)["ret"], core.run(spec, inputs)["ret"], atol=1e-4)
     r = prove.check(spec, candidate)
     assert not r.ok and r.claim is None
+
+
+# -- other launches -------------------------------------------------------------------------------
+
+LAUNCHES = {
+    "several blocks": (8, """\
+// lemma: launch cumsum grid 2 block 4
+__global__ void cumsum(float* ret, const float* x) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    float s = 0.0f;
+    for (int t = 0; t < 6; t++) {
+        s += x[t * 8 + c];
+        ret[t * 8 + c] = s;
+    }
+}
+"""),
+    "threads past the last channel return first": (5, """\
+// lemma: launch cumsum grid 1 block 8
+__global__ void cumsum(float* ret, const float* x) {
+    int c = threadIdx.x;
+    if (c >= 5) return;
+    float s = 0.0f;
+    for (int t = 0; t < 6; t++) {
+        s += x[t * 5 + c];
+        ret[t * 5 + c] = s;
+    }
+}
+"""),
+    "the loop is under a condition on the thread": (5, """\
+// lemma: launch cumsum grid 1 block 8
+__global__ void cumsum(float* ret, const float* x) {
+    int c = threadIdx.x;
+    if (c < 5) {
+        float s = 0.0f;
+        for (int t = 0; t < 6; t++) {
+            s += x[t * 5 + c];
+            ret[t * 5 + c] = s;
+        }
+    }
+}
+"""),
+    "one thread for each sequence and channel, in several blocks": (None, """\
+// lemma: launch cumsum grid 2 block 6
+__global__ void cumsum(float* ret, const float* x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = i / 4;
+    int c = i % 4;
+    float s = 0.0f;
+    for (int t = 0; t < 5; t++) {
+        s += x[(b * 5 + t) * 4 + c];
+        ret[(t * 3 + b) * 4 + c] = s;
+    }
+}
+"""),
+}
+
+
+@needs_bend
+@pytest.mark.parametrize("what", LAUNCHES)
+def test_a_carried_total_is_read_and_proved_in_other_launches(what, rng, strict):
+    k, text = LAUNCHES[what]
+    if k is None:
+        # x[b, t, c] for 3 sequences of 5 rows and 4 channels; the totals with the row first
+        x = Input("x", (3, 5, 4))
+        spec = Program([x], [Def("ret", ("t", "b", "c"), (5, 3, 4),
+                                 Sum("j", IBin("+", T, IConst(1)), Read("x", (B, J, C))))], ["ret"])
+    else:
+        spec = cumsum_spec(k=k)
+    candidate, _ = kernels.lift(text, spec)
+    assert "recur(row 0: 0.0;" in candidate.text()
+    assert run(candidate, spec, rng) < 1e-5
+    r = prove.check(spec, candidate)
+    assert r.ok and r.claim, r.reason
+
+
+@needs_bend
+@pytest.mark.parametrize("n", [65, 100, 1000])
+def test_a_long_carried_total_is_proved_without_the_value_of_its_length(n, rng, strict):
+    """Above 64 the claim does not state what the length is: the proof does not use it."""
+    spec = cumsum_spec(n=n)
+    candidate, _ = kernels.lift(kernel(CARRIED.replace("t < 6", f"t < {n}"), n=n), spec)
+    r = prove.check(spec, candidate)
+    assert r.ok and r.claim, r.reason
+    assert f"lit_{n}" not in r.claim and "lit_1:" in r.claim
+
+
+def test_a_value_carried_through_shared_memory_is_not_this_rule():
+    """The same total kept in `__shared__` memory: read and written with no barrier between."""
+    body = ("    __shared__ float acc[3];\n    acc[c] = 0.0f;\n"
+            "    for (int t = 0; t < 6; t++) {\n        acc[c] = acc[c] + x[t * 3 + c];\n        ret[t * 3 + c] = acc[c];\n    }\n")
+    with pytest.raises(clang.Reject):
+        kernels.lift(kernel(body), cumsum_spec())
+
+
+def test_a_loop_that_carries_a_float_and_stores_nothing_is_read_as_before(rng):
+    """Short, it is executed iteration by iteration; long, it is refused. As it was."""
+    x = Input("x", (N, K))
+    spec = Program([x], [Def("ret", ("c",), (K,), Read("x", (IConst(0), C)))], ["ret"])     # only its interface is used
+    fold = ("    float s = 0.0f;\n    for (int t = 0; t < 6; t++) {\n        s = 0.5f * s + x[t * 3 + c];\n    }\n"
+            "    ret[c] = s;\n")
+    candidate, _ = kernels.lift(kernel(fold), spec)
+    assert "recur" not in candidate.text()
+    xs = rng.normal(size=(N, K))
+    s = np.zeros(K)
+    for t in range(N):
+        s = 0.5 * s + xs[t]
+    np.testing.assert_allclose(core.run(candidate, {"x": xs})["ret"], s, rtol=1e-5, atol=1e-5)
+    long = Program([Input("x", (100, K))], spec.defs, ["ret"])
+    with pytest.raises(clang.Reject, match="too long to execute iteration by iteration"):
+        kernels.lift(kernel(fold.replace("t < 6", "t < 100")), long)
+
+
+# -- on the GPU ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name, n", [("cumsum_n.cu", 7), ("smooth_n.cu", 9)])
+def test_the_gpu_runs_a_carried_loop_as_it_was_read(name, n, monkeypatch, rng):
+    """The CUDA runs as it is written, so the launcher has nothing new to do for a
+    recurrence. Still: what the device computes is what the reader's equations give. The
+    hand-written text goes straight to the launcher, never through `lm.compile`."""
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    text = (SAVED / name).read_text()
+    x = Input("x", (n, K))
+    inputs = [x] if name.startswith("cumsum") else [x, Input("state", (K,))]
+    spec = Program(inputs, [Def("ret", ("t", "c"), (n, K), Read("x", (T, C)))], ["ret"])      # only its interface is used
+    candidate, plan = kernels.lift(text, spec)
+    assert "recur(" in candidate.text() and plan.launches[0].args[-1] == n
+    data = {i.name: rng.normal(size=i.shape).astype(np.float32) for i in inputs}
+    if name.startswith("cumsum"):
+        want = np.cumsum(data["x"], axis=0)
+    else:
+        s, rows = data["state"].copy(), []
+        for t in range(n):
+            s = np.float32(0.5) * s + data["x"][t]
+            rows.append(s.copy())
+        want = np.array(rows)
+    program = gpu.GpuProgram(text, candidate, plan=plan)
+    np.testing.assert_allclose(program(data)["ret"].reshape(n, K), want, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(program.resident(data)["ret"].download((n, K), np.float32), want, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(core.run(candidate, data)["ret"], want, rtol=2e-5, atol=2e-6)
