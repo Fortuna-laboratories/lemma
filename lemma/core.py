@@ -141,6 +141,26 @@ class Rand(Expr):
     idx: IExpr
 
 
+@dataclass(frozen=True, slots=True)
+class Prev(Expr):
+    """In the step of a recurrence: the row before, at the indices of its other axes."""
+    idx: tuple[IExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Scan(Expr):
+    """The whole body of a recurrence, a tensor whose first index counts rows.
+
+    Row 0 is `base`. Row t + 1 is `step`, in which the definition's first variable is t,
+    the row before, and `Prev(idx)` is row t at the other indices. In `base` that variable
+    is 0. A value carried through a loop of n iterations is such a tensor with n + 1 rows:
+    row t is what it held on entry to iteration t, and row n what it held after the loop.
+
+    A `Scan` is never part of a larger expression, and a `Prev` occurs only in a step."""
+    base: Expr
+    step: Expr
+
+
 ZERO, ONE = Const(0.0), Const(1.0)
 
 
@@ -300,6 +320,10 @@ def subst(e: Expr, m: dict[str, IExpr]) -> Expr:
         return Select(subst_i(e.i, m), subst_i(e.j, m), subst(e.a, m), subst(e.b, m))
     if isinstance(e, Rand):
         return Rand(e.stream, subst_i(e.idx, m))
+    if isinstance(e, Prev):
+        return Prev(tuple(subst_i(x, m) for x in e.idx))
+    if isinstance(e, Scan):
+        return Scan(subst(e.base, m), subst(e.step, m))
     raise TypeError(e)
 
 
@@ -333,6 +357,10 @@ def map_reads(e, fr, fi):
             return Select(gi(x.i), gi(x.j), g(x.a), g(x.b))
         if isinstance(x, Rand):
             return Rand(x.stream, gi(x.idx))
+        if isinstance(x, Prev):             # the tensor's own earlier row: not a read of another
+            return Prev(tuple(gi(y) for y in x.idx))
+        if isinstance(x, Scan):
+            return Scan(g(x.base), g(x.step))
         raise TypeError(x)
 
     return g(e)
@@ -368,6 +396,10 @@ def consts_of(e: Expr) -> set[float]:
             g(x.body); g(x.init)
         elif isinstance(x, Select):
             g(x.a); g(x.b)
+        elif isinstance(x, Scan):
+            g(x.base); g(x.step)
+        elif not isinstance(x, (Read, Rand, Prev)):
+            raise TypeError(x)
 
     g(e)
     return out
@@ -404,6 +436,13 @@ def ints_of(e: Expr) -> set[int]:
             gi(x.i); gi(x.j); g(x.a); g(x.b)
         elif isinstance(x, Rand):
             gi(x.idx)
+        elif isinstance(x, Prev):
+            for y in x.idx:
+                gi(y)
+        elif isinstance(x, Scan):
+            g(x.base); g(x.step)
+        elif not isinstance(x, Const):
+            raise TypeError(x)
 
     g(e)
     return out
@@ -445,6 +484,10 @@ def canon(d: Def) -> Def:
             return Select(subst_i(x.i, m), subst_i(x.j, m), g(x.a, m), g(x.b, m))
         if isinstance(x, Rand):
             return Rand(x.stream, subst_i(x.idx, m))
+        if isinstance(x, Prev):
+            return Prev(tuple(subst_i(y, m) for y in x.idx))
+        if isinstance(x, Scan):
+            return Scan(g(x.base, m), g(x.step, m))
         raise TypeError(x)
 
     new_vars = tuple(fresh() for _ in d.vars)
@@ -500,12 +543,18 @@ def pe(e: Expr, prec: int = 0) -> str:
         return f"select({pi(e.i)} == {pi(e.j)}, {pe(e.a)}, {pe(e.b)})"
     if isinstance(e, Rand):
         return f"rand[{e.stream}]({pi(e.idx)})"
+    if isinstance(e, Prev):
+        return f"prev[{', '.join(pi(x) for x in e.idx)}]"
     raise TypeError(e)
 
 
 def print_def(d: Def) -> str:
     c = canon(d)
     args = ", ".join(f"{v}:{n}" for v, n in zip(c.vars, c.shape))
+    if isinstance(c.body, Scan):
+        # row 0, then every later row from the one before it: `prev` is row v0
+        return (f"def {c.name}[{args}] = recur(row 0: {pe(c.body.base)}; "
+                f"row {c.vars[0]} + 1: {pe(c.body.step)})")
     return f"def {c.name}[{args}] = {pe(c.body)}"
 
 
@@ -673,6 +722,8 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
             return rand_uniform(x.stream, gi(x.idx, depth), xp=xp)
         raise TypeError(x)
 
+    if isinstance(d.body, Scan):
+        return _scan(d, env, xp)
     rank = len(d.vars)
     masks: list = []            # which terms count, for each reduction over a varying number of terms being evaluated
     ienv: dict[str, np.ndarray] = {
@@ -682,6 +733,43 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
     r = xp.asarray(g(d.body, rank), dtype=dtype)
     r = xp.broadcast_to(r, tuple(reversed(d.shape)))
     return xp.array(r.transpose(tuple(reversed(range(rank)))), dtype=dtype, order="C")
+
+
+_PREV = "%prev"      # the row before, while a step is evaluated: no tensor can have this name
+
+
+def _scan(d: Def, env: dict[str, np.ndarray], xp) -> np.ndarray:
+    """A recurrence, row by row: row 0 from its base, each later row from the one before."""
+    if not d.vars:
+        raise ValueError(f"{d.name}: a recurrence has a row axis")
+    t, rest, shape = d.vars[0], d.vars[1:], d.shape[1:]
+    out = xp.empty(d.shape, dtype=real_dtype())
+    if not d.shape[0]:
+        return out
+    out[0] = evaluate(Def(d.name, rest, shape, subst(d.body.base, {t: IConst(0)})), env, xp=xp)
+    step = _prev_as_read(d.body.step)
+    for p in range(d.shape[0] - 1):
+        out[p + 1] = evaluate(Def(d.name, rest, shape, subst(step, {t: IConst(p)})), {**env, _PREV: out[p]}, xp=xp)
+    return out
+
+
+def _prev_as_read(e: Expr) -> Expr:
+    """A step with every `Prev` written as a read of the row before, for the interpreter."""
+    if isinstance(e, Prev):
+        return Read(_PREV, e.idx)
+    if isinstance(e, (Const, Read, Rand)):
+        return e
+    if isinstance(e, (Add, Mul)):
+        return type(e)(_prev_as_read(e.a), _prev_as_read(e.b))
+    if isinstance(e, Neg):
+        return Neg(_prev_as_read(e.a))
+    if isinstance(e, Fn):
+        return Fn(e.name, _prev_as_read(e.a))
+    if isinstance(e, Reduction):
+        return type(e)(e.var, e.size, _prev_as_read(e.body), _prev_as_read(e.init))
+    if isinstance(e, Select):
+        return Select(e.i, e.j, _prev_as_read(e.a), _prev_as_read(e.b))
+    raise TypeError(e)
 
 
 def run(p: Program, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -739,7 +827,7 @@ def cost_expr(e: Expr, ranges: dict[str, int] | None = None, bounds: dict | None
     ranges = ranges or {}
     if isinstance(e, (Const,)):
         return 0
-    if isinstance(e, (Read, Rand)):
+    if isinstance(e, (Read, Rand, Prev)):
         return 1
     if isinstance(e, (Add, Mul)):
         return 1 + cost_expr(e.a, ranges, bounds) + cost_expr(e.b, ranges, bounds)
@@ -755,8 +843,18 @@ def cost_expr(e: Expr, ranges: dict[str, int] | None = None, bounds: dict | None
 
 def cost(p: Program) -> int:
     bounds = {i.name: i.bound for i in p.inputs if i.kind == "index"}
-    return sum(int(np.prod(d.shape, dtype=np.int64)) * max(1, cost_expr(d.body, dict(zip(d.vars, d.shape)), bounds))
-               for d in p.defs)
+    total = 0
+    for d in p.defs:
+        ranges = dict(zip(d.vars, d.shape))
+        if isinstance(d.body, Scan):
+            # one row from the base, every other row from a step
+            row = int(np.prod(d.shape[1:], dtype=np.int64))
+            later = max(d.shape[0] - 1, 0)
+            total += row * max(1, cost_expr(d.body.base, ranges, bounds))
+            total += later * row * max(1, cost_expr(d.body.step, {**ranges, d.vars[0]: later}, bounds))
+        else:
+            total += int(np.prod(d.shape, dtype=np.int64)) * max(1, cost_expr(d.body, ranges, bounds))
+    return total
 
 
 # --------------------------------------------------------------------------
@@ -900,9 +998,21 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
             return Select(i, j, g(x.a, m), g(x.b, m))
         if isinstance(x, Rand):
             return Rand(x.stream, gi(x.idx, m))
+        if isinstance(x, Prev):             # the row before, at the definition's other axes
+            return Prev(tuple(IConst(0) if n == 1 else gi(e, m) for e, n in zip(x.idx, d.shape[1:], strict=True)))
         raise TypeError(x)
 
     m0 = {v: IConst(0) for v, n in zip(d.vars, d.shape) if n == 1}
+    if isinstance(d.body, Scan):
+        # The row variable is 0 in the base. In the step it is the row before, which takes
+        # one value fewer than the tensor has rows: it is 0 where there are two rows.
+        row, rows = d.vars[0], d.shape[0]
+        rest = {v: i for v, i in m0.items() if v != row}
+        later = {**rest, row: IConst(0)} if rows <= 2 else rest
+        body = Scan(g(d.body.base, {**rest, row: IConst(0)}), g(d.body.step, later))
+        d = canon(Def(d.name, d.vars, d.shape, body))
+        from . import ipoly
+        return Def(d.name, d.vars, d.shape, map_index(d.body, ipoly.canon))
     d = canon(Def(d.name, d.vars, d.shape, g(d.body, m0)))
     # One spelling per index polynomial, chosen after the variables have their final names.
     from . import ipoly
@@ -927,4 +1037,8 @@ def map_index(e: Expr, f) -> Expr:
         return Select(f(e.i), f(e.j), map_index(e.a, f), map_index(e.b, f))
     if isinstance(e, Rand):
         return Rand(e.stream, f(e.idx))
+    if isinstance(e, Prev):
+        return Prev(tuple(f(x) for x in e.idx))
+    if isinstance(e, Scan):
+        return Scan(map_index(e.base, f), map_index(e.step, f))
     raise TypeError(e)

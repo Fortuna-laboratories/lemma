@@ -188,6 +188,65 @@ class _Prover:
         return term
 
 
+    # -- the last term of a sum of a + 1 terms ----------------------------------------------
+
+    def peeled(self, left, right, axes):
+        """A second try at `left == right`, after writing each sum of a + 1 terms as the sum
+        of its first a terms plus the term at a. A kernel that carries a running value adds
+        one term to what it had, where the spec sums the first t + 1 terms again. Needs the
+        value of the literal 1 (`lit_1`)."""
+        if "lit_1" not in self._known():
+            return None
+        a, pa = self.peel(left)
+        b, pb = self.peel(right)
+        if pa is None and pb is None:
+            return None
+        body = self.body(a, b, axes) if a != b else None
+        if body is None and a != b:
+            return None
+        if pa is not None:
+            body = pa if body is None else (f"Equal.trans(R, {self.render(left)}, {self.render(a)}, "
+                                            f"{self.render(b)}, {pa}, {body})")
+        if pb is not None:
+            back = f"Equal.sym(R, {self.render(right)}, {self.render(b)}, {pb})"
+            body = back if body is None else (f"Equal.trans(R, {self.render(left)}, {self.render(b)}, "
+                                              f"{self.render(right)}, {body}, {back})")
+        return body
+
+    def peel(self, x):
+        """`x` with every sum of a + 1 terms outside other reductions peeled, and a proof of
+        {x == new : R}, or (x, None)."""
+        em = self.emitter
+        if isinstance(x, core.Sum) and _plus_one_size(x.size):
+            a = x.size.a
+            fewer = core.Sum(x.var, core.literal(a), x.body, x.init)
+            new = core.Add(fewer, core.subst(x.body, {x.var: a}))
+            one, at = em.i(core.IConst(1)), em.i(a)
+            size = (f"Equal.trans(Nat, Nat.add({at}, {one}), Nat.add({at}, 1n), 1n+{at}, "
+                    f"Equal.cong(Nat, Nat, u => Nat.add({at}, u), {one}, 1n, lit_1), Lem.add_one_r({at}))")
+            # at 1 + a terms the sum unfolds, by computation, to the sum of a terms plus the term at a
+            return new, (f"Equal.cong(Nat, R, m => P.sum(~R, ~add, ~({self.render(x.init)}), "
+                         f"~(+{x.var} => {self.render(x.body)}), m), Nat.add({at}, {one}), 1n+{at}, {size})")
+        if isinstance(x, (core.Neg, core.Fn)):
+            a, p = self.peel(x.a)
+            if p is None:
+                return x, None
+            return replace(x, a=a), (f"Equal.cong(R, R, u => {em.operation(x, 'u')}, {self.render(x.a)}, "
+                                     f"{self.render(a)}, {p})")
+        if isinstance(x, (core.Add, core.Mul, core.Select)):
+            a, pa = self.peel(x.a)
+            b, pb = self.peel(x.b)
+            if pa is None and pb is None:
+                return x, None
+            xa, xb, ya, yb = self.render(x.a), self.render(x.b), self.render(a), self.render(b)
+            mid, new = replace(x, a=a), replace(x, a=a, b=b)
+            first = None if pa is None else f"Equal.cong(R, R, u => {em.operation(x, 'u', xb)}, {xa}, {ya}, {pa})"
+            second = None if pb is None else f"Equal.cong(R, R, u => {em.operation(x, ya, 'u')}, {xb}, {yb}, {pb})"
+            if first is None or second is None:
+                return new, first or second
+            return new, f"Equal.trans(R, {self.render(x)}, {self.render(mid)}, {self.render(new)}, {first}, {second})"
+        return x, None
+
     # -- remainders that are no-ops where they are read -------------------------------------
 
     def strip(self, x, axes):
@@ -404,6 +463,47 @@ class _Prover:
         return f"Equal.cong(Nat, Nat, u => Nat.add({w}, u), 1n, {one}, Equal.sym(Nat, {one}, 1n, lit_1))"
 
 
+def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prover: _Prover) -> str:
+    """The proof that a closed form satisfies an equation of its recurrence (`recur`,
+    `prove._laws`): `rec<side>_<tensor>_base` or `rec<side>_<tensor>_step`."""
+    from . import recur
+
+    side, part = name[3], name.rsplit("_", 1)[1]
+    tensor = name[5:-len(part) - 1]
+    d = core.canon(laws.solved[(side, tensor)])
+    form = recur.closed(d)
+    if form is None:
+        raise prove.Unsupported(f"{tensor} has no closed form")
+    if part == "base":
+        return "{==}"               # a sum of no terms is what it starts from, by computation
+    row, rest = d.vars[0], d.vars[1:]
+    expander = s if side == "S" else c
+    prover.facts, prover.premises = {}, []
+
+    def over(e):
+        """The step, read over the closed form's own row."""
+        if isinstance(e, core.Prev):
+            return core.subst(form.body, dict(zip(rest, e.idx, strict=True)))
+        if isinstance(e, (core.Const, core.Read)):
+            return e
+        if isinstance(e, (core.Add, core.Mul)):
+            return type(e)(over(e.a), over(e.b))
+        if isinstance(e, (core.Neg, core.Fn)):
+            return replace(e, a=over(e.a))
+        if isinstance(e, core.Reduction):
+            return replace(e, init=over(e.init), body=over(e.body))
+        if isinstance(e, core.Select):
+            return replace(e, a=over(e.a), b=over(e.b))
+        raise prove.Unsupported(f"cannot read {type(e).__name__} over a closed form")
+
+    # One row on, the closed form is itself plus the term at the row: Bend computes that.
+    left = expander.expand(core.Def(tensor, d.vars, d.shape, core.Add(form.body, form.term)))
+    right = expander.expand(core.Def(tensor, d.vars, d.shape, over(d.body.step)))
+    if left == right:
+        return "{==}"
+    return prover.body(left, right, list(d.vars)) or "{==}"
+
+
 def _computed(i):
     """i with 0 * c written 0 and 0 + y written y: Nat.mul and Nat.add compute on their
     first argument, so Bend reads both the same way."""
@@ -415,6 +515,10 @@ def _computed(i):
             return b
         return core.IBin(i.op, a, b)
     return i
+
+
+def _plus_one_size(size) -> bool:
+    return (isinstance(size, core.IBin) and size.op == "+" and size.b == core.IConst(1))
 
 
 def _plus_one(i):
@@ -437,13 +541,23 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     regenerates the claims from spec and cand and asks Bend to check the proof.
     """
     em = prove._Emitter(spec, cand, cuts)
+    if laws.flat is not None:
+        spec, cand = laws.flat          # recurrences as their closed forms, as the obligations read them
     s, c = _Expander(spec, em), _Expander(cand, em)
     prover = _Prover(em, laws)
     definitions = []
     for name in laws.names:
+        prover.remaining = 2048
+        if name in laws.binders:
+            try:
+                body = _closed_form_law(name, laws, s, c, prover)
+            except (RecursionError, prove.Unsupported) as e:
+                reason = "IR nesting too deep" if isinstance(e, RecursionError) else str(e)
+                raise prove.Unsupported(f"{name}: {reason}") from e
+            definitions.append(f"def L.{name}({', '.join(laws.params + laws.binders[name])}):\n  {body}\n")
+            continue
         tensor = name.removeprefix("eq_")
         axes = laws.vars[tensor]
-        prover.remaining = 2048
         inside = laws.bounds.get(tensor, [])
         shape = spec.get(tensor).shape
         prover.facts = {v: (core.IConst(size), p) for v, size, (p, _) in zip(axes, shape, inside)}
@@ -459,6 +573,8 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
             finally:
                 prover.pins_only = False
             body = prover.body(base, plain, axes)
+            if body is None and base != plain:
+                body = prover.peeled(base, plain, axes)
             if pinned is not None:
                 body = (f"Equal.trans(R, {prover.render(left)}, {prover.render(base)}, {prover.render(plain)}, "
                         f"{pinned}, {body or '{==}'})")

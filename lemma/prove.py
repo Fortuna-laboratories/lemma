@@ -25,8 +25,9 @@ The laws the gate obeys:
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
       is the product of two others); only for programs that take a remainder
-      by b, `lo_b` (a number below b is its own remainder by b) and `lit_v`
-      (the literal v is v, for v up to SMALL); only for a candidate that sums in
+      by b, `lo_b` (a number below b is its own remainder by b); for those
+      and for programs with a recurrence, `lit_v` (the literal v is v, for v
+      up to SMALL); only for a candidate that sums in
       blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
       c and remainder r by b; and, only for programs that take an index
       apart by b, `qr_b`: a number is its quotient by b times b plus its
@@ -149,6 +150,13 @@ class Laws:
     # tensor -> premises after its index variables: each is inside its axis. Only an output
     # that no definition reads has them; its law, like the claim, holds inside the output.
     bounds: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # Recurrences (`recur`). `flat` is the pair of programs these obligations are about:
+    # the two programs, with each recurrence in `solved` ((side, tensor) -> its definition)
+    # written as its closed form. `binders` gives, for the laws that say a closed form
+    # satisfies its recurrence, the index variables after the common parameters.
+    flat: tuple | None = None
+    solved: dict = field(default_factory=dict)
+    binders: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _nat(k: int) -> str:
@@ -211,11 +219,15 @@ class _Emitter:
             return f"ix({_nat(self.xid[e.tensor])}, {', '.join(idx)})"
         raise TypeError(e)
 
+    prev = None     # while the step of a recurrence is printed: the row before, at given indices
+
     def e(self, x: Expr, side: str) -> str:
         if isinstance(x, Const):
             return f"c({_nat(self.cid[x.value])})"
         if isinstance(x, Read):
             return self.read(x.tensor, [self.i(y) for y in x.idx], side)
+        if isinstance(x, core.Prev) and self.prev is not None:
+            return self.prev([self.i(y) for y in x.idx], side)
         if isinstance(x, (Add, Mul, Select)):
             return self.operation(x, self.e(x.a, side), self.e(x.b, side))
         if isinstance(x, (Neg, Fn)):
@@ -361,7 +373,8 @@ def _wellformed(p: Program, side: str) -> None:
                 fail(f"{tensor}[{', '.join(core.pi(x) for x in idx)}] may read index {r[1]} of an axis of size {n}")
         return live
 
-    def walk(x, env):
+    def walk(x, env, prev=None):
+        """`prev` is set in the step of a recurrence: the sizes of the axes after its rows."""
         if isinstance(x, Const):
             if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
                 fail(f"constant {x.value!r} is not a finite real")
@@ -369,14 +382,24 @@ def _wellformed(p: Program, side: str) -> None:
             if kind.get(x.tensor, "real") != "real" or x.tensor not in shape:
                 fail(f"{x.tensor} is not a real tensor defined before it is read")
             inside(x.tensor, x.idx, env)
+        elif isinstance(x, core.Prev):
+            # The row before, of the tensor being defined: only a step has one.
+            if prev is None:
+                fail("prev is read outside the step of a recurrence")
+            if len(x.idx) != len(prev):
+                fail(f"prev has {len(prev)} axes, read with {len(x.idx)} indices")
+            for i, n in zip(x.idx, prev):
+                r = span(i, env)
+                if r is not None and r[1] >= n:
+                    fail(f"prev[{', '.join(core.pi(y) for y in x.idx)}] may read index {r[1]} of an axis of size {n}")
         elif isinstance(x, (Add, Mul)):
-            walk(x.a, env), walk(x.b, env)
+            walk(x.a, env, prev), walk(x.b, env, prev)
         elif isinstance(x, Neg):
-            walk(x.a, env)
+            walk(x.a, env, prev)
         elif isinstance(x, Fn):
             if x.name not in FN_CODE:
                 fail(f"unknown function {x.name!r}")
-            walk(x.a, env)
+            walk(x.a, env, prev)
         elif type(x) in (Sum, core.Max) and not isinstance(x.size, int):
             # The first `size` terms, where `size` is an index expression over the variables
             # outside the reduction. The variable ranges below the largest size, so every
@@ -385,17 +408,18 @@ def _wellformed(p: Program, side: str) -> None:
             if not isinstance(x.size, core.IExpr):
                 fail(f"reduction size {x.size!r}")
             count = span(x.size, env)
-            walk(x.init, env)
-            walk(x.body, {**env, x.var: (0, count[1] - 1) if count is not None and count[1] > 0 else None})
+            walk(x.init, env, prev)
+            walk(x.body, {**env, x.var: (0, count[1] - 1) if count is not None and count[1] > 0 else None}, prev)
         elif type(x) in (Sum, core.Max):
             # An empty maximum has no value: the interpreter and the model disagree on it.
             size = natural(x.size, "reduction size", 1 if isinstance(x, core.Max) else 0)
-            walk(x.init, env)
-            walk(x.body, {**env, x.var: (0, size - 1) if size else None})
+            walk(x.init, env, prev)
+            walk(x.body, {**env, x.var: (0, size - 1) if size else None}, prev)
         elif isinstance(x, Select):
             span(x.i, env), span(x.j, env)
-            walk(x.a, env), walk(x.b, env)
+            walk(x.a, env, prev), walk(x.b, env, prev)
         else:
+            # a Scan among them: a recurrence is the whole body of its definition
             fail(f"{type(x).__name__} has no meaning in the kernel")
 
     for d in p.defs:
@@ -404,7 +428,18 @@ def _wellformed(p: Program, side: str) -> None:
         if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
             fail(f"{d.name} needs one distinct index variable per axis")
         sizes = tuple(natural(n, f"axis of {d.name}") for n in d.shape)
-        walk(d.body, {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)})
+        env = {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)}
+        if isinstance(d.body, core.Scan):
+            # A recurrence: row 0 is the base, where the row variable is 0. Every later row
+            # is the step read at the row before it, so there the variable stops one short of
+            # the last row. The interpreter computes exactly these rows.
+            if not sizes or sizes[0] < 1:
+                fail(f"{d.name} is a recurrence without a first row")
+            row, rows = d.vars[0], sizes[0]
+            walk(d.body.base, {**env, row: (0, 0)})
+            walk(d.body.step, {**env, row: (0, rows - 2) if rows > 1 else None}, prev=sizes[1:])
+        else:
+            walk(d.body, env)
         shape[d.name] = sizes
 
 
@@ -451,9 +486,11 @@ def _hypotheses(em, spec):
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
     moduli = sorted(_moduli(spec) | _moduli(em.cand))
-    if moduli:
-        # The value of each small literal. Stated only for programs that take a remainder:
-        # it is what carries "below t + 1" over to "at most t", and decides a bound such as
+    recurs = any(isinstance(d.body, core.Scan) for d in spec.defs + em.cand.defs)
+    if moduli or recurs:
+        # The value of each small literal. Stated only for programs that take a remainder
+        # or hold a recurrence: it is what carries "below t + 1" over to "at most t", lets a
+        # sum of t + 1 terms be the sum of t terms and one more, and decides a bound such as
         # "j below t below 2" by computation, where the reader folded an index on its range.
         # Bend counts in unary, so only literals up to SMALL are stated.
         for v in sorted(em.sid):
@@ -647,7 +684,20 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
 
 
 def _laws(spec, cand, *, cuts=False):
+    from . import recur
+
+    # The tables (which number names which tensor, constant and size) are the claim's own,
+    # from the programs as they are. The obligations are about the programs with each
+    # recurrence that has a closed form written as that plain definition (`recur`).
     em = _Emitter(spec, cand, cuts)
+    solved = {}
+    (spec, found), (cand, also) = recur.flatten(spec), recur.flatten(cand)
+    solved.update({("S", name): d for name, d in found.items()})
+    solved.update({("C", name): d for name, d in also.items()})
+    for p in (spec, cand):
+        for d in p.defs:
+            if isinstance(d.body, core.Scan):
+                raise Unsupported(f"no closed form for the recurrence {d.name}")
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
     for name in em.claimed:
@@ -658,7 +708,9 @@ def _laws(spec, cand, *, cuts=False):
     shared = set(em.tid) | set(em.xid)
     verbatim = set()
     for d in cand.defs:
+        # a recurrence is never the spec's equation verbatim: its own equations are not these
         if (d.name in sdefs and core.canon(d) == core.canon(sdefs[d.name])
+                and ("S", d.name) not in solved and ("C", d.name) not in solved
                 and all(n in shared or n in verbatim for n in core.reads_of(d.body))):
             verbatim.add(d.name)
     identical = [n for n in em.claimed if n in verbatim]
@@ -688,8 +740,38 @@ def _laws(spec, cand, *, cuts=False):
         if d.name in em.temps or d.name in todo:
             out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
 
-    hyps = _hypotheses(em, spec)
+    hyps = _hypotheses(em, em.spec)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
+
+    # A closed form satisfies its recurrence: its row 0 is the base, and its row t + 1 is
+    # the step over its row t. `glue` gets from these, by induction on the row, that the
+    # recurrence is its closed form at every row.
+    names: list[str] = []
+    binders: dict[str, list[str]] = {}
+    for (side, name), d in solved.items():
+        c = core.canon(d)
+        row, rest = c.vars[0], list(c.vars[1:])
+        fn = f"{side}_{name}"
+
+        def at(first, others, fn=fn):
+            return f"{fn}({', '.join([PRE_ARGS, first, *others])})"
+
+        for part, variables, left, body in (
+                ("base", rest, at("0n", rest), core.subst(c.body.base, {row: IConst(0)})),
+                ("step", [row] + rest, at("1n+" + row, rest), c.body.step)):
+            law = f"rec{side}_{name}_{part}"
+            em.prev = (lambda idx, _side, at=at, row=row: at(row, idx)) if part == "step" else None
+            try:
+                right = em.e(body, side)
+            finally:
+                em.prev = None
+            out.append(f"law {law}:")
+            out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
+            out += [f"  for +{v}: Nat" for v in variables]
+            out.append(f"  {{{left} == {right} : R}}")
+            out.append("")
+            names.append(law)
+            binders[law] = variables
 
     vars: dict[str, list[str]] = {}
     bounds: dict[str, list[tuple[str, str]]] = {}
@@ -710,8 +792,9 @@ def _laws(spec, cand, *, cuts=False):
         args = ", ".join([PRE_ARGS] + list(d.vars))
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
-    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
-                proof_header=_CUTS_MARK if cuts else "", bounds=bounds)
+    return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
+                proof_header=_CUTS_MARK if cuts else "", bounds=bounds,
+                flat=(spec, cand), solved=solved, binders=binders)
 
 
 # --------------------------------------------------------------------------
@@ -793,25 +876,38 @@ class _Reifier:
             out = f"K.ICons{{{self.index(d, i, scope)}, {out}}}"
         return out
 
-    def expr(self, d, x, scope, here) -> str:
+    def expr(self, d, x, scope, here, step=False) -> str:
+        """`step`: x is in the step of the recurrence d. There place 0 is the row before of
+        d itself, read by `Prev`, and a definition below is one place further than usual."""
         if isinstance(x, Const):
             if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
                 self.fail(d, f"constant {x.value!r} is not a finite real")
             return f"K.Const{{{_nat(self.em.cid[x.value])}}}"
         if isinstance(x, Read):
             if x.tensor in self.at:
-                return f"K.Local{{{_nat(here - 1 - self.at[x.tensor])}, {self.listed(d, x.tensor, x.idx, scope)}}}"
+                back = here - 1 - self.at[x.tensor] + (1 if step else 0)
+                return f"K.Local{{{_nat(back)}, {self.listed(d, x.tensor, x.idx, scope)}}}"
             if self.kind.get(x.tensor) != "real":
                 self.fail(d, f"{x.tensor} is not a real tensor defined before this point")
             return f"K.Input{{{_nat(self.em.tid[x.tensor])}, {self.listed(d, x.tensor, x.idx, scope)}}}"
+        if isinstance(x, core.Prev):
+            if not step:
+                self.fail(d, "prev is read outside the step of a recurrence")
+            if len(x.idx) != len(d.shape) - 1:
+                self.fail(d, f"prev has {len(d.shape) - 1} axes, read with {len(x.idx)} indices")
+            at = "K.INil{}"
+            for i in reversed(x.idx):
+                at = f"K.ICons{{{self.index(d, i, scope)}, {at}}}"
+            return f"K.Local{{0n, {at}}}"
         if isinstance(x, (Add, Mul)):
-            return f"K.{type(x).__name__}{{{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}"
+            return (f"K.{type(x).__name__}{{{self.expr(d, x.a, scope, here, step)}, "
+                    f"{self.expr(d, x.b, scope, here, step)}}}")
         if isinstance(x, Neg):
-            return f"K.Neg{{{self.expr(d, x.a, scope, here)}}}"
+            return f"K.Neg{{{self.expr(d, x.a, scope, here, step)}}}"
         if isinstance(x, Fn):
             if x.name not in FN_CODE:
                 self.fail(d, f"unknown function {x.name!r}")
-            return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here)}}}"
+            return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here, step)}}}"
         if isinstance(x, core.Reduction) and type(x) in (Sum, core.Max):
             if isinstance(x.size, core.IExpr):
                 # The first `size` terms: the size is read in the scope outside the reduction,
@@ -823,21 +919,33 @@ class _Reifier:
                     self.fail(d, f"reduction over {x.size!r} elements")
                 size = self.index(d, IConst(x.size), scope)
             return (f"K.{type(x).__name__}{{{size}, "
-                    f"{self.expr(d, x.init, scope, here)}, {self.expr(d, x.body, [x.var] + scope, here)}}}")
+                    f"{self.expr(d, x.init, scope, here, step)}, {self.expr(d, x.body, [x.var] + scope, here, step)}}}")
         if isinstance(x, Select):
             return (f"K.Sel{{{self.index(d, x.i, scope)}, {self.index(d, x.j, scope)}, "
-                    f"{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}")
+                    f"{self.expr(d, x.a, scope, here, step)}, {self.expr(d, x.b, scope, here, step)}}}")
+        # a Scan among them: a recurrence is the whole body of its definition (`defs`)
         self.fail(d, f"{type(x).__name__} cannot be stated in the claim")
 
     def defs(self) -> list[str]:
+        """Each definition as its Kernel.bend constructor, open for the definitions before
+        it: `K.Def{body` or, for a recurrence, `K.Rec{base, step`."""
         out = []
         for k, d in enumerate(self.program.defs):
             if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
                 self.fail(d, "a definition needs one distinct index variable per axis")
             if d.name in self.at or d.name in self.kind:
                 self.fail(d, "defined twice")
-            out.append(self.expr(d, d.body, list(d.vars), self.base + k))
-            self.at[d.name] = self.base + k
+            here, scope = self.base + k, list(d.vars)
+            if isinstance(d.body, core.Scan):
+                # K.Rec: its first index variable is the row, 0 in the base and the row
+                # before in the step, as in `core.Scan`.
+                if not d.vars:
+                    self.fail(d, "a recurrence has a row axis")
+                out.append(f"K.Rec{{{self.expr(d, d.body.base, scope, here)}, "
+                           f"{self.expr(d, d.body.step, scope, here, step=True)}")
+            else:
+                out.append(f"K.Def{{{self.expr(d, d.body, scope, here)}")
+            self.at[d.name] = here
             self.rank[d.name] = len(d.shape)
         return out
 
@@ -897,7 +1005,7 @@ def _claim(spec, cand, below=()):
     labels = [f"spec {d.name}" for d in spec.defs] + [f"candidate {d.name}" for d in cand.defs]
     for k in reversed(range(total)):
         out.append(f"  # {total - 1 - k}n: {labels[k]}")
-        out.append(f"  K.Def{{{bodies[k]},")
+        out.append(f"  {bodies[k]},")
     out.append("  K.End{}" + "}" * total)
     out.append("")
 
@@ -928,7 +1036,7 @@ def skeleton(l: Laws) -> str:
     """A PROOF.bend with every law left open."""
     out = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L", ""]
     for name in l.names:
-        vs = l.vars[name[3:]] + [a for a, _ in l.bounds.get(name[3:], [])]
+        vs = l.binders[name] if name in l.binders else l.vars[name[3:]] + [a for a, _ in l.bounds.get(name[3:], [])]
         out.append(f"def L.{name}({', '.join(l.params + vs)}):")
         out.append("  ?TODO")
         out.append("")
@@ -1109,6 +1217,8 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
             modular = _symbolic(spec, cand, _laws(spec, cand, cuts=True), True, lemmas, remaining())
             if modular.ok:
                 return modular
+        if any(isinstance(d.body, core.Scan) for d in spec.defs + cand.defs):
+            return result               # the fixed-shape route has no reading of a recurrence
         try:
             finite = pointwise.Problem(spec, cand)
             generated = finite.certificate()

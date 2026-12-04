@@ -49,6 +49,7 @@ class _Sides(prove._Emitter):
     def __init__(self, spec, cand, cuts):
         super().__init__(spec, cand, cuts)
         self.readers = {}
+        self.rows = {}          # while a recurrence's step is rendered: reading -> the row before, at indices
 
     def read(self, name, idx, side):
         return self.readers[side](name, idx)
@@ -57,12 +58,19 @@ class _Sides(prove._Emitter):
         # The candidate's own reading of a folded copy is the copy it wrote.
         if isinstance(x, prove.Folded) and side == "C":
             return super().e(x.term, side)
+        if isinstance(x, core.Prev):
+            return self.rows[side]([self.i(y) for y in x.idx])
         return super().e(x, side)
 
 
 class _Glue:
     def __init__(self, spec, cand, laws, claim, cuts):
-        self.em = em = _Sides(spec, cand, cuts)
+        self.em = em = _Sides(spec, cand, cuts)     # the claim's tables: from the programs as they are
+        # The obligations read each recurrence in `solved` as its closed form (`recur`), and
+        # so do the steps here, except where such a recurrence is shown to be that form.
+        self.solved = laws.solved
+        if laws.flat is not None:
+            spec, cand = laws.flat
         self.spec, self.cand, self.laws, self.claim = spec, cand, laws, claim
         self.sdefs = {d.name: core.canon(d) for d in spec.defs}
         self.cdefs = {d.name: core.canon(d) for d in cand.defs}
@@ -77,6 +85,7 @@ class _Glue:
         self.verbatim = set()
         for d in cand.defs:
             if (d.name in self.sdefs and self.cdefs[d.name] == self.sdefs[d.name]
+                    and ("S", d.name) not in self.solved and ("C", d.name) not in self.solved
                     and all(n in shared or n in self.verbatim for n in core.reads_of(d.body))):
                 self.verbatim.add(d.name)
 
@@ -128,7 +137,7 @@ class _Glue:
         """A proof that x read as `a` equals x read as `b`, or None if the two are the same term.
         leaf(read) proves it for one tensor read."""
         em = self.em
-        if isinstance(x, core.Read):
+        if isinstance(x, (core.Read, core.Prev)):
             return leaf(x)
         if isinstance(x, (core.Neg, core.Fn)):
             p = self.cong(x.a, a, b, leaf)
@@ -153,8 +162,12 @@ class _Glue:
                     f"~({pi or '{==}'}), ~(+{x.var} => {pb or '{==}'}), {em.i(core.size_expr(x.size))})")
         return None
 
+    def upcoming(self) -> str:
+        """The name the next lemma will have, for one that calls itself."""
+        return f"step{len(self.done)}"
+
     def lemma(self, key, vars, lhs, rhs, body, premises=()):
-        name = f"step{len(self.done)}"
+        name = self.upcoming()
         binders = "".join(f", +{v}: Nat" for v in vars) + "".join(f", +{a}: {ty}" for a, ty in premises)
         self.out.append(f"def {name}({self.decl}{binders}) -> {{{lhs} == {rhs} : R}}:\n  {body}\n")
         self.done[key] = name
@@ -164,14 +177,15 @@ class _Glue:
 
     # -- the three kinds of step -----------------------------------------------------------
 
-    def unfold(self, side, name):
-        """This side's tensor equals the obligations' S_/C_ function for it."""
-        d = (self.sdefs if side == "S" else self.cdefs)[name]
+    def reads(self, side, row=None):
+        """How a read under this side's reading is turned into the obligations' reading.
+        `row` is given while a recurrence is shown to be its closed form: what to do with a
+        read of the row before."""
         defs = self.sdefs if side == "S" else self.cdefs
-        if side == "C":
-            d = core.Def(d.name, d.vars, d.shape, self.folded[name])
 
         def leaf(read):
+            if isinstance(read, core.Prev):
+                return row(read)
             if isinstance(read, prove.Folded):
                 # The candidate's copy equals its own tensor (its equation), which agrees with the spec's.
                 idx = self.indices(read)
@@ -189,10 +203,55 @@ class _Glue:
                 return self.call(self.done[side, read.tensor], self.indices(read))
             return None
 
+        return leaf
+
+    def unfold(self, side, name):
+        """This side's tensor equals the obligations' S_/C_ function for it."""
+        if (side, name) in self.solved:
+            return self.closed_form(side, name)
+        d = (self.sdefs if side == "S" else self.cdefs)[name]
+        if side == "C":
+            d = core.Def(d.name, d.vars, d.shape, self.folded[name])
+        leaf = self.reads(side)
         lhs, mid = self.d(side, name, d.vars), self.em.e(d.body, side)
         rhs = self.inlined_call(side, name, d.vars)
         eq, p = self.equation(side, name, d.vars), self.cong(d.body, side, "L" + side, leaf)
         self.lemma((side, name), d.vars, lhs, rhs, eq if p is None else f"Equal.trans(R, {lhs}, {mid}, {rhs}, {eq}, {p})")
+
+    def closed_form(self, side, name):
+        """A recurrence equals, at every row, the closed form the obligations read it as.
+
+        By induction on the row. The kernel says of the tensor: row 0 is the base, and row
+        p + 1 is the step over row p (`K.Row`). The laws say the same of the closed form
+        (`rec<side>_<name>_base`, `_step`). So row 0 agrees, and row p + 1 agrees once row p
+        does: the call of this lemma on p, inside the step, is the induction hypothesis."""
+        d = core.canon(self.solved[side, name])
+        row, rest = d.vars[0], list(d.vars[1:])
+        place, em, me, before = self.claim.place[side][name], self.em, self.upcoming(), "pr"
+        law_side = "L" + side
+        fn = lambda first: self.inlined_call(side, name, [first] + rest)        # noqa: E731
+
+        def part(body, first, law, leaf):
+            """d at row `first` == its equation, over d == the same, over the obligations'
+            functions == the closed form at that row."""
+            lhs, mid, mine = self.d(side, name, [first] + rest), em.e(body, side), em.e(body, law_side)
+            p = self.cong(body, side, law_side, leaf)
+            back = f"Equal.sym(R, {fn(first)}, {mine}, {law})"
+            rest_of = back if p is None else f"Equal.trans(R, {mid}, {mine}, {fn(first)}, {p}, {back})"
+            return f"Equal.trans(R, {lhs}, {mid}, {fn(first)}, eqs({place}n)({first}, {_listed(rest)}), {rest_of})"
+
+        base = part(core.subst(d.body.base, {row: core.IConst(0)}), "0n",
+                    f"L.rec{side}_{name}_base({', '.join([self.law_args] + rest)})", self.reads(side))
+        em.rows = {side: lambda idx: self.d(side, name, [before] + idx),
+                   law_side: lambda idx: self.inlined_call(side, name, [before] + idx)}
+        try:
+            step = part(core.subst(d.body.step, {row: core.IVar(before)}), f"1n+{before}",
+                        f"L.rec{side}_{name}_step({', '.join([self.law_args, before] + rest)})",
+                        self.reads(side, lambda read: self.call(me, [before] + self.indices(read))))
+        finally:
+            em.rows = {}
+        body = f"match {row}:\n    case 0n:\n      {base}\n    case 1n+{before}:\n      {step}"
+        self.lemma((side, name), d.vars, self.d(side, name, d.vars), self.inlined_call(side, name, d.vars), body)
 
     def inlined_call(self, side, name, vars):
         return f"L.{side}_{name}({', '.join([self.def_args] + list(vars))})"
