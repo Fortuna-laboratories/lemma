@@ -108,27 +108,6 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 |---|---|---|
 | CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
-### Reviewing a PR that contains Pi's CUDA
-
-When Pi writes a kernel during `lm.compile`, the result is cached next to your file as `.lemma/<name>-<hash>/candidate.cu` (with `spec.lm`; the examples keep theirs under `examples/.lemma/`). Those files are what shows up in a PR.
-
-- **The `candidate.cu` is untrusted.** It is exactly the text Pi submitted, not Lemma output. Reading it line by line is not how it is validated: the Bend proof is the gate. Lemma re-checks a cached candidate before running it, and a candidate it cannot lift or prove is refused and never runs.
-- **The last submission lands, not the last check.** `check_kernel` only tests a snapshot. `submit_kernel()` saves the latest passing check, and when Pi stops Lemma verifies and installs the last explicit submission. With no submission, compilation raises `lemma.verify.Rejected`.
-- **Proof output is regenerated.** `PROOF.auto.bend`, `LAWS.bend` and `report.txt` are git-ignored, so the PR carries the CUDA and the spec, not the proof. The session transcript (`candidate.session`, `pi-sessions/`) is also kept out of git.
-- **Review the trusted code for real.** A new or changed kernel cannot make a wrong result pass, but a change to the code that reads or proves it can: the CUDA reader in [lemma/kernels.py](lemma/kernels.py) (and `clang.py`, `libclang_tree.py`), the tracer and lowering that produce the spec IR, and the Bend rules in `lemma/bend/`. The list is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
-- **A proof is not a performance or rounding claim.** It covers the compiled shapes over the reals. Rounding is not covered, and the numeric comparison on the tracing inputs only warns.
-
-This section describes how the code behaves; the tiers below are the merge policy.
-
-### A repo that aims to improve itself
-
-Lemma is meant to be improved by LLM agents as well as people, and formal verification is what makes that safe: a bug in the *untrusted* parts can make Lemma reject a good kernel, never accept a bad one. So some PRs can in principle be merged straight away, because Bend and a few mechanical checks already did the review. PRs fall in two tiers (full rules in [CONTRIBUTING.md](CONTRIBUTING.md)):
-
-- **Tier 1: untrusted prover, Bend lemmas and false-negative tests.** The PR touches only the proof search (`autoprove.py`, `normal.py`, `algebra.py`, ...), the proved lemma libraries (`Lemmas.bend`, `LoopLemmas.bend`) and `tests/false_negatives/`. It cannot change the claim or the Bend checker, CI audits it against the unmodified `main`, Bend must check every lemma with no axioms or holes, and it must come with a regression test for a kernel Lemma used to reject. When the checks pass CI labels it `tier-1-verified`, and the maintainer only has to glance at it before merging.
-- **Tier 2: everything else, the trusted base.** The CUDA reader, claim generation, the admission gate, the trusted Bend semantics, the tracer and `.github/`. A bug here can make the verifier accept a wrong kernel, so a maintainer always reviews it by hand.
-
-Pi's `candidate.cu` files are neither tier: they are untrusted data, checked by the proof every time they run.
-
 
 
 
@@ -247,16 +226,16 @@ The JAX figures are the median of three separate runs of JAX 0.10.1 with the hig
 
 Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with profiling. These benchmarks used that CUDA after Bend verified it. The `lm.compile` proposer was not used for either model, so the timings do not measure what it finds on its own. [Qwen details](docs/qwen.md) · [Granite details](docs/granite.md)
 
-## Open problems
+# A self-improving repository
 
-- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,800 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
-- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: the prover knows that a number is its quotient times the divisor plus its remainder, and little else about them.
-- Verified autodiff, the rest of it. The reverse rules and the one-axis scatter are proved once for every expression without a maximum ([what is proved and what is trusted](docs/verification-boundaries.md)); still open is one theorem for the composition over a whole program, and for reads at computed indices.
-- Above the kernel: fusion across ops and memory planning.
-- Floating-point error bounds for reordered reductions.
-- Static typing gaps: no checker accepts `...` as a type (use `*Etc`), and ty does not yet report axis conflicts across arguments (it unions them instead). We expect checker support to catch up.
+Because parts of Lemma can be proven verifiably correct, we can in principle crowdsource the development of the repo to the agents people already use.
 
-## Next experiment
+- **Checked by the proof:** anything the proof covers, such as a CUDA kernel Pi writes or a better proof search, can be accepted on the proof's say-so.
+- **Safe failure:** a bug there can make Lemma reject a good kernel, but it can never make it accept a bad one.
+- **Reviewed by hand:** only changes to the small trusted base (the CUDA reader, claim generation, the admission gate, the Bend semantics) need a maintainer to read them line by line.
+- **Details:** the merge rules are in [CONTRIBUTING.md](CONTRIBUTING.md) and the list of trusted code is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
 
-A tiled matrix multiplication is now read and proved, over a row of strips and over a two-dimensional grid of tiles: tiles of both operands in shared memory, a barrier inside the loop over tiles, threads addressed by the row and column of their lane, and several outputs kept in each thread's own array ([how](docs/qwen.md)). One product of the prompt pass now runs that way. At 256 rows, timed alone, it takes 103 microseconds where cuBLAS takes 68 to 90; a prompt that long has not been run yet. The next step is tensors sharded across devices, which have the same shape: device c holds positions `c * b + r`.
- 
+**Whenever your agent gets a good kernel refused, make it open a PR.** A kernel Lemma wrongly rejects is a bug in the untrusted prover, and an agent can fix it and ship a regression test for it.
+
+> [!WARNING]
+> The self-improvement of this repo is still in beta. The goal is to make the entire repository fully verifiable and safely remove the human from the loop
