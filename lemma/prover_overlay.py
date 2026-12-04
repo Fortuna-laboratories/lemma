@@ -95,6 +95,13 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
             shutil.copy2(src, dst)
 
     sync_prover()
+    if not os.environ.get("LEMMA_QUIET"):
+        print(
+            f"lemma: Tier 1 prover overlay ready at {target} (TCB remains locked).\n"
+            "Tip: if you structure your proof/prover edit in a general way (covering a whole "
+            "class of algorithms), it could also help the Lemma repo later — completely up to you.",
+            file=sys.stderr,
+        )
     return target
 
 
@@ -279,6 +286,10 @@ def _cli(argv: list[str] | None = None) -> int:
         print(f"  {target / (m + '.py')}")
     for b in TIER1_BEND_LIBRARIES:
         print(f"  {target / 'bend' / b}")
+    print(
+        "\nTip: if you structure your proof in a general way (usable for a whole class of "
+        "algorithms), it can help the Lemma repo too — completely up to you."
+    )
     return 0
 
 

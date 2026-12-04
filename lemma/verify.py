@@ -185,6 +185,15 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
                 pass
         src, generated, certificate = None, False, None
     if kernel.status == "verified":
+        if prover_overlay.prover_dir() is not None and prover_overlay.prover_diff():
+            msg = (
+                "verified using local `.lemma/prover/` edits! If your solution is elegant and "
+                "general, you can run `python -m lemma.prover_overlay --diff` and open a Tier 1 PR "
+                "to contribute to Lemma (see CONTRIBUTING.md)."
+            )
+            lines.append(msg)
+            if not os.environ.get("LEMMA_QUIET"):
+                print(f"lemma: {fn.__name__}: {msg}", file=sys.stderr)
         if generated:
             # Publish only a complete, verified file. It replaces a cached candidate that was refused.
             try:
@@ -221,10 +230,11 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
     if kernel.status == "rejected":
         raise Rejected(
             f"{fn.__name__}: {kernel.detail}\n"
-            f"Artifacts saved in {d}. If you believe this is a verifier false negative "
-            "(valid, equivalent code that Lemma could not prove), call `lemma.propose_proof()` "
-            "(or `python -m lemma.prover_overlay`) to create `.lemma/prover/` with the editable "
-            "Tier 1 prover files, or open a Tier 1 PR — see CONTRIBUTING.md.",
+            f"Artifacts saved in {d}. Note: this could be a verifier false negative (valid, "
+            "equivalent code that Lemma cannot prove yet). If you believe it is, you can either "
+            "rewrite the kernel into a form the prover already handles, or call "
+            "`lemma.propose_proof()` (or `python -m lemma.prover_overlay`) to edit the Tier 1 "
+            "prover locally in `.lemma/prover/`. See docs/false-negatives.md for details.",
             kernel,
         )
 

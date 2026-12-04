@@ -9,6 +9,7 @@ Reference material behind the top-level [README](../README.md).
 | [flat-compilation.md](flat-compilation.md) | The six-stage flat pipeline (trace → lower → propose → lift → prove → execute), MLP and row-energy workloads |
 | [loops.md](loops.md) | Keeping loops and recursion in the IR, `prove.check`, the transformer replay and its KV-cache proof and GPU schedule |
 | [verification-boundaries.md](verification-boundaries.md) | What a proof covers and what remains trusted |
+| [false-negatives.md](false-negatives.md) | What to do when the verifier rejects a valid kernel (`.lemma/prover/` overlay and Tier 1 PRs) |
 | [pipeline.py](pipeline.py) | Generates `pipeline-{light,dark}.svg` |
 
 ## Running
