@@ -1,0 +1,339 @@
+"""The `lemma` command line for any coding agent (Claude Code, Codex, ...).
+
+    lemma spec   SCRIPT [--kernel NAME] [--all] [-- ARGS]        trace the script, print each kernel's spec
+    lemma verify SCRIPT CUDA [--kernel NAME] [--prover DIR] [--save] [-- ARGS]
+                                                         prove CUDA equal to one kernel's spec
+    lemma prover init [DIR] [--overwrite]                copy the editable Tier 1 prover files
+    lemma prover diff [DIR]                              the overlay as a patch against Lemma
+    lemma rules                                          the CUDA Lemma reads and proves
+    lemma guide                                          how an agent uses these commands
+    lemma doctor                                         which outside tools are found
+
+A script is ordinary Python that calls `lm.compile`d functions, the same file a user runs.
+`spec` and `verify` run it with every traced kernel handed to this module instead of to an
+LLM: nothing is asked of pi, and nothing is compiled, run or timed on the GPU here. Timing
+belongs to the agent's own harness.
+
+`verify` traces the script again on every call, so the spec a CUDA text is proved against
+is always the one the Python gives now, never a file an agent could have edited. Its exit
+code is 0 when Bend derived the claim that the CUDA equals the spec, 1 when the CUDA is
+refused, and 2 when the command could not decide (no Bend, no such kernel, a script error).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import runpy
+import sys
+import traceback
+from pathlib import Path
+
+PROVED, REFUSED, ERROR = 0, 1, 2
+
+
+class _Done(BaseException):
+    """Raised inside the script once the kernel asked for has been handled. A BaseException,
+    so that the script's own `except Exception` does not swallow it."""
+
+
+class _Session:
+    """Receives every kernel the script traces (`verify.CLI_HOOK`)."""
+
+    def __init__(self, select: str | None, cuda: str | None):
+        self.select, self.cuda = select, cuda
+        self.kernels: list[dict] = []
+        self.verdict = None
+        self.target = None
+
+    def _matches(self, name: str, key: str) -> bool:
+        return self.select is None or self.select in (name, key, f"{name}-{key}")
+
+    def _record(self, entry: dict) -> dict:
+        for seen in self.kernels:
+            if seen["dir"] == entry["dir"]:
+                return seen
+        self.kernels.append(entry)
+        return entry
+
+    def attach(self, kernel, fn):
+        from . import verify
+        d = verify.kernel_dir(fn, kernel)
+        kernel.first = None
+        kernel.status, kernel.detail = "reference", "traced by the lemma command line"
+        if kernel.ir is None:
+            kernel.dir = None
+            self._record({"name": fn.__name__, "key": kernel.key, "dir": d, "kind": "unsupported",
+                          "note": kernel.unsupported, "spec": None})
+            return
+        os.makedirs(d, exist_ok=True)
+        verify._write(os.path.join(d, "spec.lm"), kernel.ir.text())
+        kernel.dir = d
+        kind = "flat" if kernel.rows is None else f"loop read once for its {kernel.rows} rows"
+        entry = self._record({"name": fn.__name__, "key": kernel.key, "dir": d, "kind": kind,
+                              "spec": kernel.ir.text(), "cost": _cost(kernel.ir)})
+        if not self._matches(fn.__name__, kernel.key):
+            return
+        self.target = entry
+        if self.cuda is not None:
+            lines: list[str] = []
+            self.verdict = verify.prove_text(kernel.ir, d, self.cuda, lines)
+            self.verdict.lines = lines
+        if self.select is not None or self.cuda is not None:
+            raise _Done
+
+    def control(self, kernel, fn):
+        from . import verify
+        self._record({"name": fn.__name__, "key": kernel.key, "dir": verify.kernel_dir(fn, kernel),
+                      "kind": "control flow", "spec": None,
+                      "note": "keeps its loops and runs on the interpreter: no CUDA is read for it. "
+                              "Compile it with loops=False to get a flat spec"})
+
+
+def _cost(spec) -> str:
+    from . import core
+    return f"{len(spec.defs)} tensors, cost {core.cost(spec):,} scalar ops"
+
+
+def _run_script(script: str, args: list[str], session: _Session) -> int | None:
+    """Run the script with `session` receiving its kernels. None when it ran to the end or
+    stopped at the kernel asked for; ERROR when the script itself failed."""
+    from . import verify
+    path = Path(script).resolve()
+    if not path.is_file():
+        print(f"lemma: no such script: {script}", file=sys.stderr)
+        return ERROR
+    saved = sys.argv[:], sys.path[:], verify.CLI_HOOK, os.environ.get("LEMMA_LLM")
+    sys.argv = [str(path), *args]
+    sys.path.insert(0, str(path.parent))
+    os.environ["LEMMA_LLM"] = "0"            # never ask pi, whatever the script does
+    verify.CLI_HOOK = session
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except _Done:
+        pass
+    except SystemExit as e:
+        if e.code not in (None, 0) and session.target is None:
+            print(f"lemma: {script} exited with {e.code} before tracing the kernel", file=sys.stderr)
+            return ERROR
+    except Exception:                                       # noqa: BLE001 (the script's own error)
+        if session.target is None or session.cuda is None:
+            traceback.print_exc()
+            print(f"\nlemma: {script} raised before the kernel asked for was traced", file=sys.stderr)
+            return ERROR
+    finally:
+        sys.argv, sys.path, verify.CLI_HOOK = saved[0], saved[1], saved[2]
+        if saved[3] is None:
+            os.environ.pop("LEMMA_LLM", None)
+        else:
+            os.environ["LEMMA_LLM"] = saved[3]
+    return None
+
+
+def _no_kernel(session: _Session) -> int:
+    if not session.kernels:
+        print("lemma: the script traced no compiled function. Call your lm.compile'd function in it "
+              "(at module level or under `if __name__ == '__main__':`).", file=sys.stderr)
+    else:
+        print(f"lemma: no kernel matches --kernel {session.select!r}. The script traced:", file=sys.stderr)
+        for k in session.kernels:
+            print(f"  {k['name']}-{k['key']}  ({k['kind']})", file=sys.stderr)
+    return ERROR
+
+
+def _relative(p: str) -> str:
+    """A path from the working directory when it lies below it, else the absolute one."""
+    try:
+        r = os.path.relpath(p)
+    except ValueError:
+        return p
+    return p if r.startswith("..") else r
+
+
+def cmd_spec(a) -> int:
+    session = _Session(a.kernel, None)
+    failed = _run_script(a.script, a.args, session)
+    if failed is not None:
+        return failed
+    if a.kernel is not None and session.target is None:
+        return _no_kernel(session)
+    if not session.kernels:
+        return _no_kernel(session)
+    shown = [session.target] if session.target is not None and a.kernel else session.kernels
+    full = a.kernel is not None or len(shown) == 1 or a.all
+    for k in shown:
+        print(f"== kernel {k['name']}-{k['key']}  [{k['kind']}]")
+        print(f"   dir  {_relative(k['dir'])}")
+        if k.get("cost"):
+            print(f"   size {k['cost']}")
+        if k.get("note"):
+            print(f"   note {k['note']}")
+        if k["spec"] is not None:
+            if full:
+                print(k["spec"].rstrip())
+            else:
+                print(f"   spec {_relative(os.path.join(k['dir'], 'spec.lm'))}")
+        print()
+    if not full:
+        print("Pass --kernel NAME (or --all) to print a spec here.")
+    return 0
+
+
+def _prover_line() -> str:
+    from . import prover_overlay
+    overlay = prover_overlay.prover_dir()
+    if overlay is None:
+        return "stock Tier 1 prover"
+    edits = "with local edits" if prover_overlay.has_local_edits(overlay) else "no edits yet"
+    return f"local overlay {_relative(str(overlay))} ({edits}; `lemma prover diff` shows them)"
+
+
+def cmd_verify(a) -> int:
+    from . import prove, prover_overlay
+    if prove.bend_binary() is None:
+        print("lemma: Bend was not found, so nothing can be proved. Install it: "
+              "curl -fsSL https://bend-lang.com/install.sh | sh (or set LEMMA_BEND)", file=sys.stderr)
+        return ERROR
+    try:
+        cuda = Path(a.cuda).read_text()
+    except OSError as e:
+        print(f"lemma: cannot read {a.cuda}: {e}", file=sys.stderr)
+        return ERROR
+    saved_env = os.environ.get("LEMMA_PROVER_DIR")
+    if a.prover is not None:
+        overlay = Path(a.prover).expanduser().resolve()
+        if not overlay.is_dir():
+            print(f"lemma: no prover overlay at {a.prover}; create one with `lemma prover init {a.prover}`",
+                  file=sys.stderr)
+            return ERROR
+        os.environ["LEMMA_PROVER_DIR"] = str(overlay)
+    try:
+        session = _Session(a.kernel, cuda)
+        failed = _run_script(a.script, a.args, session)
+        if failed is not None:
+            return failed
+        if session.target is None:
+            return _no_kernel(session)
+        k, v = session.target, session.verdict
+        if v is None:
+            print(f"lemma: {k['name']}-{k['key']} is a {k['kind']} kernel; {k.get('note', 'no CUDA is read for it')}",
+                  file=sys.stderr)
+            return ERROR
+        prover = _prover_line()
+        print(f"{'PROVED' if v.ok else 'REFUSED'}  {_relative(a.cuda)}  against  {k['name']}-{k['key']}")
+        print(f"  spec   {_relative(os.path.join(k['dir'], 'spec.lm'))}  (sha256 {k['key']}, traced just now)")
+        print(f"  prover {prover}")
+        if v.ok:
+            print(f"  {v.detail}")
+            print(f"  claim  {_relative(os.path.join(k['dir'], 'CLAIM.bend'))}  "
+                  f"({len(v.cand.defs)} tensors in {v.launches} launches)")
+            if a.save:
+                from . import verify
+                verify._write(os.path.join(k["dir"], "candidate.cu"), cuda)
+                print(f"  saved  {_relative(os.path.join(k['dir'], 'candidate.cu'))}: running the script now "
+                      "proves it again and runs it on the GPU")
+            if prover_overlay.has_local_edits():
+                print("  This proof used your prover edits. If they are general, `lemma prover diff` is the "
+                      "patch for a Tier 1 PR (CONTRIBUTING.md).")
+            return PROVED
+        print(f"  stage  {v.stage}")
+        print(f"  {v.detail}")
+        if v.rejection:
+            print()
+            print(v.rejection.rstrip())
+        if v.stage != "front-end":
+            for name in ("LAWS.bend", "PROOF.skeleton.bend"):
+                p = os.path.join(k["dir"], name)
+                if os.path.isfile(p):
+                    print(f"  wrote  {_relative(p)}")
+        print()
+        print("If the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the "
+              "spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach "
+              "the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.")
+        return REFUSED
+    finally:
+        if a.prover is not None:
+            if saved_env is None:
+                os.environ.pop("LEMMA_PROVER_DIR", None)
+            else:
+                os.environ["LEMMA_PROVER_DIR"] = saved_env
+
+
+def cmd_prover(a) -> int:
+    from . import prover_overlay
+    target = Path(a.dir).expanduser().resolve() if a.dir else prover_overlay.default_prover_dir()
+    if a.action == "init":
+        prover_overlay.propose_proof(target, overwrite=a.overwrite, _quiet=True)
+        prover_overlay.reset_prover()        # this process only made the files; it proves nothing
+        print(f"Tier 1 prover overlay at {_relative(str(target))}. Editable files:")
+        for m in prover_overlay.TIER1_PY_MODULES:
+            print(f"  {_relative(str(target / (m + '.py')))}")
+        for b in prover_overlay.TIER1_BEND_LIBRARIES:
+            print(f"  {_relative(str(target / 'bend' / b))}")
+        print(f"It is used only when asked for: lemma verify ... --prover {_relative(str(target))}\n"
+              "Its Python runs in a separate process that returns proof text; Lemma builds the claim "
+              "itself and Bend checks it, so an edit can make a proof fail but cannot make a false one pass.")
+        return 0
+    if not target.is_dir():
+        print(f"lemma: no prover overlay at {target}", file=sys.stderr)
+        return ERROR
+    out = prover_overlay.prover_diff(target)
+    print(out, end="") if out else print("no edits", file=sys.stderr)
+    return 0
+
+
+def cmd_rules(_a) -> int:
+    from . import llm
+    print(llm._instructions().rstrip())
+    print("\nFor a kernel spec'd as a loop read once for all its rows (`lemma spec` says so):")
+    print(llm.LOOPS.rstrip())
+    return 0
+
+
+def cmd_guide(_a) -> int:
+    print((Path(__file__).parent / "AGENT_GUIDE.md").read_text(), end="")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="lemma", description="Lemma's verifier from the command line. "
+                                "Run `lemma guide` for how an agent uses it.")
+    sub = p.add_subparsers(dest="command")
+
+    s = sub.add_parser("spec", help="trace a script and print the spec of each compiled kernel")
+    s.add_argument("script", help="a Python file that calls its lm.compile'd functions")
+    s.add_argument("--kernel", help="function name, NAME-HASH or HASH: print this kernel's spec and stop")
+    s.add_argument("--all", action="store_true", help="print every kernel's spec, not only their paths")
+    s.set_defaults(run=cmd_spec)
+
+    v = sub.add_parser("verify", help="prove a CUDA file equal to one kernel's spec (exit 0 proved, 1 refused)")
+    v.add_argument("script", help="a Python file that calls its lm.compile'd functions")
+    v.add_argument("cuda", help="the CUDA to prove")
+    v.add_argument("--kernel", help="function name, NAME-HASH or HASH (default: the first kernel traced)")
+    v.add_argument("--prover", metavar="DIR", help="use the Tier 1 prover overlay in DIR (see `lemma prover`)")
+    v.add_argument("--save", action="store_true", help="when proved, save it as the kernel's candidate.cu, "
+                   "so that running the script uses it")
+    v.set_defaults(run=cmd_verify)
+
+    pr = sub.add_parser("prover", help="the local Tier 1 prover overlay, for verifier false negatives")
+    pr.add_argument("action", choices=("init", "diff"))
+    pr.add_argument("dir", nargs="?", help="overlay directory (default .lemma/prover)")
+    pr.add_argument("--overwrite", action="store_true", help="init: reset the files to Lemma's own")
+    pr.set_defaults(run=cmd_prover)
+
+    sub.add_parser("rules", help="print the CUDA Lemma reads and the rewrites it proves").set_defaults(run=cmd_rules)
+    sub.add_parser("guide", help="print the guide for coding agents").set_defaults(run=cmd_guide)
+    sub.add_parser("doctor", help="say which outside tools are found").set_defaults(run=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # Everything after the first `--` belongs to the script.
+    script_args = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[:argv.index("--")] if "--" in argv else argv
+    a = parser().parse_args(argv)
+    a.args = script_args
+    if a.command in (None, "doctor"):
+        from .__main__ import doctor
+        return doctor()
+    return a.run(a)

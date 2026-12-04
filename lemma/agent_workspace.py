@@ -126,7 +126,7 @@ def check_source(spec, first, src, *, workspace=False):
     if prover_overlay.has_local_edits():
         note += (
             " Verified using local `.lemma/prover/` edits (checked by Bend against the stock claim). "
-            "If the solution is elegant and general, you can run `python -m lemma.prover_overlay --diff` "
+            "If the solution is elegant and general, you can run `lemma prover diff` "
             "and open a Tier 1 PR to contribute to Lemma (see CONTRIBUTING.md)."
         )
     if use_gpu:
