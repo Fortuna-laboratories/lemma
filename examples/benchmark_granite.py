@@ -12,9 +12,9 @@ Two measurements, both ending when the next token's id is a Python int on the ho
     PYTHONPATH=. .venv-jax/bin/python -m examples.benchmark_granite --backend jax --mode decode
 
 Lemma is asked for LEMMA_DEVICE=gpu and LEMMA_LLM=0 unless they are set: it runs
-the proved candidates next to examples/granite.py (examples/.lemma/), or with
---naive the naive lowering, one launch per tensor. Either way every token must
-equal the one Hugging Face generates.
+the proved candidates next to examples/granite.py (examples/.lemma/). Lemma has no
+CUDA of its own to run in their place. Every token must equal the one Hugging
+Face generates.
 
 The PyTorch and JAX twins run the experts of an arriving token in one of two ways,
 gathering the 8 chosen matrices or applying all 32 with weight zero for the
@@ -37,10 +37,7 @@ def report(name, samples, note=""):
           flush=True)
 
 
-def lemma_backend(mode, runs, context, naive=False):
-    if naive:
-        import tempfile
-        os.environ["LEMMA_CACHE"] = tempfile.mkdtemp(prefix="lemma-naive-")     # no candidates there
+def lemma_backend(mode, runs, context):
     os.environ.setdefault("LEMMA_DEVICE", "gpu")
     os.environ.setdefault("LEMMA_LLM", "0")
     os.environ.setdefault("LEMMA_QUIET", "1")
@@ -91,7 +88,7 @@ def lemma_backend(mode, runs, context, naive=False):
     print(f"lemma {mode}: a block is {states[1]} and {states[2]}; "
           f"{sum(len(u.last.executor.launches) for u in units) + len(model.blocks)} launches "
           f"per {'pass' if mode == 'forward' else 'token'}, counting one per block that turns the chosen numbers into indices")
-    report(f"lemma {'naive ' if naive else ''}{mode}", samples)
+    report(f"lemma {mode}", samples)
 
 
 def torch_backend(mode, runs, context, variants, mixture):
@@ -205,7 +202,6 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("forward", "decode"), default="decode")
     parser.add_argument("--runs", type=int, default=None, help="timed passes (forward) or sequences (decode)")
     parser.add_argument("--context", type=int, default=CONTEXT, help="rows of the key/value cache")
-    parser.add_argument("--naive", action="store_true", help="lemma only: ignore the candidates")
     parser.add_argument("--variants", default="eager,compile,compile-reduce-overhead,huggingface",
                         help="torch only: which of eager, compile, compile-reduce-overhead, huggingface")
     parser.add_argument("--mixture", choices=("gather", "every"), default="gather",
@@ -213,7 +209,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     runs = args.runs or (50 if args.mode == "forward" else 3)
     if args.backend == "lemma":
-        lemma_backend(args.mode, runs, args.context, args.naive)
+        lemma_backend(args.mode, runs, args.context)
     elif args.backend == "jax":
         from examples.jax_decoder import benchmark
         samples = benchmark(Config(), read_weights(), PROMPT_TOKENS, CONTINUATION_TOKENS,

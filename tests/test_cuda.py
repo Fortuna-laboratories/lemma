@@ -1,4 +1,4 @@
-"""6. cuda.py: the naive lowering, and the strict front-end that reads CUDA back.
+"""6. cuda.py: the strict front-end that reads CUDA written one kernel per tensor.
 
 Ground truth for a lifted kernel is twofold: the equation written by hand
 here, and numpy computing what the C text computes."""
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
+import saved_cuda
 from lemma import core, cuda, einsum, nn, optim, rearrange
 from lemma.core import Const, Def, Input, Program
 import lemma.nn.functional as F
@@ -614,7 +615,7 @@ def test_signatures_reads_the_text_the_same_way():
             cuda.signatures(bad)
 
 
-# -- emit ---------------------------------------------------------------------------------------------
+# -- plain kernels, one per tensor ---------------------------------------------------------------------------------------------
 
 def traced(fn, *args):
     c = lm.compile(fn, model="test/model", effort="high")
@@ -693,18 +694,18 @@ def program(request):
     return PROGRAMS[request.param]()
 
 
-def test_emit_lift_round_trip(program):
-    """Lifting the naive lowering gives the spec back, equation for equation."""
+def test_plain_cuda_lifts_to_the_spec(program):
+    """Lifting one plain kernel per tensor gives the spec back, equation for equation."""
     ir = program.ir
-    back = cuda.lift(cuda.emit(ir), ir)
+    back = cuda.lift(saved_cuda.for_program(ir), ir)
     assert back.text() == ir.text()
     assert [core.canon(d) for d in back.defs] == [core.canon(d) for d in ir.defs]
     assert back.inputs == ir.inputs and back.outputs == ir.outputs
 
 
-def test_emit_is_one_kernel_per_tensor(program):
+def test_signatures_of_one_kernel_per_tensor(program):
     ir = program.ir
-    src = cuda.emit(ir)
+    src = saved_cuda.for_program(ir)
     sigs = cuda.signatures(src)
     assert [name for name, _, _ in sigs] == [d.name for d in ir.defs]
     assert src.count("__global__") == len(ir.defs)
@@ -714,7 +715,7 @@ def test_emit_is_one_kernel_per_tensor(program):
     assert src.count("out[i] =") == len(ir.defs)
 
 
-def test_lifted_naive_kernels_compute_what_the_function_computed(program):
+def test_lifted_plain_kernels_compute_what_the_function_computed(program):
     """The lifted program, run on the first call's inputs, reproduces the first call's outputs."""
     spec = program.spec
     rng = np.random.default_rng(0)
@@ -725,44 +726,26 @@ def test_lifted_naive_kernels_compute_what_the_function_computed(program):
         else:
             inputs[i.name] = rng.uniform(0.5, 1.5, i.shape)
     want = core.run(spec, inputs)
-    got = core.run(cuda.lift(cuda.emit(program.ir), program.ir), inputs)
+    got = core.run(cuda.lift(saved_cuda.for_program(program.ir), program.ir), inputs)
     for name in spec.outputs:
         np.testing.assert_allclose(got[name], want[name], rtol=1e-5, atol=1e-7, err_msg=name)
 
 
 def test_the_mlp_has_selects_sums_and_index_reads():
     """Guards the round trip against a vacuous pass: the big program exercises every construct."""
-    src = cuda.emit(PROGRAMS["mlp adam step"]().ir)
+    src = saved_cuda.for_program(PROGRAMS["mlp adam step"]().ir)
     for needle in ("for (int k0", "fmaxf(", "> 0.0f ? 1.0f : 0.0f", "expf(", "logf(", "sqrtf(", " == ", "y[", "9.99999994e-09f"):
         assert needle in src, needle
 
 
-def test_emit_text_for_a_small_program():
+def test_spec_text_for_a_small_program():
     k = traced(lambda a, b: (a + b).sum(1), lm.rand(3, 4), lm.rand(4))
     assert k.ir.text().splitlines()[2:] == ["def t0[v0:3, v1:4] = a[v0, v1] + b[v1]",
                                             "def ret[v0:3] = sum[v1:4](t0[v0, v1])",
                                             "output ret"]
-    assert cuda.emit(k.ir) == """__global__ void t0(float* out, const float* a, const float* b) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 12) return;
-    int a0 = (i / 4);
-    int a1 = (i % 4);
-    out[i] = (a[((a0 * 4) + a1)] + b[a1]);
-}
-
-__global__ void ret(float* out, const float* t0) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 3) return;
-    float s0 = 0.0f;
-    for (int k0 = 0; k0 < 4; k0++) {
-        s0 += t0[((i * 4) + k0)];
-    }
-    out[i] = s0;
-}
-"""
 
 
-def test_emit_handles_hand_built_definitions(data):
+def test_plain_cuda_for_hand_built_definitions(data):
     """Constructs the tracer rarely produces: a sum with a start value, a select on constants, nested sums."""
     from lemma.core import Add, Fn, IConst, IVar, Mul, Neg, Read, Select, Sum
     v0, k, j = IVar("v0"), IVar("k"), IVar("j")
@@ -772,14 +755,14 @@ def test_emit_handles_hand_built_definitions(data):
     spec = spec_with({"o": (4,)})
     spec = Program(spec.inputs, [Def("o", ("v0",), (4,), body)], ["o"])
     ir = core.normalize(spec)
-    back = cuda.lift(cuda.emit(ir), ir)
+    back = cuda.lift(saved_cuda.for_program(ir), ir)
     assert back.text() == ir.text()
     a, b, m, s0 = data["a"], data["b"], data["m"], data["sc"]
     want = (s0 > 0) + (a * (b + m[2].sum())).sum(1) + np.where(np.arange(4) == 2, -0.25, 1 / b[:4])
     np.testing.assert_allclose(core.run(back, data)["o"], want, rtol=1e-11)
 
 
-# argument name -> the buffer's name in the program: a name the naive lowering (or the tracer)
+# argument name -> the buffer's name in the program: a name plain kernels use as a local (or the tracer)
 # generates itself gets a trailing underscore
 ARGUMENT_NAMES = {"x": "x", "s": "s", "k": "k", "a": "a", "t9": "t9_", "s0": "s0_", "k0": "k0_", "a0": "a0_", "a1": "a1_",
                   "i": "i_", "out": "out_", "t0": "t0_", "ret": "ret_", "const": "const_", "float": "float_",
@@ -787,13 +770,13 @@ ARGUMENT_NAMES = {"x": "x", "s": "s", "k": "k", "a": "a", "t9": "t9_", "s0": "s0
 
 
 @pytest.mark.parametrize("name", list(ARGUMENT_NAMES))
-def test_naive_lowering_with_any_argument_name(name):
-    """The generated C uses i, out, a<k>, s<k>, k<k>; an input may be called anything."""
+def test_plain_cuda_with_any_argument_name(name):
+    """Plain kernels use i, out, a<k>, s<k>, k<k> as locals; an input may be called anything."""
     ns = {}
     exec(f"def f({name}):\n    return {name}.sum(2)\n", ns)
     k = traced(ns["f"], lm.rand(2, 3, 4))
     assert [i.name for i in k.ir.inputs] == [ARGUMENT_NAMES[name]]
-    src = cuda.emit(k.ir)
+    src = saved_cuda.for_program(k.ir)
     back = cuda.lift(src, k.ir)
     assert back.text() == k.ir.text()
     locals_ = {"i", "out", "a0", "a1", "s0", "k0"}

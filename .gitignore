@@ -12,5 +12,9 @@ __pycache__/
 **/.lemma/*/PROOF.skeleton.bend
 **/.lemma/*/candidate.lm
 **/.lemma/*/PROOF.auto.bend
+**/.lemma/*/CLAIM.bend
+# a session's transcript holds local paths: it is kept beside the candidate, not in git
+**/.lemma/*/pi-sessions/
+**/.lemma/*/candidate.session
 examples/.lemma/training_init.npz
 **/.lemma/*/rejected-*.cu

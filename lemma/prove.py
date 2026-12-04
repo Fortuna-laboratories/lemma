@@ -24,7 +24,10 @@ The laws the gate obeys:
   G4  the model: every line of `AXIOMS` holds in the real numbers, and the
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
-      is the product of two others); only for a candidate that sums in
+      is the product of two others); only for programs that take a remainder
+      by b, `lo_b` (a number below b is its own remainder by b); for those
+      and for programs with a recurrence, `lit_v` (the literal v is v, for v
+      up to SMALL); only for a candidate that sums in
       blocks of b terms, or that takes the remainder of a variable by the
       length b of one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
@@ -147,6 +150,21 @@ class Laws:
     vars: dict[str, list[str]] = field(default_factory=dict)
     declarations: list[tuple[str, str]] = field(default_factory=list)
     proof_header: str = ""
+    # tensor -> premises after its index variables: each is inside its axis. Only an output
+    # that no definition reads has them; its law, like the claim, holds inside the output.
+    bounds: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    sizes: tuple[int, ...] = ()     # the literal at each n(id) in these obligations
+    # Recurrences (`recur`). `flat` is the pair of programs these obligations are about:
+    # the two programs, with each recurrence in `solved` ((side, tensor) -> its definition)
+    # written as its closed form. `binders` gives, for the laws that say a closed form
+    # satisfies its recurrence, the index variables after the common parameters.
+    flat: tuple | None = None
+    solved: dict = field(default_factory=dict)
+    binders: dict[str, list[str]] = field(default_factory=dict)
+    # Recurrences in lockstep: tensor -> (the spec's definition, the candidate's), where the
+    # candidate's has been given the spec's name. `renamed` is that renaming, new -> old.
+    lockstep: dict = field(default_factory=dict)
+    renamed: dict[str, str] = field(default_factory=dict)
 
 
 def _nat(k: int) -> str:
@@ -154,10 +172,13 @@ def _nat(k: int) -> str:
 
 
 class _Emitter:
-    def __init__(self, spec: Program, cand: Program, cuts=False):
+    def __init__(self, spec: Program, cand: Program, cuts=False, also=(), *, bounded=True):
+        """`also` names more tensors that the obligations treat as common to both programs
+        (`recur.pair`). The claim never does: it is built without them."""
         self.spec, self.cand = spec, cand
+        self.bounded = bounded
         spec_shapes = {d.name: d.shape for d in spec.defs}
-        self.claimed = [d.name for d in cand.defs if d.name in spec.outputs or
+        self.claimed = [d.name for d in cand.defs if d.name in spec.outputs or d.name in also or
                         (cuts and spec_shapes.get(d.name) == d.shape)]
         self.temps = {d.name for d in cand.defs} - set(self.claimed)
         reals = [i.name for i in spec.inputs if i.kind == "real"] + self.claimed
@@ -171,6 +192,9 @@ class _Emitter:
         for i in spec.inputs:
             if i.bound is not None:
                 ints.add(i.bound)
+        if bounded:
+            for name in spec.outputs:
+                ints.update(spec_shapes[name])
         if any(v < 0 for v in ints):
             # n_succ says every size is at least 1; a negative literal would make it false.
             raise Unsupported("negative integer literal")
@@ -181,6 +205,11 @@ class _Emitter:
         for value in spec.inputs:
             if value.name in self.xid and len(value.shape) > 2:
                 raise Unsupported(f"{value.name} has {len(value.shape)} axes; an index input has at most 2")
+
+    def inside(self, vars, shape) -> list[tuple[str, str]]:
+        """For each index variable of an output, the premise that it is inside its axis."""
+        return [(f"in_{v}", f"{{Nat.is_lt({v}, {self.i(IConst(size))}) == True{{}} : Bool}}")
+                for v, size in zip(vars, shape, strict=True)]
 
     def i(self, e: IExpr) -> str:
         if isinstance(e, IVar):
@@ -199,18 +228,22 @@ class _Emitter:
             return f"ix({_nat(self.xid[e.tensor])}, {', '.join(idx)})"
         raise TypeError(e)
 
+    prev = None     # while the step of a recurrence is printed: the row before, at given indices
+
     def e(self, x: Expr, side: str) -> str:
         if isinstance(x, Const):
             return f"c({_nat(self.cid[x.value])})"
         if isinstance(x, Read):
             return self.read(x.tensor, [self.i(y) for y in x.idx], side)
+        if isinstance(x, core.Prev) and self.prev is not None:
+            return self.prev([self.i(y) for y in x.idx], side)
         if isinstance(x, (Add, Mul, Select)):
             return self.operation(x, self.e(x.a, side), self.e(x.b, side))
         if isinstance(x, (Neg, Fn)):
             return self.operation(x, self.e(x.a, side))
         if isinstance(x, core.Reduction):
             return (f"P.sum(~R, ~{self.combine(x)}, ~({self.e(x.init, side)}), ~(+{x.var} => {self.e(x.body, side)}), "
-                    f"{self.i(IConst(x.size))})")
+                    f"{self.i(core.size_expr(x.size))})")
         raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
 
     def read(self, name: str, idx: list[str], side: str) -> str:
@@ -349,7 +382,8 @@ def _wellformed(p: Program, side: str) -> None:
                 fail(f"{tensor}[{', '.join(core.pi(x) for x in idx)}] may read index {r[1]} of an axis of size {n}")
         return live
 
-    def walk(x, env):
+    def walk(x, env, prev=None):
+        """`prev` is set in the step of a recurrence: the sizes of the axes after its rows."""
         if isinstance(x, Const):
             if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
                 fail(f"constant {x.value!r} is not a finite real")
@@ -357,23 +391,44 @@ def _wellformed(p: Program, side: str) -> None:
             if kind.get(x.tensor, "real") != "real" or x.tensor not in shape:
                 fail(f"{x.tensor} is not a real tensor defined before it is read")
             inside(x.tensor, x.idx, env)
+        elif isinstance(x, core.Prev):
+            # The row before, of the tensor being defined: only a step has one.
+            if prev is None:
+                fail("prev is read outside the step of a recurrence")
+            if len(x.idx) != len(prev):
+                fail(f"prev has {len(prev)} axes, read with {len(x.idx)} indices")
+            for i, n in zip(x.idx, prev):
+                r = span(i, env)
+                if r is not None and r[1] >= n:
+                    fail(f"prev[{', '.join(core.pi(y) for y in x.idx)}] may read index {r[1]} of an axis of size {n}")
         elif isinstance(x, (Add, Mul)):
-            walk(x.a, env), walk(x.b, env)
+            walk(x.a, env, prev), walk(x.b, env, prev)
         elif isinstance(x, Neg):
-            walk(x.a, env)
+            walk(x.a, env, prev)
         elif isinstance(x, Fn):
             if x.name not in FN_CODE:
                 fail(f"unknown function {x.name!r}")
-            walk(x.a, env)
+            walk(x.a, env, prev)
+        elif type(x) in (Sum, core.Max) and not isinstance(x.size, int):
+            # The first `size` terms, where `size` is an index expression over the variables
+            # outside the reduction. The variable ranges below the largest size, so every
+            # term any element counts is in bounds. With no terms the value is `init`, in the
+            # interpreter and in the model alike.
+            if not isinstance(x.size, core.IExpr):
+                fail(f"reduction size {x.size!r}")
+            count = span(x.size, env)
+            walk(x.init, env, prev)
+            walk(x.body, {**env, x.var: (0, count[1] - 1) if count is not None and count[1] > 0 else None}, prev)
         elif type(x) in (Sum, core.Max):
             # An empty maximum has no value: the interpreter and the model disagree on it.
             size = natural(x.size, "reduction size", 1 if isinstance(x, core.Max) else 0)
-            walk(x.init, env)
-            walk(x.body, {**env, x.var: (0, size - 1) if size else None})
+            walk(x.init, env, prev)
+            walk(x.body, {**env, x.var: (0, size - 1) if size else None}, prev)
         elif isinstance(x, Select):
             span(x.i, env), span(x.j, env)
-            walk(x.a, env), walk(x.b, env)
+            walk(x.a, env, prev), walk(x.b, env, prev)
         else:
+            # a Scan among them: a recurrence is the whole body of its definition
             fail(f"{type(x).__name__} has no meaning in the kernel")
 
     for d in p.defs:
@@ -382,7 +437,18 @@ def _wellformed(p: Program, side: str) -> None:
         if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
             fail(f"{d.name} needs one distinct index variable per axis")
         sizes = tuple(natural(n, f"axis of {d.name}") for n in d.shape)
-        walk(d.body, {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)})
+        env = {v: (0, n - 1) if n else None for v, n in zip(d.vars, sizes)}
+        if isinstance(d.body, core.Scan):
+            # A recurrence: row 0 is the base, where the row variable is 0. Every later row
+            # is the step read at the row before it, so there the variable stops one short of
+            # the last row. The interpreter computes exactly these rows.
+            if not sizes or sizes[0] < 1:
+                fail(f"{d.name} is a recurrence without a first row")
+            row, rows = d.vars[0], sizes[0]
+            walk(d.body.base, {**env, row: (0, 0)})
+            walk(d.body.step, {**env, row: (0, rows - 2) if rows > 1 else None}, prev=sizes[1:])
+        else:
+            walk(d.body, env)
         shape[d.name] = sizes
 
 
@@ -430,6 +496,22 @@ def _hypotheses(em, spec):
         hyps.append((f"dm_{b}",
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
+    moduli = sorted(_moduli(spec) | _moduli(em.cand)) if em.bounded else []
+    recurs = em.bounded and any(isinstance(d.body, core.Scan) for d in spec.defs + em.cand.defs)
+    if moduli or recurs:
+        # The value of each small literal. Stated only for programs that take a remainder
+        # or hold a recurrence: it is what carries "below t + 1" over to "at most t", lets a
+        # sum of t + 1 terms be the sum of t terms and one more, and decides a bound such as
+        # "j below t below 2" by computation, where the reader folded an index on its range.
+        # Bend counts in unary, so only literals up to SMALL are stated.
+        for v in sorted(em.sid):
+            if v <= SMALL:
+                hyps.append((f"lit_{v}", f"{{n({_nat(em.sid[v])}) == {v}n : Nat}}"))
+    for b in moduli:
+        # A number below b is its own remainder by b. Stated only where a program takes one.
+        size = f"n({_nat(em.sid[b])})"
+        hyps.append((f"lo_{b}",
+                     f"@r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> {{io(1n, r, {size}) == r : Nat}}"))
     for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
@@ -437,6 +519,28 @@ def _hypotheses(em, spec):
         hyps.append((f"qr_{b}",
                      f"@k: Nat -> {{Nat.add(Nat.mul(io(0n, k, {size}), {size}), io(1n, k, {size})) == k : Nat}}"))
     return hyps
+
+
+SMALL = 64      # the largest literal whose value a claim states (`lit_`)
+
+
+def _moduli(p: Program) -> set[int]:
+    """The constants b > 1 by which `p` takes a remainder of an index."""
+    found: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
+                found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
 
 
 def _digit_bases(p: Program) -> set[int]:
@@ -474,17 +578,21 @@ def _block_lengths(p: Program) -> set[int]:
         return False
 
     def walk(x, sums):
-        if isinstance(x, Read):
+        if isinstance(x, (Read, core.Prev)):
             for b, r in sums:
                 if any(has(i, b, r) for i in x.idx):
                     found.add(b)
+        elif isinstance(x, core.Scan):
+            walk(x.base, sums), walk(x.step, sums)
         elif isinstance(x, (Add, Mul, Select)):
             walk(x.a, sums), walk(x.b, sums)
         elif isinstance(x, (Neg, Fn)):
             walk(x.a, sums)
         elif isinstance(x, core.Reduction):
             walk(x.init, sums)
-            walk(x.body, sums + [(x.size, x.var)] if isinstance(x, Sum) else sums)
+            # a sum of no terms has no blocks: nothing is stated about dividing by 0
+            blocks = isinstance(x, Sum) and isinstance(x.size, int) and x.size > 0
+            walk(x.body, sums + [(x.size, x.var)] if blocks else sums)
 
     for d in p.defs:
         walk(d.body, [])
@@ -592,7 +700,11 @@ def _match(p: Expr, x: Expr, holes: set, sub: dict, alpha: dict, ranges: dict) -
         return (_match_i(p.i, x.i, holes, sub, alpha, ranges) and _match_i(p.j, x.j, holes, sub, alpha, ranges)
                 and _match(p.a, x.a, holes, sub, alpha, ranges) and _match(p.b, x.b, holes, sub, alpha, ranges))
     if isinstance(p, core.Reduction):
-        return (p.size == x.size and _match(p.init, x.init, holes, sub, alpha, ranges)
+        if isinstance(p.size, int) or isinstance(x.size, int):
+            same = p.size == x.size
+        else:
+            same = _match_i(p.size, x.size, holes, sub, alpha, ranges)
+        return (same and _match(p.init, x.init, holes, sub, alpha, ranges)
                 and _match(p.body, x.body, holes, sub, {**alpha, p.var: x.var}, ranges))
     return False
 
@@ -622,8 +734,28 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
     return False
 
 
-def _laws(spec, cand, *, cuts=False):
-    em = _Emitter(spec, cand, cuts)
+def _laws(spec, cand, *, cuts=False, bounded=True):
+    """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
+    from . import recur
+
+    # The tables (which number names which tensor, constant and size) are the claim's own,
+    # from the programs as they are. The obligations are about the programs with each
+    # recurrence that has a closed form written as that plain definition (`recur`).
+    # A candidate recurrence without a closed form is taken to follow one of the spec's, row
+    # for row, under that one's name: a tensor both programs then have (`recur.pair`).
+    pairs = recur.pair(spec, cand)
+    cand = recur.rename(cand, pairs)
+    em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
+    solved = {}
+    lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
+    (spec, found), (cand, also) = recur.flatten(spec), recur.flatten(cand)
+    solved.update({("S", name): d for name, d in found.items()})
+    solved.update({("C", name): d for name, d in also.items()})
+    for p in (spec, cand):
+        for d in p.defs:
+            if isinstance(d.body, core.Scan) and d.name not in lockstep:
+                raise Unsupported(f"the recurrence {d.name} has no closed form, and no recurrence of the "
+                                  "other program to follow")
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
     for name in em.claimed:
@@ -634,11 +766,13 @@ def _laws(spec, cand, *, cuts=False):
     shared = set(em.tid) | set(em.xid)
     verbatim = set()
     for d in cand.defs:
+        # a recurrence is never the spec's equation verbatim: its own equations are not these
         if (d.name in sdefs and core.canon(d) == core.canon(sdefs[d.name])
+                and ("S", d.name) not in solved and ("C", d.name) not in solved and d.name not in lockstep
                 and all(n in shared or n in verbatim for n in core.reads_of(d.body))):
             verbatim.add(d.name)
     identical = [n for n in em.claimed if n in verbatim]
-    todo = [n for n in em.claimed if n not in identical]
+    todo = [n for n in em.claimed if n not in identical and n not in lockstep]
 
     out = ["# Generated by lemma.  The claim: the candidate computes what the spec computes.",
            "import Base", "import ./Prelude.bend as P", ""]
@@ -659,26 +793,90 @@ def _laws(spec, cand, *, cuts=False):
     out.append("# The candidate's temporaries (C_) and the laws' right sides. Where the candidate")
     out.append("# recomputes a tensor it claims, the right side reads that tensor (`fold`).")
     canonical = [core.canon(d) for d in cand.defs]
-    folded = fold(canonical, em.claimed)
+    folded = fold([d for d in canonical if d.name not in lockstep], em.claimed)
     for d in canonical:
         if d.name in em.temps or d.name in todo:
             out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
 
-    hyps = _hypotheses(em, spec)
+    hyps = _hypotheses(em, em.spec)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
 
+    # A closed form satisfies its recurrence: its row 0 is the base, and its row t + 1 is
+    # the step over its row t. `glue` gets from these, by induction on the row, that the
+    # recurrence is its closed form at every row.
+    names: list[str] = []
+    binders: dict[str, list[str]] = {}
+    for (side, name), d in solved.items():
+        c = core.canon(d)
+        row, rest = c.vars[0], list(c.vars[1:])
+        fn = f"{side}_{name}"
+
+        def at(first, others, fn=fn):
+            return f"{fn}({', '.join([PRE_ARGS, first, *others])})"
+
+        for part, variables, left, body in (
+                ("base", rest, at("0n", rest), core.subst(c.body.base, {row: IConst(0)})),
+                ("step", [row] + rest, at("1n+" + row, rest), c.body.step)):
+            law = f"rec{side}_{name}_{part}"
+            em.prev = (lambda idx, _side, at=at, row=row: at(row, idx)) if part == "step" else None
+            try:
+                right = em.e(body, side)
+            finally:
+                em.prev = None
+            out.append(f"law {law}:")
+            out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
+            out += [f"  for +{v}: Nat" for v in variables]
+            out.append(f"  {{{left} == {right} : R}}")
+            out.append("")
+            names.append(law)
+            binders[law] = variables
+
+    # Two recurrences in lockstep: their bases are equal, and their steps are equal when
+    # both read the same row before, which is the tensor's own row as both programs have it.
+    for name, (mine, theirs) in lockstep.items():
+        mine, theirs = core.canon(mine), core.canon(theirs)
+        row, rest = mine.vars[0], list(mine.vars[1:])
+        for part, variables in (("base", rest), ("step", [row] + rest)):
+            law = f"eq_{name}_{part}"
+            sides = []
+            for side, d in (("S", mine), ("C", theirs)):
+                body = core.subst(d.body.base, {row: IConst(0)}) if part == "base" else d.body.step
+                em.prev = lambda idx, side_, name=name, row=row: em.read(name, [row] + idx, side_)
+                try:
+                    sides.append(em.e(body, side))
+                finally:
+                    em.prev = None
+            out.append(f"law {law}:")
+            out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
+            out += [f"  for +{v}: Nat" for v in variables]
+            out.append(f"  {{{sides[0]} == {sides[1]} : R}}")
+            out.append("")
+            names.append(law)
+            binders[law] = variables
+
     vars: dict[str, list[str]] = {}
+    bounds: dict[str, list[tuple[str, str]]] = {}
+    read = set()
+    for d in spec.defs + cand.defs:
+        read |= set(core.reads_of(d.body))
+    for body in folded.values():        # a claimed tensor the candidate recomputes is read there
+        read |= set(core.reads_of(body))
     for name in todo:
         d = core.canon(sdefs[name])
         vars[name] = list(d.vars)
+        if bounded and name in spec.outputs and name not in read:
+            bounds[name] = em.inside(d.vars, d.shape)
         out.append(f"law eq_{name}:")
         out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
         out += [f"  for +{v}: Nat" for v in d.vars]
+        out += [f"  for +{a}: {ty}" for a, ty in bounds.get(name, [])]
         args = ", ".join([PRE_ARGS] + list(d.vars))
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
-    return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
-                proof_header=_CUTS_MARK if cuts else "")
+    return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
+                proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
+                flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
+                renamed={new: old for old, new in pairs.items()})
 
 
 # --------------------------------------------------------------------------
@@ -703,6 +901,7 @@ class Claim:
     place: dict[str, dict[str, int]]    # side -> tensor -> distance from the top of system()
     vars: dict[str, list[str]]          # law -> its index variables
     outputs: list[str]
+    inside: dict[str, list[tuple[str, str]]] = field(default_factory=dict)   # law -> its premises after them
 
 
 class _Reifier:
@@ -759,45 +958,76 @@ class _Reifier:
             out = f"K.ICons{{{self.index(d, i, scope)}, {out}}}"
         return out
 
-    def expr(self, d, x, scope, here) -> str:
+    def expr(self, d, x, scope, here, step=False) -> str:
+        """`step`: x is in the step of the recurrence d. There place 0 is the row before of
+        d itself, read by `Prev`, and a definition below is one place further than usual."""
         if isinstance(x, Const):
             if type(x.value) not in (int, float) or x.value != x.value or abs(x.value) == float("inf"):
                 self.fail(d, f"constant {x.value!r} is not a finite real")
             return f"K.Const{{{_nat(self.em.cid[x.value])}}}"
         if isinstance(x, Read):
             if x.tensor in self.at:
-                return f"K.Local{{{_nat(here - 1 - self.at[x.tensor])}, {self.listed(d, x.tensor, x.idx, scope)}}}"
+                back = here - 1 - self.at[x.tensor] + (1 if step else 0)
+                return f"K.Local{{{_nat(back)}, {self.listed(d, x.tensor, x.idx, scope)}}}"
             if self.kind.get(x.tensor) != "real":
                 self.fail(d, f"{x.tensor} is not a real tensor defined before this point")
             return f"K.Input{{{_nat(self.em.tid[x.tensor])}, {self.listed(d, x.tensor, x.idx, scope)}}}"
+        if isinstance(x, core.Prev):
+            if not step:
+                self.fail(d, "prev is read outside the step of a recurrence")
+            if len(x.idx) != len(d.shape) - 1:
+                self.fail(d, f"prev has {len(d.shape) - 1} axes, read with {len(x.idx)} indices")
+            at = "K.INil{}"
+            for i in reversed(x.idx):
+                at = f"K.ICons{{{self.index(d, i, scope)}, {at}}}"
+            return f"K.Local{{0n, {at}}}"
         if isinstance(x, (Add, Mul)):
-            return f"K.{type(x).__name__}{{{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}"
+            return (f"K.{type(x).__name__}{{{self.expr(d, x.a, scope, here, step)}, "
+                    f"{self.expr(d, x.b, scope, here, step)}}}")
         if isinstance(x, Neg):
-            return f"K.Neg{{{self.expr(d, x.a, scope, here)}}}"
+            return f"K.Neg{{{self.expr(d, x.a, scope, here, step)}}}"
         if isinstance(x, Fn):
             if x.name not in FN_CODE:
                 self.fail(d, f"unknown function {x.name!r}")
-            return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here)}}}"
+            return f"K.Fn{{{_nat(FN_CODE[x.name])}, {self.expr(d, x.a, scope, here, step)}}}"
         if isinstance(x, core.Reduction) and type(x) in (Sum, core.Max):
-            least = 1 if isinstance(x, core.Max) else 0     # an empty maximum has no value
-            if type(x.size) is not int or not least <= x.size < MAX_LITERAL:
-                self.fail(d, f"reduction over {x.size!r} elements")
-            return (f"K.{type(x).__name__}{{{self.index(d, IConst(x.size), scope)}, "
-                    f"{self.expr(d, x.init, scope, here)}, {self.expr(d, x.body, [x.var] + scope, here)}}}")
+            if isinstance(x.size, core.IExpr):
+                # The first `size` terms: the size is read in the scope outside the reduction,
+                # as K.Sum and K.Max read it, and with no terms the value is `init`.
+                size = self.index(d, x.size, scope)
+            else:
+                least = 1 if isinstance(x, core.Max) else 0     # an empty maximum has no value
+                if type(x.size) is not int or not least <= x.size < MAX_LITERAL:
+                    self.fail(d, f"reduction over {x.size!r} elements")
+                size = self.index(d, IConst(x.size), scope)
+            return (f"K.{type(x).__name__}{{{size}, "
+                    f"{self.expr(d, x.init, scope, here, step)}, {self.expr(d, x.body, [x.var] + scope, here, step)}}}")
         if isinstance(x, Select):
             return (f"K.Sel{{{self.index(d, x.i, scope)}, {self.index(d, x.j, scope)}, "
-                    f"{self.expr(d, x.a, scope, here)}, {self.expr(d, x.b, scope, here)}}}")
+                    f"{self.expr(d, x.a, scope, here, step)}, {self.expr(d, x.b, scope, here, step)}}}")
+        # a Scan among them: a recurrence is the whole body of its definition (`defs`)
         self.fail(d, f"{type(x).__name__} cannot be stated in the claim")
 
     def defs(self) -> list[str]:
+        """Each definition as its Kernel.bend constructor, open for the definitions before
+        it: `K.Def{body` or, for a recurrence, `K.Rec{base, step`."""
         out = []
         for k, d in enumerate(self.program.defs):
             if len(d.vars) != len(d.shape) or len(set(d.vars)) != len(d.vars):
                 self.fail(d, "a definition needs one distinct index variable per axis")
             if d.name in self.at or d.name in self.kind:
                 self.fail(d, "defined twice")
-            out.append(self.expr(d, d.body, list(d.vars), self.base + k))
-            self.at[d.name] = self.base + k
+            here, scope = self.base + k, list(d.vars)
+            if isinstance(d.body, core.Scan):
+                # K.Rec: its first index variable is the row, 0 in the base and the row
+                # before in the step, as in `core.Scan`.
+                if not d.vars:
+                    self.fail(d, "a recurrence has a row axis")
+                out.append(f"K.Rec{{{self.expr(d, d.body.base, scope, here)}, "
+                           f"{self.expr(d, d.body.step, scope, here, step=True)}")
+            else:
+                out.append(f"K.Def{{{self.expr(d, d.body, scope, here)}")
+            self.at[d.name] = here
             self.rank[d.name] = len(d.shape)
         return out
 
@@ -806,9 +1036,12 @@ def claim(spec: Program, cand: Program) -> Claim:
     """The statement the flat gate proves for this pair, and nothing less.
 
     system() holds the spec's definitions with the candidate's stacked on top,
-    all reading the same inputs. For every output and every index, the spec's
-    tensor and the candidate's tensor have the same Kernel.value, in every
-    model of the real numbers that satisfies the hypotheses. It depends on the
+    all reading the same inputs. For every output and every index inside it
+    (each index below its axis: the `in_v` premises), the spec's tensor and the
+    candidate's tensor have the same Kernel.value, in every model of the real
+    numbers that satisfies the hypotheses. Past the end of an output the two
+    may differ: a kernel that wraps or pads rows reads other elements there,
+    and nothing reads an output there. It depends on the
     two programs only: not on the proof, the lemmas, or how the proof is found.
     """
     return _claim(*_proof_programs(spec, cand))
@@ -854,11 +1087,11 @@ def _claim(spec, cand, below=()):
     labels = [f"spec {d.name}" for d in spec.defs] + [f"candidate {d.name}" for d in cand.defs]
     for k in reversed(range(total)):
         out.append(f"  # {total - 1 - k}n: {labels[k]}")
-        out.append(f"  K.Def{{{bodies[k]},")
+        out.append(f"  {bodies[k]},")
     out.append("  K.End{}" + "}" * total)
     out.append("")
 
-    names, vars = [], {}
+    names, vars, inside = [], {}, {}
     shapes = {d.name: d.shape for d in spec.defs}
     for k, name in enumerate(spec.outputs):
         if shapes[name] != cand.shape_of(name):
@@ -868,21 +1101,24 @@ def _claim(spec, cand, below=()):
         law = f"same{k}"
         names.append(law)
         vars[law] = vs
+        # Every output index is inside its axis: the outputs agree where they exist.
+        inside[law] = em.inside(vs, shapes[name])
         out.append(f"# output {name}")
         out.append(f"law {law}:")
         out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
         out += [f"  for +{v}: Nat" for v in vs]
+        out += [f"  for +{a}: {ty}" for a, ty in inside[law]]
         out.append(f"  {{K.value({PRE_ARGS}, system(), {_nat(place['S'][name])}, {idx}) == "
                    f"K.value({PRE_ARGS}, system(), {_nat(place['C'][name])}, {idx}) : R}}")
         out.append("")
-    return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs))
+    return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs), inside)
 
 
 def skeleton(l: Laws) -> str:
     """A PROOF.bend with every law left open."""
     out = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L", ""]
     for name in l.names:
-        vs = l.vars[name[3:]]
+        vs = l.binders[name] if name in l.binders else l.vars[name[3:]] + [a for a, _ in l.bounds.get(name[3:], [])]
         out.append(f"def L.{name}({', '.join(l.params + vs)}):")
         out.append("  ?TODO")
         out.append("")
@@ -1012,6 +1248,27 @@ def strict(result: Result) -> Result:
     return result
 
 
+def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts):
+    """Check a saved proof against its obligations. Every route derives the current claim."""
+    cuts_modes = (False, True) if has_cuts else (False,)
+    if proof.startswith(_CUTS_MARK):
+        cuts_modes = (True,)
+    deadline = time.monotonic() + timeout
+    first = None
+    for bounded in (True, False):
+        for cuts in cuts_modes:
+            laws = public if bounded and not cuts else _laws(spec, cand, cuts=cuts, bounded=bounded)
+            remaining = max(0.0, deadline - time.monotonic())
+            verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
+            if verdict.ok or verdict.reason == "bend timed out":
+                return verdict
+            if first is None:
+                first = verdict
+                if first.reason != "bend rejected the proof":
+                    return first
+    return first
+
+
 def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
     from . import control_proof, pointwise
 
@@ -1037,15 +1294,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
         if proof is not None:
             if proof.startswith(pointwise.MARK):
                 return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-            if proof.startswith(_CUTS_MARK):
-                return _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
-            replay = _checked(public, proof, lemmas, timeout, (spec, cand))
-            if not replay.ok and has_cuts and replay.reason == "bend rejected the proof":
-                # Older modular certificates predate the proof-method header.
-                legacy = _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
-                if legacy.ok:
-                    return legacy
-            return replay
+            return _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts)
         if not public.names:
             return _checked(public, "", lemmas, timeout, (spec, cand))
 
@@ -1063,6 +1312,8 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
             modular = _symbolic(spec, cand, _laws(spec, cand, cuts=True), True, lemmas, remaining())
             if modular.ok:
                 return modular
+        if any(isinstance(d.body, core.Scan) for d in spec.defs + cand.defs):
+            return result               # the fixed-shape route has no reading of a recurrence
         try:
             finite = pointwise.Problem(spec, cand)
             generated = finite.certificate()
@@ -1169,6 +1420,15 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Res
         files["CLAIM.bend"] = stated.text
         files["GLUE.bend"] = glue.flat(*pair, l, stated, cuts=cuts)
         entry = "GLUE.bend"
+        # Bend checks the entry file and what it imports. The derivation is not trusted, so
+        # that it imports the claim and proves each of its laws is checked here: a law of
+        # CLAIM.bend with no definition in the entry would not be checked at all.
+        derived = files["GLUE.bend"]
+        if not re.search(r"^import \./CLAIM\.bend as C$", derived, re.M):
+            return Result(False, "the derivation does not import the claim", l.names, l.identical)
+        proved = set(re.findall(r"^def C\.(\w+)\(", derived, re.M))
+        if not stated.names or any(law not in proved for law in stated.names):
+            return Result(False, "the derivation does not prove every law of the claim", l.names, l.identical)
     if bend_binary() is None:
         return Result(False, "bend is not installed", l.names, l.identical)
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:

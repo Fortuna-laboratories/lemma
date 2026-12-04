@@ -1,9 +1,4 @@
-"""CUDA, both directions.
-
-`emit`  The naive lowering.  One `__global__` kernel per tensor; thread `i`
-        computes element `i` of a flat row-major buffer; every sum is a plain
-        accumulator loop.  Deliberately dumb: this text is what the spec
-        *means* as CUDA, and it is the fallback a faster kernel has to beat.
+"""Reading CUDA. Lemma never writes CUDA: the LLM is its only source.
 
 `lift`  The front-end.  Reads CUDA written by an LLM and lifts each kernel
         back into the core calculus, as one definition "element [i...] of
@@ -61,125 +56,6 @@ from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, 
 # Names a buffer may not have: they mean something else inside a kernel.
 RESERVED = {"i", "out", "blockIdx", "blockDim", "threadIdx", "gridDim", "int", "float", "const", "void",
             "for", "if", "return", "expf", "logf", "sqrtf", "fmaxf"}
-_LOCAL = re.compile(r"[ask][0-9]+\Z")      # locals of the naive lowering
-
-
-# --------------------------------------------------------------------------
-# emit
-# --------------------------------------------------------------------------
-
-
-def _cfloat(v: float) -> str:
-    if not np.isfinite(np.float32(v)):
-        raise Reject(f"constant {v!r} has no float32 literal")
-    s = f"{float(np.float32(v)):.9g}"
-    if not any(c in s for c in ".en"):
-        s += ".0"
-    return s + "f"
-
-
-def _ci(e: IExpr, names: dict[str, str], shapes) -> str:
-    if isinstance(e, IVar):
-        return names[e.name]
-    if isinstance(e, IConst):
-        return str(e.value)
-    if isinstance(e, IBin):
-        op = "/" if e.op == "//" else e.op
-        return f"({_ci(e.a, names, shapes)} {op} {_ci(e.b, names, shapes)})"
-    if isinstance(e, IRead):
-        return f"{e.tensor}[{_ci(core.flat_index(e.idx, shapes[e.tensor]), names, shapes)}]"
-    raise TypeError(e)
-
-
-def element(d: Def, shapes: dict[str, tuple[int, ...]], *, fp64=False, native=False) -> tuple[list[str], str]:
-    """Emit the calculation of one flat element with index i."""
-    d = core.canon(d)
-    scalar = 'double' if fp64 else 'float'
-    suffix = '' if fp64 else 'f'
-    maximum = 'lemma_max' if fp64 or native else 'fmaxf'
-    body: list[str] = []
-    counter = [0]
-    names: dict[str, str] = {}
-    live = [k for k, s in enumerate(d.shape) if s != 1]
-    if len(live) == 1:
-        names[d.vars[live[0]]] = "i"
-    else:
-        for k, u in zip(range(len(d.shape)), core.unflat_index(IVar("i"), d.shape)):
-            if d.shape[k] != 1:
-                names[d.vars[k]] = f"a{k}"
-                body.append(f"    int a{k} = {_ci(u, {'i': 'i'}, shapes)};")
-    for v, s in zip(d.vars, d.shape):
-        if s == 1:
-            names[v] = "0"
-
-    def g(e: Expr, ind: str, out: list[str]) -> str:
-        if isinstance(e, Const):
-            value = repr(float(e.value)) if fp64 else _cfloat(e.value)
-            return f"({value})" if value.startswith("-") else value
-        if isinstance(e, Read):
-            return f"{e.tensor}[{_ci(core.flat_index(e.idx, shapes[e.tensor]), names, shapes)}]"
-        if isinstance(e, Add):
-            if isinstance(e.b, Neg):
-                return f"({g(e.a, ind, out)} - {g(e.b.a, ind, out)})"
-            return f"({g(e.a, ind, out)} + {g(e.b, ind, out)})"
-        if isinstance(e, Mul):
-            if not (fp64 or native) and isinstance(e.b, Fn) and e.b.name == "recip":
-                return f"({g(e.a, ind, out)} / {g(e.b.a, ind, out)})"
-            return f"({g(e.a, ind, out)} * {g(e.b, ind, out)})"
-        if isinstance(e, Neg):
-            return f"(-{g(e.a, ind, out)})"
-        if isinstance(e, Fn):
-            a = g(e.a, ind, out)
-            if e.name == "relu":
-                return f"{maximum}({a}, 0.0{suffix})"
-            if e.name == "step":
-                return f"({a} > 0.0{suffix} ? 1.0{suffix} : 0.0{suffix})"
-            if e.name == "recip":
-                return f"(1.0{suffix} / {a})"
-            return f"{e.name}{suffix}({a})"
-        if isinstance(e, core.Reduction):
-            k = counter[0]
-            counter[0] += 1
-            names[e.var] = f"k{k}"
-            out.append(f"{ind}{scalar} s{k} = {g(e.init, ind, out)};")
-            out.append(f"{ind}for (int k{k} = 0; k{k} < {e.size}; k{k}++) {{")
-            inner: list[str] = []
-            term = g(e.body, ind + "    ", inner)
-            out.extend(inner)
-            if isinstance(e, core.Max):
-                out.append(f"{ind}    s{k} = {maximum}(s{k}, {term});")
-            else:
-                out.append(f"{ind}    s{k} += {term};")
-            out.append(f"{ind}}}")
-            return f"s{k}"
-        if isinstance(e, Select):
-            return f"({_ci(e.i, names, shapes)} == {_ci(e.j, names, shapes)} ? {g(e.a, ind, out)} : {g(e.b, ind, out)})"
-        raise Reject(f"{d.name}: {type(e).__name__} has no CUDA lowering")
-
-    result = g(d.body, "    ", body)
-    return body, result
-
-
-def emit_kernel(d: Def, shapes: dict[str, tuple[int, ...]], kinds: dict[str, str]) -> str:
-    for name in [d.name, *core.reads_of(d.body)]:
-        if name in RESERVED or _LOCAL.match(name):
-            raise Reject(f"buffer name {name!r} clashes with a name the lowering uses")
-    body, result = element(d, shapes)
-    n = core._size(d.shape)
-    params = ["float* out"]
-    for name in dict.fromkeys(core.reads_of(d.body)):
-        params.append(f"const {'int' if kinds[name] == 'index' else 'float'}* {name}")
-    head = [f"__global__ void {d.name}({', '.join(params)}) {{",
-            "    int i = blockIdx.x * blockDim.x + threadIdx.x;",
-            f"    if (i >= {n}) return;"]
-    return "\n".join(head + body + [f"    out[i] = {result};", "}"]) + "\n"
-
-
-def emit(p: Program) -> str:
-    """The naive lowering of a whole program, kernels in dependency order."""
-    shapes = {i.name: i.shape for i in p.inputs} | {d.name: d.shape for d in p.defs}
-    kinds = {i.name: i.kind for i in p.inputs} | {d.name: "real" for d in p.defs}
-    return "\n".join(emit_kernel(d, shapes, kinds) for d in p.defs)
 
 
 # --------------------------------------------------------------------------
@@ -711,10 +587,11 @@ def _layout(d: Def, shapes, bounds) -> Def:
             return Fn(x.name, g(x.a))
         if isinstance(x, core.Reduction):
             init = g(x.init)
-            ranges[x.var] = x.size
+            size = core.map_size(x.size, gi)
+            ranges[x.var] = size if isinstance(size, int) else max(1, hi(size))
             body = g(x.body)
             del ranges[x.var]
-            return type(x)(x.var, x.size, body, init)
+            return type(x)(x.var, size, body, init)
         if isinstance(x, Select):
             i, j = gi(x.i), gi(x.j)
             hi(i), hi(j)
@@ -735,7 +612,7 @@ def _map_index(e: Expr, f) -> Expr:
     if isinstance(e, Fn):
         return Fn(e.name, _map_index(e.a, f))
     if isinstance(e, core.Reduction):
-        return type(e)(e.var, e.size, _map_index(e.body, f), _map_index(e.init, f))
+        return type(e)(e.var, core.map_size(e.size, f), _map_index(e.body, f), _map_index(e.init, f))
     if isinstance(e, Select):
         return Select(f(e.i), f(e.j), _map_index(e.a, f), _map_index(e.b, f))
     raise TypeError(e)

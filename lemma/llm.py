@@ -46,20 +46,19 @@ def _instructions():
     if not clang.available():
         return f"""Optimize the following Lemma function for this traced specialization.
 Use the equations in spec.lm as the correctness reference. Preserve every output
-and its name. Try to fuse intermediates and reduce memory traffic or arithmetic.
-Follow the syntax of spec.cu exactly where possible.
+and its name. Write one kernel per tensor you keep, named after it. Try to fuse
+intermediates and reduce memory traffic or arithmetic.
 For long programs, prefer a small number of high-confidence fusions, such as a
 single-use bias or activation into its consumer or producer. Preserve expensive
 reductions across fanout and broadcasting; avoid duplicating a contraction in
-many threads. Keep untouched kernels unchanged. The accepted subset has one
-guarded out[i] store per kernel. Use its explicit constant loop bounds and index
-expressions; derivatives of the baseline must not need CUDA libraries or intrinsics.
+many threads. The accepted subset has one guarded out[i] store per kernel, explicit
+constant loop bounds and index expressions, and no CUDA libraries or intrinsics.
 
 {cuda.__doc__}
 """
     return f"""Write fast CUDA for this traced specialization.
-spec.lm says what every tensor equals and is the correctness reference. spec.cu is its
-naive lowering, one launch per tensor. Your CUDA replaces all of spec.cu. It is read back
+spec.lm says what every tensor equals and is the correctness reference. There is no
+other CUDA for this function: yours is all of it. It is read back
 into equations, proved equal to spec.lm, and then compiled and run on the GPU exactly as
 you wrote it. If it is not understood or not proved, nothing runs: you get the reason back.
 
@@ -90,6 +89,13 @@ What the proof can follow, and what it cannot yet:
   as the last statement of its body. Read the tile position exactly as `tile * b + q`. Give
   each such array a shape with an axis for each part of the block number the kernel uses,
   then the tile, then its own two.
+- A running value need not be computed again for every row. Where spec.lm has a sum over
+  the first v0 + 1 terms for every v0 (`sum[v2:v0 + 1](...)` in a tensor with the axis v0),
+  a thread may carry the total through a loop over the rows and store it at each one:
+  `float s = 0.0f; for (int t = 0; t < n; t++) {{ s += x[t * 16 + c]; ret[t * 16 + c] = s; }}`.
+  That is n additions where a sum for every row takes n * (n + 1) / 2. The loop runs
+  between constants or sizes, the float is declared just before it and assigned at the top
+  level of its body, and the update of one carried float does not read another.
 - A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
   `threadIdx.x % 4` as a column) and store at the index those parts give.
 - A thread may keep several outputs in an array of its own. Write every element in a loop
@@ -120,53 +126,38 @@ The language your CUDA is read in:
 """
 
 
-def control_prompt(ir):
-    return f"""Optimize the first function in the following structured tensor IR.
-Reduce repeated work across iterations. The candidate is a JSON object with three required fields:
-"body": a string containing the replacement function body in ordinary indented Python syntax (no def).
-Use one outer for over a unit-stride range. You may peel initial iterations into
-straight-line code before the loop, guarded by a length comparison for short inputs.
-Initialize carried lists or tensor values before the loop. Return a tuple of output rows.
-You may call named helper functions from the IR with their displayed signatures, use
-ordinary local and tuple assignment, integer indexing and slicing, .shape, .sum(1), +, -, tuple(),
-and tuple packing or starred expansion. Treat helpers as immutable. No imports or new helpers.
-"align": {{"reference":{{"loop":"original loop variable","peel":0}},
-"candidate":{{"loop":"candidate loop variable","peel":0}}}}. For each side, peel counts
-initial iterations of its actual loop to execute before synchronizing the remaining iterations
-one for one. The verifier checks the ranges and the short-input cases.
-"invariant": object with entries for candidate carried state. Use {{"history":"name"}} if a list
-contains the same rows as an original loop's list. Use {{"map":"expression"}} if its ith
-entry is that expression on the input tensor row at position i. In this expression the
-variable row denotes one input row. For a carried tensor use {{"value":"expression"}},
-where x is the input and i counts completed synchronized iterations. For example a window
-accumulator can denote x[:, i:i+3].sum(1). You may call original named helpers and index their results.
-If the original loop also updates carried tensor values, add an optional "reference_invariant"
-mapping those variables to value expressions in the same syntax.
-A valid proposal must preserve every returned tensor.
-
-Structured IR:
-{ir}
-"""
-
-
-def native_prompt(stages):
-    return f"""Schedule these native GPU stages for low latency, using one CUDA block.
-Each stage computes one fixed tensor equation with a thread-strided loop over element_count.
-The template compiler offers phase<stage_id,...>();: all listed stages execute between two
-uniform CTA barriers, so every prerequisite must belong to a strictly earlier phase.
-The candidate must be a full schedule template:
-__launch_bounds__(THREADS) void schedule() {{
-  phase<...>();
-  ...
-}}
-Choose THREADS from 32,64,128,256,512,1024 for the small tensor extents on RTX 5090.
-List every stage exactly once. Batch independent jobs to reduce barrier overhead, while
-limiting peak shared memory. You may use local arithmetic or scripts to schedule and check
-the DAG. The validator rejects missing stages, races, and reusing a slot that is still live.
-Use only the schedule template syntax.
-
-Stage dependencies and tensor sizes:
-{stages}
+LOOPS = """
+spec.lm was read from the loops of the function, once for all of their iterations:
+- The first index of a tensor computed inside a loop is that loop's counter, and every
+  such tensor is written out for every counter, whether or not its value depends on it.
+  Your CUDA need not store that. Where an equation does not mention one of its tensor's
+  indices, the value is the same along that axis: compute it once and let every
+  iteration read the one copy. A function that redoes the same work on every growing
+  prefix of its input is usually far cheaper this way, and that is the saving to look for.
+- Private buffers that hold less than a tensor of spec.lm (one copy for every counter)
+  are named after what they hold, not after that tensor, and get their own shape line.
+- `sum[v4:v1 + 1](...)` is a sum over the first v1 + 1 terms, and `max[v4:v1](init=a, ...)`
+  the maximum of a and the first v1 terms. Write each as a loop whose bound is the thread's
+  own index: `for (int j = 0; j < t + 1; j++) s += ...;`, or from 1 after an accumulator
+  that starts at the first term. Keep the terms of such a loop as spec.lm has them; a
+  factor that does not depend on the loop's counter may be applied once, after the loop.
+- `recur(row 0: a; row v0 + 1: f(prev[...], ...))` is a value the function carries through
+  its loop: a tensor with one row more than the loop has iterations, whose row 0 is what the
+  value was before the loop and whose row v0 + 1 is computed from its row v0, which
+  `prev[...]` reads. Do not store its rows. Carry it in a float, declared just before a loop
+  over the rows and assigned at the top level of that loop's body, and store what spec.lm
+  computes from it at each iteration: `float s = state[c]; for (int t = 0; t < n; t++) { s =
+  0.5f * s + x[t * 16 + c]; ret[t * 16 + c] = s; }`. One float for each such tensor, and the
+  update of one does not read another.
+- The function returns the rows of `ret` as a tuple: ret[r] is its r-th tensor.
+- The function will be called at other lengths than this one. Name the length its loop
+  runs over as a size (`// lemma: size n x 1` for axis 1 of the input x) and write n
+  wherever your text depends on it: in shape and launch lines, as an `int n` parameter of
+  the kernels that need it, in index arithmetic and in loop bounds. The same text is then
+  read and proved at every length it runs at, with no further work from you. A text with
+  the length written in as a number serves this length only. `__shared__` arrays have a
+  constant length in CUDA: give them room for the longest input you expect to fit a block,
+  or keep what grows with n in private buffers between launches.
 """
 
 

@@ -91,7 +91,7 @@ def test_a_wrong_candidate_is_refused_whatever_the_derivation_says(monkeypatch):
     good = prove.check(SPEC, CAND)
     assert not prove.check(SPEC, WRONG, good.certificate).ok
     # Even if the untrusted derivation simply asserts the claim, Bend has to agree.
-    params = ", ".join([a for a, _ in prove.PRE + prove.claim(SPEC, WRONG).hyps] + ["v0"])
+    params = ", ".join([a for a, _ in prove.PRE + prove.claim(SPEC, WRONG).hyps] + ["v0", "in_v0"])
     forged = ("import Base\nimport ./Kernel.bend as K\nimport ./LAWS.bend as L\nimport ./PROOF.bend as Pf\n"
               f"import ./CLAIM.bend as C\n\ndef C.same0({params}):\n  {{==}}\n")
     monkeypatch.setattr(glue, "flat", lambda *a, **k: forged)
@@ -326,3 +326,53 @@ def test_strict_mode_refuses_the_known_unsound_structured_accept(monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     r = prove.check(spec, candidate, invariant=invariant)
     assert not r.ok
+
+
+# -- the claim holds inside the outputs -----------------------------------------------------------
+
+def test_each_output_index_is_stated_below_its_own_axis():
+    """The premise on every index names that axis's size, not another's."""
+    x = Input("x", (3, 5))
+    spec = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, J)), Const(2.0))), inputs=(x,))
+    claim = prove.claim(spec, spec)
+    em = prove._Emitter(spec, spec)
+    for v, size in (("v0", 3), ("v1", 5)):
+        assert f"for +in_{v}: {{Nat.is_lt({v}, n({em.sid[size]}n)) == True{{}} : Bool}}" in claim.text
+    assert claim.inside["same0"] == em.inside(["v0", "v1"], (3, 5))
+
+
+@needs_bend
+def test_a_candidate_wrong_only_at_the_last_element_is_refused():
+    x = Input("x", (3, 5))
+    body = Mul(Read("x", (I, J)), Const(2.0))
+    spec = program(Def("y", ("i", "j"), (3, 5), body), inputs=(x,))
+    last = Select(I, IConst(2), Select(J, IConst(4), Const(0.0), body), body)
+    wrong = program(Def("y", ("i", "j"), (3, 5), last), inputs=(x,))
+    assert not prove.check(spec, wrong).ok
+    # and a remainder that is a no-op everywhere inside the output is accepted
+    wrapped = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, IBin("%", J, IConst(5)))), Const(2.0))),
+                      inputs=(x,))
+    r = prove.check(spec, wrapped)
+    assert r.ok and r.claim, r.reason
+    # one that is not a no-op is refused
+    short = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, IBin("%", J, IConst(3)))), Const(2.0))),
+                    inputs=(x,))
+    assert not prove.check(spec, short).ok
+
+
+def test_an_accept_needs_a_derivation_that_imports_the_claim_and_proves_its_laws(monkeypatch):
+    """Bend checks the entry file and its imports only. A derivation that left the claim out
+    would pass with nothing checked, so trusted code looks for the import and for a
+    definition of every law (found by an outside review, 2026-12-04)."""
+    from lemma import core, glue, prove
+    from lemma.core import Def, IVar, Input, Program, Read
+    x = Input("x", (3,))
+    p = Program([x], [Def("y", ("i",), (3,), core.Add(Read("x", (IVar("i"),)), Read("x", (IVar("i"),))))], ["y"])
+    assert prove.check(p, p).ok
+    real = glue.flat
+    monkeypatch.setattr(glue, "flat", lambda *a, **k: "import Base\n\ndef nothing() -> Nat:\n  0n\n")
+    r = prove.check(p, p)
+    assert not r.ok and r.claim is None and "import the claim" in r.reason
+    monkeypatch.setattr(glue, "flat", lambda *a, **k: real(*a, **k).replace("def C.", "def D."))
+    r = prove.check(p, p)
+    assert not r.ok and r.claim is None

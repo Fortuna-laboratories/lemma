@@ -84,8 +84,10 @@ class Node:
 @dataclass(frozen=True, slots=True)
 class Unit:
     functions: dict          # name -> Node("function", ...), in source order
-    launches: tuple          # (kernel, grid, block), in launch order
-    shapes: dict             # buffer -> declared layout, from `// lemma: shape NAME n n ...`
+    launches: tuple          # (kernel, grid, block), in launch order: the numbers as written
+    shapes: dict             # buffer -> declared layout as written, from `// lemma: shape NAME n n ...`
+    sizes: dict              # name -> (input, axis), from `// lemma: size NAME INPUT AXIS`
+    updates: dict            # output -> the input it is, updated in place, from `// lemma: update OUTPUT INPUT`
 
 
 def available() -> bool:
@@ -97,8 +99,72 @@ _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c
          "-Werror=implicit-function-declaration"]
 
 
-_LAUNCH = re.compile(r"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+(\d+)[ \t]+block[ \t]+(\d+)[ \t]*$", re.M)
-_SHAPE = re.compile(r"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+\d+)+)[ \t]*$", re.M)
+# A number in a launch or shape line is written without spaces: digits, the name of a size,
+# and + - * / with parentheses (`size_value`).
+_NUMBER = r"[\w+\-*/()]+"
+_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_NUMBER})[ \t]+block[ \t]+({_NUMBER})[ \t]*$",
+                     re.M)
+_SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
+_SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
+_UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+_DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
+
+
+def size_value(text: str, sizes: dict[str, int], who: str) -> int:
+    """The natural number a launch or shape line writes: digits, names of sizes, `+ - * /`
+    and parentheses. `/` rounds down, and `-` may not go below zero."""
+    tokens = re.findall(r"\d+|[A-Za-z_]\w*|[+\-*/()]", text)
+    if "".join(tokens) != text:
+        raise Reject(f"{who}: `{text}` is not a number")
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom() -> int:
+        t = peek()
+        if t is None:
+            raise Reject(f"{who}: `{text}` ends too early")
+        take()
+        if t == "(":
+            v = total()
+            if peek() != ")":
+                raise Reject(f"{who}: `{text}` has an unclosed parenthesis")
+            take()
+            return v
+        if t.isdigit():
+            return int(t)
+        if t in sizes:
+            return sizes[t]
+        raise Reject(f"{who}: `{t}` in `{text}` is not a number or a size declared with `// lemma: size`")
+
+    def product() -> int:
+        v = atom()
+        while peek() in ("*", "/"):
+            op, w = take(), atom()
+            if op == "/" and w == 0:
+                raise Reject(f"{who}: `{text}` divides by zero")
+            v = v * w if op == "*" else v // w
+        return v
+
+    def total() -> int:
+        v = product()
+        while peek() in ("+", "-"):
+            op, w = take(), product()
+            v = v + w if op == "+" else v - w
+            if v < 0:
+                raise Reject(f"{who}: `{text}` goes below zero")
+        return v
+
+    value = total()
+    if pos != len(tokens):
+        raise Reject(f"{who}: `{text}` is not a number")
+    return value
 _DEFINE = re.compile(r"[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])[^\n]*\Z")
 
 
@@ -221,9 +287,26 @@ class _Reader:
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
-        launches = tuple((m[1], int(m[2]), int(m[3])) for m in _LAUNCH.finditer(self.src))
-        shapes = {m[1]: tuple(int(x) for x in m[2].split()) for m in _SHAPE.finditer(self.src)}
-        return Unit(functions, launches, shapes)
+        self.who = "candidate"
+        launches = tuple((m[1], m[2], m[3]) for m in _LAUNCH.finditer(self.src))
+        shapes = {m[1]: tuple(m[2].split()) for m in _SHAPE.finditer(self.src)}
+        sizes = {}
+        for m in _SIZE.finditer(self.src):
+            if m[1] in sizes or m[1] in functions or m[1] in THREAD or m[1] in BUILTINS:
+                self.fail(f"the size {m[1]} is declared twice or takes a name that is in use")
+            sizes[m[1]] = (m[2], int(m[3]))
+        # A line that begins as one of ours and is none of them would be ignored, and the text
+        # would then run with fewer launches or another layout than its author wrote.
+        updates = {}
+        for m in _UPDATE.finditer(self.src):
+            if m[1] in updates or m[2] in updates.values():
+                self.fail(f"`{m[0].strip()}`: {m[1]} or {m[2]} is already in an update line")
+            updates[m[1]] = m[2]
+        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE, _UPDATE) for m in pattern.finditer(self.src)}
+        for m in _DIRECTIVE.finditer(self.src):
+            if m.start() not in known:
+                self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line")
+        return Unit(functions, launches, shapes, sizes, updates)
 
     def name(self, d: dict) -> str:
         name = base = d["name"]
@@ -283,7 +366,15 @@ class _Reader:
             init, _, cond, step, body = kids
             if not init or not cond or not step:
                 self.fail("a for loop needs its initializer, condition and increment")
-            return Node("for", kids=(self.stmt(init), self.value(cond), self.stmt(step), self.stmt(body)))
+            # The condition and the increment run once an iteration; they are read once, as
+            # values. A call there that could store is refused, like one in an arm of `?:`.
+            first = self.stmt(init)
+            self.unsure += 1
+            try:
+                test, advance = self.value(cond), self.stmt(step)
+            finally:
+                self.unsure -= 1
+            return Node("for", kids=(first, test, advance, self.stmt(body)))
         if kind in ("BinaryOperator", "CompoundAssignOperator") and s.get("opcode", "").endswith("="):
             op = s["opcode"]
             if op in ("==", "!=", "<=", ">="):
@@ -336,6 +427,16 @@ class _Reader:
 
     # -- values --------------------------------------------------------------
 
+    unsure = 0      # how many expressions around this one C++ may evaluate another number of times than once
+
+    def maybe(self, e: dict) -> Node:
+        """The value of an arm of `?:`, or of the right side of `&&` or `||`."""
+        self.unsure += 1
+        try:
+            return self.value(e)
+        finally:
+            self.unsure -= 1
+
     def value(self, e: dict, place: bool = False) -> Node:
         kind = e.get("kind")
         kids = e.get("inner", [])
@@ -386,10 +487,11 @@ class _Reader:
             op = e.get("opcode")
             if op not in ("+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "<<", ">>"):
                 self.fail(f"unsupported operator {op}")
-            a, b = self.value(kids[0]), self.value(kids[1])
+            a = self.value(kids[0])
+            b = self.maybe(kids[1]) if op in ("&&", "||") else self.value(kids[1])
             return Node("binary", ctype, op, (a, b))
         if kind == "ConditionalOperator":
-            c, a, b = (self.value(k) for k in kids)
+            c, a, b = self.value(kids[0]), self.maybe(kids[1]), self.maybe(kids[2])
             return Node("select", ctype, kids=(c, a, b))
         if kind == "CallExpr":
             callee, *args = kids
@@ -406,6 +508,13 @@ class _Reader:
                 # NVRTC knows functions clang was not shown. An argument of exactly the
                 # parameter's type cannot be a better match for one of those.
                 self.fail(f"call of {name}: pass each argument with its parameter's own type (no int/float conversion)")
+            if who == "user" and self.unsure and any(v.type.endswith("*") and not v.type.startswith("const ")
+                                                     for v in values):
+                # The equations take both arms of `c ? a : b`, both sides of `&&` and `||`, and
+                # the condition and increment of a loop, as values read once. C++ runs one arm
+                # only, and a loop's header once an iteration: a store made there happens
+                # another number of times than the one the equations assume.
+                self.fail(f"call of {name} where C++ may not evaluate it exactly once: it is passed memory it can write")
             return Node("call", result, name, (Node(who), *values))
         self.fail(f"unsupported expression {kind}")
 

@@ -29,19 +29,6 @@ def program(request):
     return tc.PROGRAMS[request.param]()
 
 
-def test_naive_kernels_agree_with_the_interpreter(program):
-    ir = program.ir
-    run = gpu.GpuProgram(cuda.emit(ir), ir)
-    for seed in (0, 1):
-        inputs = random_inputs(ir, seed)
-        want = core.run(program.spec, inputs)
-        got = run(inputs)
-        assert set(got) == set(ir.outputs)
-        for name in ir.outputs:
-            assert got[name].dtype == np.float32 and got[name].shape == (int(np.prod(ir.shape_of(name))),)
-            np.testing.assert_allclose(got[name].reshape(ir.shape_of(name)), want[name], err_msg=name, **F32)
-
-
 HAND_WRITTEN = {
     "matvec": (tc.MATVEC, {"o": (4,)}, lambda d: d["a"] @ d["b"]),
     "softmax": (tc.SOFTMAX, {"o": (4, 128)}, lambda d: np.exp(d["a"]) / np.exp(d["a"]).sum(1, keepdims=True)),
@@ -95,35 +82,6 @@ def test_comments_are_read_the_way_nvrtc_reads_them(case, rng):
     np.testing.assert_allclose(got, b * factor, **F32)
 
 
-@pytest.mark.parametrize("name", list(tc.ARGUMENT_NAMES))
-def test_naive_kernels_compile_with_any_argument_name(name, rng):
-    """An argument called s0, i, out, ... is renamed in the program, so NVRTC sees no redeclaration."""
-    ns = {}
-    exec(f"def f({name}):\n    return {name}.sum(2)\n", ns)
-    k = tc.traced(ns["f"], lm.rand(2, 3, 4))
-    x = rng.normal(size=(2, 3, 4))
-    got = gpu.GpuProgram(cuda.emit(k.ir), k.ir)({tc.ARGUMENT_NAMES[name]: x})["ret"]
-    np.testing.assert_allclose(got.reshape(2, 3), x.sum(2), **F32)
-
-
-def test_index_inputs_are_bounds_checked_before_launch():
-    k = tc.PROGRAMS["pick"]()
-    run = gpu.GpuProgram(cuda.emit(k.ir), k.ir)
-    inputs = random_inputs(k.ir)
-    run(inputs)
-    inputs["y"] = np.array([0, 5, 2, 2])
-    with pytest.raises(IndexError):
-        run(inputs)
-
-
-def test_more_elements_than_one_block(rng):
-    """Outputs larger than a block (256 threads) and not a multiple of it."""
-    k = tc.traced(lambda a, b: a * b + 1.0, lm.rand(7, 131), lm.rand(131))
-    a, b = rng.normal(size=(7, 131)), rng.normal(size=(131,))
-    got = gpu.GpuProgram(cuda.emit(k.ir), k.ir)({"a": a, "b": b})["ret"]
-    np.testing.assert_allclose(got.reshape(7, 131), a * b + 1.0, **F32)
-
-
 # -- through @lm.compile ---------------------------------------------------------------------------
 
 def build_step():
@@ -151,18 +109,18 @@ def build_step():
     return model, step
 
 
-def test_compiled_function_runs_naive_kernels_on_the_gpu(monkeypatch, rng):
+def test_without_cuda_from_the_llm_nothing_runs_on_the_gpu(monkeypatch, rng):
+    """Lemma writes no CUDA of its own. With the GPU asked for, no candidate in the cache and
+    the LLM switched off, the call raises: it neither runs a kernel nor moves to the CPU."""
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
-    x, y = T(rng.normal(size=(5, 2, 3))), lm.tensor([0, 1, 2, 1, 0])
-    m1, plain = build_step()
-    m2, traced = build_step()
+    built = []
+    real = gpu.GpuProgram
+    monkeypatch.setattr(gpu, "GpuProgram", lambda *a, **k: built.append(a) or real(*a, **k))
+    _, traced = build_step()
     step = lm.compile(traced, model="test/model", effort="high")
-    for _ in range(4):
-        np.testing.assert_allclose(step(x, y).item(), plain(x, y).item(), rtol=2e-3)
-        for p, q in zip(m1.parameters(), m2.parameters()):
-            np.testing.assert_allclose(q.numpy(), p.numpy(), rtol=5e-3, atol=5e-4)
-    assert step.status == "reference" and step.last.detail == "naive kernels on the GPU"
-    assert isinstance(step.last.executor, gpu.GpuProgram)
+    with pytest.raises(verify.Rejected, match="no proved CUDA"):
+        step(T(rng.normal(size=(5, 2, 3))), lm.tensor([0, 1, 2, 1, 0]))
+    assert not built
 
 
 def test_cpu_device_keeps_the_interpreter(rng):
@@ -179,7 +137,6 @@ def test_proven_candidate_runs_on_the_gpu(monkeypatch, rng):
     assert f.status == "verified" and f.last.detail == "proven candidate, 1 kernels on the GPU"
     assert isinstance(f.last.executor, gpu.GpuProgram)
     assert f.last.executor.source == tp.SWAPPED          # the supplied text runs, not a re-print of its IR
-    assert f.last.executor.source != cuda.emit(f.last.candidate)
     for got, want in results:
         np.testing.assert_allclose(got, want, **F32)
 
@@ -205,54 +162,3 @@ def test_a_candidate_the_gpu_computes_differently_is_never_installed(monkeypatch
     assert k.dir == k0.dir
     assert "rejected by the front-end" in k.detail and "number '01'" in k.detail
     assert k.executor is None
-
-
-def _adam_run(steps):
-    lm.manual_seed(0)
-    model = nn.Linear(6, 3)
-    opt = optim.Adam(model.parameters(), lr=0.01)
-
-    @lm.compile(model="test/model", effort="high")
-    def step(x, y):
-        opt.zero_grad()
-        loss = F.cross_entropy(model(x), y)
-        loss.backward()
-        opt.step()
-        return loss
-
-    x, y = lm.rand(4, 6), lm.tensor([0, 2, 1, 2])
-    losses = [step(x, y) for _ in range(steps)]
-    return step, model, opt, losses
-
-
-def test_training_state_stays_on_the_gpu_between_steps(monkeypatch):
-    """The weights and the moments a step returns are read in place by the next step and
-    come back to the host only when asked for, with the same values as the interpreter."""
-    monkeypatch.setenv("LEMMA_DEVICE", "cpu")
-    _, ref_model, ref_opt, ref_losses = _adam_run(5)
-    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
-    step, model, opt, losses = _adam_run(5)
-    assert step.last.executor is not None
-    for t in (model.weight, opt.m[0], opt.b1t, losses[-1]):
-        assert t._v.device is not None and t._v._data is None      # nothing downloaded yet
-    for got, want in zip(losses, ref_losses):
-        np.testing.assert_allclose(got.item(), want.item(), **F32)
-    for got, want in [(model.weight, ref_model.weight), (model.bias, ref_model.bias),
-                      (opt.m[0], ref_opt.m[0]), (opt.v[1], ref_opt.v[1]), (opt.b2t, ref_opt.b2t)]:
-        np.testing.assert_allclose(got.numpy(), want.numpy(), **F32)
-
-
-def test_an_earlier_result_is_not_overwritten_by_a_later_call(monkeypatch):
-    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
-
-    @lm.compile(model="test/model", effort="high")
-    def double(a):
-        return a * 2.0
-
-    first = double(T(np.arange(8.0)))   # the tracing call: computed on the host
-    second = double(first)
-    third = double(second)              # reads the second result in place
-    assert second._v.device is not None and third._v.device is not None
-    np.testing.assert_allclose(first.numpy(), np.arange(8.0) * 2, **F32)
-    np.testing.assert_allclose(second.numpy(), np.arange(8.0) * 4, **F32)
-    np.testing.assert_allclose(third.numpy(), np.arange(8.0) * 8, **F32)

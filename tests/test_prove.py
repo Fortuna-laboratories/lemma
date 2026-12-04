@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
+import saved_cuda
 from lemma import core, cuda, prove, verify
 import lemma.nn.functional as F
 
@@ -54,7 +55,7 @@ BY_DISTRIB = (f"%mul_comm({A_}, {B_}) : {{mul(add({A_}, {B_}), {A_}) == add(mul(
 
 
 def proof_of(l: prove.Laws, body: str, name="ret") -> str:
-    params = ", ".join(l.params + l.vars[name])
+    params = ", ".join(l.params + l.vars[name] + [p for p, _ in l.bounds.get(name, [])])
     return HEAD + f"def L.eq_{name}({params}):\n  {body}\n"
 
 
@@ -76,7 +77,7 @@ def test_tensor_ids_match_the_proof_terms():
 
 def test_laws_for_a_verbatim_candidate():
     k = trace()
-    cand = cuda.lift(cuda.emit(k.ir), k.ir)
+    cand = cuda.lift(saved_cuda.for_program(k.ir), k.ir)
     l = prove.laws(k.ir, cand)
     assert l.names == [] and l.identical == ["ret"]
     assert "law " not in l.text
@@ -308,7 +309,7 @@ def test_no_bend_no_candidate(monkeypatch):
 def test_verbatim_candidate_needs_no_proof_text_but_needs_bend(monkeypatch):
     """No accept without Bend: "same equations" is Python's opinion until Bend derives the claim."""
     k = trace()
-    cand = cuda.lift(cuda.emit(k.ir), k.ir)
+    cand = cuda.lift(saved_cuda.for_program(k.ir), k.ir)
     r = prove.check(k.ir, cand, "")
     assert r.ok and r.laws == [] and r.identical == ["ret"] and r.claim == prove.claim(k.ir, cand).text
     monkeypatch.setenv("LEMMA_BEND", "/bin/false")
@@ -388,7 +389,7 @@ def test_circular_proof_fails():
     k = trace()
     cand = cuda.lift(DROPPED, k.ir)
     l = prove.laws(k.ir, cand)
-    args = ", ".join(l.params + l.vars["ret"])
+    args = ", ".join(l.params + l.vars["ret"] + [p for p, _ in l.bounds.get("ret", [])])
     r = prove.check(k.ir, cand, proof_of(l, f"L.eq_ret({args})"))
     assert not r.ok and r.reason == "bend rejected the proof"
     assert "a call smaller than" in r.output            # refused by the termination check, not by a typo
@@ -562,7 +563,8 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
     """The gate is the proof. An accepted candidate is still run on the first call's inputs
     and compared with what the function returned, but only to warn: here the verdict is
     forged, for a candidate that drops a term, and the candidate is installed with a warning."""
-    monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], []))
+    monkeypatch.setattr(prove, "check", lambda spec, cand: prove.Result(True, "ALL PROOFS CHECK", ["eq_ret"], [],
+                                                                         claim="(forged)"))
     k0 = trace()
     install(k0, DROPPED)
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
@@ -587,8 +589,7 @@ def test_accepted_candidate_that_computes_other_numbers_raises_a_warning(rng, mo
 @needs_bend
 def test_verbatim_candidate_is_installed_without_a_proof(rng):
     k0 = trace()
-    with open(os.path.join(k0.dir, "spec.cu")) as fh:
-        install(k0, fh.read())
+    install(k0, saved_cuda.for_program(k0.ir))
     f = lm.compile(spec_fn, model="test/model", effort="high")
     a, b = rng.normal(size=(3, 4)), rng.normal(size=(4,))
     for _ in range(2):

@@ -1,0 +1,41 @@
+// lemma: shape 2
+__global__ void stream_t0(float* out, const float* decay, const float* initial) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (decay[i] * initial[i]);
+}
+
+// lemma: shape 2
+__global__ void stream_t1(float* out, const float* tokens_0, const float* stream_t0) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (tokens_0[i] + stream_t0[i]);
+}
+
+// lemma: shape 2
+__global__ void ret0(float* out, const float* gain, const float* stream_t1) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (gain[i] * stream_t1[i]);
+}
+
+// lemma: shape 2
+__global__ void stream_t2(float* out, const float* decay, const float* stream_t1) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (decay[i] * stream_t1[i]);
+}
+
+// lemma: shape 2
+__global__ void ret2(float* out, const float* tokens_1, const float* stream_t2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (tokens_1[i] + stream_t2[i]);
+}
+
+// lemma: shape 2
+__global__ void ret1(float* out, const float* gain, const float* ret2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2) return;
+    out[i] = (gain[i] * ret2[i]);
+}

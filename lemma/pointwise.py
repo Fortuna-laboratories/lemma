@@ -98,7 +98,7 @@ class _Dag:
             acc = self.expr(x.init, env, inputs, values)
             op = "max" if isinstance(x, core.Max) else "add"
             inner = env.copy()
-            for j in range(x.size):
+            for j in range(x.size if isinstance(x.size, int) else self.index(x.size, env)):
                 inner[x.var] = j
                 acc = self.node(op, acc, self.expr(x.body, inner, inputs, values))
             return acc

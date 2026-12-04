@@ -14,7 +14,7 @@ def _initialized_sum(s, other, em):
     swapped = core.Add(s.init, zero_sum)
     if other != usual and other != swapped:
         return None
-    size = em.i(core.IConst(s.size))
+    size = em.i(core.size_expr(s.size))
     body = em.e(s.body, "S")
     init = em.e(s.init, "S")
     term = (f"Lem.sum_init(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
@@ -76,7 +76,7 @@ def _selected_sum(s, other, em):
         return None
     idx = [em.i(i) for i in label.idx] + ["0n"] * (2 - len(label.idx))
     bound = f"lt_{label.tensor}({', '.join(idx)})"
-    size = em.i(core.IConst(s.size))
+    size = em.i(core.size_expr(s.size))
     return (f"Lem.{lemma_name}(~R, ~add, ~(c(0n)), ~add_comm, ~add_zero, "
             f"~(flag => {value_when}), ~({miss}), {size}, {em.i(label)}, {bound})")
 

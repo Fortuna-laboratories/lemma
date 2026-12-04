@@ -47,7 +47,7 @@ New in the library for this: `F.routed_linear`, a linear layer picked by index f
 
 As for Qwen, Claude wrote CUDA for each whole function in an interactive session; `lm.compile` did not ask its proposer for it, and what it would find on its own has not been measured. The front end reads the CUDA back into equations and Bend derives the claim that they equal the specification's. [Candidates](../examples/.lemma/), in the directories `arrive-b67d*`, `attend_decode-*`, `experts-*`, `logits-0f4e*` and `logits-c79f*`, `embed-361c*` and `attend-*`.
 
-| Unit | Tensors in the specification | Launches, naive → LLM |
+| Unit | Tensors in the specification | Launches, one per tensor → the LLM's |
 |---|---:|---:|
 | `arrive`: one token's embedding and position rows | 8 | 8 → 1 |
 | `attend_decode`: attention, the router and the choice, one token against a 128-row cache | 82 | 82 → 8 |

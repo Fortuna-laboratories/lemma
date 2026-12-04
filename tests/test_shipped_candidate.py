@@ -74,3 +74,102 @@ def test_verified_adam_step_at_large_common_logit_offsets(device, monkeypatch, c
             # At a bias of 1000, one float32 ulp is roughly 6e-5.
             expected = w - opt.lr * g / (np.abs(g) + opt.eps)
             np.testing.assert_allclose(p.numpy(), expected, rtol=0, atol=5e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None or not gpu.available(), reason="needs Bend, CuPy and a CUDA GPU")
+def test_training_state_stays_on_the_gpu_between_steps(monkeypatch, candidate_cache, capsys):
+    """The weights and the moments a step returns are read in place by the next step, and
+    come back to the host only when asked for, with the values the interpreter gives. A
+    loss an earlier step returned is not overwritten by a later one. The CUDA is the
+    candidate shipped for the example: no other text reaches the GPU here."""
+    def run(device):
+        monkeypatch.setenv("LEMMA_DEVICE", device)
+        lm.manual_seed(0)
+        demo = runpy.run_path(os.path.join(EXAMPLES, "untyped.py"))
+        assert demo["step"].status == "verified", demo["step"].last.detail
+        return demo, [demo["step"](demo["x"], demo["y"]) for _ in range(3)]
+
+    ref, ref_losses = run("cpu")
+    demo, losses = run("gpu")
+    step, model, opt = demo["step"], demo["model"], demo["opt"]
+    assert isinstance(step.last.executor, gpu.GpuProgram), step.last.detail
+    for t in (model.l1.weight, model.l2.bias, opt.m[0], opt.b1t, losses[0], losses[-1]):
+        assert t._v.device is not None and t._v._data is None      # nothing downloaded yet
+    for got, want in zip(losses, ref_losses, strict=True):
+        np.testing.assert_allclose(got.item(), want.item(), rtol=2e-4, atol=2e-5)
+    for name in ("l1", "l2"):
+        for got, want in ((getattr(model, name).weight, getattr(ref["model"], name).weight),
+                          (getattr(model, name).bias, getattr(ref["model"], name).bias)):
+            np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-4)
+    for got, want in ((opt.m[0], ref["opt"].m[0]), (opt.v[1], ref["opt"].v[1]), (opt.b2t, ref["opt"].b2t)):
+        np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=2e-3, atol=2e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None, reason="bend is not installed")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(
+    not gpu.available(), reason="needs CuPy and a CUDA GPU"))])
+def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
+    """examples/transformer.py::replay runs the whole layer on every growing prefix. The
+    candidate shipped for it at [2, 8, 16] was written by pi (gpt-6.2-sol) inside lm.compile
+    on 2026-12-04: one launch in which every output row computes only its own attention over
+    the rows seen so far. It names its length (`// lemma: size n x 1`), so the same text is
+    read and proved at other lengths too: 1, 5 and 16 tokens here (every length from 1 to 16,
+    see tests/false_negatives/test_replay_padded_rows.py). Here it is read and proved
+    again at each length, with the LLM off, and run."""
+    from examples import transformer
+
+    monkeypatch.setenv("LEMMA_DEVICE", device)
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    cache = Path(os.environ["LEMMA_CACHE"])
+    for candidate in (Path(EXAMPLES) / ".lemma").glob("replay-*/candidate.cu"):
+        (cache / candidate.parent.name).mkdir(parents=True)
+        shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
+    layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
+    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    shipped = (Path(EXAMPLES) / ".lemma" / "replay-aa13a69a0887" / "candidate.cu").read_bytes()
+    for tokens in (8, 1, 5, 16):
+        x = lm.tensor(rng.normal(size=(2, tokens, 16)))
+        first = replay(x, layer)
+        kernel = replay.last
+        assert os.path.isfile(os.path.join(kernel.dir, "candidate.cu")), "the spec's hash changed: no candidate for it"
+        assert replay.status == "verified", kernel.detail
+        assert Path(kernel.dir, "candidate.cu").read_bytes() == shipped       # the same text at every length
+        if tokens > 1:
+            assert "sum[v3:v0 + 1]" in kernel.candidate.text()                  # over the rows seen so far
+        if device == "gpu":
+            assert isinstance(kernel.executor, gpu.GpuProgram), kernel.detail
+        again = replay(lm.tensor(x.numpy()), layer)                             # this call runs the candidate
+        for rows in (first, again):
+            assert type(rows) is tuple and len(rows) == tokens
+            for end, row in enumerate(rows, 1):
+                np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None, reason="bend is not installed")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(
+    not gpu.available(), reason="needs CuPy and a CUDA GPU"))])
+def test_decode_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
+    """examples/transformer.py::decode_at takes one token against a cache of 16 rows. The
+    candidate shipped for it was written by pi (gpt-6.2-sol) inside lm.compile on 2026-12-04:
+    one launch that writes the whole cache out with the new row at the position, then attends
+    to rows 0..position. Token by token it gives the rows of replay."""
+    from examples import transformer
+
+    monkeypatch.setenv("LEMMA_DEVICE", device)
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    cache = Path(os.environ["LEMMA_CACHE"])
+    for candidate in (Path(EXAMPLES) / ".lemma").glob("decode_at-*/candidate.cu"):
+        (cache / candidate.parent.name).mkdir(parents=True)
+        shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
+    layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
+    x = lm.tensor(rng.normal(size=(2, 6, 16)))
+    want = transformer.replay(x, layer)
+    step = lm.compile(transformer.decode_at, model="test/model", effort="high")
+    keys, values = lm.zeros(16, 2, 8), lm.zeros(16, 2, 8)
+    for t in range(6):
+        out, keys, values = step(x[:, t], keys, values, lm.tensor([t]), layer)
+        assert step.status == "verified", step.last.detail
+        if device == "gpu":
+            assert isinstance(step.last.executor, gpu.GpuProgram), step.last.detail
+        np.testing.assert_allclose(out.numpy(), want[t].numpy(), rtol=2e-4, atol=2e-5)
+    assert keys.numpy()[:6].any() and not keys.numpy()[6:].any()

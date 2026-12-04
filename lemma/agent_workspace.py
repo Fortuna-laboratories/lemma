@@ -10,14 +10,13 @@ import time
 from . import cuda, gpu, kernels, llm, prove, verify
 
 
-def propose(directory, options, fn, kernel, baseline, refused=None):
+def propose(directory, options, fn, kernel, refused=None):
     spec, first = kernel.ir, kernel.first
     source = llm._source(fn)
 
     def prepare(work):
         (work / "function.py").write_text(source)
         (work / "spec.lm").write_text(spec.text())
-        (work / "spec.cu").write_text(baseline)
         if refused:
             (work / "candidate.cu").write_text(refused[0])
         with (work / "trace.pkl").open("wb") as file:
@@ -33,14 +32,16 @@ def propose(directory, options, fn, kernel, baseline, refused=None):
 
     workspace = os.environ.get("LEMMA_PI_WORKSPACE") == "1"
     prompt = llm._instructions()
+    if getattr(kernel, "rows", None) is not None:
+        prompt += llm.LOOPS
     if workspace:
         prompt += f"""
-Read function.py for context, spec.lm for the equations and spec.cu for the baseline.
+Read function.py for context and spec.lm for the equations.
 Edit candidate.cu and call check_kernel() to check a snapshot. For standalone profiling,
 {shlex.quote(sys.executable)} check.py runs the same check in this directory.
 """
     else:
-        prompt += f"\nPython function:\n{source}\n\nspec.lm:\n{spec.text()}\n\nspec.cu:\n{baseline}\n"
+        prompt += f"\nPython function:\n{source}\n\nspec.lm:\n{spec.text()}\n"
     if refused:
         prompt += f"\nThe previous candidate was refused:\n{refused[1]}\n"
         if not workspace:
@@ -50,7 +51,7 @@ Edit candidate.cu and call check_kernel() to check a snapshot. For standalone pr
         device = cp.cuda.Device()
         props = cp.cuda.runtime.getDeviceProperties(device.id)
         prompt += f"Target: {props['name']} (SM {device.compute_capability}, {props['multiProcessorCount']} SMs).\n"
-    prompt += "Optimize latency. Use check_kernel feedback to compare passing versions on the target device.\n"
+    prompt += "Optimize latency. check_kernel reports each passing version's latency on the target device: compare them.\n"
     return llm.generate(directory, options, prompt, lambda src: check_source(spec, first, src),
                         prepare_workspace=prepare if workspace else None)
 
@@ -78,18 +79,17 @@ def check_source(spec, first, src):
     result = prove.check(spec, cand)
     if not result.ok:
         raise ValueError(f"candidate not proven: {result.reason}\n{verify._explain(spec, cand, result) or ''}")
+    if result.claim is None:                 # nothing is timed, submitted or run without the derived claim
+        raise ValueError(f"candidate not proven: {verify.NO_CLAIM}")
     use_gpu = os.environ.get("LEMMA_DEVICE") != "cpu" and gpu.available()
     run = gpu.GpuProgram(src, cand, plan=plan) if use_gpu else lambda x: core.run(cand, x)
+    # The proof decides. A numeric difference on the tracing inputs is reported, not refused.
     mismatch = verify._close(run(inputs), expected, spec.outputs)
-    if mismatch:
-        raise ValueError(mismatch)
+    note = f" Warning: on the tracing inputs {mismatch}." if mismatch else ""
     if use_gpu:
-        baseline = gpu.GpuProgram(cuda.emit(spec), spec)
-        baseline.immutable_inputs = run.immutable_inputs = True
-        base_us, cand_us = _latency(baseline, inputs), _latency(run, inputs)
-        return (f"PASS. GPU median, same inputs, host outputs: baseline {base_us:.2f} us, "
-                f"candidate {cand_us:.2f} us, speedup {base_us / cand_us:.2f}x")
-    return "PASS. Checked on CPU. GPU latency unavailable."
+        run.immutable_inputs = True
+        return f"PASS. GPU median, same inputs, host outputs: {_latency(run, inputs):.2f} us.{note}"
+    return f"PASS. Checked on CPU. GPU latency unavailable.{note}"
 
 
 def check():

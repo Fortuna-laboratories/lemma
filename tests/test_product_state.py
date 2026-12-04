@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from proposal import supply_agent
+from proposal import supply_rewrite
 import lemma as lm
 from examples.rolling_sum import replay
 from lemma import control, verify, product_state, relational_terms as rt
@@ -54,7 +54,7 @@ def test_compile_sliding_sum_over_empty_short_and_arbitrary_inputs(monkeypatch, 
     def propose(ir):
         requests.append(ir)
         return json.dumps(data)
-    supply_agent(monkeypatch, propose)
+    supply_rewrite(monkeypatch, propose)
     monkeypatch.setenv('LEMMA_DEVICE', 'cpu')
     monkeypatch.setenv('LEMMA_LLM', '1')
     compiled = lm.compile(replay, model="test/model", effort="high")

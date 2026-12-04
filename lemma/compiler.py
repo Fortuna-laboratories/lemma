@@ -7,8 +7,8 @@ function read but did not create becomes an input, and every handle it
 re-assigned (`opt.step()`) becomes an output.  The result is a pure `Program`
 in the core calculus: the spec.
 
-The spec is lowered naively to the flat IR and written next to your code
-(`.lemma/<name>-<hash>/`). If `candidate.cu` is present, the compiler lifts it
+The spec is lowered to the flat IR and written next to your code
+(`.lemma/<name>-<hash>/`). Lemma writes no CUDA: an LLM does. The compiler lifts its `candidate.cu`
 to the same IR and derives a certificate for any changed equations. Bend
 checks the certificate before admission. Pi may check and submit repeatedly.
 Compilation uses the last explicit submission after the agent stops.
@@ -33,6 +33,7 @@ from .tensor import Tensor, Trace, Value
 
 
 _TAKEN = re.compile(r"((t|ret|const)[0-9]*|[ask][0-9]+)\Z")
+_CROSS_CHECK = 2_000_000_000    # scalar operations: up to here a loop reading is run against its loops
 
 
 def _ident(path: str) -> str:
@@ -230,8 +231,10 @@ def discover(fn, bound: dict, guards: list | None = None) -> tuple[list[tuple[st
 class Kernel:
     """One traced shape-specialization of a compiled function."""
 
-    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret):
+    def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret, rows: int | None = None):
         self.name = name
+        self.rows = rows            # the one output holds this many returned tensors, one per row
+        self.interpreter = None     # a function that keeps its loops: how it runs with no CUDA
         self.spec = spec
         try:
             self.ir = core.normalize(core.live(spec))   # what candidates are compared against
@@ -246,6 +249,16 @@ class Kernel:
         self.executor = None        # callable(inputs: dict) -> dict of flat arrays, when verified
         self.candidate: Program | None = None
         self.first = None
+        # Arguments that the function returns with one row replaced (`F.put_row`). A call takes
+        # their storage for the result, whatever runs it, so that CUDA which writes the row in
+        # place is never the only reason a program stops working.
+        self.taken = _updated_arguments(spec, sources)
+
+    def take(self, bound: dict) -> None:
+        """After a call: the arguments whose updated copy it returned are spent."""
+        for name in self.taken:
+            v = bound[name]._v
+            v.moved, v._data, v.device = self.name, None, None
 
     @property
     def key(self) -> str:
@@ -259,7 +272,9 @@ class Kernel:
         return inputs
 
     def run(self, bound: dict):
-        if getattr(self.executor, "resident", None) is not None:
+        if self.executor is None and self.interpreter is not None:
+            return self.interpreter.run(bound)
+        if getattr(self.executor, "resident", None) is not None and self.rows is None:
             return self._run_resident(bound)
         inputs = self.inputs(bound)
         if self.executor is not None:
@@ -267,6 +282,10 @@ class Kernel:
             env = {n: np.asarray(out[n], dtype=core.real_dtype()).reshape(self.spec.shape_of(n)) for n in self.spec.outputs}
         else:
             env = core.run(self.spec, inputs)
+        if self.rows is not None:
+            # the rows of the one output are the tensors the function returns
+            data = env[self.spec.outputs[0]]
+            return tuple(Tensor(Value(data.shape[1:], "real", np.ascontiguousarray(data[k]))) for k in range(self.rows))
         rets = {}
         for name, (how, what) in zip(self.spec.outputs, self.sinks):
             v = Value(env[name].shape, "real", env[name])
@@ -308,10 +327,9 @@ class Kernel:
 
 
 class Compiled:
-    def __init__(self, fn, *, fuse=False, loops=True, options):
+    def __init__(self, fn, *, loops=True, options):
         self.pi_options = options
         self.fn = fn
-        self.fuse = fuse
         self.loops = loops
         self.checked = types.checked(fn)
         self.sig = inspect.signature(fn)
@@ -364,9 +382,14 @@ class Compiled:
             if opaque is None:
                 self.kernels[key] = k
             self.last = k
+            if isinstance(k, Kernel):
+                k.take(bound)
             return out
         self.last = k
-        return k.run(bound)
+        out = k.run(bound)
+        if isinstance(k, Kernel):
+            k.take(bound)
+        return out
 
     def _discover(self, bound):
         """`discover`, reusing the last walk when every object it read is unchanged. Only
@@ -383,7 +406,7 @@ class Compiled:
 
     def _compile(self, args, kwargs, bound, cells):
         from . import control_compile, verify
-        general = control_frontend.capture(self.fn, bound, cells) if self.loops and not self.fuse else None
+        general = control_frontend.capture(self.fn, bound, cells) if self.loops else None
         if general is not None:
             previous = self.last
             kernel = (previous if isinstance(previous, ControlKernel) and previous.matches(general, bound)
@@ -408,12 +431,103 @@ class Compiled:
                         verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old,
                                       options=self.pi_options)
                         return traced
+            lowered = self._lowered(general, kernel, bound, cells)
+            if lowered is not None:
+                # Its loops were read once for all iterations: equations whose number does not
+                # depend on the length, for an LLM to write CUDA against, as for a flat trace.
+                k, run_loops = lowered
+                if verify.has_saved_text(self.fn, k):
+                    # Saved CUDA that is proved at this shape computes the call: the loops,
+                    # which at a longer input take far longer than the proof, are not run.
+                    verify.attach(k, self.fn, options=self.pi_options, ask=False)
+                    if k.status == "verified":
+                        return k.run(bound), k
+                out = run_loops()
+                if out is not None:
+                    verify.attach(k, self.fn, options=self.pi_options)
+                    return out, k
             if kernel is previous:
                 return kernel.run(bound), kernel
             return control_compile.install(self.fn, bound, kernel)
         out, k = self._trace(args, kwargs, bound, cells)
-        verify.attach(k, self.fn, fuse=self.fuse, options=self.pi_options)
+        verify.attach(k, self.fn, options=self.pi_options)
         return out, k
+
+    def _lowered(self, general, interpreter, bound, cells):
+        """A function that keeps its loops, as equations read once for all iterations
+        (`loops.lower`): the kernel for those equations and a function that runs the loops
+        for this call, or None where that reading does not apply.
+
+        Running the loops gives what the call returns and checks the reading against it: it
+        returns None where the two disagree, and the equations are then not used. A call that
+        finds proved CUDA for the equations does not run the loops, so that check covers the
+        shapes at which the loops ran, among them every shape an LLM wrote CUDA at."""
+        from . import loops
+        try:
+            low = loops.lower(general.program, tuple(bound[p] for p in interpreter.params), interpreter.cells)
+        except loops.Unsupported:
+            return None
+        arg_of = {v._v.name: n for n, v in bound.items() if isinstance(v, Tensor)}
+        cell_of = {}
+        for path, c in cells:
+            cell_of.setdefault(c._v.name, (path, c))
+        names, inputs, sources, used = {}, [], [], set()
+
+        def unique(name):
+            while name in used:
+                name += "_"
+            used.add(name)
+            return name
+
+        for v in low.values:
+            if v.name not in low.leaves:
+                continue
+            if v.name in arg_of:
+                names[v.name], source = unique(_ident(arg_of[v.name])), ("arg", arg_of[v.name])
+            elif v.name in cell_of:
+                names[v.name], source = unique(_ident(cell_of[v.name][0])), ("cell", cell_of[v.name][1])
+            elif v.name in low.literals:
+                names[v.name], source = unique(f"const{len(sources)}"), ("const", v.data)
+            else:
+                return None             # a tensor from somewhere the call does not name: not frozen in
+            inputs.append(Input(names[v.name], v.shape, v.kind))
+            sources.append(source)
+        count = 0
+        for v in low.values:
+            if v.name not in names:
+                names[v.name] = "ret" if v is low.result else f"t{count}"
+                count += v is not low.result
+        defs = [core.canon(low.definition(v, names.__getitem__)) for v in low.values if v.name not in low.leaves]
+        if any(_has_rand(d.body) for d in defs):
+            return None
+        program = Program(_bounds(inputs, defs), defs, ["ret"])
+        k = Kernel(self.fn.__name__, program, sources, [("ret", 0)], "one", rows=low.rows)
+        k.interpreter = interpreter
+
+        def run_loops():
+            out = interpreter.run(bound)            # the rows as Python computes them
+            row = program.shape_of("ret")[1:]
+            if (type(out) is not tuple or len(out) != low.rows
+                    or any(not isinstance(r, Tensor) or r.kind != "real" or r.shape != row for r in out)):
+                return None
+            data = {i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
+                    for i, (how, w) in zip(inputs, sources)}
+            rows = np.stack([r._v.data for r in out])
+            if core.cost(program) <= _CROSS_CHECK:
+                # The equations are the trusted reading of the loops, and the loops have just run.
+                # Where the two disagree on this call the reading is wrong, and the loops stay
+                # loops. This catches a mistake in `loops.py`; it is never what admits a kernel.
+                got = core.run(program, data)["ret"]
+                if got.shape != rows.shape or not np.allclose(got, rows, rtol=1e-4, atol=1e-5, equal_nan=True):
+                    interpreter.detail += " (the equations read from its loops do not give what the loops give)"
+                    if not os.environ.get("LEMMA_QUIET"):
+                        print(f"lemma: {self.fn.__name__}: the equations read from its loops do not give what the "
+                              "loops give on this call, so they are not used. Please report this.", file=sys.stderr)
+                    return None
+            k.first = data, {"ret": rows}
+            return out
+
+        return k, run_loops
 
     @property
     def spec(self) -> Program | control.Program | None:
@@ -566,13 +680,35 @@ class Compiled:
         return out, k
 
 
+def _updated_arguments(spec: Program, sources: list) -> tuple:
+    """The arguments that an output of the program is, with one row replaced: an output
+    `out[r, ...] = select(r == position[...], new, x[r, ...])` where x is an argument."""
+    argument = {i.name: what for i, (how, what) in zip(spec.inputs, sources) if how == "arg" and i.kind == "real"}
+    index = {i.name for i in spec.inputs if i.kind == "index"}
+    by_name = {d.name: d for d in spec.defs}
+    taken = []
+    for name in spec.outputs:
+        d, seen = by_name.get(name), set()
+        # an output may be another tensor under a second name
+        while (d is not None and d.name not in seen and isinstance(d.body, Read) and d.body.tensor in by_name
+               and d.body.idx == tuple(core.IVar(v) for v in d.vars)):
+            seen.add(d.name)
+            d = by_name[d.body.tensor]
+        b = d.body if d is not None else None
+        if (isinstance(b, core.Select) and d.vars and b.i == core.IVar(d.vars[0])
+                and isinstance(b.j, IRead) and b.j.tensor in index and isinstance(b.b, Read)
+                and b.b.tensor in argument and b.b.idx == tuple(core.IVar(v) for v in d.vars)):
+            taken.append(argument[b.b.tensor])
+    return tuple(dict.fromkeys(taken))
+
+
 def _has_rand(e) -> bool:
     found = []
 
     def g(x):
         if isinstance(x, core.Rand):
             found.append(x)
-        for f in ("a", "b", "body", "init"):
+        for f in ("a", "b", "body", "init", "base", "step"):
             y = getattr(x, f, None)
             if isinstance(y, core.Expr):
                 g(y)
@@ -582,27 +718,80 @@ def _has_rand(e) -> bool:
 
 
 def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
-    """An index tensor used to look up an axis of size n holds values below n."""
+    """An index tensor used to look up an axis of size n holds values below n. So does one
+    that names a row of such an axis (`select(row == position, ...)`), and one that says up
+    to which row a sum or a maximum over it runs: the rows it counts have to exist.
+
+    This finds the bound a program needs. Whether every read is in bounds under it is
+    checked where the program is proved (`prove._wellformed`), and the bound itself is
+    enforced on the values of every call."""
     shapes = {i.name: i.shape for i in inputs} | {d.name: d.shape for d in defs}
     bound: dict[str, int] = {}
+
+    def put(tensor: str, n: int):
+        bound[tensor] = min(bound.get(tensor, n), n)
 
     def fr(r: Read):
         for e, n in zip(r.idx, shapes[r.tensor]):
             if isinstance(e, IRead):
-                bound[e.tensor] = min(bound.get(e.tensor, n), n)
+                put(e.tensor, n)
         return r
+
+    def offset(e, var: str):
+        """d where the index e is var + d."""
+        if e == core.IVar(var):
+            return 0
+        if isinstance(e, core.IBin) and e.op == "+":
+            for a, b in ((e.a, e.b), (e.b, e.a)):
+                if a == core.IVar(var) and isinstance(b, core.IConst):
+                    return b.value
+        return None
+
+    def walk(x, ranges: dict):
+        if isinstance(x, core.Select):
+            for var, other in ((x.i, x.j), (x.j, x.i)):
+                if isinstance(var, core.IVar) and var.name in ranges and isinstance(other, IRead):
+                    put(other.tensor, ranges[var.name])
+            walk(x.a, ranges)
+            walk(x.b, ranges)
+        elif isinstance(x, core.Reduction):
+            walk(x.init, ranges)
+            if isinstance(x.size, int):
+                walk(x.body, {**ranges, x.var: x.size})
+                return
+            # `position + c` terms: the term at the counter k reads row k + d of an axis of n rows
+            position, c = x.size, 0
+            if isinstance(position, core.IBin) and position.op == "+":
+                for a, b in ((position.a, position.b), (position.b, position.a)):
+                    if isinstance(a, IRead) and isinstance(b, core.IConst):
+                        position, c = a, b.value
+            if isinstance(position, IRead):
+                def rows(r: Read):
+                    for e, n in zip(r.idx, shapes[r.tensor]):
+                        d = offset(e, x.var)
+                        if d is not None:
+                            put(position.tensor, n - c - d + 1)
+                    return r
+                core.map_reads(x.body, rows, lambda r: r)
+            walk(x.body, ranges)
+        elif isinstance(x, (core.Add, core.Mul)):
+            walk(x.a, ranges)
+            walk(x.b, ranges)
+        elif isinstance(x, (core.Neg, core.Fn)):
+            walk(x.a, ranges)
 
     for d in defs:
         core.map_reads(d.body, fr, lambda r: r)
+        walk(d.body, dict(zip(d.vars, d.shape)))
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, fuse=False, loops=True):
+def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, loops=True):
     """Compile a function, preserving supported control flow unless loops=False.
     model and effort select the Pi model and thinking level for new proposals.
     token_budget optionally limits output tokens per session, checked between turns.
     """
     options = llm.Options(model, effort, token_budget)
     if fn is None:
-        return lambda function: Compiled(function, fuse=fuse, loops=loops, options=options)
-    return Compiled(fn, fuse=fuse, loops=loops, options=options)
+        return lambda function: Compiled(function, loops=loops, options=options)
+    return Compiled(fn, loops=loops, options=options)

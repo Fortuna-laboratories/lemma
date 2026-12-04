@@ -240,13 +240,19 @@ READ = "    int t = threadIdx.x;\n"
      "changed inside the loop"),
     (READ + "    int n = 100;\n    float s = 0.0f;\n    for (int k = 0; k < n; k++) { s += b[k]; n = 50; }\n    o[t] = s;",
      "changed inside the loop"),
-    (READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k++) s += b[k];\n    o[t] = s;", "runs between constants"),
+    (READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k += 2) s += b[k];\n    o[t] = s;", "runs between constants"),
     (READ + "    o[t] = b[t] > a[t] ? 1.0f : 2.0f;", "maximum, a minimum, relu or step"),
     (READ + "    o[t] = b[t] >= 0.0f ? 1.0f : 0.0f;", "maximum, a minimum, relu or step"),
     (READ + "    while (t < 4) { o[t] = b[t]; }", "unsupported statement"),
 ])
 def test_refused_single_phase(body, why):
     rejected(one(body), why)
+
+
+def test_a_loop_up_to_the_thread_is_a_sum_of_as_many_terms():
+    """Thread t adds its first t terms, thread 0 none (tests/test_varying_sums.py has the rest)."""
+    prog, _ = lifted(one(READ + "    float s = 0.0f;\n    for (int k = 0; k < t; k++) s += b[k];\n    o[t] = s;"))
+    assert text(prog) == ["def o[v0:4] = sum[v1:v0](b[v1])"]
 
 
 @pytest.mark.parametrize(("body", "why"), [
@@ -311,6 +317,76 @@ def test_blocks_do_not_wait_for_each_other():
     __syncthreads();
     o[i] = s[(i + 1) % 4];""", block=2, grid=2, params="float* o, float* s, const float* b")
     rejected(src, "blocks do not wait for each other")
+
+
+READ_THEN_WRITE = """// lemma: shape tmp 128
+// lemma: launch first grid 2 block 64
+// lemma: launch second grid GRID block BLOCK
+__global__ void first(float* tmp, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    tmp[i] = 2.0f * b[i];
+}
+__global__ void second(float* o, float* tmp, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = tmp[100];
+    __syncthreads();
+    tmp[i] = 0.0f;
+    o[i] = b[i] + v;
+}
+"""
+
+WRITTEN_TWICE = """// lemma: shape tmp 128
+// lemma: launch only grid GRID block BLOCK
+// lemma: launch out grid 1 block 128
+__global__ void only(float* tmp, const float* b) {
+BODY
+}
+__global__ void out(float* o, const float* tmp) {
+    o[threadIdx.x] = tmp[threadIdx.x];
+}
+"""
+EACH_ITS_OWN = """    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    tmp[i] = 0.0f;
+    __syncthreads();
+    tmp[i] = 2.0f * b[i];"""
+ONE_BLOCK_THEN_THE_OTHER = """    if (blockIdx.x < 1) {
+        tmp[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+    if (blockIdx.x < 1) {
+    } else {
+        tmp[threadIdx.x] = 2.0f * b[threadIdx.x];
+    }"""
+
+
+def _launched(src, grid, block, body=""):
+    return src.replace("GRID", str(grid)).replace("BLOCK", str(block)).replace("BODY", body)
+
+
+def test_a_barrier_does_not_hold_back_another_block():
+    """`__syncthreads()` waits for the threads of one block. In a launch of several blocks,
+    one block can be past the barrier while another has not reached it. So global memory
+    that a phase read is not overwritten by a later phase: here block 1 could clear
+    tmp[100] before block 0 reads it. With a single block the barrier orders every thread,
+    and the same text is read."""
+    outs = {"o": (128,)}
+    rejected(_launched(READ_THEN_WRITE, 2, 64), "read before a barrier and written after it", outs)
+    prog, _ = lifted(_launched(READ_THEN_WRITE, 1, 128), outs)
+    assert text(prog)[-1] == "def o[v0:128] = b[v0] + tmp[100]"
+
+
+@pytest.mark.parametrize("body", [EACH_ITS_OWN, ONE_BLOCK_THEN_THE_OTHER], ids=["its own element", "another block's"])
+def test_two_phases_of_several_blocks_do_not_write_the_same_memory(body):
+    """Which store lands last depends on which block runs last: block 1 can finish both of
+    its phases before block 0 starts. The reader does not tell a thread rewriting its own
+    element from one rewriting another block's, and refuses both."""
+    outs = {"o": (128,)}
+    rejected(_launched(WRITTEN_TWICE, 2, 64 if body is EACH_ITS_OWN else 128, body), "written twice in a launch of 2 blocks", outs)
+
+
+def test_one_block_may_write_the_same_memory_in_two_phases():
+    prog, _ = lifted(_launched(WRITTEN_TWICE, 1, 128, EACH_ITS_OWN), {"o": (128,)})
+    assert text(prog)[-1] == "def o[v0:128] = tmp_2[v0]"
 
 
 def test_every_block_has_its_own_shared_memory():
@@ -806,7 +882,7 @@ def test_padded_tiles_derive_their_claim(monkeypatch):
     cand, _ = kernels.lift(PADDED, spec)
     result = prove.check(spec, cand)
     assert result.ok and result.claim, result.reason
-    assert "dm_4(0n" in result.certificate
+    assert "dm_4(0n" in result.certificate or "lo_4(" in result.certificate   # r % 4 is r for r below 4
 
 
 WRONG_PADDED = {
@@ -1238,3 +1314,98 @@ def test_the_gpu_runs_the_text_that_was_read(case, FUSED, monkeypatch):
     got = gpu.GpuProgram(source, cand, plan=plan)(inputs)
     for name in cand.outputs:
         np.testing.assert_allclose(got[name].reshape(want[name].shape), want[name], rtol=2e-5, atol=2e-6)
+
+
+# -- sizes the text names: one text at several shapes ------------------------------------------
+
+from lemma.core import Add, IBin, IConst, IVar, Mul, Read, Sum       # noqa: E402
+
+needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
+
+SIZED = """// lemma: size n x 0
+// lemma: shape part 2 n
+// lemma: launch halves grid 2 block n
+// lemma: launch turn grid 1 block n
+__global__ void halves(float* part, const float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    part[i] = x[i % n] * 0.5f;
+}
+__global__ void turn(float* y, const float* x, const float* part, int n) {
+    int i = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < n; j++) s += part[j] + part[n + j];
+    y[i] = x[(i + 1) % n] + s;
+}
+"""
+
+
+def sized_spec(n):
+    i, j = IVar("i"), IVar("j")
+    turned = Read("x", (IBin("%", IBin("+", i, IConst(1)), IConst(n)),))
+    half = Mul(Read("x", (j,)), Const(0.5))
+    return core.normalize(Program([Input("x", (n,))],
+                                  [Def("y", ("i",), (n,), Add(turned, Sum("j", n, Add(half, half))))], ["y"]))
+
+
+@pytest.mark.parametrize("n", [1, 5, 7])
+def test_a_text_that_names_its_size_is_read_at_the_size_of_the_call(n, rng):
+    """`int n` is the length of x in the call at hand. The text is read as if that number
+    were written in it: the launches, the layout of `part` and the loop all have it."""
+    cand, plan = kernels.lift(SIZED, sized_spec(n))
+    assert [(l.kernel, l.grid, l.block, l.args) for l in plan.launches] == [
+        ("halves", 2, n, ("part", "x", n)), ("turn", 1, n, ("y", "x", "part", n))]
+    assert cand.get("part").shape == ((2, n) if n > 1 else (2, 1))
+    x = rng.normal(size=n)
+    np.testing.assert_allclose(core.run(cand, {"x": x})["y"], np.roll(x, -1) + x.sum())
+
+
+def test_sizes_that_are_not_declared_or_not_there_are_refused():
+    spec = sized_spec(5)
+    for change, why in [
+        (("// lemma: size n x 0\n", ""), "not a number or a size"),
+        (("size n x 0", "size n x 1"), "not an input with an axis 1"),
+        (("size n x 0", "size n z 0"), "not an input"),
+        (("size n x 0", "size x x 0"), "takes the name of a buffer"),
+        (("const float* part, int n)", "const float* part, int n, int m)"), "int m is not a size"),
+        (("grid 1 block n", "grid 1 block n-6"), "goes below zero"),
+        (("grid 1 block n", "grid 1 block n n"), "not a launch, shape, size or update line"),
+        (("// lemma: shape part 2 n", "// lemma: shapes part 2 n"), "not a launch, shape, size or update line"),
+    ]:
+        with pytest.raises(clang.Reject, match=why):
+            kernels.lift(SIZED.replace(*change), spec)
+
+
+@needs_bend
+@pytest.mark.parametrize("n", [1, 5, 7])
+def test_one_text_is_proved_at_each_size_it_runs_at(n, monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = sized_spec(n)
+    result = prove.check(spec, kernels.lift(SIZED, spec)[0])
+    assert result.ok and result.claim, result.reason
+    # a text that leaves out the last term is another program at every size
+    short = SIZED.replace("for (int j = 0; j < n; j++)", "for (int j = 0; j < n - 1; j++)")
+    if n > 1:
+        assert not prove.check(spec, kernels.lift(short, spec)[0]).ok
+
+
+@pytest.mark.parametrize("n", [5, 7])
+def test_the_gpu_gets_the_size_the_text_was_read_with(n, monkeypatch):
+    """The reader and the launcher have to agree on n: it is the launcher that passes it.
+    The same text at two sizes, through each of the three ways a launch is issued."""
+    from lemma import gpu
+
+    if not gpu.available():
+        pytest.skip("no CUDA device")
+    monkeypatch.setenv("LEMMA_DTYPE", "float32")
+    cand, plan = kernels.lift(SIZED, sized_spec(n))
+    x = np.random.default_rng(n).normal(size=n).astype(np.float32)
+    want = np.roll(x, -1) + x.sum()
+    program = gpu.GpuProgram(SIZED, cand, plan=plan)
+    np.testing.assert_allclose(program({"x": x})["y"], want, rtol=2e-5, atol=2e-6)                 # CuPy's call
+    assert program.direct is not None
+    blocks = program.resident({"x": x})["y"].download((n,), np.float32)                             # parameter blocks
+    np.testing.assert_allclose(blocks, want, rtol=2e-5, atol=2e-6)
+    program.direct = None
+    plain = program.resident({"x": x})["y"].download((n,), np.float32)                              # CuPy, by pointer
+    np.testing.assert_allclose(plain, want, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(core.run(cand, {"x": x})["y"], want, rtol=2e-5, atol=2e-6)

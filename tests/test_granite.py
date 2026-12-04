@@ -168,6 +168,18 @@ def test_the_gpu_turns_numbers_into_indices_where_they_are(monkeypatch, tmp_path
         pytest.skip("no CUDA device")
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
     monkeypatch.setenv("LEMMA_CACHE", str(tmp_path))
+    monkeypatch.setenv("LEMMA_LLM", "1")          # the stand-in below answers, no model is asked
+    from proposal import supply_agent
+    # Lemma writes no CUDA: these stand in for the LLM's texts, and are proved like them.
+    texts = {
+        "def t0[v0:5] = v[v0] * 2.0": "numbers grid 1 block 5\n__global__ void numbers(float* ret, const float* v) {\n"
+                                      "    int i = threadIdx.x;\n    ret[i] = v[i] * 2.0f + 0.4f;\n}\n",
+        "table[index[v0], v1]": "rows grid 5 block 5\n__global__ void rows(float* ret, const float* table, const int* index) {\n"
+                                "    ret[blockIdx.x * 5 + threadIdx.x] = table[index[blockIdx.x] * 5 + threadIdx.x];\n}\n",
+        "v[v0] * 0.5": "halved grid 1 block 10\n__global__ void halved(float* ret, const float* v) {\n"
+                       "    int i = threadIdx.x;\n    ret[i] = v[i] * 0.5f;\n}\n",
+    }
+    supply_agent(monkeypatch, lambda prompt: "// lemma: launch " + next(t for k, t in texts.items() if k in prompt))
     table = lm.tensor(np.arange(40.0, dtype=np.float32).reshape(8, 5))
 
     @lm.compile(loops=False, model="test/model", effort="high")

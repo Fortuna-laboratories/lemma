@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from proposal import supply_agent
+from proposal import supply_rewrite
 import lemma as lm
 from lemma import verify, loop_claim, prove, structured_proposal
 from conftest import HAVE_BEND, close
@@ -58,7 +58,7 @@ def test_one_product_certificate_for_empty_singleton_and_long_inputs(monkeypatch
     def proposal(source):
         requests.append(source)
         return json.dumps(hint)
-    supply_agent(monkeypatch, proposal)
+    supply_rewrite(monkeypatch, proposal)
     monkeypatch.setenv('LEMMA_LLM', '1')
     compiled = lm.compile(all_rows, model="test/model", effort="high")
     for n in (0, 1, 2, 17):
@@ -82,7 +82,7 @@ def test_bad_proposal_cannot_pass_on_matching_sample(monkeypatch, defect):
         hint['body'] = hint['body'].replace('x[:, 0]', 'x[:, 0] + x[:, 0]')
     else:
         hint['body'] = hint['body'].replace('range(1, x.shape[1])', 'range(1, x.shape[1] - 1)')
-    supply_agent(monkeypatch, lambda _: json.dumps(hint))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     # At length one with zero input, all four candidates return exactly the reference output.
     kernel = lm.compile(all_rows, model="test/model", effort="high")
@@ -96,7 +96,7 @@ def test_a_false_peel_hint_cannot_change_what_is_proved(monkeypatch):
     wrong count: the claim is stated over the two programs, so it is the same claim and still derived."""
     right, wrong = peeled(), peeled()
     wrong['align']['reference']['peel'] = 0
-    supply_agent(monkeypatch, lambda _: json.dumps(wrong))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(wrong))
     monkeypatch.setenv('LEMMA_LLM', '1')
     monkeypatch.setenv('LEMMA_STRICT', '1')
     kernel = lm.compile(all_rows, model="test/model", effort="high")
@@ -119,7 +119,7 @@ def test_peeled_window_proves_state_at_shifted_cutpoint(monkeypatch, rng):
         'for j in range(4, x.shape[1]):')
     hint['align']['reference']['peel'] = 1
     hint['invariant']['total'] = {'value': 'x[:, i+1:i+4].sum(1)'}
-    supply_agent(monkeypatch, lambda _: json.dumps(hint))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     compiled = lm.compile(rolling_sum.replay, model="test/model", effort="high")
     for n in (1, 3, 4, 5, 12):
@@ -152,7 +152,7 @@ def test_reference_accumulator_is_also_proved(monkeypatch, rng, bad_reference_cl
     }
     if bad_reference_claim:
         hint['reference_invariant']['total']['value'] = 'x[:, i:i+2].sum(1)'
-    supply_agent(monkeypatch, lambda _: json.dumps(hint))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     f = lm.compile(incremental, model="test/model", effort="high")
     x = lm.tensor(rng.normal(size=(1, 7, 2)))
@@ -185,7 +185,7 @@ def test_full_windows_include_the_last_input_row(monkeypatch, rng):
         'invariant': {'total': {'value': 'x[:, i:i+2].sum(1)'},
                       'rows': {'history': 'out'}},
     }
-    supply_agent(monkeypatch, lambda _: json.dumps(hint))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     f = lm.compile(full_windows, model="test/model", effort="high")
     for n in (0, 1, 2, 3, 10):
@@ -204,7 +204,7 @@ def test_kv_histories_remain_aligned_after_first_token(monkeypatch, rng):
     hint = json.loads(path.read_text())
     hint['align'] = {side: {'loop': name, 'peel': 1}
                      for side, name in zip(('reference', 'candidate'), hint['align'], strict=True)}
-    supply_agent(monkeypatch, lambda _: json.dumps(hint))
+    supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     replay = lm.compile(transformer.replay, model="test/model", effort="high")
     layer = transformer.TransformerLayer(4, 3, 6)

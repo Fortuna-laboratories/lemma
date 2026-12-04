@@ -252,7 +252,8 @@ def test_under_a_sum_of_b_terms_a_remainder_by_b_is_the_term_itself(monkeypatch)
     """Four terms read from a padded row: slot k holds x[k % 4], and k is below 4."""
     result = check(*padded(), monkeypatch)
     assert result.ok and result.claim, result.reason
-    assert "dm_4" in result.claim and "dm_4(0n" in result.certificate and "sum_cong_bounded" in result.certificate
+    # r % 4 is r for r below 4: from `dm_4` at block 0, or from `lo_4`, stated where a remainder is taken
+    assert ("dm_4(0n" in result.certificate and "sum_cong_bounded" in result.certificate) or "lo_4(" in result.certificate
 
 
 @pytest.mark.parametrize("near_miss", [

@@ -566,3 +566,146 @@ def sum_swap(R, add, zero, assoc, comm, unit, g, a, b):
         Equal.cong(R, R, x => add(x, last), rows, cols, sum_swap(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~g, p, b)),
         Equal.sym(R, wide, add(cols, last),
           sum_add(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~(+j => P.sum(~R, ~add, ~zero, ~(+i => g(i, j)), p)), ~(+j => g(p, j)), b)))
+
+# A factor that does not depend on the index moves out of a sum.
+law sum_scale:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~inv: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~dist: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for ~f: @+i: Nat -> R
+  for +n: Nat
+  for +k: R
+  {P.sum(~R, ~add, ~zero, ~(+i => mul(k, f(i))), n) == mul(k, P.sum(~R, ~add, ~zero, ~f, n)) : R}
+
+def sum_scale(R, add, mul, neg, zero, assoc, unit, inv, dist, f, n, k):
+  match n:
+    case 0n:
+      Equal.sym(R, mul(k, zero), zero, mul_zero(~R, ~add, ~mul, ~neg, ~zero, ~assoc, ~unit, ~inv, ~dist, k))
+    case 1n+p:
+      +s = P.sum(~R, ~add, ~zero, ~f, p)
+      +scaled = P.sum(~R, ~add, ~zero, ~(+i => mul(k, f(i))), p)
+      Equal.trans(R, add(scaled, mul(k, f(p))), add(mul(k, s), mul(k, f(p))), mul(k, add(s, f(p))),
+        Equal.cong(R, R, x => add(x, mul(k, f(p))), scaled, mul(k, s), sum_scale(~R, ~add, ~mul, ~neg, ~zero, ~assoc, ~unit, ~inv, ~dist, ~f, p, k)),
+        Equal.sym(R, mul(k, add(s, f(p))), add(mul(k, s), mul(k, f(p))), dist(k, s, f(p))))
+
+# A pointwise equality on the terms below the length is enough, for a length of any form.
+law sum_cong_below:
+  for ~R: Data
+  for ~combine: R -> R -> R
+  for ~init: R
+  for ~f: @+i: Nat -> R
+  for ~g: @+i: Nat -> R
+  for +n: Nat
+  for pointwise: @+i: Nat -> @+below: {Nat.is_lt(i, n) == True{} : Bool} -> {f(i) == g(i) : R}
+  {P.sum(~R, ~combine, ~init, ~f, n) == P.sum(~R, ~combine, ~init, ~g, n) : R}
+
+def sum_cong_below(R, combine, init, f, g, n, pointwise):
+  match n:
+    case 0n:
+      {==}
+    case 1n+p:
+      sum_cong_upto(~R, ~combine, ~init, ~f, ~g, ~(1n+p), ~(+i => below => pointwise(i, below)), p, 0n, last_below(~(1n+p), ~p, ~{==}))
+
+def lt_true(flag: Bool) -> Type:
+  match flag:
+    case True{}: Unit
+    case False{}: Empty
+
+def lt_void(-T: Type, void: Empty) -> T:
+  match void:
+
+def lt_never(-T: Type, wrong: {False{} == True{} : Bool}) -> T:
+  no = Equal.sym(Bool, False{}, True{}, wrong)
+  lt_void(T, %no : lt_true(_); Unit{})
+
+def lt_below_zero(+j: Nat, +m: Nat, a: {Nat.is_lt(j, 0n) == True{} : Bool}) -> {Nat.is_lt(1n+j, m) == True{} : Bool}:
+  match j:
+    case 0n: lt_never({Nat.is_lt(1n, m) == True{} : Bool}, a)
+    case 1n+k: lt_never({Nat.is_lt(2n+k, m) == True{} : Bool}, a)
+
+# Below 1 + v, and v below m: below m.
+law lt_below_succ:
+  for +i: Nat
+  for +v: Nat
+  for +m: Nat
+  for a: {Nat.is_lt(i, 1n+v) == True{} : Bool}
+  for b: {Nat.is_lt(v, m) == True{} : Bool}
+  {Nat.is_lt(i, m) == True{} : Bool}
+
+def lt_below_succ(i, v, m, a, b):
+  match i v m:
+    case 0n 0n 0n: lt_never({Nat.is_lt(0n, 0n) == True{} : Bool}, b)
+    case 0n 0n 1n+q: {==}
+    case 0n 1n+w 0n: lt_never({Nat.is_lt(0n, 0n) == True{} : Bool}, b)
+    case 0n 1n+w 1n+q: {==}
+    case 1n+j 0n m: lt_below_zero(j, m, a)
+    case 1n+j 1n+w 0n: lt_never({Nat.is_lt(1n+j, 0n) == True{} : Bool}, b)
+    case 1n+j 1n+w 1n+q: lt_below_succ(j, w, q, a, b)
+
+# Below v + 1, and v below m: below m.
+law lt_below_add_one:
+  for +i: Nat
+  for +v: Nat
+  for +m: Nat
+  for a: {Nat.is_lt(i, Nat.add(v, 1n)) == True{} : Bool}
+  for b: {Nat.is_lt(v, m) == True{} : Bool}
+  {Nat.is_lt(i, m) == True{} : Bool}
+
+def lt_below_add_one(i, v, m, a, b):
+  +moved = Equal.cong(Nat, Bool, x => Nat.is_lt(i, x), 1n+v, Nat.add(v, 1n), Equal.sym(Nat, Nat.add(v, 1n), 1n+v, add_one_r(v)))
+  lt_below_succ(i, v, m, Equal.trans(Bool, Nat.is_lt(i, 1n+v), Nat.is_lt(i, Nat.add(v, 1n)), True{}, moved, a), b)
+
+# Below v, and v below m: below m.
+law lt_lt_trans:
+  for +i: Nat
+  for +v: Nat
+  for +m: Nat
+  for a: {Nat.is_lt(i, v) == True{} : Bool}
+  for b: {Nat.is_lt(v, m) == True{} : Bool}
+  {Nat.is_lt(i, m) == True{} : Bool}
+
+def lt_lt_trans(i, v, m, a, b):
+  match i v m:
+    case 0n 0n m: lt_never({Nat.is_lt(0n, m) == True{} : Bool}, a)
+    case 0n 1n+w 0n: lt_never({Nat.is_lt(0n, 0n) == True{} : Bool}, b)
+    case 0n 1n+w 1n+q: {==}
+    case 1n+j 0n m: lt_never({Nat.is_lt(1n+j, m) == True{} : Bool}, a)
+    case 1n+j 1n+w 0n: lt_never({Nat.is_lt(1n+j, 0n) == True{} : Bool}, b)
+    case 1n+j 1n+w 1n+q: lt_lt_trans(j, w, q, a, b)
+
+# Below v, and v below 1 + m: below m.
+law lt_pred:
+  for +j: Nat
+  for +v: Nat
+  for +m: Nat
+  for a: {Nat.is_lt(j, v) == True{} : Bool}
+  for b: {Nat.is_lt(v, 1n+m) == True{} : Bool}
+  {Nat.is_lt(j, m) == True{} : Bool}
+
+def lt_pred(j, v, m, a, b):
+  match v:
+    case 0n:
+      lt_never({Nat.is_lt(j, m) == True{} : Bool},
+        Equal.trans(Bool, False{}, Nat.is_lt(j, 0n), True{}, Equal.sym(Bool, Nat.is_lt(j, 0n), False{}, lt_zero(j)), a))
+    case 1n+w:
+      lt_below_succ(j, w, m, a, b)
+
+# The only number below 1 is 0.
+law lt_one_zero:
+  for +j: Nat
+  for a: {Nat.is_lt(j, 1n) == True{} : Bool}
+  {j == 0n : Nat}
+
+def lt_one_zero(j, a):
+  match j:
+    case 0n:
+      {==}
+    case 1n+k:
+      lt_never({1n+k == 0n : Nat},
+        Equal.trans(Bool, False{}, Nat.is_lt(k, 0n), True{}, Equal.sym(Bool, Nat.is_lt(k, 0n), False{}, lt_zero(k)), a))

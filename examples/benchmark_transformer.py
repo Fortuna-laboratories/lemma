@@ -1,14 +1,10 @@
 """Compare growing-prefix replay and explicit KV caching. Use --backend jax for jax.jit."""
 import argparse
-import os
-from pathlib import Path
 import statistics
-import tempfile
 import time
 
 import numpy as np
 
-from examples.transformer import TransformerLayer, replay
 
 
 WARMUPS = 10
@@ -38,57 +34,41 @@ def reference_layer(weights):
     return layer
 
 
-def lemma_run(inputs, weights):
+def lemma_run(inputs, weights, model, effort):
+    """Lemma on `replay`, as the README shows it. The CUDA that runs is what the LLM wrote for
+    this function inside `lm.compile`, proved equal to it, or that same text from the cache of
+    an earlier run. No CUDA comes from this repository or from Lemma itself."""
     import lemma as lm
-    from lemma import control, gpu, native_schedule
+    from lemma import gpu
+    from examples.transformer import TransformerLayer, replay
 
-    if not gpu.available():
-        raise RuntimeError("The benchmark requires CUDA and CuPy")
-    layer = reference_layer(weights)
-    tensors = tuple(map(lm.tensor, inputs))
-    x = tensors[0]
-    os.environ.update(LEMMA_DEVICE="gpu", LEMMA_LLM="0")
-    with tempfile.TemporaryDirectory() as cache:
-        os.environ["LEMMA_CACHE"] = cache
-        compiled = lm.compile(replay, model="openai/gpt-5.4", effort="high")
-        reference = np.stack([t.numpy() for t in replay(x, layer)], axis=1)
-        result = np.stack([t.numpy() for t in compiled(x, layer)], axis=1)
-        assert isinstance(compiled.spec, control.Program) and compiled.last.device is not None, compiled.last.detail
-        np.testing.assert_allclose(result, reference, rtol=2e-5, atol=2e-6)
-        print(f"Lemma replay ({compiled.last.detail}): {benchmark(lambda inp: compiled(inp, layer), tensors):.4f} ms")
-        proposal = Path(__file__).with_name("proposals") / "transformer_replay_loop.json"
-        (Path(compiled.last.dir) / "candidate.loop.json").write_bytes(proposal.read_bytes())
-        fresh_reference = np.stack([t.numpy() for t in replay(tensors[-1], layer)], axis=1)
+    layer = TransformerLayer(features=16, head=8, hidden=32)
+    for name in ("q", "k", "v", "out", "up", "down"):
+        getattr(layer, name).weight.assign(lm.tensor(weights[name]))
+    compiled = lm.compile(replay, model=model, effort=effort)
 
-        def time_native(origin):
-            cached = lm.compile(replay, model="openai/gpt-5.4", effort="high")
-            result = np.stack([t.numpy() for t in cached(x, layer)], axis=1)
-            kernel = cached.last
-            assert cached.status == "verified" and kernel.relational_candidate is not None, kernel.detail
-            assert kernel.native is not None and kernel.native_origin == origin, kernel.detail
-            np.testing.assert_allclose(result, reference, rtol=2e-5, atol=2e-6)
-            fresh = np.stack([t.numpy() for t in cached(tensors[-1], layer)], axis=1)
-            np.testing.assert_allclose(fresh, fresh_reference, rtol=2e-5, atol=2e-6)
-            elapsed = benchmark(lambda inp: cached(inp, layer), tensors)
-            assert cached.last is kernel and kernel.native is not None and kernel.native_origin == origin, kernel.detail
-            label = "compiler" if origin == "compiler" else "saved model"
-            print(f"Lemma verified KV cache ({label} CUDA schedule, {result.dtype}, host inputs/outputs): {elapsed:.4f} ms")
-            return kernel, result
+    def run(x):
+        return np.stack([row.numpy() for row in compiled(lm.tensor(x), layer)], axis=1)
 
-        kernel, result = time_native("compiler")
-        schedule = proposal.with_name("transformer_replay_8.schedule")
-        target = Path(kernel.dir) / f"native-{native_schedule.key(kernel.native.flat)}"
-        (target / "candidate.schedule").write_bytes(schedule.read_bytes())
-        _, result = time_native("saved")
-        return result
+    first = run(inputs[0])      # on a cold cache the LLM writes the CUDA here and Bend proves it
+    kernel = compiled.last
+    if compiled.status != "verified" or not isinstance(kernel.executor, gpu.GpuProgram):
+        raise SystemExit(f"replay did not get proved CUDA on the GPU ({compiled.status}: {kernel.detail}), "
+                         "so there is nothing of Lemma's to time.")
+    print(f"Lemma: {kernel.detail}; {len(kernel.ir.defs)} equations; candidate in {kernel.dir}")
+    # What a call moves: the input goes up and the outputs come down. The weights went up on
+    # the first call and stay on the device, since the arrays a tensor holds never change.
+    host = benchmark(run, list(inputs))
+    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, host input/outputs, weights on the GPU): {host:.4f} ms")
+    return first
 
 
 def torch_run(inputs, weights):
     import torch
     import torch.nn.functional as F
 
-    # Weights are explicit arguments so the host-to-host timing can upload them on every
-    # call, exactly as Lemma's native kernel packs its input and weights per call.
+    # Weights are explicit arguments so that one timing can upload them on every call and
+    # another can leave them on the device, as a Lemma call does after its first.
     def project(x, w):
         z = F.rms_norm(x, (x.shape[-1],), eps=1e-5)
         return F.linear(z, w["q"]), F.linear(z, w["k"]), F.linear(z, w["v"])
@@ -138,9 +118,15 @@ def torch_run(inputs, weights):
                 w = {name: value.to("cuda", non_blocking=True) for name, value in host_weights.items()}
                 return fn(x.to("cuda", non_blocking=True), w).cpu()
 
+            def input_and_outputs(x):
+                # what a Lemma call moves: the input up, the outputs down, the weights already there
+                return fn(x.to("cuda", non_blocking=True), gpu_weights).cpu()
+
             host = benchmark(host_to_host, host_inputs)
+            like = benchmark(input_and_outputs, host_inputs)
             resident = benchmark(lambda inp: fn(inp, gpu_weights), gpu_inputs, torch.cuda.synchronize)
             print(f"{label} ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+            print(f"{label} ({inputs.dtype}, host input/outputs, weights on the GPU): {like:.4f} ms")
             print(f"{label} ({inputs.dtype}, GPU-resident, for reference): {resident:.4f} ms")
         return eager.cpu().numpy()
 
@@ -205,13 +191,16 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=["lemma", "torch", "both", "jax"], default="both",
                         help="'both' runs the Lemma and PyTorch comparison")
     parser.add_argument("--output", help="Save the final outputs for a cross-environment comparison")
+    parser.add_argument("--model", default="openai/gpt-5.4", help="The pi model that writes the CUDA on a cold cache")
+    parser.add_argument("--effort", default="high")
+    parser.add_argument("--tokens", type=int, default=8, help="Sequence length")
     args = parser.parse_args()
     rng = np.random.default_rng(42)
     shapes = dict(q=(8, 16), k=(8, 16), v=(8, 16), out=(16, 8), up=(32, 16), down=(16, 32))
     weights = {k: rng.normal(0, s[1] ** -.5, s).astype("float32") for k, s in shapes.items()}
-    inputs = rng.normal(size=(WARMUPS + SAMPLES, 2, 8, 16)).astype("float32")
+    inputs = rng.normal(size=(WARMUPS + SAMPLES, 2, args.tokens, 16)).astype("float32")
     if args.backend in ("both", "lemma"):
-        result = lemma_result = lemma_run(inputs, weights)
+        result = lemma_result = lemma_run(inputs, weights, args.model, args.effort)
     if args.backend in ("both", "torch"):
         result = torch_run(inputs, weights)
     if args.backend == "both":

@@ -4,9 +4,9 @@ Each traced function gets a directory next to the file that defines it:
 
     .lemma/<function>-<hash of the spec>/
         spec.lm          the spec, in the core calculus
-        spec.cu          its naive lowering to CUDA (what a candidate must beat)
-        candidate.cu     CUDA written by an LLM            (optional)
-        rejected-1.cu    a refused cached or built-in candidate   (optional)
+        candidate.cu     CUDA written by an LLM, exactly as it submitted it   (optional)
+        candidate.session  the pi session that wrote it, if Lemma asked for it  (optional)
+        rejected-1.cu    a refused cached candidate        (optional)
         LAWS.bend        the required equalities           (generated)
         PROOF.auto.bend  their checked proof, when needed  (generated)
         report.txt       what happened
@@ -148,11 +148,37 @@ def llm_ready() -> bool:
     return llm_missing() is None
 
 
-def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
-    """Find, verify and install a candidate for a freshly traced kernel."""
+def named_sizes(fn, d) -> list[tuple[str, str]]:
+    """Texts saved for other shapes of this function that name their sizes (`// lemma: size`),
+    newest first: (path, text). Such a text may be the candidate at this shape as well. That
+    is for the reader and the proof to say, at this shape, like for any other candidate."""
+    from . import clang
+    found = []
+    try:
+        for path in _cache_base(fn).glob(f"{fn.__name__}-*/candidate.cu"):
+            if str(path.parent) == str(d):
+                continue
+            text = _read(str(path))
+            if text and clang._SIZE.search(text):
+                found.append((path.stat().st_mtime, str(path), text))
+    except OSError:
+        return []
+    return [(path, text) for _, path, text in sorted(found, reverse=True)]
+
+
+def has_saved_text(fn, kernel) -> bool:
+    """Whether there is CUDA to try for this kernel without asking for any."""
+    d = kernel_dir(fn, kernel)
+    return os.path.isfile(os.path.join(d, "candidate.cu")) or bool(named_sizes(fn, d))
+
+
+def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
+    """Find, verify and install a candidate for a freshly traced kernel. With `ask` off only
+    saved text is tried: nothing is asked of the LLM, and a kernel that ends without proved
+    CUDA is left as it came, for the caller to go on with."""
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
-    if spec is None:                 # the spec has no CUDA lowering: it runs as written, nothing else
+    if spec is None:                 # the spec has no flat IR: it runs as written, nothing else
         kernel.status, kernel.detail, kernel.dir, kernel.first = "reference", kernel.unsupported, None, None
         if not os.environ.get("LEMMA_QUIET"):
             print(f"lemma: {fn.__name__}: reference ({kernel.detail})", file=sys.stderr)
@@ -163,31 +189,52 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
     try:
         os.makedirs(d, exist_ok=True)
         _write(os.path.join(d, "spec.lm"), spec.text())
-        baseline = cuda.emit(spec)
-        _write(os.path.join(d, "spec.cu"), baseline)
-    except (OSError, cuda.Reject) as e:
+    except OSError as e:
         failure = f"cache unavailable ({e})"
         lines.append(failure)
         d = None
     kernel.dir = d
 
     src = _read(candidate_path or os.path.join(d, "candidate.cu")) if d else None
-    own = False                      # True when Lemma printed the candidate source itself
-    if src is None and d and fuse:
-        from . import fusion
-        proposal = fusion.propose(spec)
-        if proposal is not None:
-            try:
-                src = cuda.emit(proposal)
-                own = True
-                lines.append("proposed elementwise-to-sum fusion")
-            except cuda.Reject as e:
-                lines.append(f"could not lower fusion: {e}")
     certificate = None
     refused = None
+    elsewhere = None                 # a text for another shape that is not the candidate here, and why
+    if src is None and d:
+        # A text that names its sizes, saved for another shape of this function, is read and
+        # proved at this one. It is the same text, byte for byte, with other numbers for its sizes.
+        before = kernel.status, kernel.detail
+        for path, text in named_sizes(fn, d):
+            where = os.path.basename(os.path.dirname(path))
+            attempt = []
+            kernel.rejection = None
+            certificate = _candidate(kernel, d, text, device, attempt)
+            if kernel.status == "verified":
+                lines.append(f"the text saved in {where} names its sizes and is read at this shape")
+                lines.extend(attempt)
+                try:
+                    _write(os.path.join(d, "candidate.cu"), text)
+                    session = _read(os.path.join(os.path.dirname(path), "candidate.session"))
+                    if session is not None:
+                        _write(os.path.join(d, "candidate.session"), f"{session.strip()} (in {where})\n")
+                except OSError as e:
+                    lines.append(f"could not cache the candidate: {e}")
+                break
+            # Not a candidate at this shape. That is not a refusal of anything written for it.
+            why = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
+            lines.append(f"the text saved in {where} is not used at this shape: {kernel.detail}")
+            elsewhere = elsewhere or (text, "This text was written for another shape of this function and names "
+                                            f"its sizes. At this shape it is not accepted:\n{why}")
+            kernel.status, kernel.detail = before
+            kernel.rejection = certificate = None
+    if not ask and kernel.status != "verified" and src is None:
+        kernel.first = None
+        return
     if src is not None:
         kernel.rejection = None
-        certificate = _candidate(kernel, d, src, device, lines, own=own)
+        certificate = _candidate(kernel, d, src, device, lines)
+        if not ask and kernel.status != "verified":
+            kernel.status, kernel.detail, kernel.rejection = "reference", "no candidate", None
+            return
         if kernel.status != "verified":
             failure = kernel.detail + (f"\n{kernel.rejection}" if kernel.rejection else "")
             refused = src, failure
@@ -197,24 +244,26 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
             except OSError:
                 pass
 
-    online = os.environ.get("LEMMA_LLM", "1") != "0"
+    online = ask and os.environ.get("LEMMA_LLM", "1") != "0"
     if kernel.status != "verified" and online and d is not None:
         if not llm_ready():
             failure = f"no CUDA was written: {llm_missing()}"
         else:
             from . import agent_workspace
             try:
-                src, session = agent_workspace.propose(d, options, fn, kernel, baseline, refused)
-                src = f"// Pi session: {session}\n{src}"
-                lines.append(f"submitted by pi ({options.model})")
+                src, session = agent_workspace.propose(d, options, fn, kernel, refused or elsewhere)
+                lines.append(f"submitted by pi ({options.model}), session {session}")
                 kernel.rejection = None
                 certificate = _candidate(kernel, d, src, device, lines)
                 if kernel.status == "verified":
-                    # Publish exactly the verified submission, including the generating session.
+                    # Publish exactly the verified submission: candidate.cu is the text pi
+                    # checked and profiled, byte for byte, and nothing is added to it. Which
+                    # session wrote it is recorded beside it.
                     try:
                         with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as draft:
                             draft.write(src)
                         os.replace(draft.name, os.path.join(d, "candidate.cu"))
+                        _write(os.path.join(d, "candidate.session"), session + "\n")
                     except OSError as e:
                         lines.append(f"could not cache generated candidate: {e}")
                 else:
@@ -224,8 +273,12 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
     if kernel.status != "verified":
         if online or refused:
             kernel.status, kernel.detail = "rejected", failure or "no kernel was submitted"
-        elif device == "gpu" and gpu.available():
-            _install(kernel, spec, "gpu", lines, "naive kernels")
+        elif device == "gpu":
+            # Only CUDA an LLM wrote runs on the GPU. With none cached and the LLM switched
+            # off there is nothing to run there, and the call does not move to the CPU quietly.
+            kernel.status = "rejected"
+            kernel.detail = ("LEMMA_DEVICE=gpu, but no proved CUDA is cached for this function and LEMMA_LLM=0 "
+                             "keeps the LLM from writing it")
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
@@ -245,13 +298,18 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None, options) -> None:
         raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
 
 
+NO_CLAIM = ("Bend did not derive the claim that this CUDA equals the spec. The only proof found compares the "
+            "two programs element by element at this shape, after Python has evaluated them, and that is "
+            "not accepted. Keep each sum the spec has as one loop, and give a private buffer that holds a "
+            "tensor of spec.lm that tensor's name and shape, so that the proof can be split there.")
+
 # Accepted (specification, candidate) pairs of this process, per prover. Functions that
 # trace to the same specification and read the same candidate, such as the layers of one
 # model, are the same proof obligation: Bend is asked once.
 _PROVED: dict = {}
 
 
-def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
+def _candidate(kernel, d, src, device, lines) -> str | None:
     spec = kernel.ir
     plan = None
     try:
@@ -288,11 +346,18 @@ def _candidate(kernel, d, src, device, lines, *, own=False) -> str | None:
         kernel.rejection = _explain(spec, cand, r)
         lines.append(r.output)
         return
+    if r.claim is None:
+        # Bend accepted equations that Python worked out from the two programs, not the
+        # statement that the programs are equal. That is not a proof of this candidate.
+        kernel.status, kernel.detail = "reference", f"candidate not proven: {NO_CLAIM}"
+        kernel.rejection = NO_CLAIM
+        lines.append(f"  bend: {r.reason}, but the claim itself was not derived")
+        return
     lines.append(f"  bend: {r.reason}")
+    _write(os.path.join(d, "CLAIM.bend"), r.claim)      # the statement Bend checked, for a reader
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, cooperative=own,
-             plan=plan)
+    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)
     return r.certificate
 
 
@@ -311,11 +376,22 @@ def _explain(spec, cand, r, limit=2000) -> str | None:
                 "output and every tensor you named after the spec is taken as given, so the right side must "
                 "reach the left by algebra alone (associativity, commutativity, distributivity, the usual "
                 "laws of exp, log, recip and relu): no inequalities, no floating-point reasoning.\n"
-                f"The spec:  {core.print_def(theirs)[:limit]}\n"
-                f"Your CUDA, as read back:  {core.print_def(mine)[:limit]}")
+                f"The spec:  {_shown(spec, theirs, limit)}\n"
+                f"Your CUDA, as read back:  {_shown(cand, mine, limit)}")
     if r.output:
         parts.append("Bend said (end of its message):\n" + r.output[-limit:])
     return "\n\n".join(parts) or None
+
+
+def _shown(p, d, limit) -> str:
+    """A definition as text, followed by the recurrences it reads: those are not written out
+    in it (a value carried through a loop is a tensor of its own, `recur(...)`)."""
+    defs = {x.name: x for x in p.defs}
+    lines = [core.print_def(d)[:limit]]
+    for name in dict.fromkeys(core.reads_of(d.body)):
+        if name in defs and isinstance(defs[name].body, core.Scan):
+            lines.append("    where  " + core.print_def(defs[name])[:limit])
+    return "\n".join(lines)
 
 
 def _inlined(p, name, given, depth=6):
@@ -331,12 +407,12 @@ def _inlined(p, name, given, depth=6):
         if isinstance(x, core.Read):
             at = tuple(map(idx, x.idx))
             d = defs.get(x.tensor)
-            if d is None or x.tensor in given or left == 0:
-                return core.Read(x.tensor, at)
+            if d is None or x.tensor in given or left == 0 or isinstance(d.body, core.Scan):
+                return core.Read(x.tensor, at)          # a recurrence is read, not written out
             return expand(d.body, dict(zip(d.vars, at)), left - 1)
         if isinstance(x, core.Reduction):
             v = next(fresh)
-            return type(x)(v, x.size, expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
+            return type(x)(v, core.map_size(x.size, idx), expand(x.body, {**m, x.var: core.IVar(v)}, left), expand(x.init, m, left))
         if isinstance(x, (core.Add, core.Mul)):
             return type(x)(expand(x.a, m, left), expand(x.b, m, left))
         if isinstance(x, core.Neg):
@@ -351,22 +427,17 @@ def _inlined(p, name, given, depth=6):
     return core.Def(d.name, d.vars, d.shape, expand(d.body, {}, depth))
 
 
-def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False, plan=None) -> None:
-    """Install `prog`. On the GPU a candidate runs as `source`, the exact text
-    that was lifted and proved, so the proof covers the run only as far as
-    the front-end reads that text the way NVRTC compiles it. Without `source`
-    (the naive kernels) Lemma prints the CUDA. `cooperative` lets the backend
-    replace a row sum with its own template; it is off for supplied source.
-    `plan` holds the launches a candidate chose for itself."""
+def _install(kernel, prog, where, lines, what, *, source, plan=None) -> None:
+    """Install the proved candidate `prog`. On the GPU it runs as `source`, the exact
+    text the LLM wrote, that was lifted and proved: Lemma has no CUDA of its own to run
+    instead. The proof covers the run only as far as the front-end reads that text the
+    way NVRTC compiles it. `plan` holds the launches a candidate chose for itself."""
     try:
         if where == "gpu":
             launches = {} if plan is None else {"plan": plan}
-            run = gpu.GpuProgram(cuda.emit(prog) if source is None else source, prog, cooperative=cooperative,
-                                 **launches)
+            run = gpu.GpuProgram(source, prog, **launches)
             # A tensor's array is never written after it is made: the same array is the same value.
             run.immutable_inputs = True
-            if run.cooperative_names:
-                lines.append("  cooperative reduction: " + ", ".join(run.cooperative_names))
         else:
             run = lambda inputs: core.run(prog, inputs)
     except Exception as e:                       # a kernel nvrtc will not compile is no kernel
@@ -391,5 +462,5 @@ def _install(kernel, prog, where, lines, what, *, source=None, cooperative=False
                           f"{bad}. The candidate is installed: its proof is about real numbers, not float32.",
                           NumericMismatch, stacklevel=2)
     kernel.executor = run
-    kernel.status = "verified" if prog is not kernel.ir else "reference"
+    kernel.status = "verified"
     kernel.detail = f"{what} on {'the GPU' if where == 'gpu' else 'the reference interpreter'}"

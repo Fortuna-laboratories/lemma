@@ -26,7 +26,9 @@ def test_architecture_trace_and_replay(case):
         check_outputs(compiled(*args), expected, rtol=1e-10, atol=1e-12)
         if seed == 12:
             kernel = compiled.last
-            assert isinstance(compiled.spec, control.Program if case.proposal else core.Program)
+            assert isinstance(compiled.spec, control.Program if case.keeps_loops else core.Program)
+            if case.keeps_loops:              # no candidate exists for it: it runs as written
+                assert compiled.status == "reference"
         else:
             assert compiled.last is kernel
         assert len(compiled.kernels) == 1
@@ -46,7 +48,7 @@ def test_saved_optimizer_cuda_in_default_precision(case, monkeypatch):
 
 @pytest.mark.skipif(not HAVE_BEND, reason="candidate admission requires Bend")
 @pytest.mark.parametrize(("case", "strict"), [
-    *(pytest.param(case, False, id=case.name) for case in CASES),
+    *(pytest.param(case, False, id=case.name) for case in CASES if not case.keeps_loops),
     *(pytest.param(case, True, id=f"{case.name}-strict") for case in HISTORICAL),
 ])
 def test_architecture_candidate_replay(case, strict, monkeypatch):
@@ -60,11 +62,7 @@ def test_architecture_candidate_replay(case, strict, monkeypatch):
         check_outputs(compiled(*args), expected, rtol=2e-6, atol=2e-7)
         assert compiled.status == "verified", compiled.last.detail
         assert compiled.last.executor is not None
-        if case.proposal:
-            assert isinstance(compiled.spec, control.Program)
-            assert compiled.last.relational_candidate is not None
-        else:
-            assert isinstance(compiled.last.candidate, core.Program)
+        assert isinstance(compiled.last.candidate, core.Program)
         if args is initial:
             kernel = compiled.last
         else:

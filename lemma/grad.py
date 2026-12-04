@@ -53,6 +53,8 @@ def adjoints(e: Expr, seed: Expr, binders: tuple, want: set[str], out: list) -> 
     elif isinstance(e, Fn):
         adjoints(e.a, mul(seed, _dfn(e.name, e.a)), binders, want, out)
     elif isinstance(e, Sum):
+        if not isinstance(e.size, int):
+            raise NotImplementedError("the gradient of a sum over a varying number of terms is not supported yet")
         adjoints(e.init, seed, binders, want, out)
         adjoints(e.body, seed, binders + ((e.var, e.size),), want, out)
     elif isinstance(e, Select):
@@ -96,8 +98,9 @@ def _rename(e: Expr, vars: tuple[str, ...]) -> tuple[Expr, tuple[str, ...], dict
     def g(x: Expr) -> Expr:
         if isinstance(x, Sum):
             v = fresh("g")
+            size = core.map_size(x.size, lambda n: core.subst_i(n, m))
             m[x.var] = IVar(v)
-            return Sum(v, x.size, g(x.body), g(x.init))
+            return Sum(v, size, g(x.body), g(x.init))
         if isinstance(x, (Add, Mul)):
             return type(x)(g(x.a), g(x.b))
         if isinstance(x, Neg):

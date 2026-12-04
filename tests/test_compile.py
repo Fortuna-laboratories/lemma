@@ -13,6 +13,7 @@ from lemma import core, nn, optim
 import lemma.nn.functional as F
 
 from conftest import T, close
+from proposal import square_cu
 
 
 @pytest.mark.parametrize("kwargs, missing", [
@@ -325,7 +326,7 @@ def test_each_trace_gets_its_own_cache_directory(rng):
     assert d1 != d2 and os.path.dirname(d1) == cache == os.path.dirname(d2)
     for d in (d1, d2):
         assert os.path.basename(d).startswith("f-")
-        assert {"spec.lm", "spec.cu", "report.txt"} <= set(os.listdir(d))
+        assert {"spec.lm", "report.txt"} <= set(os.listdir(d))
     with open(os.path.join(d2, "spec.lm")) as fh:
         assert fh.read() == f.last.ir.text()
 
@@ -1161,7 +1162,7 @@ def test_last_explicit_submission_wins_when_the_session_ends(monkeypatch, resubm
         assert not workspace and "def square(x):" in prompt
         assert (work.parent.parent / "spec.lm").read_text() in prompt
         directory = work.parent.parent
-        baseline = (directory / "spec.cu").read_text()
+        baseline = square_cu()
         (work / "transcript" / "session.jsonl").write_text("{}\n")
         assert not tools.call("submit_kernel")[0]
         for _ in range(5):
@@ -1193,9 +1194,10 @@ def test_last_explicit_submission_wins_when_the_session_ends(monkeypatch, resubm
         assert compiled.status == "verified"
     assert len(sessions) == 1
     directory = Path(compiled.last.dir)
-    header, _, source = (directory / "candidate.cu").read_text().partition("\n")
-    assert directory / header.removeprefix("// Pi session: ") == sessions[0] / "transcript" / "session.jsonl"
-    assert source == ("// second\n" if resubmit else "") + (directory / "spec.cu").read_text()
+    # The cached text is the submission byte for byte; the session is recorded beside it.
+    assert (directory / "candidate.cu").read_text() == ("// second\n" if resubmit else "") + square_cu()
+    session = (directory / "candidate.session").read_text().strip()
+    assert directory / session == sessions[0] / "transcript" / "session.jsonl"
 
 
 @pytest.mark.parametrize("outcome", ["answer", "failed_check", "passing_check", "timeout"])
@@ -1204,7 +1206,7 @@ def test_agent_exit_without_submission_raises(monkeypatch, outcome):
     from lemma import llm, verify
 
     def agent(work, options, prompt, tools, *, workspace):
-        baseline = (work.parent.parent / "spec.cu").read_text()
+        baseline = square_cu()
         (work / "candidate.cu").write_text(baseline)
         if outcome == "failed_check":
             assert not tools.call("check_kernel", "invalid CUDA")[0]
@@ -1238,14 +1240,14 @@ def test_a_refused_cached_candidate_can_be_repaired(monkeypatch):
 
     def repair(prompt):
         assert "invalid CUDA" in prompt and "rejected by the front-end" in prompt
-        return (directory / "spec.cu").read_text()
+        return square_cu()
 
     supply_agent(monkeypatch, repair)
     monkeypatch.delenv("LEMMA_LLM")
     compiled = lm.compile(square, model="test/model", effort="high")
     close(compiled(T([2.])), [4.])
     assert compiled.status == "verified"
-    assert cached.read_text().startswith("// Pi session:")
+    assert cached.read_text() == square_cu() and (directory / "candidate.session").is_file()
 
 
 SCALE = 2.0
@@ -1323,7 +1325,7 @@ def test_workspace_check_does_not_submit(monkeypatch):
     def agent(work, options, prompt, tools, *, workspace):
         assert workspace and options == llm.Options("test/provider-model", "high", 1000)
         assert "1000 model output tokens" in prompt and "def square(" in (work / "function.py").read_text()
-        (work / "candidate.cu").write_text((work / "spec.cu").read_text())
+        (work / "candidate.cu").write_text(square_cu())
         result = subprocess.run([sys.executable, "check.py"], cwd=work, text=True, capture_output=True)
         assert result.returncode == 0 and "PASS" in result.stdout, result.stderr
 
