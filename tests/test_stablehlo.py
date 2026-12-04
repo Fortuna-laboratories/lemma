@@ -141,6 +141,9 @@ AGREE = {
     "a window at an index": (lambda x, p: lax.gather(
         x, p[:, None], lax.GatherDimensionNumbers(offset_dims=(1,), collapsed_slice_dims=(), start_index_map=(0,)),
         slice_sizes=(2,), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(6), "p": Ix(5, 3)}),
+    "a lookup that collapses an axis no index places": (lambda x, y: lax.gather(
+        x, y[:, None], lax.GatherDimensionNumbers(offset_dims=(1,), collapsed_slice_dims=(0, 1), start_index_map=(1,)),
+        slice_sizes=(1, 1, 4), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(3, 6, 4), "y": Ix(6, 2)}),
     "reduce from a number": (lambda a: lax.reduce(a, np.float32(1.5), lax.add, (1,))
                              + lax.reduce(a, np.float32(0.5), lax.max, (1,)), {"a": R(3, 4)}),
     "a loop that updates a row in place": (
@@ -160,6 +163,19 @@ def test_the_reading_gives_what_xla_gives(name, rng):
     got = core.run(program, data)
     for out, w in zip(spec.outputs, want, strict=True):
         np.testing.assert_allclose(np.asarray(got[out]).reshape(np.shape(w)), np.asarray(w), rtol=2e-5, atol=2e-5)
+
+
+def test_a_loop_that_runs_no_times_leaves_what_it_carries(rng):
+    """JAX folds a loop of no iterations away; here the bound in a lowered loop is set to 0."""
+    fn = lambda s, x: lax.scan(lambda c, xt: (0.5 * c + xt, c + xt), s, x)[0]
+    inputs = {"s": R(3), "x": R(5, 3)}
+    head, rest = text_of(fn, inputs).split("cond {", 1)
+    cond, body = rest.split("} do {", 1)
+    assert "dense<5>" in cond
+    program = stablehlo.lift(head + "cond {" + cond.replace("dense<5>", "dense<0>") + "} do {" + body,
+                             interface(fn, inputs))
+    data = sample(inputs, rng)
+    np.testing.assert_allclose(core.run(program, data)["out0"], data["s"])
 
 
 def test_each_operation_is_one_definition_and_layout_is_free():
@@ -184,6 +200,11 @@ REFUSED = {
                                 {"x": R(6, 4), "y": Ix(6, 3), "v": R(3, 4)}, "only adding and overwriting"),
     "scatter that keeps the larger": (lambda x, y, v: x.at[y].max(v),
                                       {"x": R(6, 4), "y": Ix(6, 3), "v": R(3, 4)}, "only adding and overwriting"),
+    "scatter into an axis no index places": (lambda x, y, v: lax.scatter_add(
+        x, y[:, None], v, lax.ScatterDimensionNumbers(update_window_dims=(1,), inserted_window_dims=(0, 1),
+                                                      scatter_dims_to_operand_dims=(1,)),
+        mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(3, 6, 4), "y": Ix(6, 2), "v": R(2, 4)},
+        "an inserted axis that no index places"),
     "overwrite at several indices": (lambda x, y, v: x.at[y].set(v),
                                      {"x": R(6, 4), "y": Ix(6, 3), "v": R(3, 4)}, "several indices"),
     "an index with no bound": (lambda w, y: w[y], {"w": R(10, 4), "y": Ix(None, 3)}, "give the index input a bound"),

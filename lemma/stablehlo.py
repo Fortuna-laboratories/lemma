@@ -930,6 +930,9 @@ class _Reader:
             elif update.shape[w] != shape[d]:
                 raise Reject("scatter: a window that covers part of an axis")
         _use(start)
+        if any(d not in index_map for d in inserted):
+            # StableHLO writes such an axis at position 0 only; read only axes an index places
+            raise Reject("scatter: an inserted axis that no index places")
         for k, d in enumerate(index_map):
             if d not in inserted and d not in operand_window:
                 raise Reject("scatter: dimension numbers")
