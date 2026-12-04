@@ -230,3 +230,15 @@ def test_a_recurrence_that_steps_otherwise_is_refused(what, wrong, rng, strict):
     assert not np.allclose(core.run(cand, inputs)["out"], core.run(spec, inputs)["out"], atol=1e-4)
     r = prove.check(spec, cand)
     assert not r.ok and r.claim is None
+
+
+def test_blocks_of_a_sum_are_found_inside_a_step_and_never_of_length_zero():
+    """Found by an outside review: `dm_b` was not stated for a sum taken in blocks inside a
+    recurrence's step, and a sum of no terms read at `c * 0 + r` made the claim crash."""
+    from lemma.core import IBin, IConst, Scan, Sum
+    at = (IBin("+", IBin("*", IVar("c"), IConst(2)), IVar("r")),)
+    step = Program([Input("x", (8,))], [Def("s", ("t", "c"), (3, 4), Scan(core.Const(0.0), Sum("r", 2, Read("x", at))))], ["s"])
+    assert prove._block_lengths(step) == {2}
+    none = (IBin("+", IBin("*", IVar("c"), IConst(0)), IVar("r")),)
+    empty = Program([Input("x", (8,))], [Def("a", ("c",), (1,), Sum("r", 0, Read("x", none)))], ["a"])
+    assert prove._block_lengths(empty) == set()

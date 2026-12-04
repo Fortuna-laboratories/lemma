@@ -573,17 +573,21 @@ def _block_lengths(p: Program) -> set[int]:
         return False
 
     def walk(x, sums):
-        if isinstance(x, Read):
+        if isinstance(x, (Read, core.Prev)):
             for b, r in sums:
                 if any(has(i, b, r) for i in x.idx):
                     found.add(b)
+        elif isinstance(x, core.Scan):
+            walk(x.base, sums), walk(x.step, sums)
         elif isinstance(x, (Add, Mul, Select)):
             walk(x.a, sums), walk(x.b, sums)
         elif isinstance(x, (Neg, Fn)):
             walk(x.a, sums)
         elif isinstance(x, core.Reduction):
             walk(x.init, sums)
-            walk(x.body, sums + [(x.size, x.var)] if isinstance(x, Sum) and isinstance(x.size, int) else sums)
+            # a sum of no terms has no blocks: nothing is stated about dividing by 0
+            blocks = isinstance(x, Sum) and isinstance(x.size, int) and x.size > 0
+            walk(x.body, sums + [(x.size, x.var)] if blocks else sums)
 
     for d in p.defs:
         walk(d.body, [])

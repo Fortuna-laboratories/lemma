@@ -261,6 +261,10 @@ class _Lower:
             self.explicit[(picked._v.name, parent.name)] = (_index(position),)
             lengths = {axis: n.replace(scope.var, position) if isinstance(n, Sym) else n
                        for axis, n in value.lengths.items()}
+            if any(not isinstance(n, Sym) and n != parent.shape[a] for a, n in lengths.items()):
+                # at this position the prefix is a fixed number of rows, fewer than the axis
+                # holds: dropping the length would read the rows after them
+                raise Unsupported("a prefix of fixed length read out of a loop")
             self.cache[key] = Ten(picked, {a: n for a, n in lengths.items() if isinstance(n, Sym)})
         return self.cache[key]
 
@@ -348,6 +352,9 @@ class _Lower:
             elif name in inner:
                 inner[name] = _GONE          # any other value carried between iterations is not read here
         inner[s.target] = rows.at(Sym(0, ((scope.var, 1),)))
+        # The list being built grows by a row an iteration. It is read here once, so inside
+        # the body it has no one length or content: reading it there is not read.
+        inner[last.target] = _GONE
         for b in body[:-1]:
             self.bind(b.target, self.expr(b.value, inner), inner)
         value = self.expr(e.args[1], inner)

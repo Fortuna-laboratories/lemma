@@ -1296,8 +1296,9 @@ class _Kernel:
             array.at, array.each = at, each
         self.ranges, self.domain = dict(ranges), list(domain)
         del self.stores[stores:], self.loads[loads:]
-        self.frames = [_Frame(kind, set(local), {k: list(v) for k, v in deltas.items()}, counter,
-                              {k: list(v) for k, v in adds.items()}, set(reads), set(writes), set(carried))
+        self.frames = [_Frame(kind, local=set(local), deltas={k: list(v) for k, v in deltas.items()}, counter=counter,
+                              adds={k: list(v) for k, v in adds.items()}, reads=set(reads), writes=set(writes),
+                              carried=set(carried))
                        for kind, local, deltas, counter, adds, reads, writes, carried in frames]
 
     def _effects(self, body: Node) -> tuple[bool, bool]:

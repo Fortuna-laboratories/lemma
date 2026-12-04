@@ -366,7 +366,15 @@ class _Reader:
             init, _, cond, step, body = kids
             if not init or not cond or not step:
                 self.fail("a for loop needs its initializer, condition and increment")
-            return Node("for", kids=(self.stmt(init), self.value(cond), self.stmt(step), self.stmt(body)))
+            # The condition and the increment run once an iteration; they are read once, as
+            # values. A call there that could store is refused, like one in an arm of `?:`.
+            first = self.stmt(init)
+            self.unsure += 1
+            try:
+                test, advance = self.value(cond), self.stmt(step)
+            finally:
+                self.unsure -= 1
+            return Node("for", kids=(first, test, advance, self.stmt(body)))
         if kind in ("BinaryOperator", "CompoundAssignOperator") and s.get("opcode", "").endswith("="):
             op = s["opcode"]
             if op in ("==", "!=", "<=", ">="):
@@ -419,7 +427,7 @@ class _Reader:
 
     # -- values --------------------------------------------------------------
 
-    unsure = 0      # how many expressions around this one C++ evaluates only on a condition
+    unsure = 0      # how many expressions around this one C++ may evaluate another number of times than once
 
     def maybe(self, e: dict) -> Node:
         """The value of an arm of `?:`, or of the right side of `&&` or `||`."""
@@ -502,9 +510,11 @@ class _Reader:
                 self.fail(f"call of {name}: pass each argument with its parameter's own type (no int/float conversion)")
             if who == "user" and self.unsure and any(v.type.endswith("*") and not v.type.startswith("const ")
                                                      for v in values):
-                # The equations take both arms of `c ? a : b` and both sides of `&&` and `||`
-                # as values. C++ runs only one arm, so a store made there may not happen.
-                self.fail(f"call of {name} where C++ may not evaluate it: it is passed memory it can write")
+                # The equations take both arms of `c ? a : b`, both sides of `&&` and `||`, and
+                # the condition and increment of a loop, as values read once. C++ runs one arm
+                # only, and a loop's header once an iteration: a store made there happens
+                # another number of times than the one the equations assume.
+                self.fail(f"call of {name} where C++ may not evaluate it exactly once: it is passed memory it can write")
             return Node("call", result, name, (Node(who), *values))
         self.fail(f"unsupported expression {kind}")
 

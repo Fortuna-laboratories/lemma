@@ -31,7 +31,7 @@ def kernel(body: str) -> str:
     "float unused = t == 0 ? (t == 0 ? set(a, x[t]) : 0.0f) + 1.0f : 0.0f;\n    ret[t] = a[0];",
 ])
 def test_a_call_that_may_store_where_only_one_arm_runs_is_refused(body):
-    with pytest.raises(clang.Reject, match="may not evaluate"):
+    with pytest.raises(clang.Reject, match="may not evaluate it exactly once"):
         kernels.lift(kernel(body), SPEC)
 
 
@@ -43,3 +43,38 @@ def test_calls_that_cannot_store_there_are_read_as_before(body, want):
     candidate, _ = kernels.lift(kernel(body), SPEC)
     x = np.array([1.0, 2.0, 4.0])
     np.testing.assert_allclose(core.run(candidate, {"x": x})["ret"], want(x))
+
+
+def test_a_call_that_may_store_in_a_loop_header_is_refused():
+    """The condition runs once an iteration. A kernel whose condition added one to an array
+    each time was read as adding one once."""
+    head = ("// lemma: launch kernel grid 1 block 1\n"
+            "__device__ int limit(float *a) { a[0] += 1.0f; return 3; }\n"
+            "__device__ int step(float *a) { a[0] += 1.0f; return 1; }\n"
+            "__global__ void kernel(float *ret, const float *x) {\n    float a[1]; a[0] = 0.0f;\n    float s = 0.0f;\n")
+    for header in ("int t = 0; t < limit(a); t++", "int t = 0; t < 3; t += step(a)"):
+        text = head + f"    for ({header}) {{\n        s += 1.0f;\n        ret[t] = s + a[0];\n    }}\n}}\n"
+        with pytest.raises(clang.Reject, match="may not evaluate it exactly once"):
+            kernels.lift(text, SPEC)
+
+
+def test_a_loop_read_again_keeps_what_it_read_and_wrote_apart():
+    """Reading a loop a second way puts the reader's notes back. They were put back under
+    one another's names, and a later write lost the note that the array had been read:
+    the kernel below was read as storing 2.0, where it stores 3.0."""
+    text = ("// lemma: launch kernel grid 1 block 1\n"
+            "__global__ void kernel(float *ret, const float *x) {\n"
+            "    float a[2]; a[0] = 1.0f; a[1] = 0.0f;\n"
+            "    for (int j = 0; j < 2; j++) {\n        float v = a[0];\n        for (int h = 0; h < 1; h++) {}\n"
+            "        a[j] = v + 1.0f;\n    }\n    ret[0] = a[1];\n}\n")
+    spec = Program([Input("x", (1,))], [Def("ret", ("t",), (1,), Read("x", (IVar("t"),)))], ["ret"])
+    candidate, _ = kernels.lift(text, spec)
+    np.testing.assert_allclose(core.run(candidate, {"x": np.zeros(1)})["ret"], [3.0])
+
+
+def test_a_maximum_over_no_terms_is_its_start_in_the_interpreter():
+    """Row 1 of the recurrence takes a maximum over row-many terms: none at row 0."""
+    from lemma.core import Const, IBin, IConst, Max, Prev, Scan
+    for size in (IVar("t"), IBin("+", IConst(0), IVar("t"))):
+        p = Program([], [Def("s", ("t",), (3,), Scan(Const(1.0), Max("j", size, Const(7.0), Prev(()))))], ["s"])
+        np.testing.assert_allclose(core.run(p, {})["s"], [1.0, 1.0, 7.0])

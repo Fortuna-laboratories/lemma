@@ -700,6 +700,8 @@ def evaluate(d: Def, env: dict[str, np.ndarray], *, xp=np) -> np.ndarray:
             return init + xp.where(counted, r, dtype(0)).sum(axis=0)
         if isinstance(x, Reduction):
             init = g(x.init, depth)
+            if x.size == 0:
+                return init                  # no terms: the body is not evaluated
             saved = ienv.get(x.var)
             ienv[x.var] = xp.arange(x.size, dtype=xp.intp).reshape((x.size,) + (1,) * depth)
             r = xp.asarray(g(x.body, depth + 1), dtype=dtype)

@@ -327,3 +327,41 @@ def test_a_carried_value_read_where_python_reads_it(fn, extra, rng):
     for got, expected in zip(rows, want):
         np.testing.assert_allclose(got, expected.numpy(), rtol=1e-5, atol=1e-6)
     assert program.text().count("recur(") == 1
+
+
+# -- found by an outside review (2026-12-04) --------------------------------------------------------
+def _reads_its_own_list(x, state):
+    out = []
+    for row in x:
+        state = state + x[len(out)]
+        out.append(state)
+    return tuple(out)
+
+
+def _short_prefix_out_of_one_iteration(x, state):
+    tmp = []
+    for t in range(1):
+        state = x[:t + 1] + x[:t + 1]
+        tmp.append(x[t])
+    out = []
+    for row in x:
+        out.append(row + state[-1])
+    return tuple(out)
+
+
+def test_the_list_being_built_is_not_read_inside_its_loop():
+    """The body is read once. The list it appends to has another length at every
+    iteration; it was read as empty, so `x[len(out)]` was x[0] throughout."""
+    x, state = lm.tensor(np.array([1.0, 3.0, 7.0], dtype=np.float32)), lm.tensor(np.float32(0))
+    assert [float(r.numpy()) for r in _reads_its_own_list(x, state)] == [1.0, 4.0, 11.0]
+    with pytest.raises(loops.Unsupported):
+        refused(_reads_its_own_list, x, state)
+
+
+def test_a_prefix_of_fixed_length_is_not_read_out_of_a_loop_as_the_whole_tensor():
+    """After a loop of one iteration `state` is x[:1] + x[:1], one row. Its length was
+    dropped, and `state[-1]` read the last row the tensor behind it holds."""
+    x, state = lm.tensor(np.array([1.0, 3.0, 7.0], dtype=np.float32)), lm.tensor(np.zeros(1, dtype=np.float32))
+    assert [float(r.numpy()) for r in _short_prefix_out_of_one_iteration(x, state)] == [3.0, 5.0, 9.0]
+    with pytest.raises(loops.Unsupported):
+        refused(_short_prefix_out_of_one_iteration, x, state)
