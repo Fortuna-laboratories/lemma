@@ -237,6 +237,17 @@ The models below spend most of their time in matrix products, where cuBLAS and c
 
 But honeslty the numbers don't matter. You are looking at custom-made CUDA kernel vs torch and jax. As models get better lemma will get even faster than jax and torch.
 
+# Vision
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/vision-dark.png">
+    <img src="docs/vision-light.png" alt="A box of Lemma code points down to an LLM, which writes the kernels, the sharding and the schedule. Five arrows lead from the LLM to NVIDIA GPU (tested), AMD GPU, TPU, Apple silicon and many GPUs (all planned)." width="890">
+  </picture>
+</p>
+
+The goal is a hardware-agnostic ML library that runs on any device and any number of devices. The LLM handles the multi-GPU sharding and scheduling, and every kernel is still proved. Today Lemma is tested only on one RTX 5090.
+
 # A self-improving repository
 
 Because parts of Lemma can be proven verifiably correct, we can in principle crowdsource the development of the repo.
