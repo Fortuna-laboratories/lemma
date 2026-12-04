@@ -63,3 +63,13 @@ def test_the_text_is_proved_at_two_tokens(monkeypatch, tmp_path):
     candidate, _ = kernels.lift(open(SHIPPED).read(), spec)
     result = prove.check(spec, candidate)
     assert result.ok and result.claim, result.reason
+
+
+@pytest.mark.parametrize("tokens", [4, 12])
+def test_the_text_with_its_rows_shifted_is_refused(tokens, monkeypatch, tmp_path):
+    """The same tile, each slot holding the next row round: wrong inside the output."""
+    spec = spec_at(tokens, monkeypatch, tmp_path)
+    text = open(SHIPPED).read()
+    assert text.count("int row = (t / 16) % n;") == 1
+    candidate, _ = kernels.lift(text.replace("int row = (t / 16) % n;", "int row = (t / 16 + 1) % n;"), spec)
+    assert not prove.check(spec, candidate).ok

@@ -63,19 +63,21 @@ def test_replay_is_proved_from_prefill_cuda(n, rng, strict):
 
 
 @needs_bend
-def test_the_claim_does_not_mention_the_length(rng, strict):
-    claims = []
+def test_the_programs_in_the_claim_do_not_mention_the_length(rng, strict):
     for n in (5, 8):
         spec, _ = spec_of(n, rng)
         candidate, _ = kernels.lift(saved(n), spec)
-        claims.append(prove.check(spec, candidate).claim)
-    # The two claims differ in one comment, which names the shapes for a reader. What Bend
-    # checks is the same text: the sizes in it are those of the layer, and no row count.
-    stripped = [re.sub(r"^# real inputs.*\n", "", c, flags=re.M) for c in claims]
-    assert claims[0] != claims[1] and stripped[0] == stripped[1]
-    sizes = re.search(r"^# sizes, as K.ISize\{id\}: (.*)$", claims[0], re.M)[1]
-    assert sorted(int(v) for v in re.findall(r"= (\d+)", sizes)) == [1, 8, 16, 32]
-    assert "K.IAdd{K.IVar{" in claims[0]             # a sum whose length is the row it is for
+        claim = prove.check(spec, candidate).claim
+        # The programs hold the sizes of the layer and no row count. The row count enters the
+        # claim only where it says that an output index is inside its axis.
+        sizes = re.search(r"^# sizes, as K.ISize\{id\}: (.*)$", claim, re.M)[1]
+        ids = {int(v): int(k) for k, v in re.findall(r"(\d+)n = (\d+)", sizes)}
+        assert sorted(ids) == sorted({1, 2, 8, 16, 32, n})      # 2 sequences: an output axis too
+        system = claim[claim.index("def system()"):claim.index("law same0")]
+        if n not in (1, 2, 8, 16, 32):
+            assert f"K.ISize{{{ids[n]}n}}" not in system
+        assert f"Nat.is_lt(v0, n({ids[n]}n))" in claim
+        assert "K.IAdd{K.IVar{" in claim                 # a sum whose length is the row it is for
 
 
 def attend(body):

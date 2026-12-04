@@ -106,7 +106,7 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 
 | Proved by Bend | Trusted: code and tools | Not covered |
 |---|---|---|
-| CUDA equations match the spec, allowing reordered sums and fused steps. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
+| CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
 
 

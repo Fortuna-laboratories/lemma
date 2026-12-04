@@ -387,7 +387,7 @@ print(halve_until_small(lm.ones(4)))   # tensor([0.25 0.25 0.25 0.25])
 
 ### One CUDA text for every length
 
-CUDA that names its sizes runs at other shapes than the one it was written at. The text declares `// lemma: size n x 1` (n is the length of axis 1 of the input `x`), its kernels take `int n`, and its launch and shape lines use `n` in place of a number. At a new length Lemma finds the saved text, reads it with the new `n` and proves it again: the same bytes, a few seconds, no LLM. A text with the length written in as a number serves that length only.
+CUDA that names its sizes runs at other shapes than the one it was written at. The text declares `// lemma: size n x 1` (n is the length of axis 1 of the input `x`), its kernels take `int n`, and its launch and shape lines use `n` in place of a number. At a new length Lemma finds the saved text, reads it with the new `n` and proves it again: the same bytes, a few seconds, no LLM. A text with the length written in as a number serves that length only. What Bend proves is that the outputs agree at every index inside them; a text that pads a tile by wrapping rows (`row % n`) is fine, since past the end of an output nothing reads it.
 
 ### A cache that takes one row per call
 

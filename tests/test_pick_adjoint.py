@@ -25,7 +25,7 @@ def _check(scatter, gather):
     width = f"n({em.sid[scatter.input('labels').bound]}n)"
     row = f"~(+j => t({em.tid['direction']}n, [v0, j]))"
     selected = f"t({em.tid['direction']}n, [v0, {label}])"
-    params = ", ".join(laws.params + laws.vars["ret"])
+    params = ", ".join(laws.params + laws.vars["ret"] + [p for p, _ in laws.bounds.get("ret", [])])
     # The upstream cotangent is 1 * seed because the scalar loss sums the rows.
     proof = f"""import Base
 import ./Prelude.bend as P

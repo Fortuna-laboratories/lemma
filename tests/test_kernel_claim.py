@@ -326,3 +326,35 @@ def test_strict_mode_refuses_the_known_unsound_structured_accept(monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     r = prove.check(spec, candidate, invariant=invariant)
     assert not r.ok
+
+
+# -- the claim holds inside the outputs -----------------------------------------------------------
+
+def test_each_output_index_is_stated_below_its_own_axis():
+    """The premise on every index names that axis's size, not another's."""
+    x = Input("x", (3, 5))
+    spec = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, J)), Const(2.0))), inputs=(x,))
+    claim = prove.claim(spec, spec)
+    em = prove._Emitter(spec, spec)
+    for v, size in (("v0", 3), ("v1", 5)):
+        assert f"for +in_{v}: {{Nat.is_lt({v}, n({em.sid[size]}n)) == True{{}} : Bool}}" in claim.text
+    assert claim.inside["same0"] == em.inside(["v0", "v1"], (3, 5))
+
+
+@needs_bend
+def test_a_candidate_wrong_only_at_the_last_element_is_refused():
+    x = Input("x", (3, 5))
+    body = Mul(Read("x", (I, J)), Const(2.0))
+    spec = program(Def("y", ("i", "j"), (3, 5), body), inputs=(x,))
+    last = Select(I, IConst(2), Select(J, IConst(4), Const(0.0), body), body)
+    wrong = program(Def("y", ("i", "j"), (3, 5), last), inputs=(x,))
+    assert not prove.check(spec, wrong).ok
+    # and a remainder that is a no-op everywhere inside the output is accepted
+    wrapped = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, IBin("%", J, IConst(5)))), Const(2.0))),
+                      inputs=(x,))
+    r = prove.check(spec, wrapped)
+    assert r.ok and r.claim, r.reason
+    # one that is not a no-op is refused
+    short = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, IBin("%", J, IConst(3)))), Const(2.0))),
+                    inputs=(x,))
+    assert not prove.check(spec, short).ok

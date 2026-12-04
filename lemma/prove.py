@@ -189,6 +189,8 @@ class _Emitter:
 
     def inside(self, vars, shape) -> list[tuple[str, str]]:
         """For each index variable of an output, the premise that it is inside its axis."""
+        if any(size not in self.sid for size in shape):
+            raise Unsupported(f"an output axis of size {shape} cannot be stated")
         return [(f"in_{v}", f"{{Nat.is_lt({v}, n({_nat(self.sid[size])})) == True{{}} : Bool}}")
                 for v, size in zip(vars, shape, strict=True)]
 
@@ -687,6 +689,8 @@ def _laws(spec, cand, *, cuts=False):
     read = set()
     for d in spec.defs + cand.defs:
         read |= set(core.reads_of(d.body))
+    for body in folded.values():        # a claimed tensor the candidate recomputes is read there
+        read |= set(core.reads_of(body))
     for name in todo:
         d = core.canon(sdefs[name])
         vars[name] = list(d.vars)
