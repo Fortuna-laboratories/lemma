@@ -3,8 +3,9 @@
 `lift` takes CUDA as `clang` read it, with the launches its author asked for,
 and returns the same computation in the core calculus: one definition
 "element [i...] of this buffer equals ..." per stretch of memory a launch
-writes. It is the trusted reading of the candidate, so it refuses whatever it
-cannot account for.
+writes. For pointwise vector launches, Bend compiles the typed tree and
+checks the resulting program. Other launches go through the general reader
+described below. Set LEMMA_VERIFIED_CUDA=1 to require the verified reader.
 
     // lemma: size n x 1                         (optional: n is how long axis 1 of the input x is)
     // lemma: shape h 1 128                      (optional: the layout of private memory)
@@ -157,10 +158,11 @@ What makes the reading sound:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 
 import numpy as np
 
-from . import clang, core, cuda, ipoly
+from . import clang, core, cuda, cuda_lower, cuda_pointwise, ipoly
 from .clang import Node, Reject
 from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
 
@@ -206,6 +208,7 @@ class Plan:
     launches: tuple[Launch, ...]
     buffers: dict[str, int]        # every buffer a launch writes -> its length
     updates: dict = field(default_factory=dict)   # output -> the input whose memory it is, updated in place
+    lowering_proof: cuda_lower.LoweringProof | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -2133,8 +2136,35 @@ class _Kernel:
 
 
 def lift(src: str, spec: Program) -> tuple[Program, Plan]:
-    """Lift CUDA with launch lines into a program with the spec's inputs and outputs."""
-    return _Lift(clang.parse(src), spec).run()
+    """Lift a launch through Bend when covered, or through the general reader."""
+    unit = clang.parse(src)
+    try:
+        return _verified_launch(unit, spec)
+    except cuda_pointwise.Unsupported:
+        if os.environ.get("LEMMA_VERIFIED_CUDA") == "1":
+            raise
+        return _Lift(unit, spec).run()
+
+
+def _verified_launch(unit: clang.Unit, spec: Program) -> tuple[Program, Plan]:
+    kernel = cuda_pointwise.read(unit, spec)
+    program, certificate = cuda_lower.compile_kernel(kernel, spec)
+    launch = Launch(kernel.kernel, kernel.grid, kernel.block, kernel.args)
+    return program, Plan((launch,), {program.outputs[0]: kernel.grid * kernel.block}, lowering_proof=certificate)
+
+
+def lift_verified(src: str, spec: Program) -> tuple[Program, Plan]:
+    """Require Bend to compile the clang tree and prove the resulting candidate."""
+    return _verified_launch(clang.parse(src), spec)
+
+
+def read_candidate(src: str, spec: Program) -> tuple[Program, Plan | None]:
+    """Select the reader for the submitted text in all candidate admission paths."""
+    if has_launches(src):
+        return lift(src, spec)
+    if os.environ.get("LEMMA_VERIFIED_CUDA") == "1":
+        raise Reject("verified CUDA lowering requires an explicit launch")
+    return cuda.lift(src, spec), None
 
 
 def has_launches(src: str) -> bool:

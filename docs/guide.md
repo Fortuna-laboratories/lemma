@@ -58,6 +58,7 @@ This needs no GPU. Without CUDA (or with `LEMMA_DEVICE=cpu`) every compiled func
 | Variable | Effect |
 |---|---|
 | `LEMMA_DEVICE=cpu` | never use the GPU |
+| `LEMMA_VERIFIED_CUDA=1` | require the Bend CUDA-to-IR proof for every admitted candidate ([supported launch](flat-compilation.md#verified-cuda-lowering)) |
 | `LEMMA_LLM=0` | never ask the LLM for CUDA; use cached candidates or the reference interpreter |
 | `LEMMA_QUIET=1` | don't print the one-line `lemma: step: verified (...)` status |
 

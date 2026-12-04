@@ -7,7 +7,7 @@ import statistics
 import sys
 import time
 
-from . import cuda, gpu, kernels, llm, prove, verify
+from . import gpu, kernels, llm, prove, verify
 
 
 def propose(directory, options, fn, kernel, refused=None):
@@ -21,7 +21,8 @@ def propose(directory, options, fn, kernel, refused=None):
             (work / "candidate.cu").write_text(refused[0])
         with (work / "trace.pkl").open("wb") as file:
             pickle.dump((spec, first), file, protocol=pickle.HIGHEST_PROTOCOL)
-        settings = {key: os.environ[key] for key in ("LEMMA_DEVICE", "LEMMA_DTYPE", "LEMMA_BEND", "LEMMA_STRICT")
+        settings = {key: os.environ[key] for key in ("LEMMA_DEVICE", "LEMMA_DTYPE", "LEMMA_BEND", "LEMMA_STRICT",
+                                                      "LEMMA_VERIFIED_CUDA")
                     if key in os.environ}
         (work / "check.py").write_text(
             "import os, sys\n"
@@ -32,6 +33,10 @@ def propose(directory, options, fn, kernel, refused=None):
 
     workspace = os.environ.get("LEMMA_PI_WORKSPACE") == "1"
     prompt = llm._instructions()
+    if os.environ.get("LEMMA_VERIFIED_CUDA") == "1":
+        prompt += ("\nThe verified CUDA frontend accepts one exact 1-D launch with one thread per vector element. "
+                   "Use int i = blockIdx.x * blockDim.x + threadIdx.x and assign output[i] once, using "
+                   "same-index const float input reads, +, -, or *. The grid and block sizes must be literals.\n")
     if getattr(kernel, "rows", None) is not None:
         prompt += llm.LOOPS
     if workspace:
@@ -72,10 +77,7 @@ def check_source(spec, first, src):
     from . import core
 
     inputs, expected = first
-    if kernels.has_launches(src):
-        cand, plan = kernels.lift(src, spec)
-    else:
-        cand, plan = cuda.lift(src, spec), None
+    cand, plan = kernels.read_candidate(src, spec)
     result = prove.check(spec, cand)
     if not result.ok:
         raise ValueError(f"candidate not proven: {result.reason}\n{verify._explain(spec, cand, result) or ''}")

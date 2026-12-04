@@ -67,12 +67,12 @@ Both sides are translated into the same small language, the **IR**. An IR progra
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.png">
-    <img src="docs/ir-translation-light.png" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
+    <img src="docs/ir-translation-light.png" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and the general CUDA reader turns the tree into IR. Bend proves the two IRs equal." width="890">
   </picture>
 </p>
 
 - **Your Lemma code** becomes IR through Lemma's own naive lowering.
-- **The LLM's CUDA** is parsed by [clang](https://clang.llvm.org/), the usual C/CUDA front end. Here it compiles nothing, it only builds a syntax tree. A small *lifter* (about 1,800 lines of Python) then reads that tree and writes the IR.
+- **The LLM's CUDA** is parsed by [clang](https://clang.llvm.org/), the usual C/CUDA front end. Here it compiles nothing, it only builds a syntax tree. Bend compiles pointwise vector launches from that tree and proves the lowering sound. The general reader in Python handles the rest. Set `LEMMA_VERIFIED_CUDA=1` to require the Bend frontend. [Supported CUDA and proof replay](docs/flat-compilation.md#verified-cuda-lowering)
 - The **Bend** verifier proves that the two IRs are equal.
 
 ### What is verifiably correct
@@ -90,7 +90,7 @@ So:
 Being able to verify instead of having to "trust" is quite awesome, but some other parts of the code need to be trusted
 
 ### What is trusted
-Right now we have to trust that both the compilation to the IR are correct
+The diagram shows the trust boundary for the general CUDA reader. Pointwise vector launches also carry a proof of the CUDA-to-IR translation.
 
 <p align="center">
   <picture>
@@ -99,14 +99,14 @@ Right now we have to trust that both the compilation to the IR are correct
   </picture>
 </p>
 
-Bend never sees the CUDA itself. It sees the equations the lifter read from it, so:
+The two CUDA paths share clang’s parser and the runtime that binds buffers and launches kernels.
 
-- **If the CUDA -> IR compiler makes a mistake**, for this to happen there must be a mistake in the clang compiler or in the ~1800 lines of python code lifter
+- **CUDA → IR.** For the verified fragment, Bend checks the reified clang tree against the IR used for admission. For other kernels, the equations produced by the Python reader are trusted.
 - **If the Lemma -> IR compiler makes a mistake**, however this step is kept deliberately naive: each Lemma operation is written straight down as its own equation, with no optimisation and no clever rewriting, so it is short and easy to check by hand.
 
 | Proved by Bend | Trusted: code and tools | Not covered |
 |---|---|---|
-| CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
+| CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, AST serialization, the general Python CUDA reader, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
 ### Reviewing a PR that contains Pi's CUDA
 
@@ -249,7 +249,7 @@ Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with prof
 
 ## Open problems
 
-- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,800 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
+- Extend the verified CUDA frontend beyond pointwise vector launches. Reductions, shared memory, barriers and recurrences still use the Python reader in `lemma/kernels.py`.
 - Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: the prover knows that a number is its quotient times the divisor plus its remainder, and little else about them.
 - Verified autodiff, the rest of it. The reverse rules and the one-axis scatter are proved once for every expression without a maximum ([what is proved and what is trusted](docs/verification-boundaries.md)); still open is one theorem for the composition over a whole program, and for reads at computed indices.
 - Above the kernel: fusion across ops and memory planning.

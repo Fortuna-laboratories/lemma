@@ -311,24 +311,27 @@ _PROVED: dict = {}
 
 def _candidate(kernel, d, src, device, lines) -> str | None:
     spec = kernel.ir
-    plan = None
+    for name in ("CUDA-LOWERING.bend", "CUDA-VECTOR.bend"):
+        Path(d, name).unlink(missing_ok=True)
     try:
-        if kernels.has_launches(src):
-            # The candidate states its own launches: read it with clang.
-            cand, plan = kernels.lift(src, spec)
-        else:
-            cand = cuda.lift(src, spec)
+        cand, plan = kernels.read_candidate(src, spec)
     except cuda.Reject as e:
         kernel.status, kernel.detail = "reference", f"candidate rejected by the front-end: {e}"
         return
     launches = len(plan.launches) if plan else len(cand.defs)
+    if plan and plan.lowering_proof:
+        lines.append("CUDA lowering: Bend checked the clang body against the candidate IR")
+    else:
+        lines.append("CUDA lowering: trusted CUDA reader")
     lines.append(f"candidate: {len(cand.defs)} tensors in {launches} launches, cost {core.cost(cand):,} scalar ops")
     try:
         l = prove.laws(spec, cand)
     except prove.Unsupported as e:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
         return
-    pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
+    pair = (tuple(spec.inputs), tuple(spec.defs), tuple(spec.outputs),
+            tuple(cand.inputs), tuple(cand.defs), tuple(cand.outputs),
+            prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
     r = _PROVED.get(pair)
     if r is None:
         r = prove.check(spec, cand)
@@ -355,6 +358,8 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         return
     lines.append(f"  bend: {r.reason}")
     _write(os.path.join(d, "CLAIM.bend"), r.claim)      # the statement Bend checked, for a reader
+    if plan and plan.lowering_proof:
+        plan.lowering_proof.save(Path(d), src)
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)

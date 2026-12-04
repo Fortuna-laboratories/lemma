@@ -357,7 +357,10 @@ class Compiled:
         tensors = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)]
         # which handles hold the very same value: a trace would merge them into one input
         held = [id(v._v) for _, v in tensors] + [id(c._v) for _, c in cells]
-        key = (core.real_dtype(), tuple((n, v.shape, v.kind) for n, v in tensors), settings, tuple(held.index(h) for h in held))
+        # A caller switching to mandatory Bend lowering must re-admit cached CUDA
+        # before reusing a compiled executor. The on-disk candidate stays at its IR key.
+        key = (core.real_dtype(), tuple((n, v.shape, v.kind) for n, v in tensors), settings,
+               tuple(held.index(h) for h in held), os.environ.get("LEMMA_VERIFIED_CUDA") == "1")
         for _, c in cells:
             if c.is_param and c.grad is not None:
                 raise RuntimeError(

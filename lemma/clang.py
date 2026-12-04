@@ -335,6 +335,10 @@ class _Reader:
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
+                # Some attributes add implicit arguments to the launch ABI. The
+                # library reports unknown attributes with the cursor's *_ATTR kind.
+                if any(child.get("kind", "").endswith(("Attr", "_ATTR")) for child in k.get("inner", [])):
+                    self.fail(f"unsupported attribute on parameter {k['name']}")
                 params.append(Node("param", _ctype(k["type"]["qualType"], self.who), self.name(k)))
             elif k.get("kind") == "CompoundStmt":
                 body = self.stmt(k)

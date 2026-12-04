@@ -105,12 +105,12 @@ _EVAL_INT, _EVAL_FLOAT = 1, 2                     # CXEval_Int, CXEval_Float
 class _Walk:
     def __init__(self, ci, c):
         self.ci, self.c = ci, c
+        self.declarations = {}
 
-    @staticmethod
-    def _id(cursor) -> str:
-        """One name per declaration: where its first declaration starts."""
-        d = cursor.canonical
-        return f"{d.location.file}:{d.location.offset}:{d.kind.name}"
+    def _id(self, cursor) -> str:
+        """Two declarations from one macro expansion can share a source location.
+        Intern canonical cursors by clang's own declaration identity instead."""
+        return self.declarations.setdefault(cursor.canonical, str(len(self.declarations)))
 
     def _string(self, s) -> str:
         return self.ci._CXString.from_result(s)
