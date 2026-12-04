@@ -38,6 +38,15 @@ export default function (pi: ExtensionAPI) {
             return call(ctx, "submit_kernel");
         },
     });
+    pi.registerTool({
+        name: "propose_proof", label: "Propose proof",
+        description: "Materialize Lemma's editable Tier 1 prover files in .lemma/prover/ and enable them for this session when a valid kernel hits a verifier false negative. Overlay Python runs in an isolated subprocess while the parent TCB builds CLAIM.bend and runs Bend.",
+        parameters: Type.Object({ overwrite: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+        executionMode: "sequential",
+        async execute(_id, { overwrite }, _signal, _update, ctx) {
+            return call(ctx, "propose_proof", JSON.stringify({ overwrite: Boolean(overwrite) }));
+        },
+    });
     pi.on("turn_end", (event, ctx) => {
         if (!budget || event.message.role !== "assistant") return;
         const used = event.message.usage.output;

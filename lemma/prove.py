@@ -86,7 +86,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from . import control, core
+from . import control, core, prover_overlay
+from .prover_overlay import propose_proof  # noqa: F401
 from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Mul, Neg, Program,
                    Read, Select, Sum)
 
@@ -1167,12 +1168,19 @@ def check_generated(filename, source, dependencies, bend, timeout):
     return result.returncode == 0 and "ALL PROOFS CHECK" in log and "SOME PROOFS FAIL" not in log, log
 
 
+_LAWS_IMPORTS = {"import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem"}
 _ALLOWED_IMPORTS = {"import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L"}
+_GLUE_IMPORTS = {
+    "import Base", "import ./Prelude.bend as P", "import ./Kernel.bend as K",
+    "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L",
+    "import ./PROOF.bend as Pf", "import ./CLAIM.bend as C",
+}
+_FORBIDDEN_BEND = re.compile(r"\b(trust|admit|axiom|postulate)\b")
 
 
-def screen(proof: str, allowed=None, needs="import ./LAWS.bend as L") -> str | None:
-    """Refuse a proof file that could pass without proving: open goals,
-    unchecked recursion, foreign code, or imports of anything but the laws."""
+def screen(proof: str, allowed=None, needs: str | None = "import ./LAWS.bend as L") -> str | None:
+    """Refuse a Bend file that could pass without proving: open goals,
+    unchecked recursion, axioms, foreign code, or unexpected imports."""
     allowed = _ALLOWED_IMPORTS if allowed is None else allowed
     code = "\n".join(line.split("#", 1)[0] for line in proof.splitlines())
     if "?" in code:
@@ -1183,13 +1191,16 @@ def screen(proof: str, allowed=None, needs="import ./LAWS.bend as L") -> str | N
         return "the proof contains string or foreign-import syntax"
     if re.search(r"\bdef\s+[Mm]ain\b", code) or re.search(r"\bdo\s", code) or re.search(r"\bIO\b", code):
         return "the proof defines a main or uses IO; a proof only proves"
+    m = _FORBIDDEN_BEND.search(code)
+    if m:
+        return f"the proof uses forbidden keyword `{m.group(1)}`"
     for line in code.splitlines():
         s = " ".join(line.split())
         if s.startswith("import") and s not in allowed:
             return f"the proof may not `{s}`"
         if re.match(r"\s*(law|type)\b", line):
             pass   # helper laws and types are fine: they are checked like everything else
-    if needs not in {" ".join(l.split()) for l in code.splitlines()}:
+    if needs is not None and needs not in {" ".join(l.split()) for l in code.splitlines()}:
         return f"the proof does not {needs}"
     return None
 
@@ -1208,6 +1219,50 @@ def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
     result = _checked(obligations, generated, lemmas, timeout, (spec, cand), cuts)
     if result.ok:
         result.certificate = generated
+    elif result.reason == "bend rejected the proof":
+        location = re.search(r"^Location: L\.(\w+)\s*$", result.output, re.M)
+        if location and location[1] in result.laws:
+            result.reason += f" of {location[1]}"
+    return result
+
+
+def _overlay_laws_obj(data: dict) -> Laws | None:
+    if not isinstance(data.get("laws_text"), str):
+        return None
+    raw_bounds = data.get("bounds") or {}
+    bounds = {k: [(a, b) for a, b in v] for k, v in raw_bounds.items()}
+    return Laws(
+        text=data["laws_text"],
+        names=list(data.get("names") or []),
+        identical=list(data.get("identical") or []),
+        params=list(data.get("params") or []),
+        vars={k: list(v) for k, v in (data.get("vars") or {}).items()},
+        proof_header=str(data.get("proof_header") or ""),
+        bounds=bounds,
+        binders={k: list(v) for k, v in (data.get("binders") or {}).items()},
+    )
+
+
+def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *, proof=None, bounded=True) -> Result:
+    """Run Tier 1 overlay Python in an isolated child process and check the returned
+    Bend files against the parent's own trusted CLAIM.bend."""
+    data = prover_overlay.run_flat_prover(
+        overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded
+    )
+    l = _overlay_laws_obj(data)
+    if not data.get("ok") or l is None:
+        return Result(
+            False,
+            str(data.get("reason") or "overlay prover failed"),
+            l.names if l else [],
+            l.identical if l else [],
+            obligations=l,
+        )
+    proof_text = str(data.get("proof_text") or "")
+    glue_text = str(data.get("glue_text") or "")
+    result = _checked(l, proof_text, lemmas, timeout, (spec, cand), cuts, glue_text=glue_text)
+    if result.ok and l.names:
+        result.certificate = proof_text
     elif result.reason == "bend rejected the proof":
         location = re.search(r"^Location: L\.(\w+)\s*$", result.output, re.M)
         if location and location[1] in result.laws:
@@ -1288,9 +1343,43 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
 
     try:
         spec, cand = _proof_programs(spec, cand)
-        public = _laws(spec, cand)
         private = {d.name for d in spec.defs} - set(spec.outputs)
         has_cuts = any(d.name in private for d in cand.defs)
+        overlay = prover_overlay.prover_dir()
+        if overlay is not None:
+            _claim(spec, cand)  # validate trusted claim in parent before invoking overlay
+            deadline = time.monotonic() + timeout
+
+            def remaining():
+                return max(0.0, deadline - time.monotonic())
+
+            if proof is not None:
+                if proof.startswith(pointwise.MARK):
+                    return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
+                cuts_modes = (True,) if proof.startswith(_CUTS_MARK) else ((False, True) if has_cuts else (False,))
+                first = None
+                for bounded in (True, False):
+                    for cuts in cuts_modes:
+                        verdict = _symbolic_overlay(
+                            overlay, spec, cand, cuts, lemmas, remaining(), proof=proof, bounded=bounded
+                        )
+                        if verdict.ok or verdict.reason == "bend timed out":
+                            return verdict
+                        if first is None:
+                            first = verdict
+                            if first.reason != "bend rejected the proof":
+                                return first
+                return first
+            result = _symbolic_overlay(overlay, spec, cand, False, lemmas, remaining())
+            if result.ok or result.reason in ("bend is not installed", "bend timed out"):
+                return result
+            if has_cuts:
+                modular = _symbolic_overlay(overlay, spec, cand, True, lemmas, remaining())
+                if modular.ok:
+                    return modular
+            return result
+
+        public = _laws(spec, cand)
         if proof is not None:
             if proof.startswith(pointwise.MARK):
                 return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
@@ -1354,16 +1443,27 @@ def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600)
     except source.Unsupported as e:
         return Result(False, f"unsupported: {e}") if replay else None
     if not replay:
-        try:
-            proof = ROW_MARK + loop_glue.derive(stated, hints)
-        except (source.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError):
-            return None
+        overlay = prover_overlay.prover_dir()
+        if overlay is not None:
+            data = prover_overlay.run_row_loop_prover(overlay, stated, hints, timeout=timeout)
+            if not data.get("ok"):
+                return None
+            proof = str(data.get("glue_text") or "")
+        else:
+            try:
+                proof = ROW_MARK + loop_glue.derive(stated, hints)
+            except (source.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError):
+                return None
     bad = screen(proof, _ROW_IMPORTS, "import ./CLAIM.bend as C")
     if bad or bend_binary() is None:
         return Result(False, bad or "bend is not installed") if replay else None
     files = {"CLAIM.bend": stated.text, "GLUE.bend": proof}
     for name in _ROW_LIBRARIES:
-        with open(os.path.join(HERE, "bend", name)) as f:
+        try:
+            lib_path = prover_overlay.bend_library_path(name)
+        except ValueError as e:
+            return Result(False, str(e), [stated.law])
+        with open(lib_path) as f:
             files[name] = f.read()
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
         for name, text in files.items():
@@ -1391,7 +1491,7 @@ def _bend(tmp, entry, timeout):
 _STUB = "import Base\nimport ./LAWS.bend as L\n"
 
 
-def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Result:
+def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False, *, glue_text: str | None = None) -> Result:
     """Accept only on Bend's word.
 
     With `pair`, the two programs: Bend must derive their claim (`claim`) from
@@ -1401,41 +1501,58 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Res
     answers for what they mean.
     """
     stated = _claim(*pair) if pair else None
+    if glue_text is not None:
+        bad_laws = screen(l.text, _LAWS_IMPORTS, needs=None)
+        if bad_laws:
+            return Result(False, f"LAWS.bend rejected: {bad_laws}", l.names, l.identical, obligations=l)
     if l.names:
         if not proof.strip():
-            return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical)
+            return Result(False, f"no PROOF.bend ({len(l.names)} laws to prove)", l.names, l.identical, obligations=l)
         bad = screen(proof)
         if bad:
-            return Result(False, bad, l.names, l.identical)
+            return Result(False, bad, l.names, l.identical, obligations=l)
         defined = set(re.findall(r"^def L\.(\w+)\(", proof, re.M))
         missing = [n for n in l.names if n not in defined]
         if missing:
-            return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical)
+            return Result(False, f"no proof of {', '.join(missing)}", l.names, l.identical, obligations=l)
     elif not pair:
         return Result(False, "nothing to check", [], l.identical)
     files = {"LAWS.bend": l.text, "PROOF.bend": proof if l.names else _STUB}
     entry = "PROOF.bend"
     if pair:
-        from . import glue
+        if glue_text is None:
+            from . import glue
+            derived = glue.flat(*pair, l, stated, cuts=cuts)
+        else:
+            derived = glue_text
         files["CLAIM.bend"] = stated.text
-        files["GLUE.bend"] = glue.flat(*pair, l, stated, cuts=cuts)
+        files["GLUE.bend"] = derived
         entry = "GLUE.bend"
         # Bend checks the entry file and what it imports. The derivation is not trusted, so
-        # that it imports the claim and proves each of its laws is checked here: a law of
-        # CLAIM.bend with no definition in the entry would not be checked at all.
-        derived = files["GLUE.bend"]
+        # screen it and verify that it imports the claim and proves each of its laws: a law
+        # of CLAIM.bend with no definition in the entry would not be checked at all.
         if not re.search(r"^import \./CLAIM\.bend as C$", derived, re.M):
-            return Result(False, "the derivation does not import the claim", l.names, l.identical)
+            return Result(False, "the derivation does not import the claim", l.names, l.identical, obligations=l)
+        bad_glue = screen(derived, _GLUE_IMPORTS, needs="import ./CLAIM.bend as C")
+        if bad_glue:
+            return Result(False, f"GLUE.bend rejected: {bad_glue}", l.names, l.identical, obligations=l)
         proved = set(re.findall(r"^def C\.(\w+)\(", derived, re.M))
         if not stated.names or any(law not in proved for law in stated.names):
-            return Result(False, "the derivation does not prove every law of the claim", l.names, l.identical)
+            return Result(False, "the derivation does not prove every law of the claim", l.names, l.identical, obligations=l)
     if bend_binary() is None:
         return Result(False, "bend is not installed", l.names, l.identical)
+    if lemmas is None:
+        try:
+            lemmas_path = prover_overlay.bend_library_path("Lemmas.bend")
+        except ValueError as e:
+            return Result(False, str(e), l.names, l.identical, obligations=l)
+    else:
+        lemmas_path = None
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
         for name in ("Prelude.bend", "Kernel.bend"):
             shutil.copy(os.path.join(HERE, "bend", name), tmp)
         if lemmas is None:
-            shutil.copy(os.path.join(HERE, "bend", "Lemmas.bend"), tmp)
+            shutil.copy(lemmas_path, os.path.join(tmp, "Lemmas.bend"))
         else:
             files["Lemmas.bend"] = lemmas
         for name, text in files.items():

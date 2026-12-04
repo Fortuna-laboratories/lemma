@@ -1,0 +1,72 @@
+# Contributing to Lemma
+
+Lemma's quality is mainly bottlenecked by **false negatives** in the verifier: valid, equivalent CUDA kernels or IR rewrites that the prover cannot yet prove.
+
+Because Lemma separates **untrusted proof search** from the **Trusted Computing Base (TCB)**, fixes to the untrusted prover layer are verified mechanically by Bend in CI and fast-tracked for maintainer review.
+
+---
+
+## Two-tier PR system
+
+### Tier 1 — Untrusted prover, Bend lemmas, and false-negative tests (fast-track)
+
+A PR is classified as **Tier 1** if it touches **only** these paths:
+
+- Proof search & certificate generation:
+  - `lemma/algebra.py`
+  - `lemma/autoprove.py`
+  - `lemma/glue.py`
+  - `lemma/loop_glue.py`
+  - `lemma/normal.py`
+  - `lemma/recur.py`
+  - `lemma/sumproof.py`
+- Proved Bend lemma libraries (checked with `bend --check-only`, no axioms or holes):
+  - `lemma/bend/Lemmas.bend`
+  - `lemma/bend/LoopLemmas.bend`
+- False-negative regression tests and CUDA fixtures:
+  - `tests/false_negatives/**/*.py`
+  - `tests/false_negatives/**/*.cu`
+
+**Why Tier 1 PRs are fast-tracked:**
+1. The claim (`prove.claim` / `loop_claim.claim`) and Bend's checker (`bend --check-only`) live in Tier 2 and cannot be modified by a Tier 1 PR.
+2. CI runs `scripts/check_tier1_pr.py` from the unmodified `main` branch to verify the file allowlist, check Bend lemma files for holes/axioms, and statically audit Tier 1 Python files against unsafe I/O, dynamic execution, or TCB monkey-patching.
+3. CI runs the strict Bend soundness & prover suite (`LEMMA_STRICT=1`), followed by `tests/false_negatives` in an isolated process.
+4. Any Tier 1 prover/lemma PR must include at least one regression test (`.py`) in `tests/false_negatives/` asserting `result.ok` and `result.claim`.
+
+When all checks pass, CI labels the PR `tier-1-verified` and pings the maintainer for quick review and merge.
+
+### Tier 2 — Trusted Computing Base (maintainer review required)
+
+Everything else is **Tier 2**, including:
+- `lemma/prove.py`, `lemma/loop_claim.py`, `lemma/verify.py`, `lemma/prover_overlay.py` (claim generation, axioms, admission gate)
+- `lemma/kernels.py`, `lemma/cuda.py`, `lemma/clang.py`, `lemma/libclang_tree.py`, `lemma/ipoly.py` (CUDA lifter and bounds checking)
+- `lemma/bend/Kernel.bend`, `lemma/bend/Prelude.bend`, `lemma/bend/Loop.bend` (trusted semantics)
+- `lemma/core.py`, `lemma/gpu.py`, `lemma/compiler.py`, `lemma/grad.py`, `lemma/llm.py`, `lemma/agent_workspace.py`, `lemma/kernel_tools.ts`
+- `scripts/check_tier1_pr.py` and `.github/`
+
+Bugs in Tier 2 can introduce **false positives** (soundness bugs), so Tier 2 PRs always require manual maintainer review. See [docs/verification-boundaries.md](docs/verification-boundaries.md) for the full list of what is proved vs. trusted.
+
+---
+
+## How to submit a false-negative fix
+
+1. Reproduce the false negative as a minimal `(spec, candidate)` or lifted-CUDA test in `tests/false_negatives/test_<name>.py` (or un-`xfail` an existing case in `tests/false_negatives/`, such as `test_astra_cumsum.py`, `test_carried_prefix.py`, or `test_sums_and_maxima.py`).
+2. Improve proof search in one of the Tier 1 Python modules and/or add proved lemmas to `lemma/bend/Lemmas.bend` or `lemma/bend/LoopLemmas.bend`.
+   - If you fixed it locally via `.lemma/prover/` (`lemma.propose_proof()`), run `python -m lemma.prover_overlay --diff` to export the patch.
+3. Verify locally:
+   ```bash
+   python scripts/check_tier1_pr.py --base origin/main
+   LEMMA_STRICT=1 PYTHONPATH=. pytest \
+     tests/test_tier1_pr_checker.py tests/test_prover_overlay.py \
+     tests/test_kernel_claim.py tests/test_loop_claim.py \
+     tests/test_autoprove.py tests/test_normal.py tests/test_prove.py \
+     tests/test_fold_soundness.py tests/test_recurrence.py \
+     tests/test_kernel_recurrence.py tests/test_tiled_prefix.py \
+     tests/test_varying_sums.py tests/test_carried_loop.py -q
+   LEMMA_STRICT=1 PYTHONPATH=. pytest tests/false_negatives -q
+   ```
+4. Open a PR against `main` on [Fortuna-laboratories/lemma](https://github.com/Fortuna-laboratories/lemma).
+
+## Reporting a false negative without a fix
+
+If you hit a false negative (a fast, numerically matching CUDA kernel that Lemma rejects) and don't have a prover fix yet, open an issue with the generated `.lemma/<fn>-<hash>/spec.lm`, `rejected-1.cu` (or the candidate `.cu`), and `report.txt`. That gives contributors and coding agents a concrete target for a Tier 1 PR.
