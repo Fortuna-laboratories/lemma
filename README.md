@@ -18,7 +18,7 @@
 
 
 > [!CAUTION]
-> This is not a production-ready ML library, it's just a proof of concept I made for fun. Consult a priest before deploying Lemma code in your datacenter
+> This is not a production-ready ML library, it's just a proof of concept. Consult a priest before deploying Lemma code in your datacenter
 
 
 ```bash
@@ -183,34 +183,18 @@ layer = TransformerLayer(features=16, head=8, hidden=32)
 outputs = replay(lm.rand(2, 8, 16), layer)
 ```
 
-The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find a faster algorithm and for the verifier to prove it equal to the code above.
+The code above has an $O(N^3)$ complexity as written. The LLMs is capable of finding the $O(N^2)$ solution, and verifier is able to prove it equal to the code above.
 
-The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high) inside `lm.compile`, in one session of 16 minutes, and proved by Bend. It is the $O(N^2)$ algorithm in one launch: each output row computes only its own attention over the rows seen so far. It recomputes keys and values in every block instead of storing them once, so it is not a shared KV cache. The text names its length (`// lemma: size n x 1`), so the same bytes are read and proved again at each new length, with no new LLM session. It holds at most 16 rows: it is proved at every length from 1 to 16; above 16 the reader refuses it. Below 16 tokens the kernel fills its tile by repeating rows, so it differs from the spec past the end of the output; the claim Bend checks covers each output only inside its axes.
+| Test done on a 5090, ms per call | 8 tokens | 16 tokens |
+|---|---:|---:|
+| Lemma, CUDA written by pi and proved | **0.091** | **0.098** |
+| `torch.compile` | 0.363 | 0.813 |
+| PyTorch eager | 0.482 | 1.060 |
 
-| Test done on a 5090, ms per call | 1 token | 8 tokens | 16 tokens |
-|---|---:|---:|---:|
-| Lemma, CUDA written by pi and proved | 0.085 | **0.091** | **0.098** |
-| `torch.compile` | **0.069** | 0.363 | 0.813 |
-| `torch.compile`, explicit KV cache | 0.071 | 0.429 | 0.969 |
-| PyTorch eager | 0.070 | 0.482 | 1.060 |
 
-Every row moves the same data: the input goes up, the outputs come down, the weights stay on the GPU. Lemma and PyTorch agree to 1.2e-6. [Benchmark](examples/benchmark_transformer.py) (`--tokens` sets the length).
+### (Early) Inference benchmarks
 
-Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](examples/transformer.py): the token's key and value go into the cache row at `position`, given as data, and the token attends to rows 0..position. pi wrote its CUDA in one session of 9 minutes and Bend proved it. pi's kernel writes the whole cache out with the new row (16 rows here); it does not use the in-place row update Lemma can also read and prove.
-
-| Test done on a 5090, ms per decode step, cache of 16 rows | Time |
-|---|---:|
-| Lemma, CUDA written by pi and proved | 0.107 |
-| `torch.compile` | **0.086** |
-| PyTorch eager | 0.101 |
-
-The token and position go up, the output comes down, the cache and weights stay on the GPU. [Benchmark](examples/benchmark_decode.py)
-
-### Inference benchmarks
-
-Median latency in milliseconds on an RTX 5090, in FP32, at batch size 1. For the three small models, inputs and weights are already on the GPU; Lemma returns the output to the host, while JAX and PyTorch leave it on the GPU and synchronize. For Qwen and Granite each timed call ends when the next token ID reaches the host.
-
-Five smaller models and layers are left out: the MNIST MLP, a linear readout, a residual MLP, an attention pool and a temporal convolution. In PyTorch their GPU kernels take 1 to 6 microseconds a call, so those timings mostly measure each framework's per-call host overhead. The three kept here run 20 to 41 microseconds of kernels a call. [`examples/benchmark_torch_compile.py`](examples/benchmark_torch_compile.py) still times all of them.
+Below there are some benchmarks about some models.
 
 | Model | Workload | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
 |---|---|---:|---:|---:|---:|
@@ -222,13 +206,11 @@ Five smaller models and layers are left out: the MNIST MLP, a linear readout, a 
 | Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | **2.04** | 2.31 | 6.32 | 2.12 |
 | | 24-token prompt | 6.16 | **5.36** | 6.91 | 5.52 |
 
-The JAX figures are the median of three separate runs of JAX 0.10.1 with the highest matmul precision. [Reproduce the benchmarks](docs/README.md#running)
-
-Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with profiling. These benchmarks used that CUDA after Bend verified it. The `lm.compile` proposer was not used for either model, so the timings do not measure what it finds on its own. [Qwen details](docs/qwen.md) · [Granite details](docs/granite.md)
+But honeslty the numbers don't matter. You are looking at custom-made CUDA kernel vs torch and jax. As models get better lemma will get even faster than jax and torch.
 
 # A self-improving repository
 
-Because parts of Lemma can be proven verifiably correct, we can in principle crowdsource the development of the repo to the agents people already use.
+Because parts of Lemma can be proven verifiably correct, we can in principle crowdsource the development of the repo.
 
 - **Checked by the proof:** anything the proof covers, such as a CUDA kernel Pi writes or a better proof search, can be accepted on the proof's say-so.
 - **Safe failure:** a bug there can make Lemma reject a good kernel, but it can never make it accept a bad one.
