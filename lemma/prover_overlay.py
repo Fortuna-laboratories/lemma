@@ -44,7 +44,7 @@ _FORBIDDEN_BEND = re.compile(r"\b(trust|admit|axiom|postulate)\b")
 # In-process state so tests and interactive sessions can activate/reset an overlay
 # cleanly and hot-reload when any file's mtime changes.
 _ACTIVE_OVERRIDE: Path | None = None
-_LOADED_STATE: tuple[Path, dict[str, int]] | None = None
+_LOADED_STATE: tuple[Path, dict[str, tuple[int, int]]] | None = None
 _STOCK_MODULES: dict[str, object] = {}
 
 
@@ -67,7 +67,8 @@ def prover_dir() -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
-def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = False) -> Path:
+def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = False,
+                  _quiet: bool = False) -> Path:
     """Materialize the Tier 1 prover files in `.lemma/prover/` (or `path`).
 
     Only the 8 untrusted Tier 1 files are copied; Tier 2 (TCB) files are never
@@ -95,7 +96,7 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
             shutil.copy2(src, dst)
 
     sync_prover()
-    if not os.environ.get("LEMMA_QUIET"):
+    if not _quiet and not os.environ.get("LEMMA_QUIET"):
         print(
             f"lemma: Tier 1 prover overlay ready at {target} (TCB remains locked).\n"
             "Tip: if you structure your proof/prover edit in a general way (covering a whole "
@@ -118,12 +119,13 @@ def reset_prover(*, delete: bool = False) -> None:
     _restore_stock_modules()
 
 
-def _snapshot(overlay: Path) -> dict[str, int]:
-    snap: dict[str, int] = {}
+def _snapshot(overlay: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
     for mod in TIER1_PY_MODULES:
         p = overlay / f"{mod}.py"
         if p.is_file():
-            snap[mod] = p.stat().st_mtime_ns
+            st = p.stat()
+            snap[mod] = (st.st_mtime_ns, st.st_size)
     return snap
 
 
@@ -279,7 +281,7 @@ def _cli(argv: list[str] | None = None) -> int:
             print(out, end="")
         return 0
 
-    target = propose_proof(args.path, overwrite=args.overwrite)
+    target = propose_proof(args.path, overwrite=args.overwrite, _quiet=True)
     print(f"Tier 1 prover overlay ready at: {target}")
     print("Editable Tier 1 files (TCB remains locked to installed lemma):")
     for m in TIER1_PY_MODULES:

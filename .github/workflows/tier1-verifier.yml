@@ -40,6 +40,7 @@ jobs:
         run: |
           git show "origin/${{ github.base_ref }}:scripts/check_tier1_pr.py" > /tmp/check_tier1_pr.py
           python /tmp/check_tier1_pr.py \
+            --root "$GITHUB_WORKSPACE" \
             --base "origin/${{ github.base_ref }}" \
             --github-output "$GITHUB_OUTPUT"
 

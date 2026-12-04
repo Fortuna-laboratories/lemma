@@ -48,12 +48,25 @@ jobs:
         uses: actions/github-script@v7
         env:
           NOTIFY_HANDLE: ${{ vars.TIER1_NOTIFY_HANDLE || 'Francesco215' }}
+          PR_NUMBER: ${{ steps.verdict.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.verdict.outputs.head_sha }}
+          TIER: ${{ steps.verdict.outputs.tier }}
+          TIER1_ELIGIBLE: ${{ steps.verdict.outputs.tier1_eligible }}
         with:
           script: |
-            const prNumber = Number('${{ steps.verdict.outputs.pr_number }}');
-            const expectedSha = '${{ steps.verdict.outputs.head_sha }}';
-            const tier = '${{ steps.verdict.outputs.tier }}';
-            const eligible = '${{ steps.verdict.outputs.tier1_eligible }}' === 'true';
+            const prNumber = Number(process.env.PR_NUMBER);
+            const expectedSha = String(process.env.HEAD_SHA || '');
+            const tier = String(process.env.TIER || '');
+            const eligible = process.env.TIER1_ELIGIBLE === 'true';
+
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.setFailed(`Invalid PR number: ${process.env.PR_NUMBER}`);
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/i.test(expectedSha)) {
+              core.setFailed(`Invalid head SHA: ${expectedSha}`);
+              return;
+            }
 
             const pr = await github.rest.pulls.get({
               owner: context.repo.owner,

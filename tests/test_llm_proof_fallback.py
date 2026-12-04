@@ -95,10 +95,9 @@ def test_llm_in_session_proof_recovers_from_autoprove_false_negative(tmp_path, m
 
 
 @needs_bend
-def test_llm_in_session_proof_cannot_accept_unsound_candidate(tmp_path, monkeypatch):
-    """Even with in-session proof attempts, Bend rejects any proof for an inequivalent kernel."""
+def test_llm_in_session_proof_skips_numerically_buggy_candidate(tmp_path, monkeypatch):
+    """When a candidate disagrees numerically on tracing inputs, skip LLM proof attempts."""
     monkeypatch.setenv("LEMMA_CACHE", str(tmp_path / "cache2"))
-    monkeypatch.setenv("LEMMA_LLM", "1")
     monkeypatch.setenv("LEMMA_LLM_ATTEMPTS", "1")
     monkeypatch.setenv("LEMMA_LLM_PROOF_ATTEMPTS", "2")
 
@@ -107,7 +106,6 @@ def test_llm_in_session_proof_cannot_accept_unsound_candidate(tmp_path, monkeypa
 
     # Build a WRONG candidate (`x + x` instead of `x + y`).
     x0, y0 = T([1.0, 2.0, 3.0]), T([4.0, 5.0, 6.0])
-    # Trace once offline to grab spec IR cleanly.
     monkeypatch.setenv("LEMMA_LLM", "0")
     traced = lm.compile(add_pair_bad_fn)
     traced(x0, y0)
@@ -130,6 +128,44 @@ def test_llm_in_session_proof_cannot_accept_unsound_candidate(tmp_path, monkeypa
 
     with pytest.raises(verify.Rejected):
         add_pair_bad(x0, y0)
+    assert len(attempts) == 0
+
+
+@needs_bend
+def test_llm_in_session_proof_cannot_accept_unsound_candidate_even_when_numeric_matches(tmp_path, monkeypatch):
+    """Even when a wrong candidate happens to match numerically on tracing inputs (x == y),
+    Bend rejects any bogus proof for an inequivalent kernel."""
+    monkeypatch.setenv("LEMMA_CACHE", str(tmp_path / "cache3"))
+    monkeypatch.setenv("LEMMA_LLM_ATTEMPTS", "1")
+    monkeypatch.setenv("LEMMA_LLM_PROOF_ATTEMPTS", "2")
+
+    def add_pair_coincide_fn(x, y):
+        return x + y
+
+    # Same values for x0 and y0 so `x + x` accidentally matches `x + y` numerically!
+    x0, y0 = T([1.0, 2.0, 3.0]), T([1.0, 2.0, 3.0])
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    traced = lm.compile(add_pair_coincide_fn)
+    traced(x0, y0)
+    spec = traced.last.ir
+    out_def = spec.defs[-1]
+    wrong_body = type(out_def.body)(out_def.body.a, out_def.body.a)
+    wrong_prog = type(spec)(spec.inputs, [*spec.defs[:-1], type(out_def)(out_def.name, out_def.vars, out_def.shape, wrong_body)], spec.outputs)
+    wrong_cu = cuda.emit(wrong_prog)
+
+    monkeypatch.setenv("LEMMA_LLM", "1")
+    add_pair_coincide = lm.compile(add_pair_coincide_fn)
+
+    attempts = []
+    monkeypatch.setattr(llm, "propose", lambda *a, **k: wrong_cu)
+    monkeypatch.setattr(
+        llm,
+        "propose_proof",
+        lambda laws, skel, *a, **k: (attempts.append(1), skel.replace("?", "finally"))[1],
+    )
+
+    with pytest.raises(verify.Rejected):
+        add_pair_coincide(x0, y0)
     assert len(attempts) == 2
 
 

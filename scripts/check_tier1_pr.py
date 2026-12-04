@@ -252,9 +252,16 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--base", help="Git base ref to diff against (e.g. origin/main)")
     group.add_argument("--files", nargs="+", help="Explicit list of repo-relative file paths")
     group.add_argument("--check-all-tier1", action="store_true", help="Audit all existing Tier 1 files")
+    parser.add_argument("--root", default="", help="Repository root directory (default: repo containing script or cwd)")
     parser.add_argument("--allow-no-test", action="store_true", help="Do not require a tests/false_negatives/ change")
     parser.add_argument("--github-output", default="", help="Path to $GITHUB_OUTPUT file")
     args = parser.parse_args(argv)
+
+    global ROOT
+    if args.root:
+        ROOT = Path(args.root).resolve()
+    elif not (ROOT / ".git").exists() and (Path.cwd() / ".git").exists():
+        ROOT = Path.cwd().resolve()
 
     if args.check_all_tier1:
         files = sorted(TIER1_PY_FILES | TIER1_BEND_FILES)

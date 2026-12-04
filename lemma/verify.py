@@ -105,6 +105,20 @@ def _read(path: str) -> str | None:
         return None
 
 
+def _numerically_matches(cand, kernel) -> bool:
+    """Quick pre-check before spending LLM tokens on in-session proofs: if the
+    lifted candidate disagrees numerically on the tracing inputs, it is almost
+    certainly buggy CUDA rather than a verifier false negative."""
+    if kernel.first is None:
+        return True
+    inputs, expected = kernel.first
+    try:
+        got = core.run(cand, inputs)
+    except Exception:
+        return False
+    return _close(got, expected, kernel.spec.outputs) is None
+
+
 def _close(a: dict, b: dict, names) -> str | None:
     for n in names:
         x, y = np.asarray(a[n], dtype=np.float64).reshape(-1), np.asarray(b[n], dtype=np.float64).reshape(-1)
@@ -282,9 +296,12 @@ def _candidate(kernel, d, src, device, lines, *, own=False, allow_llm_proof=Fals
                 custom_proof = cached_proof
                 lines.append("  replayed cached PROOF.bend")
     if not r.ok and allow_llm_proof and l.names and prove.bend_binary() is not None:
-        # 2. In-session LLM proof fallback: the model can only supply PROOF.bend;
-        #    LAWS.bend, CLAIM.bend, and the axioms are regenerated and checked by Bend.
+        # 2. In-session LLM proof fallback: only run if the candidate actually matches
+        #    numerically on the tracing inputs (don't waste tokens proving buggy CUDA).
         proof_budget = int(os.environ.get("LEMMA_LLM_PROOF_ATTEMPTS", 2))
+        if proof_budget > 0 and not _numerically_matches(cand, kernel):
+            lines.append("  skipped LLM proof fallback (candidate differs numerically on tracing inputs)")
+            proof_budget = 0
         if proof_budget > 0:
             from . import llm
             proof_rejected: list[tuple[str, str]] = []
