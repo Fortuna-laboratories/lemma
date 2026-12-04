@@ -1,12 +1,14 @@
 """Three correct kernels pi wrote for the cumulative sum (session of 2026-12-04, 64 rows,
-256 channels) that Lemma reads and cannot prove yet.
+256 channels) that Lemma read and could not prove.
 
 Each computes a running total in two parts: the rows before a point, summed afresh, and
-the rows after it, added one by one. Proving any of them equal to `sum(rows[:end])` takes
-one step the proof writer does not have: a sum over the first a + b rows is the sum over
-the first a, plus the sum of the next b. The first of the three is the shape that is fast
-on long sequences (a prefix per tile, then a total carried inside the tile), so it is the
-one to prove first.
+the rows after it, added one by one. Proving the first two equal to `sum(rows[:end])`
+takes one step: a sum over the first a + b rows is the sum over the first a, plus the sum
+of the next b (`autoprove.appended`). The first is the shape that is fast on long
+sequences: a prefix per tile, then a total carried inside the tile.
+
+The third starts its sum at the first term and adds the rest, with a bound that depends
+on the thread. It is still not proved.
 
 The kernels are pi's, as it wrote them. They are read and checked on the CPU only.
 """
@@ -86,8 +88,10 @@ def test_the_text_computes_the_cumulative_sum(what, spec):
         np.testing.assert_allclose(got[name], want[name], rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.parametrize("what", TEXTS)
-@pytest.mark.xfail(strict=True, reason="needs: a sum over a + b rows is the sum over a, plus the sum of the next b")
+UNPROVED = pytest.mark.xfail(strict=True, reason="a sum that starts from its first term, with a varying bound")
+
+
+@pytest.mark.parametrize("what", [pytest.param(w, marks=UNPROVED) if "first term" in w else w for w in TEXTS])
 def test_the_text_is_proved(what, spec, monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     candidate, _ = kernels.lift(TEXTS[what], spec)

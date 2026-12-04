@@ -6,6 +6,7 @@ import os
 import re
 
 from . import core, normal, prove
+from .core import IBin, IConst, IVar
 
 
 # How many nodes one definition may unfold to before the proof writer gives up. Unfolding is
@@ -140,7 +141,8 @@ class _Prover:
             if result is not None:
                 return result
             del self.helpers[checkpoint:]
-        return algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
+        return (algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
+                or self.appended(left, right, axes))
 
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):
@@ -259,6 +261,110 @@ class _Prover:
                 return new, first or second
             return new, f"Equal.trans(R, {self.render(x)}, {self.render(mid)}, {self.render(new)}, {first}, {second})"
         return x, None
+
+    # -- a sum whose first terms were added up somewhere else ---------------------------------
+
+    def appended(self, left, right, axes):
+        """`whole == part`, where `whole` is a sum of N terms from zero and `part` starts at
+        the sum of the first M of those terms and adds the n terms after them, N being
+        n + M. That is a kernel that adds up the rows before its tile, in one sum or tile
+        by tile, and then carries a total through the rows of its tile. The first M terms
+        and the n after them are one sum (`Lem.sum_append`), M terms taken b at a time are
+        one sum (`Lem.sum_split`), and a quotient by b times b plus the remainder is the
+        number itself (`qr_b`)."""
+        if isinstance(right, core.Sum) and right.init != core.ZERO:
+            whole, part, flipped = left, right, False
+        elif isinstance(left, core.Sum) and left.init != core.ZERO:
+            whole, part, flipped = right, left, True
+        else:
+            return None
+        if not (isinstance(whole, core.Sum) and whole.init == core.ZERO):
+            return None
+        em, j, r = self.emitter, whole.var, part.var
+        total, count = core.size_expr(whole.size), core.size_expr(part.size)
+
+        def at(i):
+            return core.subst(whole.body, {j: i})
+
+        zero = "~(c(0n))"
+        for offset in _offsets(part.body, r):
+            if part.body == at(IBin("+", offset, IVar(r))):
+                turned = False
+            elif part.body == at(IBin("+", IVar(r), offset)):
+                turned = True
+            else:
+                continue
+            m, n = em.i(offset), em.i(count)
+            sizes = self._quotient_and_remainder(count, offset, total)
+            if sizes is None:
+                continue
+            # the first M terms: as `part` starts from them
+            first = core.Sum(j, core.literal(offset), whole.body)
+            start = part.init
+            f = f"~(+{j} => {self.render(whole.body)})"
+            if start == first:
+                prefix = None
+            else:
+                prefix = self._in_blocks(first, start, at, f) or self.body(first, start, axes)
+                if prefix is None:
+                    continue
+            shifted = at(IBin("+", offset, IVar(r)))
+            tail = f"P.sum(~R, ~add, {zero}, ~(+{r} => {self.render(shifted)}), {n})"
+            rest = self.render(core.Sum(r, part.size, part.body))
+            w, t, i, p = self.render(whole), self.render(first), self.render(start), self.render(part)
+            e1 = f"P.sum(~R, ~add, {zero}, {f}, Nat.add({n}, {m}))"
+            steps = [(e1, f"Equal.sym(R, {e1}, {w}, Equal.cong(Nat, R, m => P.sum(~R, ~add, {zero}, {f}, m), "
+                          f"Nat.add({n}, {m}), {em.i(total)}, {sizes}))"),
+                     (f"add({t}, {tail})", f"Lem.sum_append(~R, ~add, {zero}, ~add_assoc, ~add_zero, {f}, {m}, {n})")]
+            if prefix is not None:
+                steps.append((f"add({i}, {tail})", f"Equal.cong(R, R, u => add(u, {tail}), {t}, {i}, {prefix})"))
+            if turned:
+                k = "moved"
+                pointwise = (f"Equal.cong(Nat, R, {k} => {self.render(at(IVar(k)))}, Nat.add({m}, {r}), "
+                             f"Nat.add({r}, {m}), Lem.add_comm({m}, {r}))")
+                terms = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{r} => {self.render(shifted)}), "
+                         f"~(+{r} => {self.render(part.body)}), ~(+{r} => {pointwise}), {n})")
+                steps.append((f"add({i}, {rest})", f"Equal.cong(R, R, u => add({i}, u), {tail}, {rest}, {terms})"))
+            steps.append((f"add({rest}, {i})", f"add_comm({i}, {rest})"))
+            init = (f"Lem.sum_init(~R, ~add, {zero}, ~add_assoc, ~add_comm, ~add_zero, "
+                    f"~(+{r} => {self.render(part.body)}), {n}, {i})")
+            steps.append((p, f"Equal.sym(R, {p}, add({rest}, {i}), {init})"))
+            here, proof = steps[0]
+            for there, step in steps[1:]:
+                proof = f"Equal.trans(R, {w}, {here}, {there}, {proof}, {step})"
+                here = there
+            if flipped:
+                proof = f"Equal.sym(R, {w}, {p}, {proof})"
+            return self.named(left, right, axes, proof)
+        return None
+
+    def _quotient_and_remainder(self, count, offset, total):
+        """A proof of {count + offset == total : Nat} where count is y % b, offset is
+        (y / b) * b and total is y; or None."""
+        if not (isinstance(count, IBin) and count.op == "%" and isinstance(count.b, IConst)):
+            return None
+        y, b = count.a, count.b
+        if y != total or offset != IBin("*", IBin("//", y, b), b) or f"qr_{b.value}" not in self.known:
+            return None
+        em = self.emitter
+        n, m = em.i(count), em.i(offset)
+        return (f"Equal.trans(Nat, Nat.add({n}, {m}), Nat.add({m}, {n}), {em.i(total)}, "
+                f"Lem.add_comm({n}, {m}), qr_{b.value}({em.i(y)}))")
+
+    def _in_blocks(self, first, start, at, f):
+        """A proof of {first == start : R} where `first` is one sum over a * b terms and
+        `start` adds the same terms b at a time, a being any number; or None."""
+        inner = start.body if isinstance(start, core.Sum) else None
+        if not (isinstance(inner, core.Sum) and start.init == core.ZERO and inner.init == core.ZERO
+                and isinstance(inner.size, int)):
+            return None
+        a, b = core.size_expr(start.size), IConst(inner.size)
+        if core.size_expr(first.size) != IBin("*", a, b):
+            return None
+        if inner.body != at(IBin("+", IBin("*", IVar(start.var), b), IVar(inner.var))):
+            return None
+        em = self.emitter
+        return f"Lem.sum_split(~R, ~add, ~(c(0n)), ~add_assoc, ~add_zero, {f}, {em.i(a)}, {em.i(b)})"
 
     # -- remainders that are no-ops where they are read -------------------------------------
 
@@ -602,3 +708,32 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     header = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem",
               "import ./LAWS.bend as L", ""]
     return "\n".join(header + prover.helpers + definitions)
+
+
+def _offsets(x, var) -> list:
+    """Every index expression m that `x` reads at `m + var` or `var + m`, m not mentioning var."""
+    found: list = []
+
+    def mentions(i):
+        if isinstance(i, IVar):
+            return i.name == var
+        if isinstance(i, IBin):
+            return mentions(i.a) or mentions(i.b)
+        if isinstance(i, core.IRead):
+            return any(mentions(k) for k in i.idx)
+        return False
+
+    def walk(i):
+        if isinstance(i, IBin):
+            if i.op == "+":
+                for mine, other in ((i.a, i.b), (i.b, i.a)):
+                    if mine == IVar(var) and not mentions(other) and other not in found:
+                        found.append(other)
+            walk(i.a), walk(i.b)
+        elif isinstance(i, core.IRead):
+            for k in i.idx:
+                walk(k)
+        return i
+
+    core.map_index(x, walk)
+    return found
