@@ -709,3 +709,135 @@ def lt_one_zero(j, a):
     case 1n+k:
       lt_never({1n+k == 0n : Nat},
         Equal.trans(Bool, False{}, Nat.is_lt(k, 0n), True{}, Equal.sym(Bool, Nat.is_lt(k, 0n), False{}, lt_zero(k)), a))
+
+# Over the reals max(a, b) = add(b, fn(4n, add(a, neg(b)))), so max(a, a) == a.
+law max_idem:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~fn: Nat -> R -> R
+  for ~zero: R
+  for ~add_assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~add_comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~add_zero: @x: R -> {add(x, zero) == x : R}
+  for ~add_neg: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~mul_comm: @x: R -> @y: R -> {mul(x, y) == mul(y, x) : R}
+  for ~distrib: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for ~relu_step: @x: R -> {fn(4n, x) == mul(x, fn(5n, x)) : R}
+  for +a: R
+  {add(a, fn(4n, add(a, neg(a)))) == a : R}
+
+def max_idem(R, add, mul, neg, fn, zero, add_assoc, add_comm, add_zero, add_neg, mul_comm, distrib, relu_step, a):
+  +d = add(a, neg(a))
+  +r0 = fn(4n, zero)
+  +z0 = mul(zero, fn(5n, zero))
+  p1 = Equal.cong(R, R, u => add(a, fn(4n, u)), d, zero, add_neg(a))
+  p2 = Equal.cong(R, R, u => add(a, u), r0, z0, relu_step(zero))
+  p3 = Equal.cong(R, R, u => add(a, u), z0, zero,
+    zero_mul(~R, ~add, ~mul, ~neg, ~zero, ~add_assoc, ~add_zero, ~add_neg, ~distrib, ~mul_comm, fn(5n, zero)))
+  Equal.trans(R, add(a, fn(4n, d)), add(a, r0), a, p1,
+    Equal.trans(R, add(a, r0), add(a, z0), a, p2,
+      Equal.trans(R, add(a, z0), add(a, zero), a, p3, add_zero(a))))
+
+# Shift a left-fold by one term when the first step equals the shifted initial value.
+law sum_shift_one:
+  for ~R: Data
+  for ~combine: R -> R -> R
+  for ~init_l: R
+  for ~init_r: R
+  for ~f: @+i: Nat -> R
+  for ~base: {combine(init_r, f(0n)) == init_l : R}
+  for +t: Nat
+  {P.sum(~R, ~combine, ~init_l, ~(+j => f(1n+j)), t) == P.sum(~R, ~combine, ~init_r, ~f, 1n+t) : R}
+
+def sum_shift_one(R, combine, init_l, init_r, f, base, t):
+  match t:
+    case 0n:
+      Equal.sym(R, combine(init_r, f(0n)), init_l, base)
+    case 1n+p:
+      +sl = P.sum(~R, ~combine, ~init_l, ~(+j => f(1n+j)), p)
+      +sr = P.sum(~R, ~combine, ~init_r, ~f, 1n+p)
+      Equal.cong(R, R, x => combine(x, f(1n+p)), sl, sr,
+        sum_shift_one(~R, ~combine, ~init_l, ~init_r, ~f, ~base, p))
+
+# Natural-number multiplication laws (Base defines Nat.mul by recursion on the left).
+law mul_zero_r:
+  for +a: Nat
+  {Nat.mul(a, 0n) == 0n : Nat}
+
+def mul_zero_r(a):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      mul_zero_r(p)
+
+law mul_succ_r:
+  for +a: Nat
+  for +b: Nat
+  {Nat.mul(a, 1n+b) == Nat.add(a, Nat.mul(a, b)) : Nat}
+
+def mul_succ_r(a, b):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      +pb = Nat.mul(p, b)
+      +s1 = Equal.cong(Nat, Nat, x => Nat.add(b, x), Nat.mul(p, 1n+b), Nat.add(p, pb), mul_succ_r(p, b))
+      +s2 = Equal.sym(Nat, Nat.add(Nat.add(b, p), pb), Nat.add(b, Nat.add(p, pb)), add_assoc_nat(b, p, pb))
+      +s3 = Equal.cong(Nat, Nat, x => Nat.add(x, pb), Nat.add(b, p), Nat.add(p, b), add_comm(b, p))
+      +s4 = add_assoc_nat(p, b, pb)
+      +mid = Equal.trans(Nat, Nat.add(b, Nat.mul(p, 1n+b)), Nat.add(b, Nat.add(p, pb)), Nat.add(p, Nat.add(b, pb)), s1,
+        Equal.trans(Nat, Nat.add(b, Nat.add(p, pb)), Nat.add(Nat.add(b, p), pb), Nat.add(p, Nat.add(b, pb)), s2,
+          Equal.trans(Nat, Nat.add(Nat.add(b, p), pb), Nat.add(Nat.add(p, b), pb), Nat.add(p, Nat.add(b, pb)), s3, s4)))
+      Equal.cong(Nat, Nat, x => 1n+x, Nat.add(b, Nat.mul(p, 1n+b)), Nat.add(p, Nat.add(b, pb)), mid)
+
+law mul_comm_nat:
+  for +a: Nat
+  for +b: Nat
+  {Nat.mul(a, b) == Nat.mul(b, a) : Nat}
+
+def mul_comm_nat(a, b):
+  match a:
+    case 0n:
+      Equal.sym(Nat, Nat.mul(b, 0n), 0n, mul_zero_r(b))
+    case 1n+p:
+      Equal.trans(Nat, Nat.add(b, Nat.mul(p, b)), Nat.add(b, Nat.mul(b, p)), Nat.mul(b, 1n+p),
+        Equal.cong(Nat, Nat, x => Nat.add(b, x), Nat.mul(p, b), Nat.mul(b, p), mul_comm_nat(p, b)),
+        Equal.sym(Nat, Nat.mul(b, 1n+p), Nat.add(b, Nat.mul(b, p)), mul_succ_r(b, p)))
+
+law mul_distrib_r:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  {Nat.mul(Nat.add(a, b), c) == Nat.add(Nat.mul(a, c), Nat.mul(b, c)) : Nat}
+
+def mul_distrib_r(a, b, c):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      +pc = Nat.mul(p, c)
+      +bc = Nat.mul(b, c)
+      Equal.trans(Nat, Nat.add(c, Nat.mul(Nat.add(p, b), c)), Nat.add(c, Nat.add(pc, bc)), Nat.add(Nat.add(c, pc), bc),
+        Equal.cong(Nat, Nat, x => Nat.add(c, x), Nat.mul(Nat.add(p, b), c), Nat.add(pc, bc), mul_distrib_r(p, b, c)),
+        Equal.sym(Nat, Nat.add(Nat.add(c, pc), bc), Nat.add(c, Nat.add(pc, bc)), add_assoc_nat(c, pc, bc)))
+
+law mul_assoc_nat:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  {Nat.mul(Nat.mul(a, b), c) == Nat.mul(a, Nat.mul(b, c)) : Nat}
+
+def mul_assoc_nat(a, b, c):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      +bc = Nat.mul(b, c)
+      Equal.trans(Nat, Nat.mul(Nat.add(b, Nat.mul(p, b)), c), Nat.add(bc, Nat.mul(Nat.mul(p, b), c)), Nat.add(bc, Nat.mul(p, bc)),
+        mul_distrib_r(b, Nat.mul(p, b), c),
+        Equal.cong(Nat, Nat, x => Nat.add(bc, x), Nat.mul(Nat.mul(p, b), c), Nat.mul(p, bc), mul_assoc_nat(p, b, c)))
+
+
