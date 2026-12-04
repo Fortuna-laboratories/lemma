@@ -283,12 +283,13 @@ def test_while_and_tail_recursion_prove_the_same_input_output_function(monkeypat
 
 @pytest.mark.skipif(not gpu.available(), reason='needs CUDA')
 def test_a_loop_that_stays_a_loop_does_not_reach_the_gpu(monkeypatch, rng):
-    """A recurrence is not read as equations yet, so no LLM writes its CUDA and Lemma writes
-    none: with the GPU asked for the call raises, on a machine that has one."""
+    """A `while` is not read as equations, so no LLM writes its CUDA and Lemma writes none:
+    with the GPU asked for the call raises, on a machine that has one. A running filter is
+    read as a recurrence, and then needs proved CUDA like any other function."""
     monkeypatch.setenv('LEMMA_DEVICE', 'gpu')
     no_flat(monkeypatch)
     f = lm.compile(filter_rows, model="test/model", effort="high")
-    with pytest.raises(verify.Rejected, match="loops"):
+    with pytest.raises(verify.Rejected, match="no proved CUDA"):
         f(lm.tensor(rng.normal(size=(11, 3))), lm.ones(3))
     g = lm.compile(until_small, model="test/model", effort="high")
     with pytest.raises(verify.Rejected, match="loops"):
