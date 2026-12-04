@@ -11,7 +11,7 @@ the best setting found by hand (CUDA graphs for PyTorch, `unroll` for `jax.lax.s
 associative scans where the step allows one). Every time is a call with the data already on
 the GPU, ending when the GPU is done. Lemma's figure is its proved kernel alone.
 
-    .venv/bin/python -m examples.benchmark_recurrences --backend lemma
+    .venv/bin/python -m examples.benchmark_recurrences --backend lemma     # first: saves the rows to check
     .venv/bin/python -m examples.benchmark_recurrences --backend torch      # needs torch
     <jax venv>/bin/python -m examples.benchmark_recurrences --backend jax
 
@@ -147,6 +147,37 @@ def torch_run(name):
         into()
     variants.append(("torch.compile of the step, one CUDA graph", lambda: (graph.replay(), out_g)[1]))
 
+    # As jax.lax.scan's unroll: K steps compiled as one function, which Inductor fuses into
+    # one kernel, and the chunks captured in one CUDA graph.
+    def graphed_chunks(K):
+        def chunk_into(s, o, *x):
+            rows = []
+            for k in range(K):
+                s = step(s, *(xi[k] for xi in x))
+                rows.append(s)
+            o.copy_(torch.stack(rows))
+
+        compiled_chunk = torch.compile(chunk_into, fullgraph=True)
+        out_c = torch.empty(STEPS, CHANNELS, device="cuda")
+
+        def run():
+            compiled_chunk(state, out_c[0:K], *(xi[0:K] for xi in xs))
+            for t in range(K, STEPS, K):
+                compiled_chunk(out_c[t - 1], out_c[t:t + K], *(xi[t:t + K] for xi in xs))
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            run(); run()
+        torch.cuda.current_stream().wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            run()
+        return lambda: (g.replay(), out_c)[1]
+
+    for K in (8, 32):
+        variants.append((f"torch.compile of {K} steps at a time, one CUDA graph", graphed_chunks(K)))
+
     if name == "gated":
         def combine(l, r):
             return l[0] * r[0], r[0] * l[1] + r[1]
@@ -183,7 +214,7 @@ def jax_run(name):
         xs, state = (data["a"], data["x"]), data["h"]
 
     variants = []
-    for unroll in (1, 8, 32):
+    for unroll in (1, 8, 16, 32, 64):
         f = jax.jit(lambda s, xs, u=unroll: jax.lax.scan(step, s, xs, unroll=u)[1])
         variants.append((f"jax.jit of lax.scan, unroll={unroll}" + (" (default)" if unroll == 1 else ""),
                          lambda f=f: f(state, xs)))

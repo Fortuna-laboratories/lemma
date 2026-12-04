@@ -72,6 +72,15 @@ def lemma_run(inputs, weights, model, effort):
 
     alone = benchmark(launches, list(inputs))
     print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, kernel alone, data on the device): {alone:.4f} ms")
+    # Like PyTorch's resident figure: the input is on the device before the clock starts, and
+    # the call goes through Lemma's Python path. Lemma also brings the rows back to the host.
+    args = (lm.tensor(inputs[0]), layer)          # one input: the device holds one at a time
+    program.preload(kernel.inputs(dict(zip(compiled.sig.parameters, args, strict=True))))
+    calls = [args] * len(inputs)
+    resident = benchmark(lambda args: compiled(*args), calls)
+    if compiled.last is not kernel:
+        raise RuntimeError("replay recompiled during measurement")
+    print(f"Lemma, CUDA written by the LLM ({inputs.dtype}, GPU-resident call, rows to the host): {resident:.4f} ms")
     return first
 
 
