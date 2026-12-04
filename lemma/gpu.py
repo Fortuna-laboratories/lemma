@@ -348,8 +348,8 @@ class GpuProgram:
         # row stored through one name would then show through the other: an updated input
         # whose elements another input of this call also lies in is copied first, like one
         # that comes from the host, into this call's allocation after the results.
-        alone = _alone(self.updated, {n: (g.ptr, g.ptr + g.n * 4) for n, g in inputs.items()
-                                      if isinstance(g, Resident)})
+        alone = _alone(self.updated, {n: (found[n], found[n] + g.n * 4) for n, g in inputs.items()
+                                      if n in found}) if self.updated else ()
         brought = [n for n in self.updated if n not in alone]
         extra = self.fresh_total if brought else 0
         out = cp.empty(max(self.results.total + extra, 1), dtype=np.float32)
