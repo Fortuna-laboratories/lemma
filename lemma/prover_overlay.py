@@ -1,4 +1,4 @@
-"""Local Tier 1 prover overlay (`.lemma/prover/`).
+"""Subprocess-isolated local Tier 1 prover overlay (`.lemma/prover/`).
 
 Calling `propose_proof()` copies Lemma's 9 untrusted Tier 1 files (7 proof-search
 Python modules and 2 Bend lemma libraries) into `.lemma/prover/` (or `path` /
@@ -10,23 +10,28 @@ Explicit opt-in only:
 - An overlay is active only when explicitly enabled via `LEMMA_PROVER_DIR`, or
   in the current process after calling `propose_proof()`.
 
-Trust boundary:
-- Only those 9 Tier 1 files are copied or loaded from the overlay; Tier 2 files
-  (`prove.py`, `Kernel.bend`, `Prelude.bend`, `Loop.bend`, `kernels.py`,
-  `verify.py`, ...) are never loaded from it.
-- However, overlaid Python modules execute in the same Python process as
-  `prove.py`, so they could patch trusted code in memory. Local results with
-  overlay edits are therefore only as trustworthy as those edits. Results
-  verified through a Tier 1 PR in CI are checked against the stock trusted code
-  after static auditing by `scripts/check_tier1_pr.py` from `main`.
+Process-isolated soundness boundary:
+- The parent process NEVER imports or executes `.lemma/prover/*.py`.
+- Instead, when an overlay is active, Lemma spawns a disposable child subprocess
+  that loads ONLY those 7 Tier 1 Python modules and returns plain text
+  (`LAWS.bend`, `PROOF.bend`, `GLUE.bend`) over JSON.
+- The trusted parent process builds `CLAIM.bend` itself from the untouched
+  `(spec, cand)`, screens every returned Bend file and overlaid lemma library,
+  supplies stock `Prelude.bend` / `Kernel.bend` / `Loop.bend`, and invokes Bend
+  itself. An edit in `.lemma/prover/` cannot patch `prove.py` in memory or cause
+  a false positive.
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import importlib.util
+import json
 import os
+import pickle
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -49,11 +54,8 @@ TIER1_BEND_LIBRARIES: tuple[str, ...] = (
 
 _FORBIDDEN_BEND = re.compile(r"\b(trust|admit|axiom|postulate)\b")
 
-# In-process state so tests and interactive sessions can activate/reset an overlay
-# cleanly and hot-reload when any file's mtime or size changes.
+# Explicit in-process opt-in set only when `propose_proof()` is called.
 _ACTIVE_OVERRIDE: Path | None = None
-_LOADED_STATE: tuple[Path, dict[str, tuple[int, int]]] | None = None
-_STOCK_MODULES: dict[str, object] = {}
 
 
 def default_prover_dir() -> Path:
@@ -93,13 +95,10 @@ def propose_proof_message(target: Path) -> str:
     listing = "\n".join(f"  {p}" for p in files)
     return (
         f"Tier 1 prover overlay ready at: {target}\n"
-        "Editable Tier 1 files:\n"
+        "Editable Tier 1 files (run in an isolated subprocess; parent TCB generates CLAIM.bend and runs Bend):\n"
         f"{listing}\n"
         "Active for this process; to enable it in future runs, set:\n"
         f"  LEMMA_PROVER_DIR={target}\n"
-        "Note: overlaid Python modules run in the same process as prove.py, so local results "
-        "with edits are only as trustworthy as those edits (Tier 1 PRs are checked against "
-        "stock trusted code in CI).\n"
         "Tip: if you structure your proof/prover edit in a general way (covering a whole "
         "class of algorithms), it could also help the Lemma repo later — completely up to you."
     )
@@ -133,13 +132,10 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
         if overwrite or not dst.exists():
             shutil.copy2(src, dst)
 
-    sync_prover()
     if not _quiet and not os.environ.get("LEMMA_QUIET"):
         print(
             f"lemma: Tier 1 prover overlay ready at {target} "
-            f"(active for this process; set LEMMA_PROVER_DIR={target} for future runs).\n"
-            "Note: overlaid Python modules run in the same process as prove.py, so local results "
-            "with edits are only as trustworthy as those edits.\n"
+            f"(isolated subprocess; set LEMMA_PROVER_DIR={target} for future runs).\n"
             "Tip: if you structure your proof/prover edit in a general way (covering a whole "
             "class of algorithms), it could also help the Lemma repo later — completely up to you.",
             file=sys.stderr,
@@ -148,7 +144,7 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
 
 
 def reset_prover(*, delete: bool = False) -> None:
-    """Deactivate any explicit in-process overlay and restore stock Tier 1 modules.
+    """Deactivate any explicit in-process overlay.
 
     If `delete=True`, also removes the active overlay directory from disk.
     """
@@ -157,17 +153,6 @@ def reset_prover(*, delete: bool = False) -> None:
     if delete and current is not None and current.is_dir():
         shutil.rmtree(current)
     _ACTIVE_OVERRIDE = None
-    _restore_stock_modules()
-
-
-def _snapshot(overlay: Path) -> dict[str, tuple[int, int]]:
-    snap: dict[str, tuple[int, int]] = {}
-    for mod in TIER1_PY_MODULES:
-        p = overlay / f"{mod}.py"
-        if p.is_file():
-            st = p.stat()
-            snap[mod] = (st.st_mtime_ns, st.st_size)
-    return snap
 
 
 def state_key() -> tuple | None:
@@ -175,89 +160,19 @@ def state_key() -> tuple | None:
     overlay = prover_dir()
     if overlay is None:
         return None
-    py_items = tuple(sorted(_snapshot(overlay).items()))
+    py_items = []
+    for mod in TIER1_PY_MODULES:
+        p = overlay / f"{mod}.py"
+        if p.is_file():
+            st = p.stat()
+            py_items.append((mod, st.st_mtime_ns, st.st_size))
     bend_items = []
     for lib in TIER1_BEND_LIBRARIES:
         p = overlay / "bend" / lib
         if p.is_file():
             st = p.stat()
             bend_items.append((lib, st.st_mtime_ns, st.st_size))
-    return (str(overlay), py_items, tuple(bend_items))
-
-
-def _load_module_from(mod_name: str, file_path: Path):
-    full_name = f"lemma.{mod_name}"
-    spec = importlib.util.spec_from_file_location(full_name, file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {full_name} from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "lemma"
-    sys.modules[full_name] = module
-    spec.loader.exec_module(module)
-    pkg = sys.modules.get("lemma")
-    if pkg is not None:
-        setattr(pkg, mod_name, module)
-    return module
-
-
-def _restore_stock_modules() -> None:
-    global _LOADED_STATE
-    if _LOADED_STATE is None:
-        return
-    _LOADED_STATE = None
-    pkg = sys.modules.get("lemma")
-    for mod in TIER1_PY_MODULES:
-        full_name = f"lemma.{mod}"
-        if mod in _STOCK_MODULES:
-            orig = _STOCK_MODULES[mod]
-            sys.modules[full_name] = orig
-            if pkg is not None:
-                setattr(pkg, mod, orig)
-        elif full_name in sys.modules:
-            del sys.modules[full_name]
-            if pkg is not None and hasattr(pkg, mod):
-                delattr(pkg, mod)
-
-
-def sync_prover() -> Path | None:
-    """Ensure the active Tier 1 Python modules match the active overlay (if opted in).
-
-    No-op when no overlay is active and none was previously loaded.
-    Only the 7 allowlisted Tier 1 Python modules are loaded from the overlay;
-    any Tier 2 file placed in the overlay directory is ignored.
-    """
-    global _LOADED_STATE
-    overlay = prover_dir()
-    if overlay is None:
-        _restore_stock_modules()
-        return None
-
-    snap = _snapshot(overlay)
-    if not snap:
-        _restore_stock_modules()
-        return overlay
-
-    if _LOADED_STATE is not None and _LOADED_STATE == (overlay, snap):
-        return overlay
-
-    # Remember the original stock module objects before the first overlay swap
-    # so restoring preserves module object identity for existing imports.
-    if _LOADED_STATE is None:
-        for mod in TIER1_PY_MODULES:
-            full_name = f"lemma.{mod}"
-            if mod not in _STOCK_MODULES and full_name in sys.modules:
-                _STOCK_MODULES[mod] = sys.modules[full_name]
-
-    # Load all 7 Tier 1 modules in dependency order so cross-imports
-    # (e.g. `from . import algebra, normal, recur, sumproof`) bind consistently.
-    for mod in TIER1_PY_MODULES:
-        src = overlay / f"{mod}.py"
-        if not src.is_file():
-            src = LEMMA_DIR / f"{mod}.py"
-        _load_module_from(mod, src)
-
-    _LOADED_STATE = (overlay, snap)
-    return overlay
+    return (str(overlay), tuple(py_items), tuple(bend_items))
 
 
 def screen_bend_library(text: str, name: str) -> str | None:
@@ -324,6 +239,141 @@ def has_local_edits(path: str | os.PathLike | None = None) -> bool:
     return bool(prover_diff(path))
 
 
+# --------------------------------------------------------------------------
+# Subprocess isolation: untrusted overlay Python NEVER loads in the parent
+# --------------------------------------------------------------------------
+
+
+def _child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("LEMMA_PROVER_DIR", None)
+    pkg_root = str(LEMMA_DIR.parent)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing}" if existing else pkg_root
+    return env
+
+
+def _invoke_worker(flag: str, overlay: Path, payload: bytes, timeout: float) -> dict:
+    cmd = [sys.executable, "-m", "lemma.prover_overlay", flag, "--overlay", str(overlay)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            timeout=max(1.0, float(timeout)),
+            env=_child_env(),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "overlay prover timed out"}
+    except OSError as e:
+        return {"ok": False, "reason": f"could not start overlay prover: {e}"}
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        tail = err[-1] if err else f"exit code {proc.returncode}"
+        return {"ok": False, "reason": f"overlay prover failed: {tail}"}
+    try:
+        data = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        return {"ok": False, "reason": f"overlay prover returned invalid JSON: {e}"}
+    if not isinstance(data, dict):
+        return {"ok": False, "reason": "overlay prover returned non-object payload"}
+    return data
+
+
+def run_flat_prover(overlay: Path, spec, cand, *, cuts: bool, timeout: float,
+                    proof: str | None = None, bounded: bool = True) -> dict:
+    """Run Tier 1 flat proof synthesis (or glue for a replay proof) in an isolated child.
+
+    The parent receives ONLY plain JSON strings (`laws_text`, `proof_text`, `glue_text`)
+    and verifies them against its own `CLAIM.bend` using Bend.
+    """
+    payload = pickle.dumps((spec, cand, bool(cuts), proof, bool(bounded)), protocol=pickle.HIGHEST_PROTOCOL)
+    return _invoke_worker("--worker-flat", overlay, payload, timeout)
+
+
+def run_row_loop_prover(overlay: Path, stated, hints, *, timeout: float) -> dict:
+    """Run Tier 1 `loop_glue.derive` in an isolated child process."""
+    payload = pickle.dumps((stated, hints), protocol=pickle.HIGHEST_PROTOCOL)
+    return _invoke_worker("--worker-row-loop", overlay, payload, timeout)
+
+
+def _load_overlay_modules_in_worker(overlay: Path) -> None:
+    """Load ONLY the 7 Tier 1 Python modules inside the disposable worker subprocess."""
+    pkg = sys.modules.get("lemma")
+    for mod_name in TIER1_PY_MODULES:
+        src = overlay / f"{mod_name}.py"
+        if not src.is_file():
+            src = LEMMA_DIR / f"{mod_name}.py"
+        full_name = f"lemma.{mod_name}"
+        spec = importlib.util.spec_from_file_location(full_name, src)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {full_name} from {src}")
+        module = importlib.util.module_from_spec(spec)
+        module.__package__ = "lemma"
+        sys.modules[full_name] = module
+        spec.loader.exec_module(module)
+        if pkg is not None:
+            setattr(pkg, mod_name, module)
+
+
+def _worker_flat(overlay: Path) -> int:
+    spec, cand, cuts, proof, bounded = pickle.loads(sys.stdin.buffer.read())
+    # Redirect any accidental prints from user edits in `.lemma/prover/` to stderr
+    # so stdout remains strictly clean JSON.
+    with contextlib.redirect_stdout(sys.stderr):
+        from . import prove
+        _load_overlay_modules_in_worker(overlay)
+        from . import autoprove, glue
+
+        try:
+            l = prove._laws(spec, cand, cuts=cuts, bounded=bounded)
+        except Exception as e:
+            out = {"ok": False, "reason": str(e)}
+        else:
+            meta = {
+                "laws_text": l.text,
+                "names": list(l.names),
+                "identical": list(l.identical),
+                "params": list(l.params),
+                "vars": {k: list(v) for k, v in l.vars.items()},
+                "bounds": {k: [[a, b] for a, b in v] for k, v in l.bounds.items()},
+                "binders": {k: list(v) for k, v in l.binders.items()},
+                "proof_header": l.proof_header,
+            }
+            try:
+                stated = prove._claim(spec, cand)
+                if proof is not None:
+                    proof_text = proof
+                elif l.names:
+                    proof_text = l.proof_header + autoprove.synthesize(spec, cand, l, cuts=cuts)
+                else:
+                    proof_text = ""
+                glue_text = glue.flat(spec, cand, l, stated, cuts=cuts)
+                out = {"ok": True, **meta, "proof_text": proof_text, "glue_text": glue_text}
+            except Exception as e:
+                out = {"ok": False, "reason": str(e), **meta}
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+    return 0
+
+
+def _worker_row_loop(overlay: Path) -> int:
+    stated, hints = pickle.loads(sys.stdin.buffer.read())
+    with contextlib.redirect_stdout(sys.stderr):
+        from . import prove
+        _load_overlay_modules_in_worker(overlay)
+        from . import loop_glue
+
+        try:
+            glue_text = prove.ROW_MARK + loop_glue.derive(stated, hints)
+            out = {"ok": True, "glue_text": glue_text}
+        except Exception as e:
+            out = {"ok": False, "reason": str(e)}
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+    return 0
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -334,7 +384,15 @@ def _cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--path", default=None, help="Target overlay directory (default: .lemma/prover)")
     parser.add_argument("--overwrite", action="store_true", help="Reset existing overlay files to stock copies")
     parser.add_argument("--diff", action="store_true", help="Print unified diff vs stock Tier 1 files")
+    parser.add_argument("--worker-flat", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-row-loop", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--overlay", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    if args.worker_flat:
+        return _worker_flat(Path(args.overlay).resolve())
+    if args.worker_row_loop:
+        return _worker_row_loop(Path(args.overlay).resolve())
 
     if args.diff:
         diff_target = args.path or prover_dir() or default_prover_dir()

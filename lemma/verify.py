@@ -272,10 +272,10 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
                 failure = str(e)
     if kernel.status == "verified" and prover_overlay.has_local_edits():
         msg = (
-            "verified using local `.lemma/prover/` edits (local results are only as trustworthy "
-            "as those edits). If your solution is elegant and general, you can run "
-            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to verify it against "
-            "stock trusted code in CI and contribute to Lemma (see CONTRIBUTING.md)."
+            "verified using local `.lemma/prover/` edits (checked by Bend in the parent process "
+            "against the stock claim). If your solution is elegant and general, you can run "
+            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to contribute to Lemma "
+            "(see CONTRIBUTING.md)."
         )
         lines.append(msg)
         if not os.environ.get("LEMMA_QUIET"):
@@ -344,11 +344,13 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         return
     launches = len(plan.launches) if plan else len(cand.defs)
     lines.append(f"candidate: {len(cand.defs)} tensors in {launches} launches, cost {core.cost(cand):,} scalar ops")
-    try:
-        l = prove.laws(spec, cand)
-    except prove.Unsupported as e:
-        kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
-        return
+    l = None
+    if prover_overlay.prover_dir() is None:
+        try:
+            l = prove.laws(spec, cand)
+        except prove.Unsupported as e:
+            kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
+            return
     pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(),
             os.environ.get("LEMMA_STRICT", "0"), prover_overlay.state_key())
     r = _PROVED.get(pair)
@@ -357,6 +359,11 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         if r.ok:
             _PROVED[pair] = r
     l = r.obligations or l
+    if l is None:
+        try:
+            l = prove.laws(spec, cand)
+        except prove.Unsupported:
+            l = None
     if d:
         shutil.copy(os.path.join(prove.HERE, "bend", "Prelude.bend"), os.path.join(d, "Prelude.bend"))
         try:
@@ -364,12 +371,14 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         except ValueError:
             lemmas_src = os.path.join(prove.HERE, "bend", "Lemmas.bend")
         shutil.copy(lemmas_src, os.path.join(d, "Lemmas.bend"))
-        _write(os.path.join(d, "LAWS.bend"), l.text)
         _write(os.path.join(d, "candidate.lm"), cand.text())
-        _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
-    lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
+        if l is not None:
+            _write(os.path.join(d, "LAWS.bend"), l.text)
+            _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
+    if l is not None:
+        lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
     custom_proof = None
-    if not r.ok and l.names and prove.bend_binary() is not None and d:
+    if not r.ok and (l is None or l.names) and prove.bend_binary() is not None and d:
         # Replay a previously cached PROOF.bend if present (works offline with LEMMA_LLM=0).
         cached_proof = _read(os.path.join(d, "PROOF.bend"))
         if cached_proof:

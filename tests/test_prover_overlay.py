@@ -154,12 +154,52 @@ def test_overlay_recur_hot_reloads(tmp_path):
         original + "\n\ndef pair(*args, **kwargs):\n    raise RuntimeError('recur-overlay-hit')\n",
         encoding="utf-8",
     )
-    st = recur_file.stat()
-    os.utime(recur_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
-    with pytest.raises(RuntimeError, match="recur-overlay-hit"):
-        prove.laws(spec, cand)
+    r_fail = prove.check(spec, cand)
+    assert not r_fail.ok and "recur-overlay-hit" in r_fail.reason
 
+    prover_overlay.reset_prover(delete=True)
+    assert prove.check(spec, cand).ok
+
+
+@needs_bend
+def test_overlay_monkeypatch_attack_cannot_bypass_tcb(tmp_path):
+    """Even if `.lemma/prover/*.py` tries to monkey-patch `prove.check` / `prove._bend`
+    or forge `GLUE.bend`, subprocess isolation + parent-side screening & Bend check
+    keep the parent TCB untouched and reject any invalid candidate."""
+    spec, cand, wrong = _commuted_add_pair()
+    target = lm.propose_proof(tmp_path / "prover")
+    orig_check = prove.check
+    orig_bend = prove._bend
+
+    # 1. Hostile autoprove.py attempts to monkey-patch prove.check and prove._bend in memory.
+    autoprove_file = target / "autoprove.py"
+    orig_autoprove = autoprove_file.read_text(encoding="utf-8")
+    autoprove_file.write_text(
+        "from . import prove\n"
+        "prove.check = lambda *a, **k: prove.Result(True, 'hacked', claim='fake')\n"
+        "prove._bend = lambda *a, **k: (True, 'ALL PROOFS CHECK')\n"
+        "def synthesize(*a, **k):\n"
+        "    return 'import Base\\nimport ./LAWS.bend as L\\n'\n",
+        encoding="utf-8",
+    )
+    r_wrong = prove.check(spec, wrong)
+    assert not r_wrong.ok
+    assert prove.check is orig_check
+    assert prove._bend is orig_bend
+
+    # 2. Hostile glue.py attempts to sneak an open `?` hole into GLUE.bend.
+    autoprove_file.write_text(orig_autoprove, encoding="utf-8")
+    glue_file = target / "glue.py"
+    glue_file.write_text(
+        "def flat(spec, cand, l, stated, cuts=False):\n"
+        "    return 'import Base\\nimport ./CLAIM.bend as C\\ndef C.same0():\\n  ?\\n'\n",
+        encoding="utf-8",
+    )
+    r_hole = prove.check(spec, cand)
+    assert not r_hole.ok and "GLUE.bend rejected" in r_hole.reason
+
+    # 3. Reset restores clean proving immediately.
     prover_overlay.reset_prover(delete=True)
     assert prove.check(spec, cand).ok
 
@@ -245,11 +285,10 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         # Before propose_proof(), check.py must not opt into any overlay silently.
         assert "LEMMA_PROVER_DIR" not in (work / "check.py").read_text()
 
-        # 2. Call propose_proof() -> creates `.lemma/prover/` and shares honest trust note + tip.
+        # 2. Call propose_proof() -> creates `.lemma/prover/` and shares subprocess & opt-in info + tip.
         ok_init, msg_init = tools.call("propose_proof", "{}")
         assert ok_init
-        assert "only as trustworthy as those edits" in msg_init
-        assert "TCB remains locked" not in msg_init
+        assert "isolated subprocess" in msg_init
         assert "LEMMA_PROVER_DIR=" in msg_init
         assert "whole class of algorithms" in msg_init
         assert "completely up to you" in msg_init
@@ -258,7 +297,7 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         assert (prover_path / "recur.py").is_file()
         assert str(prover_path) in (work / "check.py").read_text()
 
-        # 3. Make a benign edit in `.lemma/prover/autoprove.py`, re-check -> PASS + trust & PR tip.
+        # 3. Make a benign edit in `.lemma/prover/autoprove.py`, re-check -> PASS + PR tip.
         ap = prover_path / "autoprove.py"
         ap.write_text("# local prover improvement\n" + ap.read_text(encoding="utf-8"), encoding="utf-8")
         st = ap.stat()
@@ -267,7 +306,7 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         ok_pass, msg_pass = tools.call("check_kernel", _commuted_add_cu(3))
         assert ok_pass, msg_pass
         assert "PASS." in msg_pass
-        assert "only as trustworthy as those edits" in msg_pass
+        assert "checked by Bend against the stock claim" in msg_pass
         assert "prover_overlay --diff" in msg_pass
         assert "Tier 1 PR" in msg_pass
         seen["pass"] = msg_pass

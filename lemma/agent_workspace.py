@@ -125,10 +125,9 @@ def check_source(spec, first, src, *, workspace=False):
     note = f" Warning: on the tracing inputs {mismatch}." if mismatch else ""
     if prover_overlay.has_local_edits():
         note += (
-            " Verified using local `.lemma/prover/` edits (local results are only as trustworthy "
-            "as those edits). If the solution is elegant and general, you can run "
-            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to verify it against "
-            "stock trusted code in CI and contribute to Lemma (see CONTRIBUTING.md)."
+            " Verified using local `.lemma/prover/` edits (checked by Bend against the stock claim). "
+            "If the solution is elegant and general, you can run `python -m lemma.prover_overlay --diff` "
+            "and open a Tier 1 PR to contribute to Lemma (see CONTRIBUTING.md)."
         )
     if use_gpu:
         run.immutable_inputs = True
