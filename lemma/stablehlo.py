@@ -655,9 +655,7 @@ class _Reader:
         if name == "stablehlo.multiply":
             return self.result(op, shape, lambda idx: mul(a.at(idx), b.at(idx)))
         if name == "stablehlo.divide":
-            if b.splat is not None and _exact_reciprocal(b.splat) is not None:
-                r = Const(_exact_reciprocal(b.splat))       # x / 4 is x * 0.25 exactly
-                return self.result(op, shape, lambda idx: mul(a.at(idx), r))
+            # core.normalize makes a division by a power of two the product it is (x / 4 is x * 0.25)
             return self.result(op, shape, lambda idx: mul(a.at(idx), Fn("recip", b.at(idx))))
         if name == "stablehlo.maximum":
             # max(-inf, y) is y; max(x, 0) is relu(x)
@@ -787,6 +785,7 @@ class _Reader:
             raise Reject(f"reduce with {combiner}: only sums and maxima of numbers are read")
         if init.splat is None:
             raise Reject("reduce from an initial value that is not a constant")
+        _identity(combiner, init, "reduce")
         kept = [d for d in range(len(x.shape)) if d not in dims]
         if combiner == "stablehlo.add" and not math.isfinite(init.splat):
             raise Reject("a sum from a number that is not real")
@@ -918,6 +917,7 @@ class _Reader:
         if init.splat is None or (not math.isfinite(init.splat) and not (combiner == "stablehlo.maximum"
                                                                           and init.splat == -math.inf)):
             raise Reject("reduce_window from an initial value that is not a real constant")
+        _identity(combiner, init, "reduce_window")
         rank = len(x.shape)
         sizes = _window(op, "window_dimensions", rank, None)
         strides = _window(op, "window_strides", rank, 1)
@@ -1277,6 +1277,14 @@ def _combiner(region, overwrite=False) -> str:
     return ops[0].operation.name
 
 
+def _identity(combiner: str, init, what: str) -> None:
+    """StableHLO leaves a reduction from any other start than the combiner's identity to the
+    implementation (XLA on a GPU adds it once per block it splits the work into)."""
+    if init.splat != {"stablehlo.add": 0.0, "stablehlo.maximum": -math.inf}.get(combiner):
+        raise Reject(f"{what} from {init.splat}, not from the identity of {combiner}: what it gives is "
+                     "left to the implementation")
+
+
 def _highest(op) -> None:
     """Refuse a product at a precision that lets XLA round FP32 inputs."""
     ir, stablehlo = _mlir()[:2]
@@ -1305,17 +1313,6 @@ def _no_padding(op, what: str) -> None:
     pad = op.attributes["padding"]
     if not (pad.is_splat and pad.get_splat_value().value == 0):
         raise Reject(f"{what} with padding: only VALID windows are read")
-
-
-def _exact_reciprocal(c: float) -> float | None:
-    """1 / c when it is exactly an FP32 number: c a power of two."""
-    if c == 0 or not math.isfinite(c):
-        return None
-    m, _ = math.frexp(abs(c))
-    if m != 0.5:
-        return None
-    r = 1.0 / c
-    return r if math.isfinite(r) and float(np.float32(r)) == r and r != 0 else None
 
 
 def _previous(e: Expr, name: str, carried: dict, stacks: set) -> Expr:

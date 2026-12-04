@@ -25,7 +25,7 @@ __global__ void t1(float* out, const float* a) {
 __global__ void t2(float* out, const float* t1) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 4) return;
-    out[i] = (t1[i] * 0.333333343f);
+    out[i] = (t1[i] * (1.0f / 3.0f));
 }
 
 __global__ void t3(float* out, const float* a) {

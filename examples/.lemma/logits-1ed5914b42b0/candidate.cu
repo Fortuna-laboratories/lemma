@@ -14,7 +14,7 @@ __global__ void final_norm(float* t7, const float* x, const float* head_norm) {
     __syncthreads();
     float total = 0.0f;
     for (int c = 0; c < 28; c++) total += sqh[c];
-    t7[i] = x[20608 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * head_norm[i];
+    t7[i] = x[20608 + i] / sqrtf(total * (1.0f / 896.0f) + 9.99999997e-07f) * head_norm[i];
 }
 
 // lemma: shape pl 151936 32

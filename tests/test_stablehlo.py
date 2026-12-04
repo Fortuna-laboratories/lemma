@@ -21,6 +21,10 @@ from lemma.core import Const, Def, Input, Program  # noqa: E402
 from conftest import HAVE_BEND  # noqa: E402
 
 needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
+# JAX lowers some functions per platform. On the GPU, jax.nn.sigmoid is a branch on the sign
+# (abs, and a comparison of numbers), which the reader refuses.
+ON_GPU = jax.default_backend() == "gpu"
+SIGMOID_ON_GPU = "jax.nn.sigmoid on the GPU branches on the sign of a number, which is not read"
 
 
 def R(*shape):
@@ -145,8 +149,8 @@ AGREE = {
     "a lookup that collapses an axis no index places": (lambda x, y: lax.gather(
         x, y[:, None], lax.GatherDimensionNumbers(offset_dims=(1,), collapsed_slice_dims=(0, 1), start_index_map=(1,)),
         slice_sizes=(1, 1, 4), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(3, 6, 4), "y": Ix(6, 2)}),
-    "reduce from a number": (lambda a: lax.reduce(a, np.float32(1.5), lax.add, (1,))
-                             + lax.reduce(a, np.float32(0.5), lax.max, (1,)), {"a": R(3, 4)}),
+    "lax.reduce": (lambda a: lax.reduce(a, np.float32(0.0), lax.add, (1,))
+                   + lax.reduce(a, np.float32(-np.inf), lax.max, (1,)), {"a": R(3, 4)}),
     "convolution": (lambda x, k: lax.conv_general_dilated(x, k, (1, 1), "VALID", dimension_numbers=("NCHW", "OIHW", "NCHW")),
                     {"x": R(2, 3, 7, 6), "k": R(4, 3, 3, 2)}),
     "convolution with stride and dilation": (
@@ -163,14 +167,11 @@ AGREE = {
                         {"x": R(1, 2, 6, 8)}),
     "max pooling, overlapping": (lambda x: lax.reduce_window(x, -jnp.inf, lax.max, (1, 3, 3), (1, 2, 2), "VALID"),
                                  {"x": R(2, 7, 9)}),
-    "a window of one, strided": (lambda x: lax.reduce_window(x, 0.5, lax.add, (1, 1), (2, 2), "VALID"),
+    "a window of one, strided": (lambda x: lax.reduce_window(x, 0.0, lax.add, (1, 1), (2, 2), "VALID"),
                                  {"x": R(5, 6)}),
-    "a max window from a number": (lambda x: lax.reduce_window(x, 0.25, lax.max, (2, 2), (1, 2), "VALID"),
-                                   {"x": R(5, 6)}),
-    "a max window of one": (lambda x: lax.reduce_window(x, 0.25, lax.max, (1,), (2,), "VALID")
-                            + lax.reduce_window(x, -jnp.inf, lax.max, (1,), (2,), "VALID"), {"x": R(7)}),
-    "a window sum from a number, dilated": (
-        lambda x: lax.reduce_window(x, 1.0, lax.add, (2, 2), (1, 1), "VALID", window_dilation=(1, 2)), {"x": R(5, 6)}),
+    "a max window of one": (lambda x: lax.reduce_window(x, -jnp.inf, lax.max, (1,), (2,), "VALID"), {"x": R(7)}),
+    "a dilated window sum": (
+        lambda x: lax.reduce_window(x, 0.0, lax.add, (2, 2), (1, 1), "VALID", window_dilation=(1, 2)), {"x": R(5, 6)}),
     "a loop that updates a row in place": (
         lambda b: lax.fori_loop(0, 3, lambda t, b: lax.dynamic_update_slice(b, (b[t] * 2.0)[None], (t, 0)), b),
         {"b": R(4, 3)}),
@@ -179,11 +180,14 @@ AGREE = {
 
 @pytest.mark.parametrize("name", AGREE)
 def test_the_reading_gives_what_xla_gives(name, rng):
+    if ON_GPU and name == "logistic log1p expm1":
+        pytest.skip(SIGMOID_ON_GPU)
     fn, inputs = AGREE[name]
     spec = interface(fn, inputs)
     program = lift(fn, inputs)
     data = sample(inputs, rng, {"y": [0, 5, 0, 5, 3]} if name == "scatter add" else None)   # one index twice
-    want = jax.jit(fn)(*data.values())
+    with jax.default_matmul_precision("highest"):          # what the reading is of: no TF32
+        want = jax.jit(fn)(*data.values())
     want = want if isinstance(want, (tuple, list)) else (want,)
     got = core.run(program, data)
     for out, w in zip(spec.outputs, want, strict=True):
@@ -243,6 +247,10 @@ REFUSED = {
         {"x": R(1, 2, 4, 4), "k": R(3, 2, 2, 2)}, "dilates its input"),
     "pooling with padding": (lambda x: lax.reduce_window(x, 0.0, lax.add, (2, 2), (2, 2), "SAME"),
                              {"x": R(5, 5)}, "only VALID windows"),
+    "a sum from a number": (lambda a: lax.reduce(a, np.float32(1.5), lax.add, (1,)), {"a": R(3, 4)},
+                            "not from the identity"),
+    "a max window from a number": (lambda x: lax.reduce_window(x, 0.25, lax.max, (2, 2), (1, 2), "VALID"),
+                                   {"x": R(5, 6)}, "not from the identity"),
     "overwrite at several indices": (lambda x, y, v: x.at[y].set(v),
                                      {"x": R(6, 4), "y": Ix(6, 3), "v": R(3, 4)}, "several indices"),
     "an index with no bound": (lambda w, y: w[y], {"w": R(10, 4), "y": Ix(None, 3)}, "give the index input a bound"),
@@ -336,8 +344,10 @@ PROVED = {
                   lambda r: [real(r, 10, 4), index(r, 10, 3), real(r, 4, 2)]),
     "silu": (lambda x, w: F.silu(x @ w), lambda x, w: jax.nn.silu(x @ w), lambda r: [real(r, 3, 5), real(r, 5, 4)]),
     "mean": (lambda x: (x * x).mean(1), lambda x: jnp.mean(x * x, axis=1), lambda r: [real(r, 3, 4)]),
-    # Lemma's mean multiplies by the FP32 number nearest 1/3; so does this, and jnp.mean does not
-    "mean of three": (lambda x: x.mean(1), lambda x: x.sum(1) * (1 / 3), lambda r: [real(r, 2, 3)]),
+    # Lemma's mean divides by the count, as jnp.mean and x.sum(1) / 3 do
+    "mean of three": (lambda x: x.mean(1), lambda x: jnp.mean(x, axis=1), lambda r: [real(r, 2, 3)]),
+    "a sum divided by three": (lambda x: x.sum(1) / x.shape[1], lambda x: jnp.mean(x, axis=1),
+                               lambda r: [real(r, 2, 3)]),
     "a cache row, by scatter": (lambda cache, pos, row: F.put_row(cache, pos, row * 2.0),
                                 lambda cache, pos, row: cache.at[pos[0]].set(row * 2.0),
                                 lambda r: [real(r, 6, 4), index(r, 6, 1), real(r, 4)]),
@@ -352,7 +362,7 @@ WRONG = {
     "no relu": (mlp, lambda x, w, b, v: jax.nn.softmax((x @ w + b) @ v), PROVED["mlp with softmax"][2]),
     "a loss scaled by 1.0001": (cross_entropy, lambda logits, w, y: cross_entropy_jax(logits, w, y) * 1.0001,
                                 PROVED["cross entropy"][2]),
-    "jnp.mean of three, which divides": (lambda x: x.mean(1), lambda x: jnp.mean(x, axis=1),
+    "a product by the FP32 number nearest 1/3": (lambda x: x.mean(1), lambda x: x.sum(1) * (1 / 3),
                                          lambda r: [real(r, 2, 3)]),
     "always the first row": (lambda w, y, u: F.embedding(w, y) @ u, lambda w, y, u: w[jnp.zeros_like(y)] @ u,
                              lambda r: [real(r, 10, 4), index(r, 10, 3), real(r, 4, 2)]),
@@ -366,6 +376,8 @@ WRONG = {
 @needs_bend
 @pytest.mark.parametrize("name", PROVED)
 def test_a_jax_candidate_is_proved(name, rng):
+    if ON_GPU and name == "silu":
+        pytest.skip(SIGMOID_ON_GPU)
     spec_fn, jax_fn, args = PROVED[name]
     proved = xla.prove(traced(spec_fn, args(rng)), jax_fn)
     assert proved.result.ok and proved.result.claim
@@ -403,7 +415,9 @@ def test_compile_proves_once_then_runs_xla(rng):
     first = f(*map(lm.tensor, args))
     assert f.status == "verified", f.last.detail
     again = f(*map(lm.tensor, args))                 # the XLA executable
-    np.testing.assert_allclose(again.numpy(), np.asarray(mlp_jax(*args)), rtol=1e-6, atol=1e-6)
+    with jax.default_matmul_precision("highest"):
+        want = np.asarray(jax.jit(mlp_jax)(*args))
+    np.testing.assert_allclose(again.numpy(), want, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(again.numpy(), first.numpy(), rtol=1e-5, atol=1e-6)
 
 

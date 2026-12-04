@@ -63,9 +63,9 @@ __global__ void image_resnet(float* ret, const float* x, const float* stem, cons
             for (int y = 0; y < 6; y++) {
                 float row = 0.0f;
                 for (int xx = 0; xx < 6; xx++) row += h2[(c * 6 + y) * 6 + xx];
-                pooled += row * 0.16666667f;
+                pooled += row * (1.0f / 6.0f);
             }
-            s += pooled * 0.16666667f * head[c * 10 + t];
+            s += pooled * (1.0f / 6.0f) * head[c * 10 + t];
         }
         ret[t] = s + bias[t];
     }

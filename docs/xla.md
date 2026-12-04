@@ -97,10 +97,13 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 ## Same reals, or refused
 
 Bend proves equality over the reals, so a JAX function must compute exactly the reals the spec
-does, not numbers that are only close. `jnp.mean(x)` divides by `n`, while Lemma's `mean`
-multiplies by the FP32 number nearest `1/n`. For a power of two the two are the same number,
-and the reader reads `x / 4` as `x * 0.25`. For `n = 3` they are different reals, so the
-candidate is refused, rightly. Write `x.sum() * (1 / 3)` in JAX to match.
+does, not numbers that are only close. Lemma's `mean` and `x / n` divide, as `jnp.mean` does.
+`x.sum() * (1 / 3)` multiplies by the FP32 number nearest 1/3, a different real, and is
+refused against a mean. A division by a power of two is the product it equals (`x / 4` is
+`x * 0.25`) in every program, Lemma's, CUDA's and JAX's.
+
+A reduction must start from its identity (0 for a sum, -inf for a maximum). StableHLO leaves
+any other start to the implementation, and XLA on a GPU adds it once per block.
 
 A refusal can also be the proof search giving up on a candidate that is right. The search
 takes at most 2,048 steps per equation (`LEMMA_SEARCH` changes it). A JAX candidate names
@@ -116,13 +119,18 @@ the benchmarks against its JAX version in
 | Model | As written | Why |
 |---|---|---|
 | linear_readout, residual_mlp, attention_pool, temporal_conv, streaming_sum_pool, mnist_mlp, lenet_mnist | proved | |
-| image_resnet | refused | `jnp.mean` over a 6x6 map divides by 36; the Lemma model multiplies twice by FP32(1/6). With the means written as Lemma writes them: proved |
-| transformer_encoder | refused | `jnp.mean` over 192 features divides by 192. With the means written as Lemma writes them and the attention spelled with einsum: proved with 100 times the default search (24 s) |
+| image_resnet | refused | one `jnp.mean` over the 6x6 map divides by 36; the Lemma model divides by 6 twice, and the prover has no rule for 1/6 * 1/6 = 1/36. With two means: proved |
+| transformer_encoder | refused | the proof search does not get through `jax.nn.dot_product_attention`. With the attention spelled with einsum: proved with 100 times the default search (24 s) |
 
-Each proof takes under a second except the last. `jax.nn.dot_product_attention` is read
+Both refusals are false negatives of the proof search: the two compute the same reals. Each
+proof takes under a second except the last. `jax.nn.dot_product_attention` is read
 correctly (it is checked against XLA in test_stablehlo.py), but the encoder written with it
 was not proved within 13 minutes at 100 times the default search. That is a limit of the
 proof search, not a reading that is wrong.
+
+JAX lowers some functions differently per platform, and the proof is about the text lowered
+for the platform that runs it. On a GPU `jax.nn.sigmoid` (and so `jax.nn.silu`) branches on the
+sign of its input, a comparison of numbers, which the reader refuses.
 
 The JAX Qwen and Granite decoders in [jax_decoder.py](../examples/jax_decoder.py) are not
 tried. Their rotary step joins two halves of a vector with `jnp.concatenate`, which the reader

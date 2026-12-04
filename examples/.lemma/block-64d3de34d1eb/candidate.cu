@@ -18,7 +18,7 @@ __global__ void norm1(float* t6, const float* x, const float* layer_ln1) {
     __syncthreads();
     float total = 0.0f;
     for (int c = 0; c < 28; c++) total += sq1[c];
-    t6[t * 896 + i] = x[t * 896 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln1[i];
+    t6[t * 896 + i] = x[t * 896 + i] / sqrtf(total * (1.0f / 896.0f) + 9.99999997e-07f) * layer_ln1[i];
 }
 
 // lemma: shape pq 896 24 112
@@ -205,7 +205,7 @@ __global__ void norm2(float* t52, const float* t45, const float* layer_ln2) {
     __syncthreads();
     float total = 0.0f;
     for (int c = 0; c < 28; c++) total += sq2[c];
-    t52[t * 896 + i] = t45[t * 896 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln2[i];
+    t52[t * 896 + i] = t45[t * 896 + i] / sqrtf(total * (1.0f / 896.0f) + 9.99999997e-07f) * layer_ln2[i];
 }
 
 // lemma: shape pu 1216 4 32 24

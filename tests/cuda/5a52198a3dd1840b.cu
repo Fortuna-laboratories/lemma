@@ -123,7 +123,7 @@ __global__ void t13(float* out, const float* t12) {
 __global__ void t14(float* out, const float* t13) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 1) return;
-    out[i] = (t13[0] * 0.200000003f);
+    out[i] = (t13[0] * (1.0f / 5.0f));
 }
 
 __global__ void ret(float* out, const float* t14) {
@@ -153,7 +153,7 @@ __global__ void t16(float* out) {
 __global__ void t17(float* out, const float* t16) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 1) return;
-    out[i] = (t16[0] * 0.200000003f);
+    out[i] = (t16[0] * (1.0f / 5.0f));
 }
 
 __global__ void t18(float* out, const float* t17) {
