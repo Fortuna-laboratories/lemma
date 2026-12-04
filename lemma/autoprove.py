@@ -5,7 +5,7 @@ from dataclasses import replace
 import os
 import re
 
-from . import core, prove
+from . import core, normal, prove
 
 
 # How many nodes one definition may unfold to before the proof writer gives up. Unfolding is
@@ -85,7 +85,7 @@ class _Prover:
         # law says so; a reduction's variable is below its length inside `Lem.sum_cong_below`.
         self.facts: dict[str, tuple] = {}
         self.premises: list[tuple[str, str]] = []      # (name, type), in binding order
-        self.pins_only = False
+        self.known = set(laws.params)
 
     def render(self, x):
         # The expanded terms only read opaque tensors, common to both sides.
@@ -124,7 +124,7 @@ class _Prover:
             raise prove.Unsupported("proof search budget exceeded")
 
     def body(self, left, right, axes):
-        from . import algebra, normal, sumproof
+        from . import algebra, sumproof
 
         self.spend()
         if left == right:
@@ -196,18 +196,14 @@ class _Prover:
         one term to what it had, where the spec sums the first t + 1 terms again. Needs the
         value of the literal 1 (`lit_1`). The shorter sums are then read once more for
         variables that their new bounds leave only 0 to be (`_pinned`)."""
-        if "lit_1" not in self._known():
+        if "lit_1" not in self.known:
             return None
         a, pa = self.peel(left)
         b, pb = self.peel(right)
         if pa is None and pb is None:
             return None
-        saved, self.pins_only = self.pins_only, True
-        try:
-            a0, qa = self.strip(a, axes)
-            b0, qb = self.strip(b, axes)
-        finally:
-            self.pins_only = saved
+        a0, qa = self.strip(a, axes)
+        b0, qb = self.strip(b, axes)
         middle = self.body(a0, b0, axes) if a0 != b0 else None
         if middle is None and a0 != b0:
             return None
@@ -274,17 +270,17 @@ class _Prover:
             current, proof = x, None
             for axis in range(len(x.idx)):
                 while True:
-                    hit = self._pinned(current.idx[axis])
-                    if hit is None and not self.pins_only:
-                        hit = self._joined(current.idx[axis]) or self._remainder(current.idx[axis])
+                    index = current.idx[axis]
+                    hit = self._pinned(index) or normal.join_digits(index, em, self.known) or self._remainder(index)
                     if hit is None:
                         break
                     old, plain, equal = hit
-                    hole = core.Read(current.tensor, current.idx[:axis] + (_put(current.idx[axis], old, core.IVar("u")),)
-                                     + current.idx[axis + 1:])
-                    # 0 * c and 0 + y left behind are read by Bend as they compute
-                    dest = core.Read(current.tensor, current.idx[:axis] + (_computed(_put(current.idx[axis], old, plain)),)
-                                     + current.idx[axis + 1:])
+                    new_index = _computed(normal._replace(index, old, plain))
+                    if new_index == index:
+                        raise prove.Unsupported("index rewrite made no progress")
+                    hole_index = normal._replace(index, old, core.IVar("u"))
+                    hole = core.Read(current.tensor, current.idx[:axis] + (hole_index,) + current.idx[axis + 1:])
+                    dest = core.Read(current.tensor, current.idx[:axis] + (new_index,) + current.idx[axis + 1:])
                     step = f"Equal.cong(Nat, R, u => {self.render(hole)}, {em.i(old)}, {em.i(plain)}, {equal})"
                     proof = step if proof is None else (f"Equal.trans(R, {self.render(x)}, {self.render(current)}, "
                                                         f"{self.render(dest)}, {proof}, {step})")
@@ -351,7 +347,7 @@ class _Prover:
     def _remainder(self, i):
         """An occurrence `y % b` in the index i with y provably below b: (it, y, proof of {it == y : Nat})."""
         if isinstance(i, core.IBin):
-            if (i.op == "%" and isinstance(i.b, core.IConst) and f"lo_{i.b.value}" in self._known()):
+            if i.op == "%" and isinstance(i.b, core.IConst) and f"lo_{i.b.value}" in self.known:
                 # 0 * c + y is y by computation: Bend reads both the same way
                 y = _computed(i.a)
                 lt = self._below(y, i.b.value)
@@ -387,32 +383,12 @@ class _Prover:
 
     def _literal_bound(self, v, b, premise):
         """From {is_lt(v, n(b)) == True}, {is_lt(v, bn) == True} by `lit_b`."""
-        if f"lit_{b}" not in self._known():
+        if f"lit_{b}" not in self.known:
             return None
         nb = self.emitter.i(core.IConst(b))
         turn = f"Equal.cong(Nat, Bool, u => Nat.is_lt({v}, u), {nb}, {b}n, lit_{b})"
         return (f"Equal.trans(Bool, Nat.is_lt({v}, {b}n), Nat.is_lt({v}, {nb}), True{{}}, "
                 f"Equal.sym(Bool, Nat.is_lt({v}, {nb}), Nat.is_lt({v}, {b}n), {turn}), {premise})")
-
-    def _joined(self, i):
-        """An occurrence (y / b) * b + y % b in the index i: (it, y, proof of {it == y : Nat}) by `qr_b`."""
-        from . import normal
-        found = normal._joined(i)
-        if found is None or f"qr_{found[2]}" not in self._known():
-            return None
-        old, y, b, quotient_first = found
-        em = self.emitter
-        equal = f"qr_{b}({em.i(y)})"
-        if not quotient_first:               # spelled y % b + (y / b) * b
-            times = core.IBin("*", core.IBin("//", y, core.IConst(b)), core.IConst(b))
-            rest = core.IBin("%", y, core.IConst(b))
-            standard = core.IBin("+", times, rest)
-            equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
-                     f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
-        return old, y, equal
-
-    def _known(self):
-        return {name for name, _ in self.laws.declarations}
 
     def _below(self, x, b, depth=0):
         """A proof of {Nat.is_lt(x, n(b)) == True{} : Bool} from the facts in scope, or None."""
@@ -420,7 +396,7 @@ class _Prover:
             return None
         em = self.emitter
         nb = em.i(core.IConst(b))
-        known = self._known()
+        known = self.known
         if isinstance(x, core.IConst) and 0 < x.value < b and f"lit_{x.value}" in known and f"lit_{b}" in known:
             # two literals: their values decide it
             c, nc = x.value, em.i(x)
@@ -566,15 +542,6 @@ def _plus_one(i):
     return isinstance(i, core.IBin) and i.op == "+" and i.b == core.IConst(1) and isinstance(i.a, core.IVar)
 
 
-def _put(i, old, new):
-    """The index i with the occurrences of `old` replaced by `new`."""
-    if i == old:
-        return new
-    if isinstance(i, core.IBin):
-        return core.IBin(i.op, _put(i.a, old, new), _put(i.b, old, new))
-    return i
-
-
 def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts=False) -> str:
     """Construct a certificate for every outstanding IR equation, or report the open goal.
 
@@ -612,23 +579,17 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
         try:
             left = s.expand(spec.get(tensor))
             right = c.expand(cand.get(tensor))
-            plain, stripped = prover.strip(right, axes)
-            # the spec side only has its pinned variables written 0 (`_pinned`)
-            prover.pins_only = True
-            try:
-                base, pinned = prover.strip(left, axes)
-            finally:
-                prover.pins_only = False
-            body = prover.body(base, plain, axes)
-            if body is None and base != plain:
-                body = prover.peeled(base, plain, axes)
-            if pinned is not None:
-                body = (f"Equal.trans(R, {prover.render(left)}, {prover.render(base)}, {prover.render(plain)}, "
-                        f"{pinned}, {body or '{==}'})")
-            if stripped is not None:
-                # left == plain by the search, plain == right where every remainder is a no-op
-                back = f"Equal.sym(R, {prover.render(right)}, {prover.render(plain)}, {stripped})"
-                body = back if body is None else (f"Equal.trans(R, {prover.render(left)}, {prover.render(plain)}, "
+            lhs, left_step = prover.strip(left, axes)
+            rhs, right_step = prover.strip(right, axes)
+            body = prover.body(lhs, rhs, axes)
+            if body is None and lhs != rhs:
+                body = prover.peeled(lhs, rhs, axes)
+            if left_step is not None:
+                body = (f"Equal.trans(R, {prover.render(left)}, {prover.render(lhs)}, {prover.render(rhs)}, "
+                        f"{left_step}, {body or '{==}'})")
+            if right_step is not None:
+                back = f"Equal.sym(R, {prover.render(right)}, {prover.render(rhs)}, {right_step})"
+                body = back if body is None else (f"Equal.trans(R, {prover.render(left)}, {prover.render(rhs)}, "
                                                   f"{prover.render(right)}, {body}, {back})")
         except (RecursionError, prove.Unsupported) as e:
             reason = "IR nesting too deep" if isinstance(e, RecursionError) else str(e)

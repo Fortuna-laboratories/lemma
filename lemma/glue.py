@@ -82,8 +82,8 @@ class _Glue:
         # claimed tensor is a read of it, here a step proves the two equal.
         self.folded = prove.fold([d for d in self.cdefs.values() if d.name not in self.lockstep], em.claimed)
         self.todo = set(laws.vars)
-        if [a for a, _ in laws.declarations] != [a for a, _ in prove.PRE + claim.hyps]:
-            raise prove.Unsupported("the obligations and the claim assume different hypotheses")
+        if set(laws.params) - {a for a, _ in prove.PRE + claim.hyps}:
+            raise prove.Unsupported("the obligations require hypotheses absent from the claim")
         shared = set(em.tid) | set(em.xid)
         self.verbatim = set()
         for d in cand.defs:
@@ -99,9 +99,17 @@ class _Glue:
         self.args = prove.PRE_ARGS + "".join(f", ~{a}" for a, _ in claim.hyps) + ", ~d, ~eqs"
         # The obligations read inputs and cut tensors through one function t. Here the cut
         # tensors are the spec's own, so that function is `remap` below.
-        opaque = "+k => +a => remap(~R, ~t, ~d, k, a)"
-        self.law_args = ", ".join(f"~({opaque})" if a == "t" else f"~{a}" for a in laws.params)
-        self.def_args = ", ".join(f"~({opaque})" if a == "t" else f"~{a}" for a, _ in prove.PRE)
+        model = {"t": "~(+k => +a => remap(~R, ~t, ~d, k, a))"}
+        self.out = []
+        # Older laws number only sizes used in the programs. Interpret those IDs in the
+        # current claim, including in its universal n_succ premise.
+        ids = [em.sid[size] for size in laws.sizes]
+        if any(old != current for old, current in enumerate(ids)):
+            self.out.append(_table("proof_size", "k: Nat", "Nat", [prove._nat(k) for k in ids]))
+            for a in ("n", "np", "n_succ"):
+                model[a] = f"~(k => {a}(proof_size(k)))"
+        self.law_args = ", ".join(model.get(a, f"~{a}") for a in laws.params)
+        self.def_args = ", ".join(model.get(a, f"~{a}") for a, _ in prove.PRE)
 
         em.readers = {
             "S": lambda n, i: self.d("S", n, i) if n in self.sdefs else self.t(n, i),
@@ -109,7 +117,6 @@ class _Glue:
             "LS": lambda n, i: self.inlined("S", n, i),
             "LC": lambda n, i: self.inlined("C", n, i),
         }
-        self.out = []
         self.done = {}      # (kind, tensor) -> lemma name
         self.inside = {}    # tensor -> the premises its agree step takes after the indices
 

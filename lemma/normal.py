@@ -328,30 +328,22 @@ class _Normalizer:
         """A read at (y / b) * b + y % b is a read at y, by division with remainder (`qr_b`).
         Return the read with every such index joined, and the proof."""
         em = self.em
-        known = {n for n, _ in self.prover.laws.declarations}
         proof, current, u = None, x, "joined"
         while True:
             hit = None
             for axis, i in enumerate(current.idx):
-                found = _joined(i)
-                if found is not None and f"qr_{found[2]}" in known:
+                found = join_digits(i, em, self.prover.known)
+                if found is not None:
                     hit = axis, found
                     break
             if hit is None:
                 return current, proof
-            axis, (old, y, b, quotient_first) = hit
+            axis, (old, y, equal) = hit
 
             def at(new, current=current, axis=axis, old=old):
                 return core.Read(current.tensor, current.idx[:axis] + (_replace(current.idx[axis], old, new),)
                                  + current.idx[axis + 1:])
 
-            times = IBin("*", IBin("//", y, IConst(b)), IConst(b))
-            rest = IBin("%", y, IConst(b))
-            equal = f"qr_{b}({em.i(y)})"
-            if not quotient_first:               # spelled y % b + (y / b) * b
-                standard = IBin("+", times, rest)
-                equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
-                         f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
             step = (f"Equal.cong(Nat, R, {u} => {self.render(at(IVar(u)))}, {em.i(old)}, {em.i(y)}, {equal})")
             after = at(y)
             proof = self.trans(x, current, after, proof, step)
@@ -404,6 +396,23 @@ class _Normalizer:
         if steps is None:
             return y, p
         return z, self.trans(x, y, z, p, self.prover.named(y, z, axes, steps))
+
+
+def join_digits(i, em, known):
+    """Find a quotient and remainder that reconstruct an index, and return their equality proof."""
+    found = _joined(i)
+    if found is None:
+        return None
+    old, y, b, quotient_first = found
+    if f"qr_{b}" not in known:
+        return None
+    equal = f"qr_{b}({em.i(y)})"
+    if not quotient_first:
+        rest, times = old.a, old.b
+        standard = IBin("+", times, rest)
+        equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
+                 f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
+    return old, y, equal
 
 
 def _joined(i):

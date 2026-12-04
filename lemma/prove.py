@@ -150,6 +150,7 @@ class Laws:
     # tensor -> premises after its index variables: each is inside its axis. Only an output
     # that no definition reads has them; its law, like the claim, holds inside the output.
     bounds: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    sizes: tuple[int, ...] = ()     # the literal at each n(id) in these obligations
     # Recurrences (`recur`). `flat` is the pair of programs these obligations are about:
     # the two programs, with each recurrence in `solved` ((side, tensor) -> its definition)
     # written as its closed form. `binders` gives, for the laws that say a closed form
@@ -168,10 +169,11 @@ def _nat(k: int) -> str:
 
 
 class _Emitter:
-    def __init__(self, spec: Program, cand: Program, cuts=False, also=()):
+    def __init__(self, spec: Program, cand: Program, cuts=False, also=(), *, bounded=True):
         """`also` names more tensors that the obligations treat as common to both programs
         (`recur.pair`). The claim never does: it is built without them."""
         self.spec, self.cand = spec, cand
+        self.bounded = bounded
         spec_shapes = {d.name: d.shape for d in spec.defs}
         self.claimed = [d.name for d in cand.defs if d.name in spec.outputs or d.name in also or
                         (cuts and spec_shapes.get(d.name) == d.shape)]
@@ -187,9 +189,9 @@ class _Emitter:
         for i in spec.inputs:
             if i.bound is not None:
                 ints.add(i.bound)
-        for d in spec.defs:
-            if d.name in spec.outputs:
-                ints.update(d.shape)    # an output index is stated below its axis (`inside`)
+        if bounded:
+            for name in spec.outputs:
+                ints.update(spec_shapes[name])
         if any(v < 0 for v in ints):
             # n_succ says every size is at least 1; a negative literal would make it false.
             raise Unsupported("negative integer literal")
@@ -203,9 +205,7 @@ class _Emitter:
 
     def inside(self, vars, shape) -> list[tuple[str, str]]:
         """For each index variable of an output, the premise that it is inside its axis."""
-        if any(size not in self.sid for size in shape):
-            raise Unsupported(f"an output axis of size {shape} cannot be stated")
-        return [(f"in_{v}", f"{{Nat.is_lt({v}, n({_nat(self.sid[size])})) == True{{}} : Bool}}")
+        return [(f"in_{v}", f"{{Nat.is_lt({v}, {self.i(IConst(size))}) == True{{}} : Bool}}")
                 for v, size in zip(vars, shape, strict=True)]
 
     def i(self, e: IExpr) -> str:
@@ -491,8 +491,8 @@ def _hypotheses(em, spec):
         hyps.append((f"dm_{b}",
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
-    moduli = sorted(_moduli(spec) | _moduli(em.cand))
-    recurs = any(isinstance(d.body, core.Scan) for d in spec.defs + em.cand.defs)
+    moduli = sorted(_moduli(spec) | _moduli(em.cand)) if em.bounded else []
+    recurs = em.bounded and any(isinstance(d.body, core.Scan) for d in spec.defs + em.cand.defs)
     if moduli or recurs:
         # The value of each small literal. Stated only for programs that take a remainder
         # or hold a recurrence: it is what carries "below t + 1" over to "at most t", lets a
@@ -689,7 +689,8 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
     return False
 
 
-def _laws(spec, cand, *, cuts=False):
+def _laws(spec, cand, *, cuts=False, bounded=True):
+    """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
     from . import recur
 
     # The tables (which number names which tensor, constant and size) are the claim's own,
@@ -699,7 +700,7 @@ def _laws(spec, cand, *, cuts=False):
     # for row, under that one's name: a tensor both programs then have (`recur.pair`).
     pairs = recur.pair(spec, cand)
     cand = recur.rename(cand, pairs)
-    em = _Emitter(spec, cand, cuts, also=set(pairs.values()))
+    em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
     solved = {}
     lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
     (spec, found), (cand, also) = recur.flatten(spec), recur.flatten(cand)
@@ -818,7 +819,7 @@ def _laws(spec, cand, *, cuts=False):
     for name in todo:
         d = core.canon(sdefs[name])
         vars[name] = list(d.vars)
-        if name in spec.outputs and name not in read:
+        if bounded and name in spec.outputs and name not in read:
             bounds[name] = em.inside(d.vars, d.shape)
         out.append(f"law eq_{name}:")
         out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
@@ -828,7 +829,7 @@ def _laws(spec, cand, *, cuts=False):
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
     return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
-                proof_header=_CUTS_MARK if cuts else "", bounds=bounds,
+                proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
                 flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
                 renamed={new: old for old, new in pairs.items()})
 
@@ -1202,6 +1203,27 @@ def strict(result: Result) -> Result:
     return result
 
 
+def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts):
+    """Check a saved proof against its obligations. Every route derives the current claim."""
+    cuts_modes = (False, True) if has_cuts else (False,)
+    if proof.startswith(_CUTS_MARK):
+        cuts_modes = (True,)
+    deadline = time.monotonic() + timeout
+    first = None
+    for bounded in (True, False):
+        for cuts in cuts_modes:
+            laws = public if bounded and not cuts else _laws(spec, cand, cuts=cuts, bounded=bounded)
+            remaining = max(0.0, deadline - time.monotonic())
+            verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
+            if verdict.ok or verdict.reason == "bend timed out":
+                return verdict
+            if first is None:
+                first = verdict
+                if first.reason != "bend rejected the proof":
+                    return first
+    return first
+
+
 def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
     from . import control_proof, pointwise
 
@@ -1227,15 +1249,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
         if proof is not None:
             if proof.startswith(pointwise.MARK):
                 return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-            if proof.startswith(_CUTS_MARK):
-                return _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
-            replay = _checked(public, proof, lemmas, timeout, (spec, cand))
-            if not replay.ok and has_cuts and replay.reason == "bend rejected the proof":
-                # Older modular certificates predate the proof-method header.
-                legacy = _checked(_laws(spec, cand, cuts=True), proof, lemmas, timeout, (spec, cand), True)
-                if legacy.ok:
-                    return legacy
-            return replay
+            return _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts)
         if not public.names:
             return _checked(public, "", lemmas, timeout, (spec, cand))
 
