@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import inspect
+from math import prod
 from types import FunctionType
 
 from . import core
@@ -39,11 +40,12 @@ class Negative:
 
 
 @dataclass(frozen=True)
-class Relu:
+class TensorMethod:
+    name: str
     value: Expr
 
 
-type Expr = Argument | Local | Binary | Negative | Relu
+type Expr = Argument | Local | Binary | Negative | TensorMethod
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,17 @@ class DenseProgram:
                 k = core.IVar("k")
                 term = core.Mul(core.Read(x.name, (row, k)), core.Read(w.name, (k, col)))
                 body = core.Sum("k", x.shape[1], term)
+            elif step.op in ("sum0", "sum1"):
+                x, = args
+                k = core.IVar("k")
+                if step.op == "sum0":
+                    body = core.Sum("k", x.shape[0], core.Read(x.name, (k, at[0])))
+                else:
+                    body = core.Sum("k", x.shape[1], core.Read(x.name, (at[0], k)))
+            elif step.op == "flatten":
+                x, = args
+                row, col = at
+                body = core.Read(x.name, (row, *core.unflat_index(col, x.shape[1:])))
             else:
                 reads = [core.Read(arg.name, at[-len(arg.shape):]) for arg in args]
                 match step.op:
@@ -146,7 +159,7 @@ class DenseProgram:
 # implementations of these primitives, like CPython itself, are trusted.
 # A Tensor subclass can override reflected dispatch even when it is on the RHS.
 _METHODS = {name: vars(Tensor)[name] for name in
-            ("__add__", "__mul__", "__neg__", "__matmul__", "relu", "_unary", "_binary", "_real")}
+            ("__add__", "__mul__", "__neg__", "__matmul__", "relu", "sum", "flatten", "_dim", "_unary", "_binary", "_real")}
 _CODES = {name: fn.__code__ for name, fn in _METHODS.items()}
 
 
@@ -170,6 +183,41 @@ class _Reader:
         self.steps.append(DenseStep(symbol, tuple(a.ref for a in args), shape))
         return _Value(expr, ref, shape)
 
+    def pointwise(self, node):
+        value = self.read(node)
+        if len(value.shape) > 2:
+            raise Unsupported("verified pointwise arithmetic requires a vector or matrix; flatten higher-rank inputs first")
+        return value
+
+    def dimension_call(self, value, name, args, keywords):
+        parameter = "dim" if name == "sum" else "start_dim"
+        match args, keywords:
+            case [axis], []:
+                pass
+            case [], [ast.keyword(arg=key, value=axis)] if key == parameter:
+                pass
+            case _:
+                raise Unsupported(f"verified {name} requires one literal {parameter}")
+        match axis:
+            case ast.Constant(value=n) if type(n) is int:
+                dim = n
+            case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=n)) if type(n) is int:
+                dim = -n
+            case _:
+                raise Unsupported(f"verified {parameter} must be a literal integer")
+
+        x = self.read(value)
+        if name == "sum":
+            if len(x.shape) != 2 or not -2 <= dim < 2:
+                raise Unsupported("verified sum needs a matrix and dimension 0 or 1 (or its negative equivalent)")
+            axis = dim % 2
+            op, shape = f"sum{axis}", (x.shape[1 - axis],)
+        else:
+            if dim != 1 or len(x.shape) < 2:
+                raise Unsupported("verified flatten requires start_dim=1 and an input of rank at least two")
+            op, shape = "flatten", (x.shape[0], prod(x.shape[1:]))
+        return self.op(TensorMethod(op, x.expr), op, shape, x)
+
     def read(self, node):
         match node:
             case ast.Name(id=name) if name in self.locals:
@@ -179,7 +227,7 @@ class _Reader:
             case ast.Name(id=name) if name in self.names:
                 return self.names[name]
             case ast.BinOp(left=left, op=(ast.Add() | ast.Mult() | ast.MatMult()) as op, right=right):
-                a, b = self.read(left), self.read(right)
+                a, b = self.pointwise(left), self.pointwise(right)
                 if isinstance(op, ast.MatMult):
                     if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
                         raise Unsupported("verified @ requires two matrices with matching inner dimensions")
@@ -193,12 +241,14 @@ class _Reader:
                     symbol = "+" if isinstance(op, ast.Add) else "*"
                 return self.op(Binary(symbol, a.expr, b.expr), symbol, shape, a, b)
             case ast.UnaryOp(op=ast.USub(), operand=value):
-                a = self.read(value)
+                a = self.pointwise(value)
                 return self.op(Negative(a.expr), "-", a.shape, a)
             case ast.Call(func=ast.Attribute(value=value, attr="relu"), args=[], keywords=[]):
-                a = self.read(value)
-                return self.op(Relu(a.expr), "relu", a.shape, a)
-        raise Unsupported("verified source accepts only bound names, +, *, @, unary -, and .relu()")
+                a = self.pointwise(value)
+                return self.op(TensorMethod("relu", a.expr), "relu", a.shape, a)
+            case ast.Call(func=ast.Attribute(value=value, attr=("sum" | "flatten") as name), args=args, keywords=keywords):
+                return self.dimension_call(value, name, args, keywords)
+        raise Unsupported("verified source accepts bound names, +, *, @, unary -, .relu(), .sum(dim) and .flatten(1)")
 
 
 def _function_code(fn):
@@ -241,8 +291,8 @@ def capture(fn, bound: dict) -> SourceProgram | DenseProgram:
         t = bound[name]
         if type(t) is not Tensor or type(t._v) is not Value or t.kind != "real" or t.axes is not None:
             raise Unsupported("verified source requires plain real Lemma tensors without named axes")
-        if len(t.shape) not in (1, 2) or any(type(n) is not int or n <= 0 for n in t.shape):
-            raise Unsupported("verified source requires positive matrix or vector dimensions")
+        if not t.shape or any(type(n) is not int or n <= 0 for n in t.shape):
+            raise Unsupported("verified source requires positive tensor dimensions")
         inputs.append(core.Input(f"arg{i}", t.shape))
     body = source(code)
     if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
@@ -263,13 +313,12 @@ def capture(fn, bound: dict) -> SourceProgram | DenseProgram:
     result = reader.read(body[-1].value)
     if not result.ref.local:
         raise Unsupported("verified source must return a computed tensor")
-    if len(result.shape) != 2:
-        raise Unsupported("the verified source result must be a matrix")
-
-    if any(step.op in ("@", "relu") for step in reader.steps):
+    # The original pointwise theorem specializes every input to the same
+    # matrix or its trailing vector. Other layouts use the dense theorem.
+    pointwise = (len(result.shape) == 2
+                 and all(step.op in ("+", "*", "-") for step in reader.steps)
+                 and all(inp.shape in (result.shape, result.shape[1:]) for inp in inputs))
+    if not pointwise:
         return DenseProgram(parameters, tuple(inputs), tuple(reader.steps[:result.ref.slot + 1]))
-
-    if any(inp.shape not in (result.shape, result.shape[1:]) for inp in inputs):
-        raise Unsupported("verified pointwise source requires a common matrix shape and matching vector lengths")
     return SourceProgram(parameters, tuple(inputs), result.expr, result.shape,
                          tuple(b.expr for b in reader.bindings))

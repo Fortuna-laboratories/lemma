@@ -25,3 +25,10 @@ def Safe(~dims: Nat -> +List<Nat>, ~locals: Nat -> +List<Nat>,
       (@+k: Nat -> @+hk: {Nat.is_lt(k,K.index(~ix,~io,~n,size,at)) == True{} : Bool} ->
         Safe(~dims,~locals,~ix,~io,~n,body,k <> at))
     case _: Empty
+
+# Extract the read coordinates from the certified body of a flatten operation.
+def read_positions(e: K.Exp) -> K.IList:
+  match e:
+    case K.Input{id,pos}: pos
+    case K.Local{id,pos}: pos
+    case _: K.INil{}

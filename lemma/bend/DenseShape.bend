@@ -44,6 +44,32 @@ def UnaryShape(~dims: Nat -> +List<Nat>, +locals: +List<+List<Nat>>, +v: Bool,
                +shape: +List<Nat>, +cols: Nat, +a: D.Operand) -> Type:
   Rank(v,vector(a),(OperandShape(~dims,locals,a,shape,cols)))
 
+def extent(~n: Nat -> Nat, e: D.Extent) -> Nat:
+  match e:
+    case D.One{}: 1n
+    case D.Size{id}: n(id)
+
+def lengths(~n: Nat -> Nat, axes: D.Axes) -> +List<Nat>:
+  match axes:
+    case D.NoAxes{}: []
+    case D.Axis{width,stride,rest}: extent(~n,width) <> lengths(~n,rest)
+
+def product(~n: Nat -> Nat, axes: D.Axes) -> Nat:
+  match axes:
+    case D.NoAxes{}: 1n
+    case D.Axis{width,stride,rest}: Nat.mul(extent(~n,width),product(~n,rest))
+
+def Strides(~n: Nat -> Nat, axes: D.Axes) -> Type:
+  match axes:
+    case D.NoAxes{}: Unit
+    case D.Axis{width,stride,rest}: {extent(~n,stride) == product(~n,rest) : Nat} & Strides(~n,rest)
+
+def FlattenShape(~n: Nat -> Nat, +input: +List<Nat>, +rows: Nat, +cols: Nat, +tail: D.Axes) -> Type:
+  match tail:
+    case D.NoAxes{}: Empty
+    case D.Axis{w,s,t}: {input == rows <> lengths(~n,D.Axis{w,s,t}) : +List<Nat>} &
+                        ({cols == product(~n,D.Axis{w,s,t}) : Nat} & Strides(~n,D.Axis{w,s,t}))
+
 def OpShape(~dims: Nat -> +List<Nat>, ~n: Nat -> Nat, +locals: +List<+List<Nat>>,
             +v: Bool, +shape: +List<Nat>, +rows: Nat, +cols: Nat, op: D.Op) -> Type:
   match op:
@@ -54,6 +80,9 @@ def OpShape(~dims: Nat -> +List<Nat>, ~n: Nat -> Nat, +locals: +List<+List<Nat>>
     case D.Matmul{s,a,b}:
       Rank(False{},v,({ref_shape(~dims,locals,a) == [rows,n(s)] : +List<Nat>} &
                        {ref_shape(~dims,locals,b) == [n(s),cols] : +List<Nat>}))
+    case D.Sum0{s,a}: Rank(True{},v,{ref_shape(~dims,locals,a) == [n(s),cols] : +List<Nat>})
+    case D.Sum1{s,a}: Rank(True{},v,{ref_shape(~dims,locals,a) == [cols,n(s)] : +List<Nat>})
+    case D.Flatten{a,tail}: Rank(False{},v,FlattenShape(~n,ref_shape(~dims,locals,a),rows,cols,tail))
 
 def LineShape(~dims: Nat -> +List<Nat>, ~n: Nat -> Nat, +locals: +List<+List<Nat>>,
               v: Bool, +op: D.Op, +shape: +List<Nat>) -> Type:
