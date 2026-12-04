@@ -28,6 +28,11 @@ def _alone(updated, spans: dict) -> set:
         for other, (first, last) in spans.items())}
 
 
+def _aligned(n: int) -> int:
+    """n elements, rounded up to a multiple of four: 16 bytes of float32 or int32."""
+    return -(-n // 4) * 4
+
+
 def available() -> bool:
     try:
         import cupy as cp
@@ -121,16 +126,18 @@ class _Packed:
     def __init__(self, cp, sizes: dict[str, int], dtype, direct=frozenset()):
         self.cp, self.dtype = cp, np.dtype(dtype)
         self.direct = frozenset(direct) & set(sizes)
+        # Every buffer starts at a multiple of 16 bytes, which a kernel that reads four floats
+        # at once (`float4`) needs: a launch reading from any other address stops with an error.
         self.offset, total = {}, 0
         for name, n in sizes.items():
             if name not in self.direct:
                 self.offset[name] = total
-                total += n
+                total = _aligned(total + n)
         self.mirrored = total
         for name, n in sizes.items():
             if name in self.direct:
                 self.offset[name] = total
-                total += n
+                total = _aligned(total + n)
         self.sizes, self.total = dict(sizes), total
         self.nbytes = total * self.dtype.itemsize
         # A kernel never sees a null pointer, even for an empty program interface.
@@ -246,7 +253,7 @@ class GpuProgram:
         self.fresh, total = {}, 0
         for name, n in self.updated.items():
             self.fresh[name] = total
-            total += n
+            total = _aligned(total + n)
         self.fresh_total = total
         # For `resident`: where each launch argument lives, as (pack or None for the
         # results, offset in elements). Inputs may instead be found where a call left them.

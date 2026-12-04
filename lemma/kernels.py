@@ -65,7 +65,11 @@ The language:
   `+ * / % << >>` and a `-` that cannot go below zero; a thread's own
   `float a[n]`, used at constant positions or at the counters of loops (below);
   `__device__` functions, which are read in place of their calls and return in
-  their last statement.
+  their last statement. Four floats read at once from a kernel's `const float*`
+  parameter, `float4 v = *(const float4*)(p + i);`, are the four reads p[i] to
+  p[i + 3] as `v.x` to `v.w` (`clang._Reader.vector`); the GPU stops a launch that
+  reads them from an address that is not a multiple of 16 bytes, and every buffer
+  starts at one.
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
