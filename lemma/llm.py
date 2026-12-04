@@ -164,8 +164,9 @@ spec.lm was read from the loops of the function, once for all of their iteration
 class KernelTools:
     """One Pi run. Only the compiler owns the snapshot that submit_kernel can accept."""
 
-    def __init__(self, check):
+    def __init__(self, check, *, propose_proof=None):
         self.check = check
+        self.propose_proof = propose_proof
         self.last_valid = None
         self.submitted_source = None
         self.last_error = ""
@@ -176,6 +177,21 @@ class KernelTools:
                 return False, "No passing check yet. Call check_kernel first."
             self.submitted_source = self.last_valid
             return True, "Submission saved. You can keep optimizing and submit again."
+        if name == "propose_proof":
+            if self.propose_proof is None:
+                return False, "propose_proof is only available in workspace mode (LEMMA_PI_WORKSPACE=1)."
+            overwrite = False
+            if isinstance(source, str) and source.strip():
+                try:
+                    payload = json.loads(source)
+                    if isinstance(payload, dict):
+                        overwrite = bool(payload.get("overwrite", False))
+                except ValueError:
+                    pass
+            try:
+                return True, self.propose_proof(overwrite=overwrite)
+            except Exception as e:
+                return False, str(e) or type(e).__name__
         if name != "check_kernel":
             raise ValueError(f"Unknown kernel tool: {name}")
         try:
@@ -189,7 +205,7 @@ class KernelTools:
         return True, detail or "PASS"
 
 
-def generate(directory, options, prompt, check, *, prepare_workspace=None):
+def generate(directory, options, prompt, check, *, prepare_workspace=None, propose_proof=None):
     """Wait for Pi to finish, then return its latest explicit submission."""
     directory = Path(directory).resolve()
     sessions = directory / "pi-sessions"
@@ -208,7 +224,7 @@ Ending with only text, a file, or a passing check makes compilation fail.
 """
     if options.token_budget is not None:
         prompt += f"This session has a budget of {options.token_budget} model output tokens.\n"
-    tools = KernelTools(check)
+    tools = KernelTools(check, propose_proof=propose_proof)
     try:
         _run_pi(work, options, prompt, tools, workspace=bool(prepare_workspace))
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -249,7 +265,7 @@ def _dialogue(process, prompt, tools):
         event = json.loads(line)
         kind = event.get("type")
         if kind == "extension_ui_request":
-            if event["method"] == "editor" and event["title"] in ("check_kernel", "submit_kernel"):
+            if event["method"] == "editor" and event["title"] in ("check_kernel", "submit_kernel", "propose_proof"):
                 ok, message = tools.call(event["title"], event.get("prefill"))
                 send({"type": "extension_ui_response", "id": event["id"],
                       "value": json.dumps({"ok": ok, "message": message})})
@@ -272,7 +288,7 @@ def _dialogue(process, prompt, tools):
 
 def _run_pi(work, options, prompt, tools, *, workspace):
     _capabilities(workspace)
-    enabled = "check_kernel,submit_kernel" + (",read,write,edit,bash" if workspace else "")
+    enabled = "check_kernel,submit_kernel" + (",propose_proof,read,write,edit,bash" if workspace else "")
     argv = ["pi", "--mode", "rpc", "--tools", enabled, "--no-mcp", "--no-context-files",
             "--no-extensions", "--extension", str(Path(__file__).with_name("kernel_tools.ts")),
             "--no-skills", "--session-dir", str(work / "transcript"),

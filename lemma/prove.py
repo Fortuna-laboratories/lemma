@@ -86,7 +86,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from . import control, core
+from . import control, core, prover_overlay
+from .prover_overlay import propose_proof  # noqa: F401
 from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Mul, Neg, Program,
                    Read, Select, Sum)
 
@@ -736,6 +737,7 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
 
 def _laws(spec, cand, *, cuts=False, bounded=True):
     """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
+    prover_overlay.sync_prover()
     from . import recur
 
     # The tables (which number names which tensor, constant and size) are the claim's own,
@@ -1198,6 +1200,7 @@ _CUTS_MARK = "# lemma: intermediate proof steps\n"
 
 
 def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
+    prover_overlay.sync_prover()
     from . import autoprove
 
     try:
@@ -1344,6 +1347,7 @@ def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600)
     found, so that the caller can fall back; a replayed derivation that Bend
     rejects is a refusal.
     """
+    prover_overlay.sync_prover()
     from . import loop_claim, loop_glue, source
 
     replay = proof is not None
@@ -1363,7 +1367,11 @@ def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600)
         return Result(False, bad or "bend is not installed") if replay else None
     files = {"CLAIM.bend": stated.text, "GLUE.bend": proof}
     for name in _ROW_LIBRARIES:
-        with open(os.path.join(HERE, "bend", name)) as f:
+        try:
+            lib_path = prover_overlay.bend_library_path(name)
+        except ValueError as e:
+            return Result(False, str(e), [stated.law])
+        with open(lib_path) as f:
             files[name] = f.read()
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
         for name, text in files.items():
@@ -1416,6 +1424,7 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Res
     files = {"LAWS.bend": l.text, "PROOF.bend": proof if l.names else _STUB}
     entry = "PROOF.bend"
     if pair:
+        prover_overlay.sync_prover()
         from . import glue
         files["CLAIM.bend"] = stated.text
         files["GLUE.bend"] = glue.flat(*pair, l, stated, cuts=cuts)
@@ -1431,11 +1440,18 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False) -> Res
             return Result(False, "the derivation does not prove every law of the claim", l.names, l.identical)
     if bend_binary() is None:
         return Result(False, "bend is not installed", l.names, l.identical)
+    if lemmas is None:
+        try:
+            lemmas_path = prover_overlay.bend_library_path("Lemmas.bend")
+        except ValueError as e:
+            return Result(False, str(e), l.names, l.identical, obligations=l)
+    else:
+        lemmas_path = None
     with tempfile.TemporaryDirectory(prefix="lemma-") as tmp:
         for name in ("Prelude.bend", "Kernel.bend"):
             shutil.copy(os.path.join(HERE, "bend", name), tmp)
         if lemmas is None:
-            shutil.copy(os.path.join(HERE, "bend", "Lemmas.bend"), tmp)
+            shutil.copy(lemmas_path, os.path.join(tmp, "Lemmas.bend"))
         else:
             files["Lemmas.bend"] = lemmas
         for name, text in files.items():

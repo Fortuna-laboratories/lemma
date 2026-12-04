@@ -31,7 +31,7 @@ import warnings
 
 import numpy as np
 
-from . import core, cuda, gpu, kernels, prove
+from . import core, cuda, gpu, kernels, prove, prover_overlay
 
 
 class NumericMismatch(RuntimeWarning):
@@ -270,6 +270,15 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
                     failure = f"submitted kernel rejected: {kernel.detail}"
             except (OSError, ValueError, subprocess.SubprocessError) as e:
                 failure = str(e)
+    if kernel.status == "verified" and prover_overlay.has_local_edits():
+        msg = (
+            "verified using local `.lemma/prover/` edits! If your solution is elegant and "
+            "general, you can run `python -m lemma.prover_overlay --diff` and open a Tier 1 PR "
+            "to contribute to Lemma (see CONTRIBUTING.md)."
+        )
+        lines.append(msg)
+        if not os.environ.get("LEMMA_QUIET"):
+            print(f"lemma: {fn.__name__}: {msg}", file=sys.stderr)
     if kernel.status != "verified":
         if online or refused:
             kernel.status, kernel.detail = "rejected", failure or "no kernel was submitted"
@@ -295,7 +304,17 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
     if not os.environ.get("LEMMA_QUIET"):
         print(f"lemma: {fn.__name__}: {kernel.status} ({kernel.detail})", file=sys.stderr)
     if kernel.status == "rejected":
-        raise Rejected(f"{fn.__name__}: {kernel.detail}", kernel)
+        msg = f"{fn.__name__}: {kernel.detail}"
+        if d and (refused or "not proven" in kernel.detail or "without submitting" in kernel.detail
+                  or "submitted kernel rejected" in kernel.detail):
+            msg += (
+                f"\nArtifacts saved in {d}. Note: this could be a verifier false negative (valid, "
+                "equivalent code that Lemma cannot prove yet). If you believe it is, you can either "
+                "rewrite the kernel into a form the prover already handles, or call "
+                "`lemma.propose_proof()` (or `python -m lemma.prover_overlay`) to edit the Tier 1 "
+                "prover locally in `.lemma/prover/`. See docs/false-negatives.md for details."
+            )
+        raise Rejected(msg, kernel)
 
 
 NO_CLAIM = ("Bend did not derive the claim that this CUDA equals the spec. The only proof found compares the "
@@ -328,19 +347,35 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
     except prove.Unsupported as e:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
         return
-    pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"))
+    pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(),
+            os.environ.get("LEMMA_STRICT", "0"), prover_overlay.state_key())
     r = _PROVED.get(pair)
     if r is None:
         r = prove.check(spec, cand)
         if r.ok:
             _PROVED[pair] = r
     l = r.obligations or l
-    for f in ("Prelude.bend", "Lemmas.bend"):
-        shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))
-    _write(os.path.join(d, "LAWS.bend"), l.text)
-    _write(os.path.join(d, "candidate.lm"), cand.text())
-    _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
+    if d:
+        shutil.copy(os.path.join(prove.HERE, "bend", "Prelude.bend"), os.path.join(d, "Prelude.bend"))
+        try:
+            lemmas_src = prover_overlay.bend_library_path("Lemmas.bend")
+        except ValueError:
+            lemmas_src = os.path.join(prove.HERE, "bend", "Lemmas.bend")
+        shutil.copy(lemmas_src, os.path.join(d, "Lemmas.bend"))
+        _write(os.path.join(d, "LAWS.bend"), l.text)
+        _write(os.path.join(d, "candidate.lm"), cand.text())
+        _write(os.path.join(d, "PROOF.skeleton.bend"), prove.skeleton(l))
     lines.append(f"  {len(l.identical)} identical equations, {len(l.names)} proof obligations")
+    custom_proof = None
+    if not r.ok and l.names and prove.bend_binary() is not None and d:
+        # Replay a previously cached PROOF.bend if present (works offline with LEMMA_LLM=0).
+        cached_proof = _read(os.path.join(d, "PROOF.bend"))
+        if cached_proof:
+            r_cached = prove.check(spec, cand, proof=cached_proof)
+            if r_cached.ok and r_cached.claim is not None:
+                r = r_cached
+                custom_proof = cached_proof
+                lines.append("  replayed cached PROOF.bend")
     if not r.ok:
         kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
         kernel.rejection = _explain(spec, cand, r)
@@ -354,11 +389,12 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         lines.append(f"  bend: {r.reason}, but the claim itself was not derived")
         return
     lines.append(f"  bend: {r.reason}")
-    _write(os.path.join(d, "CLAIM.bend"), r.claim)      # the statement Bend checked, for a reader
+    if d:
+        _write(os.path.join(d, "CLAIM.bend"), r.claim)  # the statement Bend checked, for a reader
     kernel.candidate = cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
     _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)
-    return r.certificate
+    return r.certificate or custom_proof
 
 
 def _explain(spec, cand, r, limit=2000) -> str | None:
