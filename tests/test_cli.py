@@ -145,3 +145,44 @@ def test_guide_and_rules_print(capsys):
     assert "lemma verify" in capsys.readouterr().out
     assert cli.main(["rules"]) == 0
     assert "spec.lm" in capsys.readouterr().out
+
+
+def test_a_crash_inside_the_gate_is_an_error_with_its_cause(work, capsys, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("lifter exploded")
+    monkeypatch.setattr(verify, "prove_text", boom)
+    monkeypatch.setattr("lemma.prove.bend_binary", lambda: "/bin/true")
+    assert cli.main(["verify", "script.py", "good.cu"]) == cli.ERROR
+    err = capsys.readouterr().err
+    assert "lifter exploded" in err and "while it was checked" in err
+
+
+@needs_bend
+def test_saved_candidate_is_proved_again_and_used_by_a_normal_run(work, capsys):
+    import lemma as lm
+    assert cli.main(["verify", "script.py", "good.cu", "--kernel", "add", "--save"]) == cli.PROVED
+    verify._PROVED.clear()
+
+    def add(x, y):
+        return x + y
+    add.__code__ = add.__code__.replace(co_filename=str(work / "script.py"))
+    f = lm.compile(add, model="none", effort="low")
+    f(lm.rand(3), lm.rand(3))
+    assert f.status == "verified", f.last.detail
+    assert "bend: ALL PROOFS CHECK" in (Path(f.last.dir) / "report.txt").read_text()
+
+
+def test_spec_names_a_loop_read_once_for_its_rows(work, capsys):
+    (work / "loop.py").write_text(
+        "import lemma as lm\n"
+        "from examples import transformer\n"
+        "layer = transformer.TransformerLayer(8, 4, 16)\n"
+        "f = lm.compile(transformer.replay, model='none', effort='low')\n"
+        "f(lm.rand(1, 2, 8), layer)\n")
+    os.environ.setdefault("LEMMA_CACHE", str(work / ".lemma"))
+    try:
+        assert cli.main(["spec", "loop.py", "--kernel", "replay"]) == 0
+    finally:
+        os.environ.pop("LEMMA_CACHE", None)
+    out = capsys.readouterr().out
+    assert "[loop read once for its 2 rows]" in out and "output ret" in out

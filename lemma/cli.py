@@ -115,11 +115,12 @@ def _run_script(script: str, args: list[str], session: _Session) -> int | None:
         if e.code not in (None, 0) and session.target is None:
             print(f"lemma: {script} exited with {e.code} before tracing the kernel", file=sys.stderr)
             return ERROR
-    except Exception:                                       # noqa: BLE001 (the script's own error)
-        if session.target is None or session.cuda is None:
-            traceback.print_exc()
-            print(f"\nlemma: {script} raised before the kernel asked for was traced", file=sys.stderr)
-            return ERROR
+    except Exception:                                       # noqa: BLE001 (the script's or the gate's)
+        # A verdict always leaves through _Done: anything else is an error, never a verdict.
+        traceback.print_exc()
+        where = "before the kernel asked for was traced" if session.target is None else "while it was checked"
+        print(f"\nlemma: {script} raised {where}", file=sys.stderr)
+        return ERROR
     finally:
         sys.argv, sys.path, verify.CLI_HOOK = saved[0], saved[1], saved[2]
         if saved[3] is None:

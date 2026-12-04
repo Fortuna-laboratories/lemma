@@ -48,14 +48,15 @@ def ret[v0:16, v1:32] = t3[v0, v1] / t4[v0, 0]
 output ret
 ```
 
-Your CUDA must compute every `output` from the `input`s, with parameters named after them
-as spelled in the spec. `lemma rules` prints the CUDA Lemma can read back and the rewrites
-its proof follows (fusion, tiles in shared memory, split sums, float4 reads, carried
-loops, ...). Read it before writing the kernel. A private buffer that holds one of the
-spec's tensors should take that tensor's name and shape, because the proof splits there.
+Your CUDA must compute every `output` from the `input`s. `lemma rules` prints the CUDA Lemma
+can read back and the rewrites its proof follows (fusion, tiles in shared memory, split
+sums, float4 reads, carried loops, ...). Read it before writing the kernel. A private buffer
+that holds one of the spec's tensors should take that tensor's name and shape, because the
+proof splits there.
 
-The smallest accepted form is one kernel per output, named after it, where thread i writes
-element i:
+There are two forms. In the plainest, each kernel is named after the buffer it writes, stores
+it as `out[i]` with one thread per element, and names its other parameters after the
+buffers it reads:
 
 ```cuda
 __global__ void ret(float* out, const float* x, const float* y) {
@@ -64,6 +65,10 @@ __global__ void ret(float* out, const float* x, const float* y) {
     out[i] = y[i] + x[i];
 }
 ```
+
+CUDA that states its own launches (`// lemma: launch ...` lines) is read with clang instead.
+There every parameter is named after the buffer it is bound to: a spec input, a spec
+output, or private memory. Use this form for several kernels, shared memory or blocks.
 
 ## 3. Prove your CUDA
 
