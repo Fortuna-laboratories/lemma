@@ -185,3 +185,48 @@ def test_the_induction_is_bends_to_check(monkeypatch, strict):
               f"import ./CLAIM.bend as C\n\ndef C.same0({', '.join(hyps + ['v0', 'in_v0'])}):\n  {{==}}\n")
     monkeypatch.setattr(glue, "flat", lambda *a, **k: forged)
     assert not prove.check(spec, wrong, good.certificate).ok
+
+
+# -- two recurrences in lockstep ------------------------------------------------------------------
+
+def filtered(cbase=None, cstep=None, name="P"):
+    """(spec, candidate): the running filter of `smooth`, and the same with its operands the
+    other way round, under the name `name`."""
+    spec = smooth()
+    X, half = Read("x", (T, C)), Const(0.5)
+    cand = Program(list(spec.inputs),
+                   [Def(name, ("t", "c"), (N + 1, K), Scan(cbase or Read("state", (C,)),
+                                                           cstep or Add(X, Mul(Prev((C,)), half)))),
+                    Def("out", ("t", "c"), (N, K), Add(X, Mul(Read(name, (T, C)), half)))], ["out"])
+    return spec, cand
+
+
+@needs_bend
+@pytest.mark.parametrize("name", ["P", "s"])
+def test_two_recurrences_that_step_alike_agree_at_every_row(name, rng, strict):
+    """Neither has a closed form. The candidate's is taken to follow the spec's row for row,
+    whatever it is called: equal bases, and equal steps over the same row before."""
+    spec, cand = filtered(name=name)
+    inputs = {"x": rng.normal(size=(N, K)), "state": rng.normal(size=(K,))}
+    np.testing.assert_allclose(core.run(cand, inputs)["out"], core.run(spec, inputs)["out"], rtol=1e-5, atol=1e-6)
+    r = prove.check(spec, cand)
+    assert r.ok and r.claim, r.reason
+    assert r.laws == ["eq_P_base", "eq_P_step", "eq_out"]
+    assert r.claim == prove.claim(spec, cand).text          # the claim is of the two programs as they are
+    assert r.claim.count("K.Rec{") == 2
+
+
+@needs_bend
+@pytest.mark.parametrize("what, wrong", [
+    ("it starts from zero", dict(cbase=Const(0.0))),
+    ("it keeps a quarter of the row before", dict(cstep=Add(Read("x", (T, C)), Mul(Prev((C,)), Const(0.25))))),
+    ("it keeps all of the row before", dict(cstep=Add(Read("x", (T, C)), Prev((C,))))),
+    ("it reads the row before of another channel",
+     dict(cstep=Add(Read("x", (T, C)), Mul(Prev((IBin("%", IBin("+", C, IConst(1)), IConst(K)),)), Const(0.5))))),
+])
+def test_a_recurrence_that_steps_otherwise_is_refused(what, wrong, rng, strict):
+    spec, cand = filtered(**wrong)
+    inputs = {"x": rng.normal(size=(N, K)), "state": rng.normal(size=(K,))}
+    assert not np.allclose(core.run(cand, inputs)["out"], core.run(spec, inputs)["out"], atol=1e-4)
+    r = prove.check(spec, cand)
+    assert not r.ok and r.claim is None

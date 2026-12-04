@@ -708,7 +708,7 @@ def _has_rand(e) -> bool:
     def g(x):
         if isinstance(x, core.Rand):
             found.append(x)
-        for f in ("a", "b", "body", "init"):
+        for f in ("a", "b", "body", "init", "base", "step"):
             y = getattr(x, f, None)
             if isinstance(y, core.Expr):
                 g(y)

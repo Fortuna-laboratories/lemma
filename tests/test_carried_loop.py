@@ -352,3 +352,63 @@ def test_compile_proves_a_carried_total_against_the_sums_the_function_writes(rng
         assert compiled.status == "verified", (n, compiled.last.detail)
         assert len(rows) == n
         np.testing.assert_allclose(np.stack([r.numpy() for r in rows]), np.cumsum(x, axis=0), rtol=1e-5, atol=1e-6)
+
+
+@needs_bend
+def test_compile_proves_a_carried_state_against_the_loop_the_function_writes(rng, monkeypatch, strict):
+    """`running.smooth` carries its state through a Python loop, which is read as a
+    recurrence. An agent submits CUDA that carries it in a float. The two recurrences are
+    proved equal row for row, at the length of the call and then at every other length,
+    where one iteration carries nothing on either side."""
+    from examples import running
+
+    compiled = lm.compile(running.smooth, model="test/model", effort="high")
+    monkeypatch.setenv("LEMMA_LLM", "1")
+    supply_agent(monkeypatch, lambda _: saved("smooth_n.cu"))
+
+    def check(n):
+        x, state = rng.normal(size=(n, 3)), rng.normal(size=(3,))
+        rows = compiled(lm.tensor(x), lm.tensor(state))
+        assert compiled.status == "verified", (n, compiled.last.detail)
+        s, want = state.copy(), []
+        for t in range(n):
+            s = 0.5 * s + x[t]
+            want.append(s.copy())
+        np.testing.assert_allclose(np.stack([r.numpy() for r in rows]), np.array(want), rtol=1e-5, atol=1e-6)
+
+    check(4)
+    assert "recur(row 0: state[v1]; row v0 + 1: 0.5 * prev[v1] + x[v0, v1])" in compiled.last.ir.text()
+    assert "def s[v0:5, v1:3] = recur(row 0: state[v1]; row v0 + 1: 0.5 * prev[v1] + x[v0, v1])" in compiled.last.candidate.text()
+    monkeypatch.setenv("LEMMA_LLM", "0")
+    monkeypatch.setattr(llm, "_run_pi", lambda *a, **k: pytest.fail("the LLM was asked"))
+    for n in (1, 2, 3, 40):
+        check(n)
+
+
+SMOOTH_WRONG = {
+    "it keeps a quarter": ("s = 0.5f * s + x[t * 3 + c];", "s = 0.25f * s + x[t * 3 + c];"),
+    "it starts from zero": ("float s = state[c];", "float s = 0.0f;"),
+    "it stores before the update": (
+        "        s = 0.5f * s + x[t * 3 + c];\n        ret[t * 3 + c] = s;\n",
+        "        ret[t * 3 + c] = s;\n        s = 0.5f * s + x[t * 3 + c];\n"),
+    "it filters the next row": ("s = 0.5f * s + x[t * 3 + c];", "s = 0.5f * s + x[((t + 1) % n) * 3 + c];"),
+}
+
+
+@needs_bend
+@pytest.mark.parametrize("what", SMOOTH_WRONG)
+def test_a_wrong_running_filter_is_refused(what, rng, monkeypatch, strict):
+    from examples import running
+
+    old, new = SMOOTH_WRONG[what]
+    text = saved("smooth_n.cu")
+    assert text.count(old) == 1
+    compiled = lm.compile(running.smooth, model="test/model", effort="high")
+    x, state = lm.tensor(rng.normal(size=(5, 3))), lm.tensor(rng.normal(size=(3,)))
+    compiled(x, state)                      # with no CUDA: the loops, and the equations read from them
+    spec = compiled.last.ir
+    candidate, _ = kernels.lift(text.replace(old, new), spec)
+    inputs = compiled.last.inputs({"x": x, "state": state})
+    assert not np.allclose(core.run(candidate, inputs)["ret"], core.run(spec, inputs)["ret"], atol=1e-4)
+    r = prove.check(spec, candidate)
+    assert not r.ok and r.claim is None

@@ -19,6 +19,13 @@ the interpreter):
 
 * a loop or comprehension over `range(...)` or over a sequence of rows, whose body
   computes tensors and appends one value to a list that was empty before the loop;
+* in such a loop, a name that held a real tensor before the loop and is assigned in its
+  body: a value carried from one iteration to the next (`state = 0.5 * state + row`). It
+  is read as a recurrence (`core.Scan`), a tensor with a row for every iteration and one
+  more: row 0 is what the name held before the loop, row t + 1 is what the body makes of
+  row t, and the last row is what it holds after the loop. The loop is the outermost one,
+  has a fixed number of iterations, and the update of one carried name does not read
+  another;
 * a loop whose whole body is `acc = maximum(acc, item)` or `acc = acc + item`, and
   `sum(...)` of a sequence: a maximum or a sum over as many terms as the sequence has;
 * sequences of rows: `tuple(...)`/`list(...)` of a comprehension, `zip(..., strict=True)`,
@@ -160,6 +167,7 @@ class Seq:
     kind: str = "list"
 
 
+_INLINE = 100_000               # the nodes a carried value's update may have, written out
 _EMPTY = Seq(0, None)           # `[]`, before a loop appends to it
 _GONE = object()                # a name whose value belonged to one iteration of a loop that has ended
 
@@ -322,17 +330,94 @@ class _Lower:
             raise Unsupported("a loop that assigns its own item")
         scope = self.open(rows.length)
         inner = dict(env)
-        for name in assigned:
-            if name in inner:
-                inner[name] = _GONE          # a value carried from one iteration to the next is not read here
+        carried: dict[str, Tensor] = {}
+        once = []           # in a loop of one iteration: the names that only pass through it
+        for name in dict.fromkeys(assigned[:-1]):
+            before = env.get(name)
+            if isinstance(before, Ten) and not before.lengths and before.tensor.kind == "real":
+                if rows.length == 1:
+                    # One iteration carries nothing: it finds what the name held before the
+                    # loop, and what it leaves is what the name holds after it.
+                    once.append(name)
+                    continue
+                # It held a tensor before the loop and the body assigns it: every iteration
+                # finds in it what the one before left. Inside the loop the name is the row of
+                # a recurrence at the loop's counter (`carry`).
+                carried[name] = self.carry(before, scope, rows.length)
+                inner[name] = Ten(carried[name])
+            elif name in inner:
+                inner[name] = _GONE          # any other value carried between iterations is not read here
         inner[s.target] = rows.at(Sym(0, ((scope.var, 1),)))
         for b in body[:-1]:
             self.bind(b.target, self.expr(b.value, inner), inner)
         value = self.expr(e.args[1], inner)
+        for name, tensor in carried.items():
+            self.settle(name, tensor, inner[name], scope, {t._v.name for t in carried.values()})
         self.close()
         for name in assigned + [s.target]:
             env[name] = _GONE
+        for name, tensor in carried.items():
+            env[name] = self.row(Ten(tensor), scope, rows.length)      # after the loop: its last row
+        for name in once:
+            env[name] = self.row(inner[name], scope, 0)
         env[last.target] = self.built(rows.length, scope, value)
+
+    def carry(self, before: Ten, scope: Scope, length) -> Tensor:
+        """The tensor for a value carried through the loop being read: a recurrence with the
+        loop's counter as its first axis, so that inside the loop the name is its row at the
+        counter, the value on entry to that iteration. Its step is written when the body has
+        been read (`settle`); until then its body is only its base, the value before the loop."""
+        if scope.parent is not None:
+            raise Unsupported("a value carried through a loop inside another loop")
+        if not isinstance(length, int) or length < 1:
+            raise Unsupported("a value carried through a loop whose number of iterations is not fixed")
+        v = before.tensor._v
+        return self.new(v.shape, lambda *i: Read(v.name, i), [v])
+
+    def settle(self, name: str, tensor: Tensor, after, scope: Scope, others: set) -> None:
+        """Write the recurrence of a carried value, now that the body of its loop is read:
+        row 0 is what it held before the loop, row t + 1 is what the body made of row t."""
+        v = tensor._v
+        if (not isinstance(after, Ten) or after.lengths or after.tensor.kind != "real"
+                or after.tensor.shape != v.shape):
+            raise Unsupported(f"{name} is carried through a loop and does not stay a real tensor of one shape")
+        reads: dict = {}
+        budget = [_INLINE]
+        step = self.inlined(after.tensor._v, tuple(IVar(a) for a in v.vars), scope, v, others, reads, budget)
+        v.parents = {**v.parents, **reads}
+        v.body = core.Scan(v.body, step)
+
+    def inlined(self, v, idx: tuple, scope: Scope, me, others: set, reads: dict, budget: list):
+        """Element `idx` of a tensor of the iteration being read, written out down to the
+        tensors made outside the loop and to the row before of the carried tensor `me`.
+
+        A step of a recurrence reads only its own row before and tensors defined before it,
+        and the tensors of the iteration are defined after the recurrence, which they read.
+        So the step holds their definitions in place of their names."""
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise Unsupported("a carried value with too long an update")
+        if v is me:
+            return core.Prev(idx)
+        if v.name in others:
+            raise Unsupported("the update of one carried value reads another")
+        home = self.home.get(v.name)
+        if home is not scope:
+            if home is not None:
+                raise Unsupported("a carried value updated from a tensor of another loop")
+            reads[v.name] = v
+            return Read(v.name, idx)                # made outside every loop: read as it is
+
+        def read(r):
+            if (v.name, r.tensor) in self.explicit:
+                raise Unsupported("a carried value updated from a row of a sequence or from a reduction over one")
+            return self.inlined(v.parents[r.tensor], r.idx, scope, me, others, reads, budget)
+
+        def index_read(r):
+            reads[r.tensor] = v.parents[r.tensor]
+            return r
+
+        return core.map_reads(core.subst(v.body, dict(zip(v.vars, idx, strict=True))), read, index_read)
 
     def rows_of(self, x) -> "Seq | None":
         """What a loop runs over: a sequence, or the rows of a tensor along its first axis."""
@@ -616,8 +701,13 @@ class Lowered:
             return type(r)(name(r.tensor), tuple(IVar(s.var) for s in theirs[:shared]) + tuple(ended) + r.idx)
 
         body = core.map_reads(v.body, read, read)
-        return core.Def(name(v.name), tuple(s.var for s in mine) + tuple(v.vars),
-                        tuple(s.extent for s in mine) + tuple(v.shape), body)
+        shape = tuple(s.extent for s in mine) + tuple(v.shape)
+        if isinstance(v.body, core.Scan):
+            # a carried value: the counter of its loop first, and one row more than iterations
+            if len(mine) != 1:
+                raise Unsupported("a value carried through a loop inside another loop")
+            shape = (mine[0].extent + 1,) + tuple(v.shape)
+        return core.Def(name(v.name), tuple(s.var for s in mine) + tuple(v.vars), shape, body)
 
 
 def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:

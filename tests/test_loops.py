@@ -183,11 +183,109 @@ def test_what_is_not_read_faithfully_is_refused(rng):
     # a mean along the prefix would average rows the prefix does not have
     with pytest.raises(loops.Unsupported, match="along a prefix"):
         refused(centered_replay, x, SequenceCentered(16, 8, 32))
-    # a value carried from one iteration to the next is a recurrence, not read here yet
-    with pytest.raises(loops.Unsupported, match="carried from one iteration"):
-        refused(running, lm.tensor(rng.normal(size=(4, 3))), lm.zeros(3))
     with pytest.raises(loops.Unsupported):
         refused(windows, x)
+
+
+# -- a value carried from one iteration to the next ------------------------------------------------
+
+@pytest.mark.parametrize("n", [1, 2, 3, 9])
+def test_a_value_carried_through_a_loop_is_read_as_a_recurrence(n, rng):
+    """`state = 0.5 * state + row`: a tensor with a row for every iteration and one more, whose
+    row t is what the name held on entry to iteration t. One iteration carries nothing."""
+    x, state = lm.tensor(rng.normal(size=(n, 3))), lm.tensor(rng.normal(size=(3,)))
+    program, data, want = lowered(running, x, state)
+    rows = core.run(program, data)["ret"]
+    assert rows.shape == (n, 3)
+    for got, expected in zip(rows, want):
+        np.testing.assert_allclose(got, expected.numpy(), rtol=1e-6, atol=1e-8)
+    text = program.text()
+    if n == 1:
+        assert "recur" not in text
+    else:
+        assert f"[v0:{n + 1}, v1:3] = recur(row 0: state[v1]; row v0 + 1: 0.5 * prev[v1] + x[v0, v1])" in text
+
+
+def carried_twice(x, total, state):
+    outputs = []
+    for row in x:
+        total = total + row
+        state = 0.5 * state + row
+        outputs.append(total * state)
+    return tuple(outputs)
+
+
+def used_after(x, state):
+    for_later = []
+    for row in x:
+        state = state * row
+        for_later.append(state)
+    outputs = []
+    for row in x:
+        outputs.append(row + state)         # what the first loop left in it
+    return tuple(outputs)
+
+
+@pytest.mark.parametrize("fn, extra", [(carried_twice, 2), (used_after, 1)])
+def test_carried_values_give_the_rows_python_computes(fn, extra, rng):
+    x = lm.tensor(rng.normal(size=(5, 3)))
+    more = [lm.tensor(rng.normal(size=(3,))) for _ in range(extra)]
+    program, data, want = lowered(fn, x, *more)
+    rows = core.run(program, data)["ret"]
+    for got, expected in zip(rows, want):
+        np.testing.assert_allclose(got, expected.numpy(), rtol=1e-5, atol=1e-7)
+    assert program.text().count("recur(") == extra
+    if fn is used_after:
+        assert "[5, " in program.text()             # the last row: what the name holds after the loop
+
+
+def crossed(x, a, b):
+    outputs = []
+    for row in x:
+        a = a + b
+        b = b + row
+        outputs.append(a)
+    return tuple(outputs)
+
+
+def carried_inside(x, state):
+    outputs = []
+    for end in range(1, x.shape[0] + 1):
+        inner = []
+        for t in range(end):
+            state = state + x[t]
+            inner.append(state)
+        outputs.append(sum(inner))
+    return tuple(outputs)
+
+
+def from_a_sequence(x, state):
+    rows = tuple(x[t] for t in range(x.shape[0]))
+    outputs = []
+    for t in range(x.shape[0]):
+        state = state + rows[t]
+        outputs.append(state)
+    return tuple(outputs)
+
+
+def reshaped(x, state):
+    outputs = []
+    for row in x:
+        state = state + x          # broadcasts to more rows than it had
+        outputs.append(row)
+    return tuple(outputs)
+
+
+@pytest.mark.parametrize("fn, why", [
+    (crossed, "the update of one carried value reads another"),
+    (carried_inside, "not a list of plain assignments"),      # a loop inside the body is not read at all
+    (from_a_sequence, "from a row of a sequence"),
+    (reshaped, "does not stay a real tensor of one shape"),
+])
+def test_a_carried_value_that_is_not_read_faithfully_is_refused(fn, why, rng):
+    args = [lm.tensor(rng.normal(size=(4, 3))), lm.zeros(3)] + ([lm.zeros(3)] if fn is crossed else [])
+    with pytest.raises(loops.Unsupported, match=why):
+        refused(fn, *args)
 
 
 def test_a_function_read_this_way_still_returns_what_python_computes(rng):

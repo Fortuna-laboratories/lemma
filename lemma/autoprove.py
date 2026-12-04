@@ -521,6 +521,30 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
     return prover.body(left, right, list(d.vars)) or "{==}"
 
 
+def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prover: _Prover) -> str:
+    """The proof of `eq_<tensor>_base` or `eq_<tensor>_step` for two recurrences in lockstep
+    (`recur.pair`): equal bases, and equal steps over the same row before."""
+    from . import recur
+
+    part = name.rsplit("_", 1)[1]
+    tensor = name[3:-len(part) - 1]
+    sides = []
+    prover.facts, prover.premises = {}, []
+    for expander, d in zip((s, c), laws.lockstep[tensor]):
+        d = core.canon(d)
+        row = d.vars[0]
+        if part == "base":
+            body = core.subst(d.body.base, {row: core.IConst(0)})
+        else:
+            body = recur.over_row(d.body.step, lambda idx, row=row: core.Read(tensor, (core.IVar(row), *idx)))
+        sides.append(expander.expand(core.Def(tensor, d.vars, d.shape, body)))
+        axes = list(d.vars)
+    left, right = sides
+    if left == right:
+        return "{==}"
+    return prover.body(left, right, axes) or "{==}"
+
+
 def _computed(i):
     """i with 0 * c written 0 and 0 + y written y: Nat.mul and Nat.add compute on their
     first argument, so Bend reads both the same way."""
@@ -557,9 +581,15 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     The caller must pass the result to prove.check(), which independently
     regenerates the claims from spec and cand and asks Bend to check the proof.
     """
-    em = prove._Emitter(spec, cand, cuts)
     if laws.flat is not None:
-        spec, cand = laws.flat          # recurrences as their closed forms, as the obligations read them
+        from . import recur
+        # as the obligations read the two programs: a recurrence in lockstep under the spec's
+        # name, common to both, and the others as their closed forms
+        em = prove._Emitter(spec, recur.rename(cand, {old: new for new, old in laws.renamed.items()}), cuts,
+                            also=set(laws.lockstep))
+        spec, cand = laws.flat
+    else:
+        em = prove._Emitter(spec, cand, cuts)
     s, c = _Expander(spec, em), _Expander(cand, em)
     prover = _Prover(em, laws)
     definitions = []
@@ -567,7 +597,7 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
         prover.remaining = 2048
         if name in laws.binders:
             try:
-                body = _closed_form_law(name, laws, s, c, prover)
+                body = (_closed_form_law if name.startswith("rec") else _lockstep_law)(name, laws, s, c, prover)
             except (RecursionError, prove.Unsupported) as e:
                 reason = "IR nesting too deep" if isinstance(e, RecursionError) else str(e)
                 raise prove.Unsupported(f"{name}: {reason}") from e

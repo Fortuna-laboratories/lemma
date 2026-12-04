@@ -141,6 +141,14 @@ spec.lm was read from the loops of the function, once for all of their iteration
   own index: `for (int j = 0; j < t + 1; j++) s += ...;`, or from 1 after an accumulator
   that starts at the first term. Keep the terms of such a loop as spec.lm has them; a
   factor that does not depend on the loop's counter may be applied once, after the loop.
+- `recur(row 0: a; row v0 + 1: f(prev[...], ...))` is a value the function carries through
+  its loop: a tensor with one row more than the loop has iterations, whose row 0 is what the
+  value was before the loop and whose row v0 + 1 is computed from its row v0, which
+  `prev[...]` reads. Do not store its rows. Carry it in a float, declared just before a loop
+  over the rows and assigned at the top level of that loop's body, and store what spec.lm
+  computes from it at each iteration: `float s = state[c]; for (int t = 0; t < n; t++) { s =
+  0.5f * s + x[t * 16 + c]; ret[t * 16 + c] = s; }`. One float for each such tensor, and the
+  update of one does not read another.
 - The function returns the rows of `ret` as a tuple: ret[r] is its r-th tensor.
 - The function will be called at other lengths than this one. Name the length its loop
   runs over as a size (`// lemma: size n x 1` for axis 1 of the input x) and write n

@@ -46,8 +46,8 @@ def _table(name, decl, ret, rows):
 class _Sides(prove._Emitter):
     """One expression, rendered under different readings of its tensor reads."""
 
-    def __init__(self, spec, cand, cuts):
-        super().__init__(spec, cand, cuts)
+    def __init__(self, spec, cand, cuts, also=()):
+        super().__init__(spec, cand, cuts, also)
         self.readers = {}
         self.rows = {}          # while a recurrence's step is rendered: reading -> the row before, at indices
 
@@ -68,8 +68,11 @@ class _Glue:
         self.em = em = _Sides(spec, cand, cuts)     # the claim's tables: from the programs as they are
         # The obligations read each recurrence in `solved` as its closed form (`recur`), and
         # so do the steps here, except where such a recurrence is shown to be that form.
-        self.solved = laws.solved
+        self.solved, self.lockstep = laws.solved, laws.lockstep
         if laws.flat is not None:
+            from . import recur
+            self.em = em = _Sides(spec, recur.rename(cand, {old: new for new, old in laws.renamed.items()}), cuts,
+                                  also=set(laws.lockstep))
             spec, cand = laws.flat
         self.spec, self.cand, self.laws, self.claim = spec, cand, laws, claim
         self.sdefs = {d.name: core.canon(d) for d in spec.defs}
@@ -77,7 +80,7 @@ class _Glue:
         self.claimed = set(em.claimed)
         # The same folding as the obligations' right sides: there the candidate's copy of a
         # claimed tensor is a read of it, here a step proves the two equal.
-        self.folded = prove.fold(list(self.cdefs.values()), em.claimed)
+        self.folded = prove.fold([d for d in self.cdefs.values() if d.name not in self.lockstep], em.claimed)
         self.todo = set(laws.vars)
         if [a for a, _ in laws.declarations] != [a for a, _ in prove.PRE + claim.hyps]:
             raise prove.Unsupported("the obligations and the claim assume different hypotheses")
@@ -86,6 +89,7 @@ class _Glue:
         for d in cand.defs:
             if (d.name in self.sdefs and self.cdefs[d.name] == self.sdefs[d.name]
                     and ("S", d.name) not in self.solved and ("C", d.name) not in self.solved
+                    and d.name not in self.lockstep
                     and all(n in shared or n in self.verbatim for n in core.reads_of(d.body))):
                 self.verbatim.add(d.name)
 
@@ -111,8 +115,14 @@ class _Glue:
 
     # -- terms ---------------------------------------------------------------------------
 
+    def place(self, side, name) -> int:
+        """Where the claim has this tensor: the candidate's under the name it had there."""
+        if side == "C":
+            name = self.laws.renamed.get(name, name)
+        return self.claim.place[side][name]
+
     def d(self, side, name, idx):
-        return f"d({self.claim.place[side][name]}n, {_listed(idx)})"
+        return f"d({self.place(side, name)}n, {_listed(idx)})"
 
     def t(self, name, idx):
         return f"t({self.em.tid[name]}n, {_listed(idx)})"
@@ -129,7 +139,7 @@ class _Glue:
         return f"{lemma}({', '.join([self.args] + list(idx))})"
 
     def equation(self, side, name, vars):
-        return f"eqs({self.claim.place[side][name]}n)({_listed(vars)})"
+        return f"eqs({self.place(side, name)}n)({_listed(vars)})"
 
     # -- congruence ----------------------------------------------------------------------
 
@@ -227,7 +237,7 @@ class _Glue:
         does: the call of this lemma on p, inside the step, is the induction hypothesis."""
         d = core.canon(self.solved[side, name])
         row, rest = d.vars[0], list(d.vars[1:])
-        place, em, me, before = self.claim.place[side][name], self.em, self.upcoming(), "pr"
+        place, em, me, before = self.place(side, name), self.em, self.upcoming(), "pr"
         law_side = "L" + side
         fn = lambda first: self.inlined_call(side, name, [first] + rest)        # noqa: E731
 
@@ -252,6 +262,57 @@ class _Glue:
             em.rows = {}
         body = f"match {row}:\n    case 0n:\n      {base}\n    case 1n+{before}:\n      {step}"
         self.lemma((side, name), d.vars, self.d(side, name, d.vars), self.inlined_call(side, name, d.vars), body)
+
+    def in_lockstep(self, name):
+        """The spec's recurrence equals the candidate's at every row.
+
+        By induction on the row. The kernel says of each: row 0 is its base, and row p + 1
+        is its step over its own row p (`K.Row`). The laws say the bases are equal, and the
+        steps are equal when both read the spec's row p. So row 0 agrees; and at row p + 1
+        the candidate's step reads its own row p, which is the spec's by this lemma at p."""
+        mine, theirs = (core.canon(d) for d in self.lockstep[name])
+        row, rest = mine.vars[0], list(mine.vars[1:])
+        em, me, before = self.em, self.upcoming(), "pr"
+
+        def part(first, law, pick, row_of):
+            """d of the spec at row `first` == its equation over d == the same in the laws'
+            reading == the candidate's in the laws' reading == over d == d of the candidate."""
+            sides = []
+            for side, d in (("S", mine), ("C", theirs)):
+                body = pick(d)
+                em.rows = {side: lambda idx, side=side: self.d(side, name, [before] + idx),
+                           "L" + side: lambda idx: self.d("S", name, [before] + idx)}
+                try:
+                    over, law_reading = em.e(body, side), em.e(body, "L" + side)
+                    p = self.cong(body, side, "L" + side,
+                                  self.reads(side, (lambda read: None) if side == "S" else row_of))
+                finally:
+                    em.rows = {}
+                eq = f"eqs({self.place(side, name)}n)({first}, {_listed(rest)})"
+                sides.append((self.d(side, name, [first] + rest), over, law_reading, p, eq))
+            (ls, so, sl, sp, se), (lc, co, cl, cp, ce) = sides
+            # from the candidate's reading in the laws back to the candidate's tensor
+            back = f"Equal.sym(R, {lc}, {co}, {ce})"
+            if cp is not None:
+                back = f"Equal.trans(R, {cl}, {co}, {lc}, Equal.sym(R, {co}, {cl}, {cp}), {back})"
+            across = f"Equal.trans(R, {sl}, {cl}, {lc}, {law}, {back})"
+            if sp is not None:
+                across = f"Equal.trans(R, {so}, {sl}, {lc}, {sp}, {across})"
+            return f"Equal.trans(R, {ls}, {so}, {lc}, {se}, {across})"
+
+        def previous(read):
+            # the candidate reads its own row before: the spec's, by this lemma one row down
+            idx = self.indices(read)
+            return (f"Equal.sym(R, {self.d('S', name, [before] + idx)}, {self.d('C', name, [before] + idx)}, "
+                    f"{self.call(me, [before] + idx)})")
+
+        base = part("0n", f"L.eq_{name}_base({', '.join([self.law_args] + rest)})",
+                    lambda d: core.subst(d.body.base, {d.vars[0]: core.IConst(0)}), None)
+        step = part(f"1n+{before}", f"L.eq_{name}_step({', '.join([self.law_args, before] + rest)})",
+                    lambda d: core.subst(d.body.step, {d.vars[0]: core.IVar(before)}), previous)
+        body = f"match {row}:\n    case 0n:\n      {base}\n    case 1n+{before}:\n      {step}"
+        self.lemma(("agree", name), mine.vars, self.d("S", name, mine.vars), self.d("C", name, mine.vars), body)
+        self.inside[name] = []
 
     def inlined_call(self, side, name, vars):
         return f"L.{side}_{name}({', '.join([self.def_args] + list(vars))})"
@@ -301,7 +362,9 @@ class _Glue:
             if d.name not in self.claimed or d.name in self.todo:
                 self.unfold("S", d.name)
         for d in self.cand.defs:        # a topological order of the candidate
-            if d.name in self.verbatim:
+            if d.name in self.lockstep:
+                self.in_lockstep(d.name)
+            elif d.name in self.verbatim:
                 self.agree(d.name)
                 if d.name in em.temps:
                     self.unfold("C", d.name)

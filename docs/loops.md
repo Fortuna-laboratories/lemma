@@ -39,7 +39,11 @@ The LLM writes CUDA against those equations, the CUDA reader lifts it (a loop `f
 
 With no CUDA for it, `replay` runs as written on the CPU interpreter, with the status `reference`. With `LEMMA_DEVICE=gpu` and no proved CUDA the call raises `lemma.verify.Rejected` instead of moving to the CPU quietly. `loops=False` still unrolls the function at the called shape ([flat-compilation.md](flat-compilation.md)).
 
-A function whose loop carries a value from one iteration to the next (a running filter, the `cached` function that appends to lists it reads) is not read this way yet and stays on the interpreter.
+A tensor carried from one iteration of the outermost loop to the next (`state = 0.5 * state + row`, a running filter) is read as a recurrence, `core.Scan`: a tensor with a row for every iteration and one more. Row 0 is what the name held before the loop, row t + 1 is what the body makes of row t, and the last row is what it holds after the loop; everything else the body computes reads row t. [Kernel.bend](../lemma/bend/Kernel.bend) has that definition (`Rec`), and its three laws are proved for programs that hold one.
+
+CUDA may carry the same value in a float: `float s = state[c]; for (int t = 0; t < n; t++) { s = 0.5f * s + x[t * 3 + c]; ret[t * 3 + c] = s; }`. The reader lifts the float to a recurrence of its own, over the threads. Lemma then states two flat obligations, that the bases are equal and that the steps are equal over the same row before, and Bend checks the induction over the row from those and the kernel's equations. Where the function writes every running total as its own sum (`sum(rows[:end])`) and the CUDA carries the total, the obligations say instead that the sum of the first t terms satisfies the recurrence. [Running totals and a running filter](../examples/running.py) · [hand-written kernels for the CPU tests](../examples/proposals/recurrence)
+
+A function that carries anything else between iterations (the `cached` function, which appends to lists it reads; one carried value whose update reads another) is not read this way yet and stays on the interpreter.
 
 ### Comparing two loops, for every length
 

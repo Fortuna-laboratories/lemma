@@ -58,17 +58,18 @@ def test_gpu_without_proved_cuda_raises(monkeypatch):
 
 
 def test_a_function_that_keeps_its_loops_does_not_reach_the_gpu(monkeypatch):
-    def running(x):
-        total, out = x[0], []
+    def crossed(x):
+        total, twice, out = x[0], x[0], []
         for row in x:
-            total = total + row         # each row needs the one before it: not read as equations yet
-            out.append(total)
+            twice = twice + total       # one carried value read by the update of another:
+            total = total + row         # not read as equations yet
+            out.append(twice)
         return tuple(out)
 
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
     monkeypatch.setattr(gpu, "available", lambda: True)
     with pytest.raises(verify.Rejected, match="loops"):
-        lm.compile(running, model="test/model", effort="high")(lm.ones(3, 2))
+        lm.compile(crossed, model="test/model", effort="high")(lm.ones(3, 2))
 
 
 def test_loops_read_once_for_all_iterations_need_proved_cuda_like_any_function(monkeypatch):
