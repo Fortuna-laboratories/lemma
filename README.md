@@ -184,7 +184,7 @@ outputs = replay(lm.rand(2, 8, 16), layer)
 
 The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find a faster algorithm and for the verifier to prove it equal to the code above.
 
-The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high) inside `lm.compile`, in one session of 6 minutes, and proved by Bend. It is the $O(N^2)$ algorithm in one launch: each output row computes only its own attention over the rows seen so far. It recomputes keys and values in every block instead of storing them once, so it is not a shared KV cache. The text names its length (`// lemma: size n x 1`), so the same bytes are read and proved again at each new length, with no new LLM session. It holds at most 16 rows: at 1, 8 and 16 tokens it is proved; at 2, 4 and 12 the proof search runs out of budget (a false negative); above 16 the reader refuses it.
+The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high) inside `lm.compile`, in one session of 16 minutes, and proved by Bend. It is the $O(N^2)$ algorithm in one launch: each output row computes only its own attention over the rows seen so far. It recomputes keys and values in every block instead of storing them once, so it is not a shared KV cache. The text names its length (`// lemma: size n x 1`), so the same bytes are read and proved again at each new length, with no new LLM session. It holds at most 16 rows: at 1, 8 and 16 tokens it is proved; at 2, 4 and 12 the proof search runs out of budget (a false negative); above 16 the reader refuses it.
 
 | Test done on a 5090, ms per call | 1 token | 8 tokens | 16 tokens |
 |---|---:|---:|---:|
@@ -195,7 +195,7 @@ The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high)
 
 Every row moves the same data: the input goes up, the outputs come down, the weights stay on the GPU. Lemma and PyTorch agree to 1.2e-6. [Benchmark](examples/benchmark_transformer.py) (`--tokens` sets the length).
 
-Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](examples/transformer.py): the token's key and value go into the cache row at `position`, given as data, and the token attends to rows 0..position. pi wrote its CUDA in one session and Bend proved it. pi's kernel writes the whole cache out with the new row (16 rows here); it does not use the in-place row update Lemma can also read and prove.
+Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](examples/transformer.py): the token's key and value go into the cache row at `position`, given as data, and the token attends to rows 0..position. pi wrote its CUDA in one session of 9 minutes and Bend proved it. pi's kernel writes the whole cache out with the new row (16 rows here); it does not use the in-place row update Lemma can also read and prove.
 
 | Test done on a 5090, ms per decode step, cache of 16 rows | Time |
 |---|---:|
