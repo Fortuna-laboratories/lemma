@@ -257,7 +257,7 @@ def _capabilities(workspace):
     elif os.environ.get("LEMMA_DEVICE") == "cpu" or not gpu.available():
         reason = "GPU profiling is unavailable for this Pi workspace: Lemma is using the CPU."
     elif not any(shutil.which(tool) for tool in ("ncu", "nsys")):
-        reason = "Neither ncu nor nsys is on PATH for Pi. check_kernel can still time CUDA."
+        reason = "Neither ncu nor nsys is on PATH for Pi, and check_kernel does not time CUDA: Pi cannot measure its kernels."
     else:
         return
     warnings.warn(reason, AgentCapabilityWarning, stacklevel=3)
