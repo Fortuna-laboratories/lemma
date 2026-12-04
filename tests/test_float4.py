@@ -188,3 +188,17 @@ __global__ void f(float* ret, const float* a, const float* w) {
     want = core.run(cand, data)["ret"]
     program = gpu.GpuProgram(text, cand, plan=plan)
     np.testing.assert_allclose(program(data)["ret"], want, rtol=1e-6)
+
+
+@needs_bend
+def test_a_position_after_an_offset_is_joined_from_its_digits(strict):
+    """(a + (y / 4) * 4) + y % 4 is a + y: a column of a head written from a warp's digits."""
+    from lemma.core import IBin
+    v0, v1 = IVar("v0"), IVar("v1")
+    a = IBin("*", v0, IConst(8))
+    digits = IBin("+", IBin("+", a, IBin("*", IBin("//", v1, IConst(4)), IConst(4))), IBin("%", v1, IConst(4)))
+    inputs = [Input("w", (16,))]
+    spec = Program(inputs, [Def("ret", ("v0", "v1"), (2, 8), Read("w", (IBin("+", a, v1),)))], ["ret"])
+    cand = Program(inputs, [Def("ret", ("v0", "v1"), (2, 8), Read("w", (digits,)))], ["ret"])
+    r = prove.check(spec, cand)
+    assert r.ok and r.claim, r.reason

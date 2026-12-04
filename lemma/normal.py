@@ -658,6 +658,18 @@ def _reduces(x) -> bool:
 
 def join_digits(i, em, known):
     """Find a quotient and remainder that reconstruct an index, and return their equality proof."""
+    after = _joined_after(i)
+    if after is not None:
+        # (a + (y / b) * b) + y % b, as a block position after an offset spells it: a + y
+        old, a, y, b = after
+        if f"qr_{b}" not in known:
+            return None
+        times, rest = old.a.b, old.b
+        inner = IBin("+", times, rest)
+        equal = (f"Equal.trans(Nat, {em.i(old)}, Nat.add({em.i(a)}, {em.i(inner)}), Nat.add({em.i(a)}, {em.i(y)}), "
+                 f"Lem.add_assoc_nat({em.i(a)}, {em.i(times)}, {em.i(rest)}), "
+                 f"Equal.cong(Nat, Nat, v => Nat.add({em.i(a)}, v), {em.i(inner)}, {em.i(y)}, qr_{b}({em.i(y)})))")
+        return old, IBin("+", a, y), equal
     found = _joined(i)
     if found is None:
         return None
@@ -671,6 +683,24 @@ def join_digits(i, em, known):
         equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
                  f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
     return old, y, equal
+
+
+def _joined_after(i):
+    """The first place in the index `i` of the form (a + (y / b) * b) + y % b: (that
+    expression, a, y, b)."""
+    if isinstance(i, IBin):
+        if i.op == "+" and isinstance(i.a, IBin) and i.a.op == "+":
+            rest = i.b
+            if (isinstance(rest, IBin) and rest.op == "%" and isinstance(rest.b, IConst)
+                    and i.a.b == IBin("*", IBin("//", rest.a, rest.b), rest.b)):
+                return i, i.a.a, rest.a, rest.b.value
+        return _joined_after(i.a) or _joined_after(i.b)
+    if isinstance(i, core.IRead):
+        for x in i.idx:
+            found = _joined_after(x)
+            if found is not None:
+                return found
+    return None
 
 
 def _joined(i):
