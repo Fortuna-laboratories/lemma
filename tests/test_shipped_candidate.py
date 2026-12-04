@@ -113,8 +113,8 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
     candidate shipped for it at [2, 8, 16] was written by pi (gpt-6.2-sol) inside lm.compile
     on 2026-12-04: one launch in which every output row computes only its own attention over
     the rows seen so far. It names its length (`// lemma: size n x 1`), so the same text is
-    read and proved at other lengths too: 1, 5 and 16 tokens here (every length from 1 to 16
-    but 2, see tests/false_negatives/test_replay_padded_rows.py). Here it is read and proved
+    read and proved at other lengths too: 1, 5 and 16 tokens here (every length from 1 to 16,
+    see tests/false_negatives/test_replay_padded_rows.py). Here it is read and proved
     again at each length, with the LLM off, and run."""
     from examples import transformer
 

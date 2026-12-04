@@ -25,8 +25,8 @@ The laws the gate obeys:
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
       is the product of two others); only for programs that take a remainder
-      by b, `lo_b` (a number below b is its own remainder by b) and `one`
-      (the literal 1 is 1); only for a candidate that sums in
+      by b, `lo_b` (a number below b is its own remainder by b) and `lit_v`
+      (the literal v is v, for v up to SMALL); only for a candidate that sums in
       blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
       c and remainder r by b; and, only for programs that take an index
       apart by b, `qr_b`: a number is its quotient by b times b plus its
@@ -451,10 +451,14 @@ def _hypotheses(em, spec):
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
     moduli = sorted(_moduli(spec) | _moduli(em.cand))
-    if moduli and 1 in em.sid:
-        # The literal 1 is 1. Stated only for programs that take a remainder: it is what
-        # carries "below t + 1" over to "at most t" when an index is bounded by another.
-        hyps.append(("one", f"{{n({_nat(em.sid[1])}) == 1n : Nat}}"))
+    if moduli:
+        # The value of each small literal. Stated only for programs that take a remainder:
+        # it is what carries "below t + 1" over to "at most t", and decides a bound such as
+        # "j below t below 2" by computation, where the reader folded an index on its range.
+        # Bend counts in unary, so only literals up to SMALL are stated.
+        for v in sorted(em.sid):
+            if v <= SMALL:
+                hyps.append((f"lit_{v}", f"{{n({_nat(em.sid[v])}) == {v}n : Nat}}"))
     for b in moduli:
         # A number below b is its own remainder by b. Stated only where a program takes one.
         size = f"n({_nat(em.sid[b])})"
@@ -467,6 +471,9 @@ def _hypotheses(em, spec):
         hyps.append((f"qr_{b}",
                      f"@k: Nat -> {{Nat.add(Nat.mul(io(0n, k, {size}), {size}), io(1n, k, {size})) == k : Nat}}"))
     return hyps
+
+
+SMALL = 64      # the largest literal whose value a claim states (`lit_`)
 
 
 def _moduli(p: Program) -> set[int]:

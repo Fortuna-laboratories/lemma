@@ -85,6 +85,7 @@ class _Prover:
         # law says so; a reduction's variable is below its length inside `Lem.sum_cong_below`.
         self.facts: dict[str, tuple] = {}
         self.premises: list[tuple[str, str]] = []      # (name, type), in binding order
+        self.pins_only = False
 
     def render(self, x):
         # The expanded terms only read opaque tensors, common to both sides.
@@ -197,13 +198,16 @@ class _Prover:
             current, proof = x, None
             for axis in range(len(x.idx)):
                 while True:
-                    hit = self._joined(current.idx[axis]) or self._remainder(current.idx[axis])
+                    hit = self._pinned(current.idx[axis])
+                    if hit is None and not self.pins_only:
+                        hit = self._joined(current.idx[axis]) or self._remainder(current.idx[axis])
                     if hit is None:
                         break
                     old, plain, equal = hit
                     hole = core.Read(current.tensor, current.idx[:axis] + (_put(current.idx[axis], old, core.IVar("u")),)
                                      + current.idx[axis + 1:])
-                    dest = core.Read(current.tensor, current.idx[:axis] + (_put(current.idx[axis], old, plain),)
+                    # 0 * c and 0 + y left behind are read by Bend as they compute
+                    dest = core.Read(current.tensor, current.idx[:axis] + (_computed(_put(current.idx[axis], old, plain)),)
                                      + current.idx[axis + 1:])
                     step = f"Equal.cong(Nat, R, u => {self.render(hole)}, {em.i(old)}, {em.i(plain)}, {equal})"
                     proof = step if proof is None else (f"Equal.trans(R, {self.render(x)}, {self.render(current)}, "
@@ -280,6 +284,40 @@ class _Prover:
             return self._remainder(i.a) or self._remainder(i.b)
         return None
 
+    def _pinned(self, i):
+        """A variable in the index i that its bounds leave only 0 to be: (it, 0, proof of {it == 0n})."""
+        if isinstance(i, core.IVar):
+            zero = self._zero(i)
+            return None if zero is None else (i, core.IConst(0), zero)
+        if isinstance(i, core.IBin):
+            return self._pinned(i.a) or self._pinned(i.b)
+        return None
+
+    def _zero(self, v):
+        """{v == 0n : Nat} when v is below 1, or below a variable that is below 2."""
+        if v.name not in self.facts:
+            return None
+        bound, premise = self.facts[v.name]
+        lt1 = None
+        if bound == core.IConst(1):
+            lt1 = self._literal_bound(v.name, 1, premise)
+        elif isinstance(bound, core.IVar) and bound.name in self.facts:
+            outer, second = self.facts[bound.name]
+            if outer == core.IConst(2):
+                lt2 = self._literal_bound(bound.name, 2, second)
+                if lt2 is not None:
+                    lt1 = f"Lem.lt_pred({v.name}, {bound.name}, 1n, {premise}, {lt2})"
+        return None if lt1 is None else f"Lem.lt_one_zero({v.name}, {lt1})"
+
+    def _literal_bound(self, v, b, premise):
+        """From {is_lt(v, n(b)) == True}, {is_lt(v, bn) == True} by `lit_b`."""
+        if f"lit_{b}" not in self._known():
+            return None
+        nb = self.emitter.i(core.IConst(b))
+        turn = f"Equal.cong(Nat, Bool, u => Nat.is_lt({v}, u), {nb}, {b}n, lit_{b})"
+        return (f"Equal.trans(Bool, Nat.is_lt({v}, {b}n), Nat.is_lt({v}, {nb}), True{{}}, "
+                f"Equal.sym(Bool, Nat.is_lt({v}, {nb}), Nat.is_lt({v}, {b}n), {turn}), {premise})")
+
     def _joined(self, i):
         """An occurrence (y / b) * b + y % b in the index i: (it, y, proof of {it == y : Nat}) by `qr_b`."""
         from . import normal
@@ -307,6 +345,14 @@ class _Prover:
         em = self.emitter
         nb = em.i(core.IConst(b))
         known = self._known()
+        if isinstance(x, core.IConst) and 0 < x.value < b and f"lit_{x.value}" in known and f"lit_{b}" in known:
+            # two literals: their values decide it
+            c, nc = x.value, em.i(x)
+            first = f"Equal.cong(Nat, Bool, u => Nat.is_lt(u, {nb}), {nc}, {c}n, lit_{c})"
+            second = f"Equal.cong(Nat, Bool, u => Nat.is_lt({c}n, u), {nb}, {b}n, lit_{b})"
+            both = (f"Equal.trans(Bool, Nat.is_lt({nc}, {nb}), Nat.is_lt({c}n, {nb}), Nat.is_lt({c}n, {b}n), "
+                    f"{first}, {second})")
+            return f"Equal.trans(Bool, Nat.is_lt({nc}, {nb}), Nat.is_lt({c}n, {b}n), True{{}}, {both}, {{==}})"
         if x == core.IConst(0):
             # every size is at least 1 (`n_succ`)
             k = prove._nat(em.sid[b])
@@ -323,7 +369,7 @@ class _Prover:
                     return f"Lem.lt_lt_trans({x.name}, {bound.name}, {nb}, {premise}, {inner})"
                 return None
             # below w + 1, with w below b: below b
-            if _plus_one(bound) and "one" in known:
+            if _plus_one(bound) and "lit_1" in known:
                 inner = self._below(bound.a, b, depth + 1)
                 if inner is None:
                     return None
@@ -334,7 +380,7 @@ class _Prover:
                 return f"Lem.lt_below_add_one({x.name}, {w}, {nb}, {plain}, {inner})"
             return None
         # y + 1 below b, with y below some w that is below b: 1 + y is below 1 + w, so below b
-        if _plus_one(x) and "one" in known and isinstance(x.a, core.IVar) and x.a.name in self.facts:
+        if _plus_one(x) and "lit_1" in known and isinstance(x.a, core.IVar) and x.a.name in self.facts:
             y = x.a.name
             bound, premise = self.facts[y]
             if not isinstance(bound, core.IVar):
@@ -355,7 +401,7 @@ class _Prover:
     def _one_back(self, w):
         """{Nat.add(w, 1n) == Nat.add(w, n(1)) : Nat}, from `one`."""
         one = self.emitter.i(core.IConst(1))
-        return f"Equal.cong(Nat, Nat, u => Nat.add({w}, u), 1n, {one}, Equal.sym(Nat, {one}, 1n, one))"
+        return f"Equal.cong(Nat, Nat, u => Nat.add({w}, u), 1n, {one}, Equal.sym(Nat, {one}, 1n, lit_1))"
 
 
 def _computed(i):
@@ -406,7 +452,16 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
             left = s.expand(spec.get(tensor))
             right = c.expand(cand.get(tensor))
             plain, stripped = prover.strip(right, axes)
-            body = prover.body(left, plain, axes)
+            # the spec side only has its pinned variables written 0 (`_pinned`)
+            prover.pins_only = True
+            try:
+                base, pinned = prover.strip(left, axes)
+            finally:
+                prover.pins_only = False
+            body = prover.body(base, plain, axes)
+            if pinned is not None:
+                body = (f"Equal.trans(R, {prover.render(left)}, {prover.render(base)}, {prover.render(plain)}, "
+                        f"{pinned}, {body or '{==}'})")
             if stripped is not None:
                 # left == plain by the search, plain == right where every remainder is a no-op
                 back = f"Equal.sym(R, {prover.render(right)}, {prover.render(plain)}, {stripped})"

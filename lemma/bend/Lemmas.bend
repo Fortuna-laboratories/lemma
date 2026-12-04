@@ -678,3 +678,34 @@ def lt_lt_trans(i, v, m, a, b):
     case 1n+j 0n m: lt_never({Nat.is_lt(1n+j, m) == True{} : Bool}, a)
     case 1n+j 1n+w 0n: lt_never({Nat.is_lt(1n+j, 0n) == True{} : Bool}, b)
     case 1n+j 1n+w 1n+q: lt_lt_trans(j, w, q, a, b)
+
+# Below v, and v below 1 + m: below m.
+law lt_pred:
+  for +j: Nat
+  for +v: Nat
+  for +m: Nat
+  for a: {Nat.is_lt(j, v) == True{} : Bool}
+  for b: {Nat.is_lt(v, 1n+m) == True{} : Bool}
+  {Nat.is_lt(j, m) == True{} : Bool}
+
+def lt_pred(j, v, m, a, b):
+  match v:
+    case 0n:
+      lt_never({Nat.is_lt(j, m) == True{} : Bool},
+        Equal.trans(Bool, False{}, Nat.is_lt(j, 0n), True{}, Equal.sym(Bool, Nat.is_lt(j, 0n), False{}, lt_zero(j)), a))
+    case 1n+w:
+      lt_below_succ(j, w, m, a, b)
+
+# The only number below 1 is 0.
+law lt_one_zero:
+  for +j: Nat
+  for a: {Nat.is_lt(j, 1n) == True{} : Bool}
+  {j == 0n : Nat}
+
+def lt_one_zero(j, a):
+  match j:
+    case 0n:
+      {==}
+    case 1n+k:
+      lt_never({1n+k == 0n : Nat},
+        Equal.trans(Bool, False{}, Nat.is_lt(k, 0n), True{}, Equal.sym(Bool, Nat.is_lt(k, 0n), False{}, lt_zero(k)), a))
