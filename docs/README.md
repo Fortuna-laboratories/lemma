@@ -35,4 +35,22 @@ PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_torch_compile --backen
 PYTHONPATH=. .venv/bin/python -m examples.benchmark_torch_compile --backend lemma --variant model --candidate-dir examples/proposals/codex
 ```
 
+All five cross-framework benchmarks accept `--backend jax`. The RTX 5090 results use JAX 0.10.1 with FP32 inputs and the highest matmul precision. These commands use a separate environment in the repository root.
+
+```bash
+uv venv --python 3.13 .venv-jax
+uv pip install --python .venv-jax/bin/python "jax[cuda13]==0.10.1"
+.venv-jax/bin/python -m examples.benchmark_torch_compile --backend jax --suite historical
+.venv-jax/bin/python -m examples.benchmark_torch_compile --backend jax --suite small
+.venv-jax/bin/python -m examples.benchmark_transformer --backend jax
+.venv/bin/python -m examples.benchmark_training --backend lemma  # writes the shared weights and batch
+.venv-jax/bin/python -m examples.benchmark_training --backend jax
+.venv-jax/bin/python -m examples.benchmark_qwen --backend jax --mode decode
+.venv-jax/bin/python -m examples.benchmark_granite --backend jax --mode decode
+```
+
+For either architecture suite on CPU, install `jax==0.10.1` and pass `--device cpu`. The GPU suites report `host` for a round trip including transfers, `resident` for a synchronized call on fresh device inputs, and `warm` for repeated calls on the same device inputs. Every fixture is checked against the NumPy reference. The training runner reports compilation in the first step and reads the loss after every update.
+
+For the pretrained models, `--mode forward` times the full prompt. Decode uses a 128-row KV cache by default. Both modes read the same checkpoints as Lemma and check the predicted token IDs against the Hugging Face reference.
+
 The Qwen example reads its weights from the Hugging Face cache (`huggingface-cli download Qwen/Qwen2.5-0.5B`); its reference run against Hugging Face's own implementation also needs `transformers` in `.venv-torch`. See [qwen.md](qwen.md).

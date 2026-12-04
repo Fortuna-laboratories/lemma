@@ -30,7 +30,11 @@ def test_only_the_gpu_runner_compiles_cuda_and_only_text_it_is_given():
     assert users == ["gpu.py"]
     calls = re.findall(r"RawModule\(code=([^,]+),", (PACKAGE / "gpu.py").read_text())
     assert calls == ["src", "src"]              # the text as given, with nothing around it
-    assert "RawKernel(" not in (PACKAGE / "gpu.py").read_text().replace("a RawKernel wraps", "")
+    # One kernel of the runtime's own, outside every proof: `lemma_as_index` turns numbers
+    # into indices between two compiled functions (`Tensor.as_index`, see
+    # docs/verification-boundaries.md). Nothing else is compiled from text built here.
+    kernels = re.findall(r"RawKernel\(([^)]*)\)", (PACKAGE / "gpu.py").read_text().replace("a RawKernel wraps", ""))
+    assert kernels == ['_AS_INDEX, "lemma_as_index"']
 
 
 def test_no_array_library_but_numpy_evaluates_tensors():

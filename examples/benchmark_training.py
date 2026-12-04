@@ -1,14 +1,15 @@
-"""The README training step (examples/untyped.py) against PyTorch, same weights, data and optimizer.
+"""The README training step in Lemma, PyTorch and jax.jit, with the same weights, batch and Adam update.
 
-Run from the repo root, Lemma first: it writes the initial weights and the batch that PyTorch loads.
+Run Lemma first to save the initial weights and batch for the other backends.
 
     .venv/bin/python -m examples.benchmark_training --backend lemma
     .venv-torch/bin/python -m examples.benchmark_training --backend torch-eager
     .venv-torch/bin/python -m examples.benchmark_training --backend torch-compile
+    .venv-jax/bin/python -m examples.benchmark_training --backend jax
 
 Each run trains for --steps steps on one fixed batch, reading the loss with .item() every step as
 the example does, and prints the losses after 10 and after all steps, the median time of a step
-after the first, and the first step on its own (trace, proof and kernel build, or torch.compile).
+after the first, and the first step on its own (including compilation).
 """
 import argparse
 import json
@@ -82,20 +83,64 @@ def torch_step(compiled):
     return lambda: step(x, y).item()
 
 
+def jax_step():
+    import jax
+    import jax.numpy as jnp
+    from jax.example_libraries import optimizers
+    from examples.jax_benchmark import configure
+
+    configure()
+    with np.load(INIT) as data:
+        params = tuple(jnp.asarray(data[k], dtype=jnp.float32) for k in ("w1", "b1", "w2", "b2"))
+        x = jnp.asarray(data["x"], dtype=jnp.float32)
+        y = jnp.asarray(data["y"], dtype=jnp.int32)
+    init, update, get_params = optimizers.adam(0.001)
+    state = (jnp.int32(0), init(params))
+    jax.block_until_ready((state, x, y))
+
+    def loss(params, x, y):
+        w1, b1, w2, b2 = params
+        h = jax.nn.relu(x.reshape(x.shape[0], -1) @ w1.T + b1)
+        log_probs = jax.nn.log_softmax(h @ w2.T + b2)
+        return -log_probs[jnp.arange(y.size), y].mean()
+
+    @jax.jit
+    def step(state, x, y):
+        i, opt_state = state
+        value, grads = jax.value_and_grad(loss)(get_params(opt_state), x, y)
+        return (i + 1, update(i, grads, opt_state)), value
+
+    def run():
+        nonlocal state
+        state, value = jax.block_until_ready(step(state, x, y))
+        return value.item()
+
+    return run
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=["lemma", "torch-eager", "torch-compile"], required=True)
+    parser.add_argument("--backend", choices=["lemma", "torch-eager", "torch-compile", "jax"], required=True)
     parser.add_argument("--steps", type=int, default=1000)
     args = parser.parse_args()
-    run = lemma_step() if args.backend == "lemma" else torch_step(args.backend == "torch-compile")
+    if args.steps < 1:
+        parser.error("--steps must be positive")
+    if args.backend == "lemma":
+        run = lemma_step()
+    elif args.backend == "jax":
+        run = jax_step()
+    else:
+        run = torch_step(args.backend == "torch-compile")
     losses, times = [], []
     for _ in range(args.steps):
         start = time.perf_counter()
         losses.append(run())
         times.append(time.perf_counter() - start)
-    print(json.dumps({"backend": args.backend, "loss_after_10": losses[9], "final_loss": losses[-1],
+    print(json.dumps({"backend": args.backend, "loss_after_10": losses[9] if args.steps >= 10 else None,
+                      "final_loss": losses[-1],
                       "steps": args.steps, "first_step_s": times[0],
-                      "ms_per_step": 1000 * statistics.median(times[1:]), "total_s": sum(times)}))
+                      "ms_per_step": 1000 * statistics.median(times[1:]) if args.steps > 1 else None,
+                      "total_s": sum(times)}))
 
 
 if __name__ == "__main__":

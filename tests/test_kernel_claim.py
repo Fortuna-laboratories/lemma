@@ -358,3 +358,21 @@ def test_a_candidate_wrong_only_at_the_last_element_is_refused():
     short = program(Def("y", ("i", "j"), (3, 5), Mul(Read("x", (I, IBin("%", J, IConst(3)))), Const(2.0))),
                     inputs=(x,))
     assert not prove.check(spec, short).ok
+
+
+def test_an_accept_needs_a_derivation_that_imports_the_claim_and_proves_its_laws(monkeypatch):
+    """Bend checks the entry file and its imports only. A derivation that left the claim out
+    would pass with nothing checked, so trusted code looks for the import and for a
+    definition of every law (found by an outside review, 2026-12-04)."""
+    from lemma import core, glue, prove
+    from lemma.core import Def, IVar, Input, Program, Read
+    x = Input("x", (3,))
+    p = Program([x], [Def("y", ("i",), (3,), core.Add(Read("x", (IVar("i"),)), Read("x", (IVar("i"),))))], ["y"])
+    assert prove.check(p, p).ok
+    real = glue.flat
+    monkeypatch.setattr(glue, "flat", lambda *a, **k: "import Base\n\ndef nothing() -> Nat:\n  0n\n")
+    r = prove.check(p, p)
+    assert not r.ok and r.claim is None and "import the claim" in r.reason
+    monkeypatch.setattr(glue, "flat", lambda *a, **k: real(*a, **k).replace("def C.", "def D."))
+    r = prove.check(p, p)
+    assert not r.ok and r.claim is None

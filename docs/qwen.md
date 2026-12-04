@@ -8,7 +8,7 @@ The compiled unit is one block. `Qwen` makes a compiled function per layer that 
 
 ```python
 def compiled_block(layer):
-    @lm.compile(model="openai/gpt-5.4", effort="high", loops=False)
+    @lm.compile(model="ai-lab/model", effort="high", loops=False)
     def decode(x, cos, sin, mask, slot, keys_a, keys_b, values):
         return layer.decode(x, cos, sin, mask, slot, keys_a, keys_b, values)
     ...
@@ -76,12 +76,14 @@ The first call of a process traces each layer on the reference interpreter, prov
 
 ## Timings
 
-RTX 5090, FP32, TF32 off. Each figure is the median of three runs, Lemma and PyTorch alternating, and ends when the next token's id is a Python int on the host. Decode feeds the 24 prompt tokens and 24 generated ones through a 128-row cache, one at a time (141 timed steps per run); the prompt pass is 50 timed calls. [Benchmark](../examples/benchmark_qwen.py)
+RTX 5090, FP32, TF32 off. Each entry is the median of three run medians. Lemma and PyTorch ran in alternating processes, and JAX 0.10.1 ran separately on the same GPU. Each timed call ends when the next token ID reaches the host. Decode generates 24 tokens after the 24-token prompt using a 128-row cache (47 steps per sequence, 141 timed steps per run). The prompt pass uses 50 timed calls. [Benchmark](../examples/benchmark_qwen.py)
 
-| | Lemma, proved CUDA | `torch.compile` | PyTorch eager | Hugging Face |
-|---|---:|---:|---:|---:|
-| Decode, per token | **1.88 ms** | 1.95 ms | 5.05 ms | 4.97 ms |
-| 24-token prompt, one pass | 3.29 ms | **3.10 ms** | 4.87 ms | 5.74 ms |
+| | Lemma, proved CUDA | Lemma, naive lowering | `torch.compile` | PyTorch eager | Hugging Face | `jax.jit` |
+|---|---:|---:|---:|---:|---:|---:|
+| Decode, per token | **1.88 ms** | 24.4 ms | 1.95 ms | 5.05 ms | 4.97 ms | 2.13 ms |
+| 24-token prompt, one pass | 3.29 ms | 34.6 ms | 3.10 ms | 4.87 ms | 5.74 ms | **2.78 ms** |
+
+The JAX baseline compiles the full prompt or one decode step, including greedy token selection. The checkpoint weights stay on the GPU and each decode step updates one cache row. [JAX implementation](../examples/jax_decoder.py)
 
 `torch.compile` and PyTorch eager run the twin in `examples/torch_qwen.py`, with the same fixed-length cache as Lemma; the `torch.compile` figure is the better of its default mode and `reduce-overhead` (2.02 and 1.95 ms per token, 3.19 and 3.10 ms for the prompt). Hugging Face is `transformers` with its own growing cache.
 

@@ -1,4 +1,4 @@
-"""Time Qwen2.5-0.5B in Lemma and in PyTorch, in their separate environments.
+"""Time Qwen2.5-0.5B in Lemma, PyTorch or jax.jit, each in its own environment.
 
 Two measurements, both ending when the next token's id is a Python int on the host:
 
@@ -9,6 +9,7 @@ Two measurements, both ending when the next token's id is a Python int on the ho
 
     PYTHONPATH=. .venv/bin/python -m examples.benchmark_qwen --backend lemma --mode decode
     PYTHONPATH=. .venv-torch/bin/python -m examples.benchmark_qwen --backend torch --mode decode
+    PYTHONPATH=. .venv-jax/bin/python -m examples.benchmark_qwen --backend jax --mode decode
 
 Lemma is asked for LEMMA_DEVICE=gpu and LEMMA_LLM=0 unless they are set: it runs
 the proved candidates next to examples/qwen.py (examples/.lemma/). Lemma has no
@@ -188,7 +189,7 @@ def torch_backend(mode, runs, context, variants):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--backend", choices=("lemma", "torch"), required=True)
+    parser.add_argument("--backend", choices=("lemma", "torch", "jax"), required=True)
     parser.add_argument("--mode", choices=("forward", "decode"), default="decode")
     parser.add_argument("--runs", type=int, default=None, help="timed passes (forward) or sequences (decode)")
     parser.add_argument("--context", type=int, default=CONTEXT, help="rows of the key/value cache")
@@ -198,5 +199,10 @@ if __name__ == "__main__":
     runs = args.runs or (50 if args.mode == "forward" else 3)
     if args.backend == "lemma":
         lemma_backend(args.mode, runs, args.context)
+    elif args.backend == "jax":
+        from examples.jax_decoder import benchmark
+        samples = benchmark(Config(), read_safetensors(find_weights()), PROMPT_TOKENS, CONTINUATION_TOKENS,
+                            args.mode, runs, args.context)
+        report(f"jax.jit {args.mode}", samples)
     else:
         torch_backend(args.mode, runs, args.context, args.variants.split(","))

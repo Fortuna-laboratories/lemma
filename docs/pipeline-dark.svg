@@ -10,7 +10,7 @@
 <text xml:space="preserve" x="36" y="76.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3"><tspan fill="#ff7b72">import</tspan> lemma <tspan fill="#ff7b72">as</tspan> lm</text>
 <text xml:space="preserve" x="36" y="96.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3"></text>
 <text xml:space="preserve" x="36" y="116.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3"><tspan fill="#d2a8ff">@lm.compile</tspan>(</text>
-<text xml:space="preserve" x="36" y="136.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3">    model=&quot;openai/gpt-<tspan fill="#79c0ff">5.4</tspan>&quot;, effort=&quot;high&quot;</text>
+<text xml:space="preserve" x="36" y="136.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3">    model=&quot;ai-lab/model&quot;, effort=&quot;high&quot;</text>
 <text xml:space="preserve" x="36" y="156.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3">)</text>
 <text xml:space="preserve" x="36" y="176.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3"><tspan fill="#ff7b72">def</tspan> <tspan fill="#d2a8ff">row_energy</tspan>(x):</text>
 <text xml:space="preserve" x="36" y="196.0" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#e6edf3">    <tspan fill="#ff7b72">return</tspan> (x * x).sum(<tspan fill="#79c0ff">1</tspan>)</text>
@@ -30,9 +30,11 @@
 <line x1="366" y1="128.0" x2="464" y2="128.0" stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
 <text x="415.0" y="114.0" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#9198a1">@lm.compile</text>
 <line x1="190.0" y1="242" x2="190.0" y2="294" stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
-<text x="202.0" y="268" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">naive lowering</text>
+<text x="202.0" y="258" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">naive lowering</text>
+<text x="202.0" y="278" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">850 lines of Python</text>
 <line x1="665.0" y1="242" x2="665.0" y2="294" stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
-<text x="677.0" y="268" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">lifted to IR</text>
+<text x="677.0" y="258" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">lifted to IR</text>
+<text x="677.0" y="278" text-anchor="start" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#9198a1">1,800 lines of Python</text>
 <rect x="20" y="300" width="340" height="126" rx="8" fill="#161b22" stroke="#30363d"/>
 <path d="M20 332V308a8 8 0 0 1 8-8H352a8 8 0 0 1 8 8V332Z" fill="#21262d" stroke="#30363d"/>
 <text x="36" y="316.0" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3">Inefficient IR</text>

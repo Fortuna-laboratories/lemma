@@ -225,6 +225,32 @@ class Tensor[*Axes]:
     def sqrt(self): return self._unary(lambda x: Fn("sqrt", x))
     def relu(self): return self._unary(lambda x: Fn("relu", x))
 
+    def step(self):
+        """1 where the element is above zero, 0 elsewhere."""
+        return self._unary(lambda x: Fn("step", x))
+
+    def as_index(self, bound: int) -> "Tensor":
+        """These numbers as an index tensor: each rounded to the nearest integer and kept
+        inside [0, bound).
+
+        It is the bridge from a number that one compiled function computed to an index
+        that another reads, and is not itself compiled or proved: the calculus has no way
+        to turn a number into an index. It runs where the numbers are, so a tensor that a
+        compiled call left on the GPU is converted there and never comes to the host.
+        Whatever the numbers, the indices are inside the axis, which is what a kernel
+        that reads at them assumes."""
+        self._real("as_index")
+        if _TRACE or _equations_only.get():
+            raise TypeError("as_index is not part of what gets compiled: call it between two compiled functions")
+        if type(bound) is not int or bound < 1:
+            raise ValueError("as_index needs the length of the axis the indices will be used on")
+        v = self._v
+        if v._data is None and v.device is not None:
+            from . import gpu
+            return Tensor(Value(v.shape, "index", None, device=gpu.as_index(v.device, bound)))
+        numbers = np.nan_to_num(v.data, nan=0.0, posinf=bound - 1, neginf=0.0)
+        return Tensor(Value(v.shape, "index", np.clip(np.rint(numbers), 0, bound - 1).astype(np.intp)))
+
     # -- reductions -------------------------------------------------------
     def sum(self, dim=None, keepdim: bool = False) -> "Tensor":
         self._real("sum")

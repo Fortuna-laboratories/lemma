@@ -1,4 +1,7 @@
-"""Compare eager and compiled inference on the small or historical suite."""
+"""Compare eager and compiled Lemma inference on the small or historical suite.
+
+Run examples.benchmark_torch_compile with --backend jax for jax.jit on the same cases.
+"""
 import argparse
 import os
 from pathlib import Path

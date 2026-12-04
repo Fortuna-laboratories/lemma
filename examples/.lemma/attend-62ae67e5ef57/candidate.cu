@@ -1,5 +1,5 @@
 // Attention of one Granite block over a 24-token prompt, and the scores its router gives
-// the 32 experts for every token. 8 launches.
+// the 32 experts for every token, with the experts it chooses. 9 launches.
 // Private buffers named after tensors of spec.lm hold exactly those tensors.
 
 // lemma: shape sq1 24 32
@@ -223,5 +223,36 @@ __global__ void route(float* ret2, const float* ret1, const float* layer_router)
         float whole = 0.0f;
         for (int p = 0; p < 32; p++) whole += pr[p];
         ret2[blockIdx.x] = whole;
+    }
+}
+
+// lemma: shape t60 24 32
+
+// The experts every token runs, one block per token: the numbers of the 8 with the highest scores, highest
+// first. An expert comes after every expert that scores higher, and after the lower-numbered
+// ones that score the same. So its rank is a count, and the j-th chosen expert is the one
+// whose rank is j. The numbers come out as numbers; the runtime reads them as indices.
+// lemma: launch choose grid 24 block 32
+__global__ void choose(float* ret3, const float* ret2, const float* layer_before, const float* layer_number,
+                       const float* layer_place) {
+    __shared__ float t60[32];
+    int t = blockIdx.x;
+    int e = threadIdx.x;
+    float rank = 0.0f;
+    for (int f = 0; f < 32; f++) {
+        float higher = ret2[t * 32 + f] - ret2[t * 32 + e] > 0.0f ? 1.0f : 0.0f;
+        float lower = ret2[t * 32 + e] - ret2[t * 32 + f] > 0.0f ? 1.0f : 0.0f;
+        rank += higher + (1.0f - higher - lower) * layer_before[e * 32 + f];
+    }
+    t60[e] = rank;
+    __syncthreads();
+    if (e < 8) {
+        float number = 0.0f;
+        for (int f = 0; f < 32; f++) {
+            float away = t60[f] - layer_place[e];
+            float here = 0.5f - (away > 0.0f ? away : 0.0f) - (-away > 0.0f ? -away : 0.0f) > 0.0f ? 1.0f : 0.0f;
+            number += here * layer_number[f];
+        }
+        ret3[t * 8 + e] = number;
     }
 }

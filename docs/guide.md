@@ -23,7 +23,7 @@ You can look at the equations Lemma keeps:
 ```python
 import lemma as lm
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def energy(x):
     return (x * x).sum(1)
 
@@ -272,7 +272,7 @@ lm.manual_seed(0)
 model = nn.Linear(2, 1)
 opt = optim.Adam(model.parameters(), lr=0.1)
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def step(x, y):
     opt.zero_grad()
     err = model(x) - y
@@ -313,7 +313,7 @@ Poke at it:
 | `step.status` / `step.last.detail` | `"verified"`, `"reference"` (no candidate) or `"rejected"`, and why |
 | `.lemma/step-<hash>/` | next to your file: `spec.lm`, `candidate.cu`, `PROOF.auto.bend`, `report.txt` |
 
-`lm.compile` is a plain decorator, so `fast = lm.compile(fn, model="openai/gpt-5.4", effort="high")` works too. Calling one compiled function from another just inlines it.
+`lm.compile` is a plain decorator, so `fast = lm.compile(fn, model="ai-lab/model", effort="high")` works too. Calling one compiled function from another just inlines it.
 
 ### What you can write inside a compiled function
 
@@ -323,7 +323,7 @@ What you can't write is anything that needs a tensor's *value* during the trace:
 
 <!-- skip -->
 ```python
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def bad(x):
     if x.sum() > 0:          # no comparisons, no `if` on tensor values
         return x
@@ -351,7 +351,7 @@ Other loops that carry state stay loops: a list that is read while it is appende
 ```python
 import lemma as lm
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def smooth(x, state):
     outputs = []
     for row in x:                      # a fold over the rows of x
@@ -378,7 +378,7 @@ Supported: `for` over `range(n)` or over a tensor, nested loops, `while` (its gu
 ```python
 import lemma as lm
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def halve_until_small(x):
     while x.sum().item() > 1.0:
         x = x * 0.5
@@ -473,4 +473,4 @@ Not sure why a call is slow or rejected? Read `.lemma/<name>-<hash>/report.txt`.
 | `x += 1`, `x[i] = v` | not allowed: values are immutable (`assign` only rebinds a handle) |
 | `if x > 0:` on a tensor | not allowed inside `@lm.compile`; use arithmetic |
 | `torch.float16`, dtype promotion | FP32 only |
-| `torch.compile(fn)` | `lm.compile(fn, model="openai/gpt-5.4", effort="high")`: also proven equal to your code |
+| `torch.compile(fn)` | `lm.compile(fn, model="ai-lab/model", effort="high")`: also proven equal to your code |

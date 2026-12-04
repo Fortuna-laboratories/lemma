@@ -1,4 +1,4 @@
-"""Run from the repo root: python -m examples.benchmark_transformer"""
+"""Compare growing-prefix replay and explicit KV caching. Use --backend jax for jax.jit."""
 import argparse
 import statistics
 import time
@@ -22,6 +22,16 @@ def benchmark(fn, inputs, synchronize=lambda: None):
         synchronize()
         times.append((time.perf_counter_ns() - start) / 1e6)
     return statistics.median(times)
+
+
+def reference_layer(weights):
+    import lemma as lm
+
+    head, features = weights["q"].shape
+    layer = TransformerLayer(features, head, weights["up"].shape[0])
+    for name, value in weights.items():
+        getattr(layer, name).weight = lm.tensor(value)
+    return layer
 
 
 def lemma_run(inputs, weights, model, effort):
@@ -121,9 +131,65 @@ def torch_run(inputs, weights):
         return eager.cpu().numpy()
 
 
+def jax_run(inputs, weights):
+    import jax
+    import jax.numpy as jnp
+    import lemma as lm
+    from examples.jax_benchmark import configure
+
+    device = configure()
+
+    def norm(x):
+        return x * jax.lax.rsqrt((x * x).mean(-1, keepdims=True) + 1e-5)
+
+    def project(x, w):
+        z = norm(x)
+        return tuple((z @ w[name].T)[:, :, None, :] for name in ("q", "k", "v"))
+
+    def finish(x, attention, w):
+        x = x + attention[:, :, 0] @ w["out"].T
+        return x + jax.nn.relu(norm(x) @ w["up"].T) @ w["down"].T
+
+    @jax.jit
+    def prefix_replay(x, w):
+        outputs = []
+        for end in range(1, x.shape[1] + 1):
+            prefix = x[:, :end]
+            q, k, v = project(prefix, w)
+            attention = jax.nn.dot_product_attention(q, k, v, is_causal=True)
+            outputs.append(finish(prefix, attention, w)[:, -1])
+        return jnp.stack(outputs, axis=1)
+
+    @jax.jit
+    def cached_replay(x, w):
+        keys, values, outputs = [], [], []
+        for t in range(x.shape[1]):
+            row = x[:, t:t + 1]
+            q, k, v = project(row, w)
+            keys.append(k)
+            values.append(v)
+            attention = jax.nn.dot_product_attention(q, jnp.concatenate(keys, axis=1),
+                                                     jnp.concatenate(values, axis=1))
+            outputs.append(finish(row, attention, w))
+        return jnp.concatenate(outputs, axis=1)
+
+    layer = reference_layer(weights)
+    checks = [(i, np.stack([t.numpy() for t in replay(lm.tensor(inputs[i]), layer)], axis=1)) for i in (0, -1)]
+    gpu_inputs, gpu_weights = jax.block_until_ready(jax.device_put((tuple(inputs), weights), device))
+    for label, fn in (("jax.jit replay", prefix_replay), ("jax.jit explicit KV cache", cached_replay)):
+        for i, expected in checks:
+            np.testing.assert_allclose(fn(gpu_inputs[i], gpu_weights), expected, rtol=2e-5, atol=2e-6)
+        host = benchmark(lambda x: np.asarray(fn(x, weights)), inputs)
+        resident = benchmark(lambda x: fn(x, gpu_weights).block_until_ready(), gpu_inputs)
+        print(f"{label} ({inputs.dtype}, host inputs/weights/outputs): {host:.4f} ms")
+        print(f"{label} ({inputs.dtype}, GPU-resident, for reference): {resident:.4f} ms")
+    return np.asarray(prefix_replay(gpu_inputs[0], gpu_weights))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=["lemma", "torch", "both"], default="both")
+    parser.add_argument("--backend", choices=["lemma", "torch", "both", "jax"], default="both",
+                        help="'both' runs the Lemma and PyTorch comparison")
     parser.add_argument("--output", help="Save the final outputs for a cross-environment comparison")
     parser.add_argument("--model", default="openai/gpt-5.4", help="The pi model that writes the CUDA on a cold cache")
     parser.add_argument("--effort", default="high")
@@ -139,5 +205,7 @@ if __name__ == "__main__":
         result = torch_run(inputs, weights)
     if args.backend == "both":
         np.testing.assert_allclose(lemma_result, result, rtol=2e-5, atol=2e-6)
+    if args.backend == "jax":
+        result = jax_run(inputs, weights)
     if args.output:
         np.save(args.output, result)

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.svg">
-    <img src="docs/logo/flare-regular-light.svg" alt="Lemma" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/flare-regular-dark.png">
+    <img src="docs/logo/flare-regular-light.png" alt="Lemma" width="360">
   </picture>
 </p>
 
@@ -12,7 +12,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
-    <img src="docs/speedup-light.svg" alt="Bar chart of ten benchmarks on an RTX 5090: Lemma is 1.5× to 3.1× faster than torch.compile, and faster than PyTorch eager on nine of them, by up to 4.2×; on the smallest, a single linear layer, eager is faster" width="640">
+    <img src="docs/speedup-light.svg" alt="Median FP32 latency for nine benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit. The tables below give the timings." width="640">
   </picture>
 </p>
 
@@ -42,8 +42,8 @@ But how do we trust the code they write? *Formal verification!*
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.svg">
-    <img src="docs/pipeline-light.svg" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.png">
+    <img src="docs/pipeline-light.png" alt="Lemma lowers the Python code and the candidate CUDA to IR and checks their equivalence. After the Pi session ends, the verified submission can run on the GPU." width="890">
   </picture>
 </p>
 
@@ -66,8 +66,8 @@ Both sides are translated into the same small language, the **IR**. An IR progra
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.svg">
-    <img src="docs/ir-translation-light.svg" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ir-translation-dark.png">
+    <img src="docs/ir-translation-light.png" alt="Lemma code is lowered naively to an inefficient IR. The LLM's CUDA is parsed by clang into a syntax tree, and a lifter written in Python turns the tree into an efficient IR. Bend proves the two IRs equal." width="890">
   </picture>
 </p>
 
@@ -94,8 +94,8 @@ Right now we have to trust that both the compilation to the IR are correct
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.svg">
-    <img src="docs/trust-light.svg" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.png">
+    <img src="docs/trust-light.png" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
   </picture>
 </p>
 
@@ -134,7 +134,7 @@ model = LinearNet()    # no .to(device): the llm figures out what device to use
 opt = optim.Adam(model.parameters(), lr=0.001)
 
 # The unit that gets compiled to GPU code and proven equal to what's written here.
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def step(x, y):
     opt.zero_grad()
     loss = F.cross_entropy(model(x), y)
@@ -154,12 +154,13 @@ That's why for example you don't need to specify the device. The LLM figures tha
 > I only have one GPU for now, but multi-GPU is where Lemma should shine: you write the Lemma code, the LLM picks the sharding, and the verifier proves it correct. Multi-GPU support isn't ready yet. 
 
 ### But how fast is Lemma?
-Very fast! here is the training run above against PyTorch 
-|Test done on a 5090 | Lemma | PyTorch eager | `torch.compile` |
-|---|---:|---:|---:|
-| Time per step | **0.060 ms** | 0.252 ms | 0.188 ms |
-| Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 |
-| Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 |
+All four backends train on the same initial weights and batch. Time per step is the median after the first step, with the Adam update complete and the loss on the host.
+
+| Test done on a 5090 | Lemma | PyTorch eager | `torch.compile` | `jax.jit` |
+|---|---:|---:|---:|---:|
+| Time per step | **0.060 ms** | 0.252 ms | 0.188 ms | 0.130 ms |
+| Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 | 0.401114 |
+| Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 | 5.81e-5 |
 
 [Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
 
@@ -171,7 +172,7 @@ As instructive example, here is a purpusly badly written transformer inference c
 import lemma as lm
 from examples.transformer import TransformerLayer
 
-@lm.compile(model="openai/gpt-5.4", effort="high")
+@lm.compile(model="ai-lab/model", effort="high")
 def replay(x, layer):
     outputs = []
     for end in range(1, x.shape[1] + 1):
@@ -207,22 +208,21 @@ The token and position go up, the output comes down, the cache and weights stay 
 
 ### Inference benchmarks
 
-We tested eight small models and layers at batch size 1, plus Qwen2.5-0.5B and Granite 3.1 1B-A400M, on an RTX 5090. Times are in milliseconds.
+Median latency in milliseconds on an RTX 5090, in FP32, at batch size 1. For the three small models, inputs and weights are already on the GPU; Lemma returns the output to the host, while JAX and PyTorch leave it on the GPU and synchronize. For Qwen and Granite each timed call ends when the next token ID reaches the host.
 
-| Model | Workload | Lemma | `torch.compile` | PyTorch eager |
-|---|---|---:|---:|---:|
-| MNIST MLP<br>[model](examples/historical_mnist.py#L13) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.023** | 0.052 | 0.026 |
-| LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 |
-| Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 |
-| Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 |
-| Linear readout<br>[model](examples/small_architectures.py#L12) · [benchmark](examples/benchmark_torch_compile.py) | Per call | 0.016 | 0.025 | **0.011** |
-| Residual MLP<br>[model](examples/small_architectures.py#L17) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.047 | 0.023 |
-| Attention pool<br>[model](examples/small_architectures.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.040 | 0.021 |
-| Temporal conv<br>[model](examples/small_architectures.py#L27) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.018** | 0.028 | 0.023 |
-| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 |
-| | 24-token prompt | 3.29 | **3.10** | 4.87 |
-| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.74 | **2.31** | 6.31 |
-| | 24-token prompt | 13.7 | **5.37** | 6.89 |
+Five smaller models and layers are left out: the MNIST MLP, a linear readout, a residual MLP, an attention pool and a temporal convolution. In PyTorch their GPU kernels take 1 to 6 microseconds a call, so those timings mostly measure each framework's per-call host overhead. The three kept here run 20 to 41 microseconds of kernels a call. [`examples/benchmark_torch_compile.py`](examples/benchmark_torch_compile.py) still times all of them.
+
+| Model | Workload | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
+|---|---|---:|---:|---:|---:|
+| LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 | 0.090 |
+| Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 | 0.101 |
+| Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 | 0.097 |
+| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 | 2.13 |
+| | 24-token prompt | 3.29 | 3.10 | 4.87 | **2.78** |
+| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | **2.04** | 2.31 | 6.32 | 2.12 |
+| | 24-token prompt | 6.16 | **5.36** | 6.91 | 5.52 |
+
+The JAX figures are the median of three separate runs of JAX 0.10.1 with the highest matmul precision. [Reproduce the benchmarks](docs/README.md#running)
 
 Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with profiling. These benchmarks used that CUDA after Bend verified it. The `lm.compile` proposer was not used for either model, so the timings do not measure what it finds on its own. [Qwen details](docs/qwen.md) · [Granite details](docs/granite.md)
 
