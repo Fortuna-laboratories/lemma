@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lemma"
+name = "lemma-ml"
 version = "0.1.0"
 description = "A tiny PyTorch-style ML library: an LLM writes the CUDA, Bend proves it equal to your code."
 readme = "README.md"
@@ -31,7 +31,7 @@ Homepage = "https://github.com/Fortuna-laboratories/lemma"
 packages = ["lemma"]
 
 [tool.hatch.build.targets.sdist]
-include = ["lemma", "tests", "examples/*.py", "README.md", "LICENSE", "pyproject.toml"]
+include = ["/lemma", "/tests", "/examples/*.py", "/README.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
