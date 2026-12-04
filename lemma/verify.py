@@ -31,7 +31,7 @@ import tempfile
 
 import numpy as np
 
-from . import core, cuda, gpu, kernels, prove
+from . import core, cuda, gpu, kernels, prove, prover_overlay
 
 
 class Rejected(RuntimeError):
@@ -222,8 +222,9 @@ def attach(kernel, fn, *, fuse=False, candidate_path=None) -> None:
         raise Rejected(
             f"{fn.__name__}: {kernel.detail}\n"
             f"Artifacts saved in {d}. If you believe this is a verifier false negative "
-            "(valid, equivalent code that Lemma could not prove), please open a Tier 1 PR "
-            "with a fix and regression test — see CONTRIBUTING.md.",
+            "(valid, equivalent code that Lemma could not prove), call `lemma.propose_proof()` "
+            "(or `python -m lemma.prover_overlay`) to create `.lemma/prover/` with the editable "
+            "Tier 1 prover files, or open a Tier 1 PR — see CONTRIBUTING.md.",
             kernel,
         )
 
@@ -249,8 +250,12 @@ def _candidate(kernel, d, src, device, lines, *, own=False, allow_llm_proof=Fals
         return
     r = prove.check(spec, cand)
     l = r.obligations or l
-    for f in ("Prelude.bend", "Lemmas.bend"):
-        shutil.copy(os.path.join(prove.HERE, "bend", f), os.path.join(d, f))
+    shutil.copy(os.path.join(prove.HERE, "bend", "Prelude.bend"), os.path.join(d, "Prelude.bend"))
+    try:
+        lemmas_src = prover_overlay.bend_library_path("Lemmas.bend")
+    except ValueError:
+        lemmas_src = os.path.join(prove.HERE, "bend", "Lemmas.bend")
+    shutil.copy(lemmas_src, os.path.join(d, "Lemmas.bend"))
     _write(os.path.join(d, "LAWS.bend"), l.text)
     _write(os.path.join(d, "candidate.lm"), cand.text())
     skeleton = prove.skeleton(l)

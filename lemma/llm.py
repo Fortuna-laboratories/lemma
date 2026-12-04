@@ -198,8 +198,12 @@ def _strip_fences(text: str) -> str:
 
 
 def _lemmas_signatures() -> str:
-    """Extract the `law ...:` type declarations from `lemma/bend/Lemmas.bend`."""
-    path = Path(__file__).resolve().parent / "bend" / "Lemmas.bend"
+    """Extract the `law ...:` type declarations from the active `Lemmas.bend`."""
+    from . import prover_overlay
+    try:
+        path = prover_overlay.bend_library_path("Lemmas.bend")
+    except ValueError:
+        path = Path(__file__).resolve().parent / "bend" / "Lemmas.bend"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:

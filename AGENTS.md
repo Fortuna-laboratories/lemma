@@ -1,5 +1,15 @@
 # Agent Instructions for Lemma
 
+## In-Session Prover Edits (`.lemma/prover/`)
+
+If you hit a **false negative** while using Lemma (valid, equivalent code that the verifier currently rejects), you do **not** need to edit `.venv` or touch the TCB:
+
+1. Call `lemma.propose_proof()` (or run `python -m lemma.prover_overlay`).
+2. This creates `.lemma/prover/` containing **only** the 8 untrusted Tier 1 files (`{autoprove,normal,algebra,sumproof,glue,loop_glue}.py` and `bend/{Lemmas,LoopLemmas}.bend`).
+3. From then on, Lemma automatically loads and hot-reloads those Tier 1 files from `.lemma/prover/` while keeping every Tier 2 (TCB) file (`prove.py`, `Kernel.bend`, `Prelude.bend`, `Loop.bend`, `kernels.py`, `verify.py`) locked to the installed package.
+4. Edit the files in `.lemma/prover/` and re-run — Bend checks every emitted proof against the untouched claim.
+5. Run `python -m lemma.prover_overlay --diff` to inspect your patch if you want to upstream it as a Tier 1 PR.
+
 ## Contributing Verifier False-Negative Fixes (Tier 1 PRs)
 
 If you encounter a **false negative** in the Lemma verifier — a valid, mathematically equivalent CUDA kernel or IR rewrite that Lemma currently rejects — **please create a pull request to improve the verifier**.

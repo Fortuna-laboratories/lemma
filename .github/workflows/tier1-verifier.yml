@@ -53,6 +53,7 @@ jobs:
           pytest \
             tests/false_negatives \
             tests/test_tier1_pr_checker.py \
+            tests/test_prover_overlay.py \
             tests/test_kernel_claim.py \
             tests/test_loop_claim.py \
             tests/test_autoprove.py \
