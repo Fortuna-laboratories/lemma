@@ -10,7 +10,7 @@ What this trusts: MLIR's parser (from jaxlib), which turns the text into the ope
 compiles, and XLA, which compiles them. The proof is about this StableHLO. XLA's own passes
 (fusion, layout, algebraic rewrites) run after it and are outside the proof.
 
-Numbers are reals, as everywhere in Lemma. Element types are FP32 for numbers, 32 and 64 bit
+Numbers are reals, as everywhere in Lemma. Element types are FP32 for numbers, 32 bit
 integers for indices, and booleans. An integer is read as a natural number with an interval
 that holds every element: an index input of the spec ranges over [0, bound), so the
 negative-index fix-up JAX writes before a lookup (`x < 0 ? x + n : x`) is decided here, and
@@ -168,10 +168,10 @@ def _type(t) -> tuple[str, tuple[int, ...]]:
         kind = "real"
     elif isinstance(e, ir.IntegerType) and e.width == 1:
         kind = "bool"
-    elif isinstance(e, ir.IntegerType) and e.width in (32, 64) and e.is_signless:
+    elif isinstance(e, ir.IntegerType) and e.width == 32 and e.is_signless:
         kind = "int"
     else:
-        raise Reject(f"type {t}: Lemma reads FP32 numbers and 32 or 64 bit integers only")
+        raise Reject(f"type {t}: Lemma reads FP32 numbers and 32 bit integers only")
     if any(n < 1 for n in t.shape):
         raise Reject(f"type {t}: an empty tensor")
     return kind, tuple(int(n) for n in t.shape)
@@ -464,8 +464,6 @@ class _Reader:
         if kind == "bool":
             if isinstance(v, ir.BoolAttr):
                 return _bool_splat(shape, bool(v.value))
-            if isinstance(v, ir.IntegerAttr):
-                return _bool_splat(shape, v.value != 0)
             raise Reject("a boolean constant that is neither true nor false")
         if not isinstance(v, ir.IntegerAttr):
             raise Reject("an integer constant that is not an integer")
@@ -540,8 +538,8 @@ class _Reader:
     def concatenate(self, parts, d, shape):
         """Parts joined along axis d, read only at a constant position along it: the index
         vectors of a lookup at several indices (`w[y, z]`) are joined this way."""
-        if len({type(p) for p in parts}) != 1 or not 0 <= d < len(shape):
-            raise Reject("concatenate of different kinds of values")
+        if len({type(p) for p in parts}) != 1 or isinstance(parts[0], _Bool) or not 0 <= d < len(shape):
+            raise Reject("concatenate of conditions, or of different kinds of values")
         offsets, at_ = [], 0
         for p in parts:
             if len(p.shape) != len(shape) or any(p.shape[k] != shape[k] for k in range(len(shape)) if k != d):
@@ -565,9 +563,6 @@ class _Reader:
             per = (d, tuple((p.lo, p.hi) for p in parts)) if all(p.shape[d] == 1 for p in parts) else None
             return _Int(shape, at, min(p.lo for p in parts), max(p.hi for p in parts),
                         any(p.wraps for p in parts), per)
-        if isinstance(parts[0], _Bool):
-            known = parts[0].known if all(p.known == parts[0].known for p in parts) else None
-            return _Bool(shape, at, known)
         return _Real(shape, at)
 
     def starts(self, starts, sizes, operand_shape, what):
@@ -622,10 +617,7 @@ class _Reader:
         if isinstance(x, _Real) and kind == "real":
             return x
         if isinstance(x, _Int) and kind == "int":
-            _use(x)
-            if x.hi > INT_MAX:
-                raise Reject("convert: an index that may not fit")
-            return x
+            return x                        # 32 bit integers to 32 bit integers
         if isinstance(x, _Bool) and kind == "real":
             if x.known is not None:
                 return _real_splat(shape, 1.0 if x.known else 0.0)
@@ -1022,8 +1014,6 @@ class _Reader:
             raise Reject("a loop condition with attributes that are not read")
         direction = _mlir()[1].ComparisonDirectionAttr(cmp.attributes["comparison_direction"]).value
         lhs, rhs = cmp.operands[0], cmp.operands[1]
-        if direction == "GT":
-            lhs, rhs, direction = rhs, lhs, "LT"
         which = [p for p in range(len(args)) if lhs == cond.arguments[p]]
         if direction != "LT" or len(which) != 1 or roles[which[0]] != "counter":
             raise Reject("a loop condition that is not `counter < N`")

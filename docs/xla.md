@@ -86,9 +86,11 @@ The body is read once, for an iteration that stands for all of them. Bend proves
   custom_call.
 - Loops whose condition depends on data, nested loops, and two carried values that read each
   other.
-- Lookups that promise sorted or unique indices, which Lemma cannot check.
+- Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
+  `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
-- Integers turned into numbers or numbers into integers.
+- Integers turned into numbers or numbers into integers. Integers other than int32 (FP32
+  only also means `jax_enable_x64` off).
 
 ## Equal reals, different forms
 

@@ -29,6 +29,8 @@ def test_tier_classification():
     assert not checker.is_tier1_path("lemma/prover_overlay.py")
     assert not checker.is_tier1_path("lemma/kernels.py")
     assert not checker.is_tier1_path("lemma/libclang_tree.py")
+    assert not checker.is_tier1_path("lemma/stablehlo.py")
+    assert not checker.is_tier1_path("lemma/xla.py")
     assert not checker.is_tier1_path("lemma/ipoly.py")
     assert not checker.is_tier1_path("lemma/verify.py")
     assert not checker.is_tier1_path("lemma/agent_workspace.py")

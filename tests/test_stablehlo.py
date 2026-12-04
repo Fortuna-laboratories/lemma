@@ -80,6 +80,8 @@ AGREE = {
     "maximum and relu": (lambda a, b: jnp.maximum(a, b) + jax.nn.relu(a) + jnp.maximum(0.0, b),
                          {"a": R(2, 3), "b": R(2, 3)}),
     "convert": (lambda a: a.astype(jnp.float32) * 2.0, {"a": R(3)}),
+    "a condition as a number": (lambda y, a: a * (y >= 0).astype(jnp.float32)[:, None], {"y": Ix(4, 3), "a": R(3, 2)}),
+    "maximum with -inf": (lambda a: jnp.maximum(a, -jnp.inf) + jnp.maximum(-jnp.inf, a), {"a": R(3)}),
     "broadcast": (lambda a, b: a[:, None] * b[None, :] + 1.0, {"a": R(3), "b": R(4)}),
     "reshape": (lambda a: a.reshape(2, 6) * 2.0, {"a": R(3, 4)}),
     "reshape merge and split": (lambda a: a.reshape(12).reshape(6, 2, 1) * 2.0, {"a": R(3, 4)}),
@@ -119,6 +121,28 @@ AGREE = {
     # a row written into what the loop carries, and read again: a recurrence, not a stack
     "a loop that updates a row by scatter": (lambda b: lax.fori_loop(0, 4, lambda t, b: b.at[t].set(b[t] + 1.0), b),
                                              {"b": R(4, 3)}),
+    "a stack read again is a recurrence": (
+        lambda b: lax.fori_loop(0, 4, lambda t, b: lax.dynamic_update_slice(b, (b[t] * 2.0)[None], (t, 0)), b),
+        {"b": R(4, 3)}),
+    "a loop that runs no times": (lambda s: lax.fori_loop(3, 3, lambda t, s: s * 2.0, s) + 1.0, {"s": R(3)}),
+    "clamp that never moves": (lambda w, y: w[lax.clamp(0, y, 9)], {"w": R(10, 2), "y": Ix(10, 3)}),
+    "or with a side that is known": (
+        lambda y, a, b: jnp.where((y >= 0)[:, None] | (jnp.arange(5)[None, :] == y[:, None]), a, b),
+        {"y": Ix(5, 3), "a": R(3, 5), "b": R(3, 5)}),
+    "not of a comparison that is known": (lambda y, a, b: jnp.where(~(y[:, None] == 7), a, b),
+                                          {"y": Ix(5, 3), "a": R(3, 5), "b": R(3, 5)}),
+    "a condition broadcast": (
+        lambda y, a, b: jnp.where(jnp.broadcast_to((jnp.arange(5)[None, :] == y[:, None])[:, None, :], (3, 2, 5)), a, b),
+        {"y": Ix(5, 3), "a": R(3, 2, 5), "b": R(3, 2, 5)}),
+    "scatter add at two indices": (lambda x, y, z, v: x.at[y, z].add(v),
+                                   {"x": R(5, 6), "y": Ix(5, 4), "z": Ix(6, 4), "v": R(4)}),
+    "scatter add in a batch": (jax.vmap(lambda x, y, v: x.at[y].add(v)),
+                               {"x": R(2, 6, 3), "y": Ix(6, 2, 4), "v": R(2, 4, 3)}),
+    "a window at an index": (lambda x, p: lax.gather(
+        x, p[:, None], lax.GatherDimensionNumbers(offset_dims=(1,), collapsed_slice_dims=(), start_index_map=(0,)),
+        slice_sizes=(2,), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS), {"x": R(6), "p": Ix(5, 3)}),
+    "reduce from a number": (lambda a: lax.reduce(a, np.float32(1.5), lax.add, (1,))
+                             + lax.reduce(a, np.float32(0.5), lax.max, (1,)), {"a": R(3, 4)}),
     "a loop that updates a row in place": (
         lambda b: lax.fori_loop(0, 3, lambda t, b: lax.dynamic_update_slice(b, (b[t] * 2.0)[None], (t, 0)), b),
         {"b": R(4, 3)}),
@@ -130,7 +154,7 @@ def test_the_reading_gives_what_xla_gives(name, rng):
     fn, inputs = AGREE[name]
     spec = interface(fn, inputs)
     program = lift(fn, inputs)
-    data = sample(inputs, rng, {"y": [0, 5, 0, 5, 3]} if name == "scatter add" else None)
+    data = sample(inputs, rng, {"y": [0, 5, 0, 5, 3]} if name == "scatter add" else None)   # one index twice
     want = jax.jit(fn)(*data.values())
     want = want if isinstance(want, (tuple, list)) else (want,)
     got = core.run(program, data)
@@ -168,6 +192,8 @@ REFUSED = {
                                    {"a": R(3), "b": R(3), "y": Ix(4, 3)}, "wraps around"),
     "a sorted promise": (lambda w, y: jnp.take(w, y, axis=0, indices_are_sorted=True),
                          {"w": R(10, 4), "y": Ix(10, 3)}, "promises sorted"),
+    "a window at an index, in a batch, sorted": (jax.vmap(lambda x, p: lax.dynamic_slice(x, (p,), (2,))),
+                                                 {"x": R(3, 6), "p": Ix(5, 3)}, "promises sorted"),
     "joined numbers": (lambda a, b: jnp.concatenate([a, b]), {"a": R(3), "b": R(2)}, "concatenate is read only"),
     "tanh": (lambda a: jnp.tanh(a), {"a": R(3)}, "stablehlo.tanh is not read"),
     "a table of constants": (lambda a: a + jnp.array([1.0, 2.0, 3.0]), {"a": R(3)}, "different elements"),
@@ -251,6 +277,8 @@ PROVED = {
                   lambda r: [real(r, 10, 4), index(r, 10, 3), real(r, 4, 2)]),
     "silu": (lambda x, w: F.silu(x @ w), lambda x, w: jax.nn.silu(x @ w), lambda r: [real(r, 3, 5), real(r, 5, 4)]),
     "mean": (lambda x: (x * x).mean(1), lambda x: jnp.mean(x * x, axis=1), lambda r: [real(r, 3, 4)]),
+    # Lemma's mean multiplies by the FP32 number nearest 1/3; so does this, and jnp.mean does not
+    "mean of three": (lambda x: x.mean(1), lambda x: x.sum(1) * (1 / 3), lambda r: [real(r, 2, 3)]),
     "a cache row, by scatter": (lambda cache, pos, row: F.put_row(cache, pos, row * 2.0),
                                 lambda cache, pos, row: cache.at[pos[0]].set(row * 2.0),
                                 lambda r: [real(r, 6, 4), index(r, 6, 1), real(r, 4)]),
@@ -265,6 +293,8 @@ WRONG = {
     "no relu": (mlp, lambda x, w, b, v: jax.nn.softmax((x @ w + b) @ v), PROVED["mlp with softmax"][2]),
     "a loss scaled by 1.0001": (cross_entropy, lambda logits, w, y: cross_entropy_jax(logits, w, y) * 1.0001,
                                 PROVED["cross entropy"][2]),
+    "jnp.mean of three, which divides": (lambda x: x.mean(1), lambda x: jnp.mean(x, axis=1),
+                                         lambda r: [real(r, 2, 3)]),
     "always the first row": (lambda w, y, u: F.embedding(w, y) @ u, lambda w, y, u: w[jnp.zeros_like(y)] @ u,
                              lambda r: [real(r, 10, 4), index(r, 10, 3), real(r, 4, 2)]),
     "the cache row written twice as large": (

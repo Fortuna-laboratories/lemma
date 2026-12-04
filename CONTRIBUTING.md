@@ -40,6 +40,7 @@ When all checks pass, CI labels the PR `tier-1-verified` and pings the maintaine
 Everything else is **Tier 2**, including:
 - `lemma/prove.py`, `lemma/loop_claim.py`, `lemma/verify.py`, `lemma/prover_overlay.py` (claim generation, axioms, admission gate)
 - `lemma/kernels.py`, `lemma/cuda.py`, `lemma/clang.py`, `lemma/libclang_tree.py`, `lemma/ipoly.py` (CUDA lifter and bounds checking)
+- `lemma/stablehlo.py`, `lemma/xla.py` (StableHLO reader for JAX candidates, and their admission)
 - `lemma/bend/Kernel.bend`, `lemma/bend/Prelude.bend`, `lemma/bend/Loop.bend` (trusted semantics)
 - `lemma/core.py`, `lemma/gpu.py`, `lemma/compiler.py`, `lemma/grad.py`, `lemma/llm.py`, `lemma/agent_workspace.py`, `lemma/kernel_tools.ts`
 - `scripts/check_tier1_pr.py` and `.github/`
