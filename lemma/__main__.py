@@ -113,11 +113,8 @@ def doctor() -> int:
 
 
 def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if argv in ([], ["doctor"]):
-        return doctor()
-    print("usage: lemma doctor", file=sys.stderr)
-    return 2
+    from .cli import main as cli
+    return cli(argv)
 
 
 if __name__ == "__main__":

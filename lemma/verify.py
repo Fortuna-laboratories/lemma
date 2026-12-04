@@ -172,10 +172,17 @@ def has_saved_text(fn, kernel) -> bool:
     return os.path.isfile(os.path.join(d, "candidate.cu")) or bool(named_sizes(fn, d))
 
 
+# Set by the `lemma` command line while it runs a script: every traced kernel is handed to
+# it instead of being verified, installed or sent to an LLM here (see lemma/cli.py).
+CLI_HOOK = None
+
+
 def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
     """Find, verify and install a candidate for a freshly traced kernel. With `ask` off only
     saved text is tried: nothing is asked of the LLM, and a kernel that ends without proved
     CUDA is left as it came, for the caller to go on with."""
+    if CLI_HOOK is not None:         # `lemma spec` / `lemma verify`: the command decides
+        return CLI_HOOK.attach(kernel, fn)
     device = os.environ.get("LEMMA_DEVICE", "auto")
     spec = kernel.ir
     if spec is None:                 # the spec has no flat IR: it runs as written, nothing else
@@ -274,7 +281,7 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
         msg = (
             "verified using local `.lemma/prover/` edits (checked by Bend in the parent process "
             "against the stock claim). If your solution is elegant and general, you can run "
-            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to contribute to Lemma "
+            "`lemma prover diff` and open a Tier 1 PR to contribute to Lemma "
             "(see CONTRIBUTING.md)."
         )
         lines.append(msg)
@@ -312,7 +319,7 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
                 f"\nArtifacts saved in {d}. Note: this could be a verifier false negative (valid, "
                 "equivalent code that Lemma cannot prove yet). If you believe it is, you can either "
                 "rewrite the kernel into a form the prover already handles, or call "
-                "`lemma.propose_proof()` (or run `python -m lemma.prover_overlay` with "
+                "`lemma.propose_proof()` (or run `lemma prover init` and then `lemma verify ... --prover .lemma/prover`, or set "
                 "`LEMMA_PROVER_DIR=.lemma/prover`) to edit the Tier 1 prover locally. "
                 "See docs/false-negatives.md for details."
             )
@@ -330,8 +337,26 @@ NO_CLAIM = ("Bend did not derive the claim that this CUDA equals the spec. The o
 _PROVED: dict = {}
 
 
-def _candidate(kernel, d, src, device, lines) -> str | None:
-    spec = kernel.ir
+class Verdict:
+    """What the proof gate says about one CUDA text against one spec. Nothing is compiled,
+    run or timed: `ok` is Bend's word, with the claim derived, and nothing else."""
+
+    def __init__(self):
+        self.ok = False
+        self.stage = "front-end"     # where it stopped: front-end, prove, claim, or proved
+        self.detail = ""             # one line, as `kernel.detail` shows it
+        self.rejection = None        # the longer explanation, for an LLM or a person
+        self.cand = self.plan = None
+        self.launches = 0
+        self.certificate = None      # the proof to cache beside the candidate, if any
+        self.claim = None
+
+
+def prove_text(spec, d, src, lines) -> Verdict:
+    """The gate: read `src` back into equations and ask Bend to derive that they equal
+    `spec`. The artifacts a reader wants (candidate.lm, LAWS.bend, PROOF.skeleton.bend,
+    CLAIM.bend) are written to `d` when given, and a PROOF.bend there is replayed."""
+    v = Verdict()
     plan = None
     try:
         if kernels.has_launches(src):
@@ -340,17 +365,18 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         else:
             cand = cuda.lift(src, spec)
     except cuda.Reject as e:
-        kernel.status, kernel.detail = "reference", f"candidate rejected by the front-end: {e}"
-        return
-    launches = len(plan.launches) if plan else len(cand.defs)
+        v.detail = f"candidate rejected by the front-end: {e}"
+        return v
+    v.cand, v.plan, v.stage = cand, plan, "prove"
+    v.launches = launches = len(plan.launches) if plan else len(cand.defs)
     lines.append(f"candidate: {len(cand.defs)} tensors in {launches} launches, cost {core.cost(cand):,} scalar ops")
     l = None
     if prover_overlay.prover_dir() is None:
         try:
             l = prove.laws(spec, cand)
         except prove.Unsupported as e:
-            kernel.status, kernel.detail = "reference", f"candidate not proven: {e}"
-            return
+            v.detail = f"candidate not proven: {e}"
+            return v
     pair = (spec.text(), cand.text(), prove.check, prove.bend_binary(),
             os.environ.get("LEMMA_STRICT", "0"), prover_overlay.state_key())
     r = _PROVED.get(pair)
@@ -388,24 +414,37 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
                 custom_proof = cached_proof
                 lines.append("  replayed cached PROOF.bend")
     if not r.ok:
-        kernel.status, kernel.detail = "reference", f"candidate not proven: {r.reason}"
-        kernel.rejection = _explain(spec, cand, r)
+        v.detail = f"candidate not proven: {r.reason}"
+        v.rejection = _explain(spec, cand, r)
         lines.append(r.output)
-        return
+        return v
+    v.stage = "claim"
     if r.claim is None:
         # Bend accepted equations that Python worked out from the two programs, not the
         # statement that the programs are equal. That is not a proof of this candidate.
-        kernel.status, kernel.detail = "reference", f"candidate not proven: {NO_CLAIM}"
-        kernel.rejection = NO_CLAIM
+        v.detail = f"candidate not proven: {NO_CLAIM}"
+        v.rejection = NO_CLAIM
         lines.append(f"  bend: {r.reason}, but the claim itself was not derived")
-        return
+        return v
     lines.append(f"  bend: {r.reason}")
     if d:
         _write(os.path.join(d, "CLAIM.bend"), r.claim)  # the statement Bend checked, for a reader
-    kernel.candidate = cand
+    v.ok, v.stage, v.detail, v.claim = True, "proved", f"bend: {r.reason}", r.claim
+    v.certificate = r.certificate or custom_proof
+    return v
+
+
+def _candidate(kernel, d, src, device, lines) -> str | None:
+    v = prove_text(kernel.ir, d, src, lines)
+    if not v.ok:
+        kernel.status, kernel.detail = "reference", v.detail
+        if v.rejection is not None:
+            kernel.rejection = v.rejection
+        return
+    kernel.candidate = v.cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
-    _install(kernel, cand, where, lines, f"proven candidate, {launches} kernels", source=src, plan=plan)
-    return r.certificate or custom_proof
+    _install(kernel, v.cand, where, lines, f"proven candidate, {v.launches} kernels", source=src, plan=v.plan)
+    return v.certificate
 
 
 def _explain(spec, cand, r, limit=2000) -> str | None:

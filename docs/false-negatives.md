@@ -20,10 +20,11 @@ If you'd rather keep your optimized kernel and teach Lemma how to prove it:
      import lemma as lm
      lm.propose_proof()  # activates .lemma/prover/ for this process
      ```
-   - From the command line (then opt in explicitly with `LEMMA_PROVER_DIR`):
+   - From the command line, for any coding agent (see `lemma guide`):
      ```bash
-     python -m lemma.prover_overlay
-     LEMMA_PROVER_DIR=.lemma/prover python your_script.py
+     lemma prover init                                          # creates .lemma/prover/
+     lemma verify script.py kernel.cu --prover .lemma/prover    # this check only
+     LEMMA_PROVER_DIR=.lemma/prover python script.py            # a whole run
      ```
    This creates `.lemma/prover/` containing only the 9 untrusted Tier 1 files:
    - Proof search & certificate generation: `algebra.py`, `autoprove.py`, `glue.py`, `loop_glue.py`, `normal.py`, `recur.py`, `sumproof.py`
@@ -42,7 +43,7 @@ If you'd rather keep your optimized kernel and teach Lemma how to prove it:
 4. **Optional — contribute it upstream as a Tier 1 PR:**
    If your proof passes and you think the solution is elegant and general, inspect your patch with:
    ```bash
-   python -m lemma.prover_overlay --diff
+   lemma prover diff
    ```
    and open a Tier 1 PR against [Fortuna-laboratories/lemma](https://github.com/Fortuna-laboratories/lemma) (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Tier 1 PRs are statically audited and checked by Bend (`LEMMA_STRICT=1`) against the stock trusted code in CI, then fast-tracked for review.
 
