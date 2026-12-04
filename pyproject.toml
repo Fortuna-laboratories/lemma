@@ -7,6 +7,7 @@ name = "lemma"
 version = "0.1.0"
 description = "A tiny PyTorch-style ML library: an LLM writes the CUDA, Bend proves it equal to your code."
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 authors = [{ name = "Francesco Sacco" }]
 # libclang: clang as a library, which reads the LLM's CUDA into a syntax tree.
@@ -30,7 +31,7 @@ Homepage = "https://github.com/Francesco215/lemma"
 packages = ["lemma"]
 
 [tool.hatch.build.targets.sdist]
-include = ["lemma", "tests", "examples/*.py", "README.md", "pyproject.toml"]
+include = ["lemma", "tests", "examples/*.py", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
