@@ -14,22 +14,30 @@ def propose(directory, options, fn, kernel, refused=None):
     spec, first = kernel.ir, kernel.first
     source = llm._source(fn)
 
-    def prepare(work):
-        (work / "function.py").write_text(source)
-        (work / "spec.lm").write_text(spec.text())
-        if refused:
-            (work / "candidate.cu").write_text(refused[0])
-        with (work / "trace.pkl").open("wb") as file:
-            pickle.dump((spec, first), file, protocol=pickle.HIGHEST_PROTOCOL)
+    workspace_dir: list[Path] = []
+
+    def _write_check_script(work: Path, prover_path: Path | None = None) -> None:
         settings = {key: os.environ[key] for key in ("LEMMA_DEVICE", "LEMMA_DTYPE", "LEMMA_BEND", "LEMMA_STRICT")
                     if key in os.environ}
-        settings["LEMMA_PROVER_DIR"] = str(prover_overlay.default_prover_dir())
+        active_prover = prover_path or prover_overlay.prover_dir()
+        if active_prover is not None:
+            settings["LEMMA_PROVER_DIR"] = str(active_prover)
         (work / "check.py").write_text(
             "import os, sys\n"
             f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
             f"os.environ.update({settings!r})\n"
             "from lemma.agent_workspace import check\ncheck()\n"
         )
+
+    def prepare(work):
+        workspace_dir.append(work)
+        (work / "function.py").write_text(source)
+        (work / "spec.lm").write_text(spec.text())
+        if refused:
+            (work / "candidate.cu").write_text(refused[0])
+        with (work / "trace.pkl").open("wb") as file:
+            pickle.dump((spec, first), file, protocol=pickle.HIGHEST_PROTOCOL)
+        _write_check_script(work)
 
     workspace = os.environ.get("LEMMA_PI_WORKSPACE") == "1"
     prompt = llm._instructions()
@@ -55,6 +63,8 @@ Edit candidate.cu and call check_kernel() to check a snapshot. For standalone pr
     prompt += "Optimize latency. check_kernel reports each passing version's latency on the target device: compare them.\n"
     def propose_proof_tool(*, overwrite=False):
         target = prover_overlay.propose_proof(overwrite=overwrite, _quiet=True)
+        if workspace_dir:
+            _write_check_script(workspace_dir[0], prover_path=target)
         return prover_overlay.propose_proof_message(target)
 
     return llm.generate(directory, options, prompt, lambda src: check_source(spec, first, src, workspace=workspace),
@@ -115,9 +125,10 @@ def check_source(spec, first, src, *, workspace=False):
     note = f" Warning: on the tracing inputs {mismatch}." if mismatch else ""
     if prover_overlay.has_local_edits():
         note += (
-            " Verified using local `.lemma/prover/` edits! If the solution is elegant and general, "
-            "you can run `python -m lemma.prover_overlay --diff` and open a Tier 1 PR to contribute "
-            "to Lemma (see CONTRIBUTING.md)."
+            " Verified using local `.lemma/prover/` edits (local results are only as trustworthy "
+            "as those edits). If the solution is elegant and general, you can run "
+            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to verify it against "
+            "stock trusted code in CI and contribute to Lemma (see CONTRIBUTING.md)."
         )
     if use_gpu:
         run.immutable_inputs = True

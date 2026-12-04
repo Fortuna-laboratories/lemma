@@ -73,6 +73,46 @@ def test_propose_proof_materializes_only_tier1_files(tmp_path):
 
 
 @needs_bend
+def test_overlay_does_not_activate_silently_without_opt_in(tmp_path, monkeypatch):
+    """A `.lemma/prover/` directory in cwd or `$LEMMA_CACHE/prover` must never activate
+    unless `LEMMA_PROVER_DIR` is explicitly set or `propose_proof()` was called."""
+    spec, cand, _ = _commuted_add_pair()
+    monkeypatch.delenv("LEMMA_PROVER_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("LEMMA_CACHE", str(cache_dir))
+
+    # Materialize broken overlays in both cwd/.lemma/prover and $LEMMA_CACHE/prover, then reset.
+    for target in (tmp_path / ".lemma" / "prover", cache_dir / "prover"):
+        lm.propose_proof(target, _quiet=True)
+        ap = target / "autoprove.py"
+        ap.write_text(
+            ap.read_text(encoding="utf-8")
+            + "\n\ndef synthesize(*args, **kwargs):\n    raise prove.Unsupported('silent-overlay-hit')\n",
+            encoding="utf-8",
+        )
+    prover_overlay.reset_prover(delete=False)
+
+    # Without explicit opt-in, neither directory is active and stock Lemma proves normally.
+    assert prover_overlay.prover_dir() is None
+    assert not prover_overlay.has_local_edits()
+    r_stock = prove.check(spec, cand)
+    assert r_stock.ok and r_stock.claim, r_stock
+
+    # Explicitly opting in via LEMMA_PROVER_DIR activates the overlay.
+    monkeypatch.setenv("LEMMA_PROVER_DIR", str(tmp_path / ".lemma" / "prover"))
+    assert prover_overlay.prover_dir() == (tmp_path / ".lemma" / "prover").resolve()
+    r_opt_in = prove.check(spec, cand)
+    assert not r_opt_in.ok and "silent-overlay-hit" in r_opt_in.reason
+
+    # Unsetting LEMMA_PROVER_DIR immediately reverts to stock Lemma.
+    monkeypatch.delenv("LEMMA_PROVER_DIR")
+    assert prover_overlay.prover_dir() is None
+    r_reverted = prove.check(spec, cand)
+    assert r_reverted.ok and r_reverted.claim, r_reverted
+
+
+@needs_bend
 def test_overlay_python_hot_reloads_and_restores_on_reset(tmp_path):
     spec, cand, _ = _commuted_add_pair()
     target = lm.propose_proof(tmp_path / "prover")
@@ -202,9 +242,15 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         assert "docs/false-negatives.md" in msg_fail
         seen["fail"] = msg_fail
 
-        # 2. Call propose_proof() -> creates `.lemma/prover/` and shares the optional tip.
+        # Before propose_proof(), check.py must not opt into any overlay silently.
+        assert "LEMMA_PROVER_DIR" not in (work / "check.py").read_text()
+
+        # 2. Call propose_proof() -> creates `.lemma/prover/` and shares honest trust note + tip.
         ok_init, msg_init = tools.call("propose_proof", "{}")
         assert ok_init
+        assert "only as trustworthy as those edits" in msg_init
+        assert "TCB remains locked" not in msg_init
+        assert "LEMMA_PROVER_DIR=" in msg_init
         assert "whole class of algorithms" in msg_init
         assert "completely up to you" in msg_init
         prover_path = cache_dir / "prover"
@@ -212,7 +258,7 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         assert (prover_path / "recur.py").is_file()
         assert str(prover_path) in (work / "check.py").read_text()
 
-        # 3. Make a benign edit in `.lemma/prover/autoprove.py`, re-check -> PASS + PR tip.
+        # 3. Make a benign edit in `.lemma/prover/autoprove.py`, re-check -> PASS + trust & PR tip.
         ap = prover_path / "autoprove.py"
         ap.write_text("# local prover improvement\n" + ap.read_text(encoding="utf-8"), encoding="utf-8")
         st = ap.stat()
@@ -221,6 +267,7 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         ok_pass, msg_pass = tools.call("check_kernel", _commuted_add_cu(3))
         assert ok_pass, msg_pass
         assert "PASS." in msg_pass
+        assert "only as trustworthy as those edits" in msg_pass
         assert "prover_overlay --diff" in msg_pass
         assert "Tier 1 PR" in msg_pass
         seen["pass"] = msg_pass

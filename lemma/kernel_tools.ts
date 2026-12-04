@@ -40,7 +40,7 @@ export default function (pi: ExtensionAPI) {
     });
     pi.registerTool({
         name: "propose_proof", label: "Propose proof",
-        description: "Materialize Lemma's editable Tier 1 prover files in .lemma/prover/ when a valid kernel hits a verifier false negative. Only untrusted prover and Bend lemma files are copied; the TCB remains locked.",
+        description: "Materialize Lemma's editable Tier 1 prover files in .lemma/prover/ and enable them for this session when a valid kernel hits a verifier false negative. Local results with edits are only as trustworthy as those edits; Tier 1 PRs are checked against stock trusted code in CI.",
         parameters: Type.Object({ overwrite: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
         executionMode: "sequential",
         async execute(_id, { overwrite }, _signal, _update, ctx) {

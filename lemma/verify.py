@@ -272,9 +272,10 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
                 failure = str(e)
     if kernel.status == "verified" and prover_overlay.has_local_edits():
         msg = (
-            "verified using local `.lemma/prover/` edits! If your solution is elegant and "
-            "general, you can run `python -m lemma.prover_overlay --diff` and open a Tier 1 PR "
-            "to contribute to Lemma (see CONTRIBUTING.md)."
+            "verified using local `.lemma/prover/` edits (local results are only as trustworthy "
+            "as those edits). If your solution is elegant and general, you can run "
+            "`python -m lemma.prover_overlay --diff` and open a Tier 1 PR to verify it against "
+            "stock trusted code in CI and contribute to Lemma (see CONTRIBUTING.md)."
         )
         lines.append(msg)
         if not os.environ.get("LEMMA_QUIET"):
@@ -311,8 +312,9 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
                 f"\nArtifacts saved in {d}. Note: this could be a verifier false negative (valid, "
                 "equivalent code that Lemma cannot prove yet). If you believe it is, you can either "
                 "rewrite the kernel into a form the prover already handles, or call "
-                "`lemma.propose_proof()` (or `python -m lemma.prover_overlay`) to edit the Tier 1 "
-                "prover locally in `.lemma/prover/`. See docs/false-negatives.md for details."
+                "`lemma.propose_proof()` (or run `python -m lemma.prover_overlay` with "
+                "`LEMMA_PROVER_DIR=.lemma/prover`) to edit the Tier 1 prover locally. "
+                "See docs/false-negatives.md for details."
             )
         raise Rejected(msg, kernel)
 

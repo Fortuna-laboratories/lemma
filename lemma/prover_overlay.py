@@ -1,16 +1,24 @@
 """Local Tier 1 prover overlay (`.lemma/prover/`).
 
-Calling `propose_proof()` copies Lemma's untrusted Tier 1 proof-search files
-and Bend lemma libraries into `.lemma/prover/` (or `$LEMMA_PROVER_DIR` /
-`$LEMMA_CACHE/prover`). Once that directory exists, Lemma automatically loads
-ONLY those 9 Tier 1 files from the overlay — hot-reloading whenever they are
-edited — while keeping every Tier 2 (TCB) file (`prove.py`, `Kernel.bend`,
-`Prelude.bend`, `Loop.bend`, `kernels.py`, `verify.py`, ...) strictly from the
-installed `lemma` package.
+Calling `propose_proof()` copies Lemma's 9 untrusted Tier 1 files (7 proof-search
+Python modules and 2 Bend lemma libraries) into `.lemma/prover/` (or `path` /
+`$LEMMA_PROVER_DIR` / `$LEMMA_CACHE/prover`).
 
-Because Bend checks every emitted certificate against the untouched TCB claim,
-a coding agent can freely edit `.lemma/prover/` to resolve false negatives
-without touching `.venv` or risking soundness.
+Explicit opt-in only:
+- Lemma NEVER silently activates a `.lemma/prover/` directory just because one
+  exists in the working directory or cache.
+- An overlay is active only when explicitly enabled via `LEMMA_PROVER_DIR`, or
+  in the current process after calling `propose_proof()`.
+
+Trust boundary:
+- Only those 9 Tier 1 files are copied or loaded from the overlay; Tier 2 files
+  (`prove.py`, `Kernel.bend`, `Prelude.bend`, `Loop.bend`, `kernels.py`,
+  `verify.py`, ...) are never loaded from it.
+- However, overlaid Python modules execute in the same Python process as
+  `prove.py`, so they could patch trusted code in memory. Local results with
+  overlay edits are therefore only as trustworthy as those edits. Results
+  verified through a Tier 1 PR in CI are checked against the stock trusted code
+  after static auditing by `scripts/check_tier1_pr.py` from `main`.
 """
 from __future__ import annotations
 
@@ -49,7 +57,7 @@ _STOCK_MODULES: dict[str, object] = {}
 
 
 def default_prover_dir() -> Path:
-    """Where `.lemma/prover/` lives by default for this process."""
+    """Default target directory when initializing a new overlay via `propose_proof()`."""
     if _ACTIVE_OVERRIDE is not None:
         return _ACTIVE_OVERRIDE
     env_dir = os.environ.get("LEMMA_PROVER_DIR")
@@ -62,9 +70,19 @@ def default_prover_dir() -> Path:
 
 
 def prover_dir() -> Path | None:
-    """Return the active Tier 1 overlay directory if it exists, else None."""
-    candidate = default_prover_dir()
-    return candidate if candidate.is_dir() else None
+    """Return the active Tier 1 overlay directory if explicitly enabled, else None.
+
+    An overlay is never picked up silently from the working directory or cache:
+    it is active only after an explicit `propose_proof()` call in this process
+    or when `LEMMA_PROVER_DIR` is set in the environment.
+    """
+    if _ACTIVE_OVERRIDE is not None:
+        return _ACTIVE_OVERRIDE if _ACTIVE_OVERRIDE.is_dir() else None
+    env_dir = os.environ.get("LEMMA_PROVER_DIR")
+    if env_dir:
+        candidate = Path(env_dir).expanduser().resolve()
+        return candidate if candidate.is_dir() else None
+    return None
 
 
 def propose_proof_message(target: Path) -> str:
@@ -75,9 +93,13 @@ def propose_proof_message(target: Path) -> str:
     listing = "\n".join(f"  {p}" for p in files)
     return (
         f"Tier 1 prover overlay ready at: {target}\n"
-        "Editable Tier 1 files (TCB remains locked to installed lemma):\n"
+        "Editable Tier 1 files:\n"
         f"{listing}\n"
-        "Edits to these files hot-reload automatically on the next check.\n"
+        "Active for this process; to enable it in future runs, set:\n"
+        f"  LEMMA_PROVER_DIR={target}\n"
+        "Note: overlaid Python modules run in the same process as prove.py, so local results "
+        "with edits are only as trustworthy as those edits (Tier 1 PRs are checked against "
+        "stock trusted code in CI).\n"
         "Tip: if you structure your proof/prover edit in a general way (covering a whole "
         "class of algorithms), it could also help the Lemma repo later — completely up to you."
     )
@@ -85,19 +107,19 @@ def propose_proof_message(target: Path) -> str:
 
 def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = False,
                   _quiet: bool = False) -> Path:
-    """Materialize the Tier 1 prover files in `.lemma/prover/` (or `path`).
+    """Materialize the 9 Tier 1 prover files in `.lemma/prover/` (or `path`) and activate
+    them for the current process.
 
-    Only the 9 untrusted Tier 1 files are copied; Tier 2 (TCB) files are never
-    copied or loaded from the overlay. Existing files in the overlay are kept
-    unless `overwrite=True`. From this point on, Lemma uses this directory as
-    the reference Tier 1 prover and hot-reloads edits automatically.
+    Existing files in the overlay are kept unless `overwrite=True`. Future
+    processes will not load the overlay silently; opt in explicitly via
+    `LEMMA_PROVER_DIR=<path>`.
     """
     global _ACTIVE_OVERRIDE
     if path is not None:
         target = Path(path).expanduser().resolve()
-        _ACTIVE_OVERRIDE = target
     else:
         target = default_prover_dir()
+    _ACTIVE_OVERRIDE = target
 
     (target / "bend").mkdir(parents=True, exist_ok=True)
     for mod in TIER1_PY_MODULES:
@@ -114,7 +136,10 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
     sync_prover()
     if not _quiet and not os.environ.get("LEMMA_QUIET"):
         print(
-            f"lemma: Tier 1 prover overlay ready at {target} (TCB remains locked).\n"
+            f"lemma: Tier 1 prover overlay ready at {target} "
+            f"(active for this process; set LEMMA_PROVER_DIR={target} for future runs).\n"
+            "Note: overlaid Python modules run in the same process as prove.py, so local results "
+            "with edits are only as trustworthy as those edits.\n"
             "Tip: if you structure your proof/prover edit in a general way (covering a whole "
             "class of algorithms), it could also help the Lemma repo later — completely up to you.",
             file=sys.stderr,
@@ -123,9 +148,9 @@ def propose_proof(path: str | os.PathLike | None = None, *, overwrite: bool = Fa
 
 
 def reset_prover(*, delete: bool = False) -> None:
-    """Deactivate any explicit overlay override and restore stock Tier 1 modules.
+    """Deactivate any explicit in-process overlay and restore stock Tier 1 modules.
 
-    If `delete=True`, also removes the overlay directory from disk.
+    If `delete=True`, also removes the active overlay directory from disk.
     """
     global _ACTIVE_OVERRIDE
     current = prover_dir()
@@ -195,11 +220,11 @@ def _restore_stock_modules() -> None:
 
 
 def sync_prover() -> Path | None:
-    """Ensure the active Tier 1 Python modules match `.lemma/prover/` (if present).
+    """Ensure the active Tier 1 Python modules match the active overlay (if opted in).
 
-    No-op when no overlay directory exists and none was previously loaded.
-    Only the 7 allowlisted Tier 1 Python modules are ever loaded from the
-    overlay; any Tier 2 file placed in `.lemma/prover/` is ignored.
+    No-op when no overlay is active and none was previously loaded.
+    Only the 7 allowlisted Tier 1 Python modules are loaded from the overlay;
+    any Tier 2 file placed in the overlay directory is ignored.
     """
     global _LOADED_STATE
     overlay = prover_dir()
@@ -256,8 +281,8 @@ def bend_library_path(name: str) -> Path:
     """Return the path for a Bend library file.
 
     Only Tier 1 lemma libraries (`Lemmas.bend`, `LoopLemmas.bend`) may come
-    from `.lemma/prover/bend/`. Trusted TCB libraries (`Kernel.bend`,
-    `Prelude.bend`, `Loop.bend`, ...) ALWAYS come from the installed package.
+    from an active overlay. Tier 2 libraries (`Kernel.bend`, `Prelude.bend`,
+    `Loop.bend`, ...) always come from the installed package.
     """
     stock = LEMMA_DIR / "bend" / name
     if name not in TIER1_BEND_LIBRARIES:
@@ -304,7 +329,7 @@ def _cli(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="python -m lemma.prover_overlay",
-        description="Initialize, inspect, or reset Lemma's local Tier 1 prover overlay (.lemma/prover/).",
+        description="Initialize or diff Lemma's local Tier 1 prover overlay (.lemma/prover/).",
     )
     parser.add_argument("--path", default=None, help="Target overlay directory (default: .lemma/prover)")
     parser.add_argument("--overwrite", action="store_true", help="Reset existing overlay files to stock copies")
@@ -312,7 +337,8 @@ def _cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.diff:
-        out = prover_diff(args.path)
+        diff_target = args.path or prover_dir() or default_prover_dir()
+        out = prover_diff(diff_target)
         if out:
             print(out, end="")
         return 0
