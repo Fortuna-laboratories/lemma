@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="174" viewBox="0 0 640 174" role="img">
 <title>Lemma, PyTorch and JAX</title>
-<desc>Median time per call on an RTX 5090 in FP32. Transformer inference loop, 16 tokens (Lemma 0.078 ms, torch.compile 0.789 ms, PyTorch eager 1.03 ms, jax.jit 0.154 ms). Training step, MLP on MNIST (Lemma 0.060 ms, torch.compile 0.188 ms, PyTorch eager 0.252 ms, jax.jit 0.130 ms). Spiking neurons, 1,024 steps x 65,536 (Lemma 0.469 ms, torch.compile 11.8 ms, PyTorch eager 17.3 ms, jax.jit 4.87 ms). LeNet-style CNN (Lemma 0.049 ms, torch.compile 0.112 ms, PyTorch eager 0.082 ms, jax.jit 0.090 ms). Small ResNet (Lemma 0.039 ms, torch.compile 0.116 ms, PyTorch eager 0.086 ms, jax.jit 0.101 ms). Transformer encoder (Lemma 0.055 ms, torch.compile 0.154 ms, PyTorch eager 0.116 ms, jax.jit 0.097 ms). Qwen2.5-0.5B, generating a token (Lemma 1.93 ms, torch.compile 1.94 ms, PyTorch eager 5.03 ms, jax.jit 2.06 ms). Granite 3.1 1B-A400M, generating a token (Lemma 2.10 ms, torch.compile 2.31 ms, PyTorch eager 6.19 ms, jax.jit 2.07 ms).</desc>
+<desc>Median time per call on an RTX 5090 in FP32. Transformer inference loop, 16 tokens (Lemma 0.078 ms, torch.compile 0.789 ms, PyTorch eager 1.03 ms, jax.jit 0.154 ms). Training step, MLP on MNIST (Lemma 0.060 ms, torch.compile 0.188 ms, PyTorch eager 0.252 ms, jax.jit 0.130 ms). Spiking neurons, 1,024 steps x 65,536 (Lemma 0.377 ms, torch.compile 11.8 ms, PyTorch eager 17.3 ms, jax.jit 4.87 ms). LeNet-style CNN (Lemma 0.049 ms, torch.compile 0.112 ms, PyTorch eager 0.082 ms, jax.jit 0.090 ms). Small ResNet (Lemma 0.039 ms, torch.compile 0.116 ms, PyTorch eager 0.086 ms, jax.jit 0.101 ms). Transformer encoder (Lemma 0.055 ms, torch.compile 0.154 ms, PyTorch eager 0.116 ms, jax.jit 0.097 ms). Qwen2.5-0.5B, generating a token (Lemma 1.93 ms, torch.compile 1.94 ms, PyTorch eager 5.03 ms, jax.jit 2.06 ms). Granite 3.1 1B-A400M, generating a token (Lemma 2.10 ms, torch.compile 2.31 ms, PyTorch eager 6.19 ms, jax.jit 2.07 ms).</desc>
 <style>
 * { animation-duration: 24.0s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
 .bar { transform-box: fill-box; transform-origin: 0 50%; }
 .s { opacity: 0; }
 text { font-family: ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace; font-size: 14px; white-space: pre; }
-@keyframes b0 { 0.000% { transform: scaleX(0.3393) } 2.500% { transform: scaleX(0.0759) } 12.500% { transform: scaleX(0.0759) } 15.000% { transform: scaleX(0.2381) } 25.000% { transform: scaleX(0.2381) } 27.500% { transform: scaleX(0.0272) } 37.500% { transform: scaleX(0.0272) } 40.000% { transform: scaleX(0.4375) } 50.000% { transform: scaleX(0.4375) } 52.500% { transform: scaleX(0.3362) } 62.500% { transform: scaleX(0.3362) } 65.000% { transform: scaleX(0.3571) } 75.000% { transform: scaleX(0.3571) } 77.500% { transform: scaleX(0.3837) } 87.500% { transform: scaleX(0.3837) } 90.000% { transform: scaleX(0.3393) } 100.000% { transform: scaleX(0.3393) } }
+@keyframes b0 { 0.000% { transform: scaleX(0.3393) } 2.500% { transform: scaleX(0.0759) } 12.500% { transform: scaleX(0.0759) } 15.000% { transform: scaleX(0.2381) } 25.000% { transform: scaleX(0.2381) } 27.500% { transform: scaleX(0.0218) } 37.500% { transform: scaleX(0.0218) } 40.000% { transform: scaleX(0.4375) } 50.000% { transform: scaleX(0.4375) } 52.500% { transform: scaleX(0.3362) } 62.500% { transform: scaleX(0.3362) } 65.000% { transform: scaleX(0.3571) } 75.000% { transform: scaleX(0.3571) } 77.500% { transform: scaleX(0.3837) } 87.500% { transform: scaleX(0.3837) } 90.000% { transform: scaleX(0.3393) } 100.000% { transform: scaleX(0.3393) } }
 #b0 { animation-name: b0; }
 @keyframes b1 { 0.000% { transform: scaleX(0.3732) } 2.500% { transform: scaleX(0.7675) } 12.500% { transform: scaleX(0.7675) } 15.000% { transform: scaleX(0.7460) } 25.000% { transform: scaleX(0.7460) } 27.500% { transform: scaleX(0.6815) } 37.500% { transform: scaleX(0.6815) } 40.000% { transform: scaleX(1.0000) } 50.000% { transform: scaleX(1.0000) } 52.500% { transform: scaleX(1.0000) } 62.500% { transform: scaleX(1.0000) } 65.000% { transform: scaleX(1.0000) } 75.000% { transform: scaleX(1.0000) } 77.500% { transform: scaleX(0.3857) } 87.500% { transform: scaleX(0.3857) } 90.000% { transform: scaleX(0.3732) } 100.000% { transform: scaleX(0.3732) } }
 #b1 { animation-name: b1; }
@@ -53,10 +53,10 @@ text { font-family: ui-monospace,SFMono-Regular,&quot;SF Mono&quot;,Menlo,Consol
 <text class="s v1" x="416.0" y="120" fill="#f0f6fc">0.252 ms<tspan fill="#9198a1">   (4.2× slower)</tspan></text>
 <text class="s v1" x="304.7" y="144" fill="#f0f6fc">0.130 ms<tspan fill="#9198a1">   (2.2× slower)</tspan></text>
 <text class="s t2" x="24" y="38" fill="#9198a1"># Spiking neurons, 1,024 steps x 65,536</text>
-<text class="s v2" x="192.2" y="72" fill="#f0f6fc">0.469 ms</text>
-<text class="s v2" x="342.8" y="96" fill="#f0f6fc">11.8 ms<tspan fill="#9198a1">   (25.1× slower)</tspan></text>
-<text class="s v2" x="416.0" y="120" fill="#f0f6fc">17.3 ms<tspan fill="#9198a1">   (36.8× slower)</tspan></text>
-<text class="s v2" x="250.9" y="144" fill="#f0f6fc">4.87 ms<tspan fill="#9198a1">   (10.4× slower)</tspan></text>
+<text class="s v2" x="191.0" y="72" fill="#f0f6fc">0.377 ms</text>
+<text class="s v2" x="342.8" y="96" fill="#f0f6fc">11.8 ms<tspan fill="#9198a1">   (31.2× slower)</tspan></text>
+<text class="s v2" x="416.0" y="120" fill="#f0f6fc">17.3 ms<tspan fill="#9198a1">   (45.8× slower)</tspan></text>
+<text class="s v2" x="250.9" y="144" fill="#f0f6fc">4.87 ms<tspan fill="#9198a1">   (12.9× slower)</tspan></text>
 <text class="s t3" x="24" y="38" fill="#9198a1"># LeNet-style CNN</text>
 <text class="s v3" x="286.6" y="72" fill="#f0f6fc">0.049 ms</text>
 <text class="s v3" x="416.0" y="96" fill="#f0f6fc">0.112 ms<tspan fill="#9198a1">   (2.3× slower)</tspan></text>

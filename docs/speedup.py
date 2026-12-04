@@ -13,7 +13,7 @@ from pathlib import Path
 SLIDES = [
     ("Transformer inference loop, 16 tokens", 0.078, 0.789, 1.028, 0.154),
     ("Training step, MLP on MNIST", 0.060, 0.188, 0.252, 0.130),
-    ("Spiking neurons, 1,024 steps x 65,536", 0.469, 11.77, 17.27, 4.87),
+    ("Spiking neurons, 1,024 steps x 65,536", 0.377, 11.77, 17.27, 4.87),
     ("LeNet-style CNN", 0.049, 0.112, 0.082, 0.090),
     ("Small ResNet", 0.039, 0.116, 0.086, 0.101),
     ("Transformer encoder", 0.055, 0.154, 0.116, 0.097),

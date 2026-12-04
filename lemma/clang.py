@@ -224,7 +224,61 @@ def _tree(src: str) -> dict:
         raise Reject(f"clang: {e}") from None
 
 
+_PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]{0,3})?[ \t]*\Z")
+_KERNEL_HEAD = re.compile(r"__global__\s+void\s+[A-Za-z_]\w*\s*\(([^()]*)\)")
+_RESTRICT_PARAM = re.compile(r"(?:const\s+)?(?:float|int)\s*\*\s*__restrict__\s+[A-Za-z_]\w*")
+
+
+def _blank_comments(src: str) -> str:
+    """`src` with every comment replaced by spaces, newlines kept: offsets stay the same."""
+    out, pos = [], 0
+    while pos < len(src):
+        if src.startswith("//", pos):
+            end = src.find("\n", pos)
+            end = len(src) if end < 0 else end
+        elif src.startswith("/*", pos):
+            end = src.find("*/", pos + 2)
+            end = len(src) if end < 0 else end + 2
+        else:
+            out.append(src[pos])
+            pos += 1
+            continue
+        out.append("".join(c if c == "\n" else " " for c in src[pos:end]))
+        pos = end
+    return "".join(out)
+
+
+def without_compiler_hints(src: str) -> str:
+    """The text the reader reads: hints that change only how NVRTC compiles the CUDA, not
+    what it computes, are blanked out with spaces. NVRTC still compiles the text as written.
+
+    - A line that is only `#pragma unroll` or `#pragma unroll N`.
+    - `__restrict__` on a pointer parameter of a `__global__` kernel. It promises that no
+      two parameters reach the same memory while one of them is written. Lemma launches
+      every kernel on distinct buffers: inputs sit at disjoint places of one upload, and
+      each output and scratch tensor has its own allocation.
+
+    Any other `#pragma` or `__restrict__` is left in place, and `screen` refuses it."""
+    code = _blank_comments(src)
+    lines = src.split("\n")
+    for k, line in enumerate(code.split("\n")):
+        if _PRAGMA_UNROLL.match(line):
+            lines[k] = " " * len(lines[k])
+    src = "\n".join(lines)
+    spots = []
+    for m in _KERNEL_HEAD.finditer(code):
+        start = m.start(1)
+        for param in m[1].split(","):
+            if "__restrict__" in param and _RESTRICT_PARAM.fullmatch(param.strip()):
+                spots.append(start + param.index("__restrict__"))
+            start += len(param) + 1
+    for at in spots:
+        src = src[:at] + " " * len("__restrict__") + src[at + len("__restrict__"):]
+    return src
+
+
 def parse(src: str) -> Unit:
+    src = without_compiler_hints(src)
     screen(src)
     return _Reader(src).unit()
 

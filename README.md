@@ -210,8 +210,8 @@ def lif(current, v):                        # leaky integrate-and-fire neurons
 
 | 1,024 steps x 65,536 channels, ms, data on the GPU | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
 |---|---:|---:|---:|---:|
-| Spiking neurons | **0.469** | 11.8 | 17.3 | 4.87 |
-| Gated linear scan | **0.567** | 12.6 | 9.00 | 5.02 |
+| Spiking neurons | **0.377** | 11.8 | 17.3 | 4.87 |
+| Gated linear scan | **0.533** | 12.6 | 9.00 | 5.02 |
 
 The Lemma CUDA here is hand-written and proved by Bend at the size timed. The benchmark script also times versions of the PyTorch and JAX code tuned by hand. PyTorch 2.15, JAX 0.10.1.
 

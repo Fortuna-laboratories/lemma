@@ -97,3 +97,41 @@ def test_a_wrong_recurrence_is_refused(what, rng, monkeypatch):
         compiled, _, _ = check(name, text.replace(old, new), 6, rng, monkeypatch)
         assert compiled.status != "verified"
         raise Rejected("refused", compiled.last)
+
+
+# -- compiler hints: #pragma unroll and __restrict__ on kernel parameters ---------------------
+
+HINTED = (LIF.replace("float* ret, const float* current, const float* v",
+                      "float* __restrict__ ret, const float* __restrict__ current, const float* __restrict__ v")
+             .replace("    for (int t", "    #pragma unroll 16\n    for (int t"))
+
+
+@needs_bend
+@pytest.mark.parametrize("n", [4, 40])
+def test_hints_that_only_change_how_nvrtc_compiles_are_read_past(n, rng, monkeypatch):
+    assert "__restrict__" in HINTED and "#pragma unroll 16" in HINTED
+    compiled, got, want = check("lif", HINTED, n, rng, monkeypatch)
+    assert compiled.status == "verified", compiled.last.detail
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("what, old, new", [
+    ("__restrict__ on a local pointer", "    float s = v[c];\n",
+     "    const float* __restrict__ q = v;\n    float s = q[c];\n"),
+    ("another pragma", "    for (int t", "    #pragma unroll 16 // fine\n    #pragma nounroll\n    for (int t"),
+    ("a pragma unroll with a name", "    for (int t", "    #pragma unroll n\n    for (int t"),
+    ("__restrict__ on a value", "int n)", "int __restrict__ n)"),
+])
+def test_other_hints_are_refused(what, old, new):
+    from lemma import clang
+    assert old in HINTED
+    with pytest.raises(clang.Reject):
+        clang.parse(HINTED.replace(old, new, 1))
+
+
+def test_the_hints_are_blanked_where_they_stand():
+    from lemma import clang
+    read = clang.without_compiler_hints(HINTED)
+    assert len(read) == len(HINTED) and read.count("\n") == HINTED.count("\n")
+    assert "__restrict__" not in read and "pragma" not in read
+    assert clang.without_compiler_hints("// __restrict__\n" + LIF) == "// __restrict__\n" + LIF
