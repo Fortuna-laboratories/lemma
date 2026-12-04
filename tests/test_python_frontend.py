@@ -87,7 +87,7 @@ def test_all_executed_statements_must_be_accounted_for():
         return matrix
 
     def call(matrix):
-        return matrix.relu()
+        return matrix.sqrt()
 
     for fn in (extra_statement, identity, call):
         with pytest.raises(Unsupported):
@@ -152,3 +152,35 @@ def test_repeated_squaring_refuses_exponential_ir_size(tmp_path):
     program = capture(namespace["squared"], {"x": lm.ones(2, 2)})
     with pytest.raises(Unsupported, match="expanded IR"):
         program.materialize()
+
+
+def test_dense_reuses_one_projection_after_rebinding():
+    def shared(x, w):
+        y = x @ w
+        z = y
+        y = y.relu()
+        return z + y
+
+    from lemma.python_frontend import DenseRef
+
+    program = capture(shared, dict(x=lm.ones(3, 5), w=lm.ones(5, 2)))
+    assert [step.op for step in program.steps] == ["@", "relu", "+"]
+    assert program.steps[-1].operands == (DenseRef(0, True), DenseRef(1, True))
+    definitions = program.materialize().defs
+    assert [d.shape for d in definitions] == [(3, 2)] * 3
+    assert (definitions[-1].body.a.tensor, definitions[-1].body.b.tensor) == (definitions[0].name, definitions[1].name)
+
+
+def test_dense_rechecks_relu_before_using_a_cached_kernel(monkeypatch):
+    def activation(x):
+        return x.relu()
+
+    compiled = lm.compile(activation, model="test/model", effort="high", verified_source=True)
+    x = lm.ones(2, 3)
+    source = capture(activation, {"x": x})
+    from lemma import core
+    compiled.kernels[source, core.real_dtype()] = object()
+    monkeypatch.setattr(lm.Tensor, "relu", lm.Tensor.sqrt)
+
+    with pytest.raises(Unsupported, match="operators"):
+        compiled(x)

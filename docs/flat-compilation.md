@@ -48,18 +48,33 @@ y = affine(lm.ones(3, 5), lm.ones(5), lm.ones(5))
 
 In this example the proof establishes that the output has shape `(3, 5)` and its element at every valid `(i, j)` is `x[i, j] * scale[j] + bias[j]`. The theorem applies to all input values of these shapes. Set `LEMMA_LLM=0` to check and execute the source specialization offline.
 
-The supported functions take unannotated positional parameters without defaults and compute one fresh matrix using local assignments, addition, multiplication and unary negation. Inputs are plain real Lemma tensors with positive dimensions and unnamed axes. All matrices share a shape `(B, D)` and vectors have length `D`. This backend inlines local expressions and limits each expanded expression to 4,096 nodes. The reader rejects unsupported syntax or dispatch. A missing or unsuccessful Bend check raises an error before execution.
+Verified functions take unannotated positional parameters without defaults and return one computed matrix. Inputs are plain real Lemma tensors with positive dimensions and unnamed axes. Straight-line assignments can use `+`, `*`, unary `-`, matrix–matrix `@`, and `.relu()`. Pointwise operations accept equal shapes and a vector whose length matches the matrix's last axis. Unsupported syntax or an unsuccessful proof raises an error before execution.
 
-The compiler proves two steps. The first interprets local assignments in order and proves that expanding a local read preserves its value. The second compiles the resulting expression to a flat tensor definition and proves that reading it gives the source value at each valid coordinate. Shape and bounds checks cover singleton axes as well. From the repository root, run `bend lemma/bend/PythonBlock.bend --verdict` to check the universal `compile_sound` theorem. [Source compiler and theorem](../lemma/bend/PythonBlock.bend) · [Tensor lowering and bounds theorems](../lemma/bend/PythonTensor.bend)
+For example, this block takes `x` of shape `(M, K)`, `w` of shape `(K, N)`, and `bias` of shape `(N,)`. It returns an `(M, N)` matrix. Each output is the ReLU of a length-`K` dot product plus the bias for that column.
 
-The generated `SOURCE.bend` checks structural equality between the pointwise IR and the exact result of the Bend compiler. A second proof embeds that term into the general flat IR and checks it against the host program used for execution. For an admitted CUDA candidate, the final claim equates the Python block's value with the lifted candidate's value. [Embedding into flat IR](../lemma/bend/PythonKernelBridge.bend) · [Trust assumptions](verification-boundaries.md)
+```python
+@lm.compile(model="ai-lab/model", effort="high", verified_source=True)
+def dense(x, w, bias):
+    projection = x @ w
+    return (projection + bias).relu()
+```
 
-Replay the proofs from the specialization directory. The first command uses Bend's independent proof kernel. The other two use the main checker for the general flat evaluator.
+**Dense blocks.** For functions using `@` or `.relu()`, the Python reader resolves names and records tensor operations in execution order. Each operation can reference an input or a previous result. Bend compiles this block to flat IR and proves that evaluating each generated definition agrees with the corresponding source operation, for every input value under the real-arithmetic model. Bend’s independent kernel checks the lowering of each supported operation, including induction over the inner dimension of a matrix product. The main checker connects the operations to the flat evaluator and proves preservation for the whole block. Locals used more than once share one tensor definition. At specialization time, Lemma checks the exact IR bodies, intermediate and output shapes, and input and intermediate read bounds, including each index inside a dot product. The repository's residual MLP uses two contractions in one verified block. [Compiler and preservation theorem](../lemma/bend/Dense.bend) · [Residual MLP](../examples/small_architectures.py)
+
+Replay the dense specialization from its cache directory:
+
+```bash
+bend SHAPES.bend --verdict
+bend SOURCE.bend --check-only
+bend GLUE.bend --check-only  # for an admitted CUDA candidate
+```
+
+**Pointwise blocks.** Functions using only `+`, `*` and unary `-` use the original proof. Their matrices share one shape and each vector length matches the column count. The compiler expands local assignments into one expression, limited to 4,096 nodes, and proves the expansion preserves its value. Bend's independent kernel checks this lowering. The main checker checks its embedding into the general flat evaluator. [Pointwise source theorem](../lemma/bend/PythonBlock.bend) · [Embedding](../lemma/bend/PythonKernelBridge.bend)
 
 ```bash
 bend SOURCE.bend --verdict
 bend FLAT_SOURCE.bend --check-only
-bend GLUE.bend --check-only  # available for an admitted CUDA candidate
+bend GLUE.bend --check-only  # for an admitted CUDA candidate
 ```
 
 ## Worked examples

@@ -4,6 +4,13 @@ from __future__ import annotations
 from . import prove
 
 
+def backend(source):
+    from . import dense_claim, python_claim
+    from .python_frontend import DenseProgram
+
+    return dense_claim if type(source) in (DenseProgram, dense_claim.Normalized) else python_claim
+
+
 def validate(source, spec):
     from .python_frontend import SourceProgram
 
@@ -20,7 +27,11 @@ def validate(source, spec):
         raise prove.Unsupported("the Python inputs must be matrices and matching row vectors")
 
 
-POINTWISE_LIBRARIES = ("SourceKernel.bend", "PythonTensor.bend", "PythonBlock.bend")
+KERNEL_ENTRY = "SOURCE.bend"
+FLAT_ENTRY = "FLAT_SOURCE.bend"
+VERDICT = "BendTT verified the Python lowering"
+GLUE_IMPORTS = "import ./PythonBlock.bend as PB\n"
+SOURCE_LIBRARIES = ("SourceKernel.bend", "PythonTensor.bend", "PythonBlock.bend")
 FLAT_LIBRARIES = ("Prelude.bend", "Kernel.bend", "PythonKernelBridge.bend")
 FLAT_IMPORTS = ["import ./PythonBlock.bend as PB", "import ./PythonKernelBridge.bend as PK",
                 "import ./SOURCE.bend as S"]
@@ -69,8 +80,9 @@ def _signature(params, coords):
     return ",\n    ".join([*(f"~{a}: {ty}" for a, ty in params), *(f"+{a}: {ty}" for a, ty in coords)])
 
 
-def kernel_claim(source, spec, spec_body):
+def kernel_claim(source, spec, bodies, sizes):
     """SOURCE.bend is checked by the formalized kernel, using only the pointwise language."""
+    spec_body, = bodies
     rows, cols = source.shape
     block, typed = _block(source, spec)
     model = [(a, ty) for a, ty in prove.PRE if a in ("R", "add", "mul", "neg", "t")]
@@ -122,8 +134,9 @@ def kernel_claim(source, spec, spec_body):
     ])
 
 
-def declarations(source, spec, spec_body):
+def declarations(source, spec, bodies, sizes):
     """Embed the very same program checked in SOURCE.bend into the general flat kernel."""
+    spec_body, = bodies
     block, _ = _block(source, spec)
     return ["def python_block() -> PB.Block:", f"  {block}", "",
             "def same_source() -> {python_block() == S.python_block() : PB.Block}:", "  {==}", "",
@@ -131,9 +144,9 @@ def declarations(source, spec, spec_body):
             f"def materialization() -> {{compiled() == K.Def{{{spec_body}, K.End{{}}}} : K.Defs}}:", "  {==}", ""]
 
 
-def source_theorem(shape, hyps=(), candidate=None):
+def source_theorem(source, hyps=(), candidate=None):
     """Derive the Python meaning directly from the universal lowering theorem."""
-    rows, cols = shape
+    rows, cols = source.shape
     coord = _coords(rows, cols)
     decl = _signature(prove.PRE, coord)
     compiled = f"K.value({prove.PRE_ARGS}, compiled(), 0n, [v0, v1])"
@@ -149,7 +162,20 @@ def source_theorem(shape, hyps=(), candidate=None):
             *(f"  for +{a}: {ty}" for a, ty in coord), f"  {{{meaning} == {value} : R}}", ""]
 
 
-def compose(stated):
+def flat_claim(source, spec, bodies, sizes):
+    return "\n".join(["import Base", "import ./Kernel.bend as K", *FLAT_IMPORTS, "",
+                      *declarations(source, spec, bodies, sizes), *source_theorem(source)])
+
+
+def extra_imports(source):
+    return []
+
+
+def raw_source(source, spec, sizes):
+    return source, spec
+
+
+def compose(stated, source):
     """Fill the source-to-candidate law after the ordinary flat proof has supplied C.same0."""
     params = [name for name, _ in prove.PRE + stated.hyps]
     signature = ", ".join([*params, "v0", "v1", "hrow", "hcol"])

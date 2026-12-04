@@ -386,7 +386,7 @@ def _wellformed(p: Program, side: str) -> None:
         shape[d.name] = sizes
 
 
-def _proof_programs(spec, cand):
+def _proof_programs(spec, cand, *, source=None):
     _validate_names(spec, "spec")
     _validate_names(cand, "candidate")
     if set(spec.inputs) != set(cand.inputs):
@@ -397,7 +397,19 @@ def _proof_programs(spec, cand):
     _wellformed(cand, "candidate")
     # Keep the declared input interface, including unused inputs. Unreachable
     # intermediates have no bearing on the returned tensors.
-    return tuple(Program(p.inputs, core.live(p).defs, p.outputs) for p in (spec, cand))
+    # A source certificate covers the full list of host definitions, including unused locals.
+    return (
+        Program(spec.inputs, spec.defs if source is not None else core.live(spec).defs, spec.outputs),
+        Program(cand.inputs, core.live(cand).defs, cand.outputs),
+    )
+
+
+def _source_pair(spec, cand, source):
+    spec, cand = _proof_programs(spec, cand, source=source)
+    if source is not None:
+        from . import dense_claim
+        spec, source = dense_claim.comparison(spec, cand, source)
+    return spec, cand, source
 
 
 def _hypotheses(em, spec):
@@ -813,8 +825,9 @@ def claim(spec: Program, cand: Program, *, source=None) -> Claim:
     """
     if source is not None:
         from . import python_claim
-        python_claim.validate(source, spec)
-    return _claim(*_proof_programs(spec, cand), source=source)
+        python_claim.backend(source).validate(source, spec)
+    spec, cand, source = _source_pair(spec, cand, source)
+    return _claim(spec, cand, source=source)
 
 
 def _claim(spec, cand, below=(), *, source=None):
@@ -842,8 +855,9 @@ def _claim(spec, cand, below=(), *, source=None):
            "import Base", "import ./Kernel.bend as K", ""]
     if source is not None:
         from . import python_claim
-        out[3:3] = python_claim.FLAT_IMPORTS
-        out.extend(python_claim.declarations(source, spec, bodies[0]))
+        backend = python_claim.backend(source)
+        out[3:3] = backend.FLAT_IMPORTS + backend.extra_imports(source)
+        out.extend(backend.declarations(source, spec, bodies[:len(spec.defs)], em.sid))
     out.append("# real inputs, as K.Input{id, ..}:    " +
                ",  ".join(f"{k}n = {i.name}{list(i.shape)}" for i in spec.inputs if i.kind == "real"
                           for k in [em.tid[i.name]]))
@@ -885,7 +899,7 @@ def _claim(spec, cand, below=(), *, source=None):
                    f"K.value({PRE_ARGS}, system(), {_nat(place['C'][name])}, {idx}) : R}}")
         out.append("")
     if source is not None:
-        out.extend(python_claim.source_theorem(source.shape, hyps, place["C"]["ret"]))
+        out.extend(backend.source_theorem(source, hyps, place["C"]["ret"]))
     return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs))
 
 
@@ -999,45 +1013,49 @@ def _finite(l, proof, lemmas, timeout):
     return _checked(l, proof, lemmas, timeout)
 
 
-def _source_verdict(source, spec, body, timeout):
+def _source_verdict(source, spec, bodies, sizes, timeout):
     from . import python_claim
 
-    text = python_claim.kernel_claim(source, spec, body)
-    deps = tuple((name, (Path(HERE) / "bend" / name).read_text()) for name in python_claim.POINTWISE_LIBRARIES)
-    ok, output = check_generated("SOURCE.bend", text, deps, bend_binary(), timeout)
+    backend = python_claim.backend(source)
+    text = backend.kernel_claim(source, spec, bodies, sizes)
+    deps = tuple((name, (Path(HERE) / "bend" / name).read_text()) for name in backend.SOURCE_LIBRARIES)
+    entry = backend.KERNEL_ENTRY
+    ok, output = check_generated(entry, text, deps, bend_binary(), timeout)
     if "Use --verdict for mathematical validity" in output:
         return Result(False, "the checker returned only the main typecheck for the Python source", output=output)
     if not ok:
         return Result(False, "BendTT rejected the Python frontend derivation", output=output)
-    return Result(True, "BendTT verified the Python lowering", claim=text, output=output,
-                  auxiliary_files={"SOURCE.bend": text, **dict(deps)})
+    return Result(True, backend.VERDICT, claim=text, output=output, auxiliary_files={entry: text, **dict(deps)})
+
+
+def _flat_source_files(backend, source, spec, bodies, sizes):
+    files = {name: (Path(HERE) / "bend" / name).read_text() for name in backend.FLAT_LIBRARIES}
+    files[backend.FLAT_ENTRY] = backend.flat_claim(source, spec, bodies, sizes)
+    return files
 
 
 def check_frontend(source, spec: Program, *, timeout: float = 600) -> Result:
-    """Check the pointwise compiler with BendTT and its embedding into the exact execution IR."""
+    """Validate a shape specialization and its source-to-execution-IR certificate."""
     from . import python_claim
 
     if bend_binary() is None:
         return Result(False, "bend is not installed")
     try:
-        python_claim.validate(source, spec)
+        backend = python_claim.backend(source)
+        backend.validate(source, spec)
         _validate_names(spec, "spec")
         _wellformed(spec, "spec")
-        body, = _Reifier(_Emitter(spec, spec), spec, 0).defs()
-        checked = _source_verdict(source, spec, body, timeout)
+        emitter = _Emitter(spec, spec)
+        bodies = _Reifier(emitter, spec, 0).defs()
+        checked = _source_verdict(source, spec, bodies, emitter.sid, timeout)
         if not checked.ok:
             return checked
         files = checked.auxiliary_files
-        for name in python_claim.FLAT_LIBRARIES:
-            files[name] = (Path(HERE) / "bend" / name).read_text()
-        files["FLAT_SOURCE.bend"] = "\n".join(["import Base", "import ./Kernel.bend as K",
-                                            *python_claim.FLAT_IMPORTS, "",
-                                            *python_claim.declarations(source, spec, body),
-                                            *python_claim.source_theorem(source.shape)])
+        files.update(_flat_source_files(backend, source, spec, bodies, emitter.sid))
         with tempfile.TemporaryDirectory(prefix="lemma-src-") as tmp:
             for name, content in files.items():
                 (Path(tmp) / name).write_text(content)
-            ok, output = _bend(tmp, "FLAT_SOURCE.bend", timeout)
+            ok, output = _bend(tmp, backend.FLAT_ENTRY, timeout)
     except (Unsupported, RecursionError) as e:
         return Result(False, f"unsupported: {e}")
     except subprocess.TimeoutExpired:
@@ -1046,7 +1064,8 @@ def check_frontend(source, spec: Program, *, timeout: float = 600) -> Result:
         return Result(False, f"could not check frontend: {e}")
     if not ok:
         return Result(False, "Bend rejected the embedding into flat IR", output=output)
-    checked.reason = "BendTT verified the Python lowering and Bend checked its embedding into flat IR"
+    checked.reason += " and Bend verified lowering to the flat execution IR"
+    checked.claim = files[backend.FLAT_ENTRY]
     return checked
 
 
@@ -1075,7 +1094,7 @@ def check(spec: Program | control.Program | control.Graph,
             if bad:
                 return Result(False, bad)
         try:
-            python_claim.validate(source, spec)
+            python_claim.backend(source).validate(source, spec)
         except Unsupported as e:
             return Result(False, f"unsupported: {e}")
     return strict(_check(spec, cand, proof, lemmas, timeout, invariant, source))
@@ -1107,7 +1126,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant, source=None) -> Result
         return control_proof.check(spec, cand, proof, timeout)
 
     try:
-        spec, cand = _proof_programs(spec, cand)
+        spec, cand, source = _source_pair(spec, cand, source)
         public = _laws(spec, cand)
         private = {d.name for d in spec.defs} - set(spec.outputs)
         has_cuts = any(d.name in private for d in cand.defs)
@@ -1251,7 +1270,8 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False, source
         derivation = glue.flat(*pair, l, stated, cuts=cuts)
         if source is not None:
             from . import python_claim
-            derivation = "import ./PythonBlock.bend as PB\n" + derivation + python_claim.compose(stated)
+            backend = python_claim.backend(source)
+            derivation = backend.GLUE_IMPORTS + derivation + backend.compose(stated, source)
         files["GLUE.bend"] = derivation
         entry = "GLUE.bend"
     if bend_binary() is None:
@@ -1261,15 +1281,19 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False, source
         if source is not None:
             # check() also serves direct callers that have not passed through check_frontend().
             spec, cand = pair
-            body, = _Reifier(_Emitter(spec, cand), spec, 0).defs()
+            emitter = _Emitter(spec, cand)
+            source, spec = backend.raw_source(source, spec, emitter.sid)
+            bodies = _Reifier(emitter, spec, 0).defs()
             try:
-                checked = _source_verdict(source, spec, body, timeout)
+                checked = _source_verdict(source, spec, bodies, emitter.sid, timeout)
+            except subprocess.TimeoutExpired:
+                return Result(False, "bend timed out")
             except OSError as e:
                 return Result(False, f"could not check frontend: {e}")
             if not checked.ok:
                 return checked
             files.update(checked.auxiliary_files)
-            libraries.append("PythonKernelBridge.bend")
+            files.update(_flat_source_files(backend, source, spec, bodies, emitter.sid))
         if lemmas is None:
             libraries.append("Lemmas.bend")
         else:
