@@ -201,10 +201,14 @@ Below there are some benchmarks about some models.
 | LeNet-style CNN<br>[model](examples/historical_mnist.py#L44) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.049** | 0.112 | 0.082 | 0.090 |
 | Small ResNet<br>[model](examples/historical_resnet.py#L32) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.039** | 0.116 | 0.086 | 0.101 |
 | Transformer encoder<br>[model](examples/historical_transformer.py#L21) · [benchmark](examples/benchmark_torch_compile.py) | Per call | **0.055** | 0.154 | 0.116 | 0.097 |
-| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.88** | 1.95 | 5.05 | 2.13 |
-| | 24-token prompt | 3.29 | 3.10 | 4.87 | **2.78** |
-| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | **2.04** | 2.31 | 6.32 | 2.12 |
-| | 24-token prompt | 6.16 | **5.36** | 6.91 | 5.52 |
+| Qwen2.5-0.5B<br>[model](examples/qwen.py#L165) · [benchmark](examples/benchmark_qwen.py) | Generation per token | **1.93** | 1.94 | 5.03 | 2.06 |
+| | 24-token prompt | 2.80 | 3.10 | 4.93 | **2.74** |
+| Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.10 | 2.31 | 6.19 | **2.07** |
+| | 24-token prompt | 5.86 | **5.37** | 6.93 | 5.49 |
+| Transformer decode step, cache of 16 rows<br>[function](examples/transformer.py) · [benchmark](examples/benchmark_decode.py) | Per step | 0.107 | **0.086** | 0.101 | – |
+| Cumulative sum, 256 channels<br>[function](examples/running.py) · [benchmark](examples/benchmark_running.py) · [the LLM's CUDA](examples/proposals/recurrence/cumsum_astra.cu) | 1,024 rows | **0.010** | 0.018 | 0.137 | 0.031 |
+| | 4,096 rows | **0.019** | 0.032 | 0.530 | 0.045 |
+| | 16,384 rows | **0.058** | 0.088 | 2.105 | 0.067 |
 
 But honeslty the numbers don't matter. You are looking at custom-made CUDA kernel vs torch and jax. As models get better lemma will get even faster than jax and torch.
 

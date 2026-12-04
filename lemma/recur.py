@@ -28,6 +28,12 @@ from .core import Add, Def, Expr, IVar, Prev, Program, Scan, Sum
 class Closed:
     body: Expr          # the recurrence as a plain definition over its own variables
     term: Expr          # what a step adds: row t + 1 is row t plus this, t being the row variable
+    next: Expr | None = None    # row t + 1 of the closed form as Bend computes it from row t
+
+
+def _swap(e, kind):
+    """(a, b) and (b, a) for a binary node of this kind, else nothing."""
+    return [(e.a, e.b), (e.b, e.a)] if isinstance(e, kind) else []
 
 
 def has(p: Program) -> bool:
@@ -55,13 +61,33 @@ def _summands(e: Expr) -> list[Expr]:
     return _summands(e.a) + _summands(e.b) if isinstance(e, Add) else [e]
 
 
-def closed(d: Def) -> Closed | None:
-    """The closed form of a recurrence whose step is the row before plus terms that do not
-    read it, or None."""
+def closed(d: Def, program: Program | None = None) -> Closed | None:
+    """The closed form of a recurrence, or None. Three steps have one:
+
+    * the row before plus terms that do not read it (a running sum): the base plus the
+      first t terms;
+    * the larger of the row before and a term, `e + relu(prev - e)` (a running maximum):
+      the maximum of the base and the first t terms;
+    * the row before scaled by exp(r[t] - X), plus exp(E - X) times g, where r is a running
+      maximum of the same program and X its step at row t, which is r[t + 1] (a running
+      sum rescaled as its maximum grows, as an online softmax keeps it): the sum over the
+      first t terms of exp(E_j - r[t]) times g_j, from a base of zero. That holds whatever r
+      is: the exponentials of r cancel."""
     if not isinstance(d.body, Scan) or not d.vars:
         return None
     row, rest = d.vars[0], d.vars[1:]
     here = Prev(tuple(IVar(v) for v in rest))
+    j = f"{row}'"                                # no variable of the IR is spelled like this
+    step, base = d.body.step, d.body.base
+    # a running maximum
+    for e, r in _swap(step, Add):
+        if (isinstance(r, core.Fn) and r.name == "relu" and r.a == Add(here, core.Neg(e))
+                and not _mentions_prev(e) and not _mentions_prev(base)):
+            body = core.Max(j, IVar(row), core.subst(e, {row: IVar(j)}), base)
+            return Closed(body, e, core.Add(e, core.Fn("relu", core.Add(body, core.Neg(e)))))
+    rescaled = _rescaled(d, program, row, here) if program is not None else None
+    if rescaled is not None:
+        return rescaled
     terms = _summands(d.body.step)
     if terms.count(here) != 1:
         return None
@@ -71,18 +97,69 @@ def closed(d: Def) -> Closed | None:
     term = added[0]
     for x in added[1:]:
         term = Add(term, x)
-    j = f"{row}'"                                # no variable of the IR is spelled like this
-    return Closed(Sum(j, IVar(row), core.subst(term, {row: IVar(j)}), d.body.base), term)
+    body = Sum(j, IVar(row), core.subst(term, {row: IVar(j)}), d.body.base)
+    return Closed(body, term, Add(body, term))
+
+
+def _rescaled(d: Def, program: Program, row: str, here: Prev) -> Closed | None:
+    """The third kind of `closed`."""
+    if d.body.base != core.ZERO:
+        return None
+    rest = [i for i in here.idx]
+    for scaled, added in _swap(d.body.step, Add):
+        for prev, factor in _swap(scaled, core.Mul):
+            if prev != here or not (isinstance(factor, core.Fn) and factor.name == "exp"):
+                continue
+            for top, lower in _swap(factor.a, Add):
+                if not (isinstance(lower, core.Neg) and isinstance(top, core.Read)):
+                    continue
+                r = program.get(top.tensor) if top.tensor in {x.name for x in program.defs} else None
+                if r is None or not isinstance(r.body, Scan) or top.idx != (IVar(row), *rest):
+                    continue
+                grows = closed(r)
+                if grows is None or not isinstance(grows.body, core.Max) or len(r.vars) != len(d.vars):
+                    continue
+                # X: the maximum's step at row t, over its row t
+                renamed = {a: IVar(b) for a, b in zip(r.vars, d.vars)}
+                x = over_row(core.subst(r.body.step, renamed), lambda idx: core.Read(r.name, (IVar(row), *idx)))
+                if lower.a != x:
+                    continue
+                g = _scaled_term(added, x)
+                if g is None or _mentions_prev(added):
+                    continue
+                exponent, weight = g
+                j = f"{row}'"
+                at_j = {row: IVar(j)}
+                term = core.Fn("exp", Add(core.subst(exponent, at_j), core.Neg(top)))
+                if weight is not None:
+                    term = core.Mul(term, core.subst(weight, at_j))
+                body = Sum(j, IVar(row), term)
+                # one row on: the maximum's row t + 1 is X by computation, and the sum has one
+                # term more, at t
+                grown = core.map_reads(body, lambda q: x if q == top else q, lambda q: q)
+                return Closed(body, added, Add(grown, added))
+    return None
+
+
+def _scaled_term(e: Expr, x: Expr):
+    """(E, g) where e is exp(E - x) * g, or (E, None) where it is exp(E - x)."""
+    candidates = [(e, None)] + [(a, b) for a, b in _swap(e, core.Mul)]
+    for f, g in candidates:
+        if isinstance(f, core.Fn) and f.name == "exp":
+            for top, lower in _swap(f.a, Add):
+                if lower == core.Neg(x) and not isinstance(top, core.Neg):
+                    return top, g
+    return None
 
 
 def pair(spec: Program, cand: Program) -> dict[str, str]:
     """Candidate recurrence -> the spec recurrence it is taken to follow row for row: the
     first of the same shape that has no closed form either and is not yet taken."""
-    free = [d for d in spec.defs if isinstance(d.body, Scan) and closed(d) is None]
+    free = [d for d in spec.defs if isinstance(d.body, Scan) and closed(d, spec) is None]
     used = {d.name for d in cand.defs} | {i.name for i in cand.inputs}
     pairs: dict[str, str] = {}
     for d in cand.defs:
-        if not isinstance(d.body, Scan) or closed(d) is not None:
+        if not isinstance(d.body, Scan) or closed(d, cand) is not None:
             continue
         for s in free:
             if s.shape == d.shape and (s.name == d.name or s.name not in used):
@@ -128,7 +205,7 @@ def flatten(p: Program) -> tuple[Program, dict[str, Def]]:
     solved: dict[str, Def] = {}
     defs = []
     for d in p.defs:
-        form = closed(d)
+        form = closed(d, p)
         if form is None:
             defs.append(d)
         else:

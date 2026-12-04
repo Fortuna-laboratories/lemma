@@ -81,7 +81,9 @@ def prepare_flat(case, args, variant, candidate_dir):
     import lemma as lm
 
     probe = lm.compile(case.model, model="openai/gpt-5.4", effort="high")
-    probe(*args)
+    # Discover the cache key before the chosen CUDA candidate is staged.
+    with patch.dict(os.environ, LEMMA_DEVICE="cpu"):
+        probe(*args)
     directory = Path(probe.last.dir)
     if variant == "emitted":
         raise SystemExit("--variant emitted is gone: Lemma writes no CUDA of its own. Use --variant model.")

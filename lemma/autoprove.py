@@ -570,7 +570,9 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
     side, part = name[3], name.rsplit("_", 1)[1]
     tensor = name[5:-len(part) - 1]
     d = core.canon(laws.solved[(side, tensor)])
-    form = recur.closed(d)
+    # the recurrences of the same program as they were: a rescaled sum reads a running maximum
+    mine = core.Program([], [core.canon(x) for (s_, _), x in laws.solved.items() if s_ == side], [])
+    form = recur.closed(d, mine)
     if form is None:
         raise prove.Unsupported(f"{tensor} has no closed form")
     if part == "base":
@@ -595,8 +597,8 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
             return replace(e, a=over(e.a), b=over(e.b))
         raise prove.Unsupported(f"cannot read {type(e).__name__} over a closed form")
 
-    # One row on, the closed form is itself plus the term at the row: Bend computes that.
-    left = expander.expand(core.Def(tensor, d.vars, d.shape, core.Add(form.body, form.term)))
+    # One row on, the closed form as Bend computes it from its row t (`Closed.next`).
+    left = expander.expand(core.Def(tensor, d.vars, d.shape, form.next))
     right = expander.expand(core.Def(tensor, d.vars, d.shape, over(d.body.step)))
     if left == right:
         return "{==}"

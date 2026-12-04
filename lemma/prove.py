@@ -484,7 +484,7 @@ def _hypotheses(em, spec):
     for a in sizes:
         for b in sizes:
             for c2 in sizes:
-                if 1 < b <= c2 and a == b * c2:
+                if 1 < b and 1 < c2 and a == b * c2:     # in both orders
                     hyps.append((f"sz_{a}_{b}_{c2}",
                                  f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
     for b in sorted(_block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)):
@@ -498,13 +498,12 @@ def _hypotheses(em, spec):
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
     moduli = sorted(_moduli(spec) | _moduli(em.cand)) if em.bounded else []
-    recurs = em.bounded and any(isinstance(d.body, core.Scan) for d in spec.defs + em.cand.defs)
-    if moduli or recurs:
-        # The value of each small literal. Stated only for programs that take a remainder
-        # or hold a recurrence: it is what carries "below t + 1" over to "at most t", lets a
-        # sum of t + 1 terms be the sum of t terms and one more, and decides a bound such as
-        # "j below t below 2" by computation, where the reader folded an index on its range.
-        # Bend counts in unary, so only literals up to SMALL are stated.
+    if em.bounded:
+        # The value of each small literal: it is what carries "below t + 1" over to "at most
+        # t", lets a sum of t + 1 terms be the sum of t terms and one more, unfolds a sum of
+        # four terms that a kernel wrote out one by one (a float4), and decides a bound such
+        # as "j below t below 2" by computation, where the reader folded an index on its
+        # range. Bend counts in unary, so only literals up to SMALL are stated.
         for v in sorted(em.sid):
             if v <= SMALL:
                 hyps.append((f"lit_{v}", f"{{n({_nat(em.sid[v])}) == {v}n : Nat}}"))

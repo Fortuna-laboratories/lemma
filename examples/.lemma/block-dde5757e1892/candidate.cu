@@ -208,36 +208,50 @@ __global__ void norm2(float* t52, const float* t45, const float* layer_ln2) {
     t52[t * 896 + i] = t45[t * 896 + i] / sqrtf(total * 0.00111607148f + 9.99999997e-07f) * layer_ln2[i];
 }
 
-// lemma: shape pu 4864 24 112
-// lemma: shape pg 4864 24 112
+// lemma: shape pu 1216 4 32 24
+// lemma: shape pg 1216 4 32 24
 // lemma: shape t59 24 4864
 
-// The gated hidden layer: both projections of a column in one block, then SiLU and the product.
-// lemma: launch hidden grid 4864 block 112
+// The gated hidden layer. A warp per column of both projections: its 32 lanes read four
+// neighbouring weights at once along the row, 128 at a time, for each of the 24 tokens. The
+// partial sums of the lanes are added through shared memory, then SiLU and the product.
+// lemma: launch hidden grid 1216 block 128
 __global__ void hidden(float* t59, const float* t52, const float* layer_up_weight, const float* layer_gate_weight) {
-    __shared__ float pu[2688];
-    __shared__ float pg[2688];
-    int o = blockIdx.x;
-    int r = threadIdx.x;
+    __shared__ float pg[3072];
+    __shared__ float pu[3072];
+    int lane = threadIdx.x % 32;
+    int w = threadIdx.x / 32;
+    int o = blockIdx.x * 4 + w;
+    float g[24];
+    float u[24];
     for (int t = 0; t < 24; t++) {
-        float su = 0.0f;
-        float sg = 0.0f;
-        for (int c = 0; c < 8; c++) {
-            su += layer_up_weight[o * 896 + c * 112 + r] * t52[t * 896 + c * 112 + r];
-            sg += layer_gate_weight[o * 896 + c * 112 + r] * t52[t * 896 + c * 112 + r];
+        g[t] = 0.0f;
+        u[t] = 0.0f;
+    }
+    for (int c = 0; c < 7; c++) {
+        float4 wg = *(const float4*)(layer_gate_weight + o * 896 + c * 128 + lane * 4);
+        float4 wu = *(const float4*)(layer_up_weight + o * 896 + c * 128 + lane * 4);
+        for (int t = 0; t < 24; t++) {
+            float4 xv = *(const float4*)(t52 + t * 896 + c * 128 + lane * 4);
+            g[t] += wg.x * xv.x + wg.y * xv.y + wg.z * xv.z + wg.w * xv.w;
+            u[t] += wu.x * xv.x + wu.y * xv.y + wu.z * xv.z + wu.w * xv.w;
         }
-        pu[t * 112 + r] = su;
-        pg[t * 112 + r] = sg;
+    }
+    for (int t = 0; t < 24; t++) {
+        pg[(w * 32 + lane) * 24 + t] = g[t];
+        pu[(w * 32 + lane) * 24 + t] = u[t];
     }
     __syncthreads();
-    if (r < 24) {
-        float u = 0.0f;
-        float g = 0.0f;
-        for (int p = 0; p < 112; p++) {
-            u += pu[r * 112 + p];
-            g += pg[r * 112 + p];
+    if (threadIdx.x < 96) {
+        int j = threadIdx.x % 4;
+        int t = threadIdx.x / 4;
+        float sg = 0.0f;
+        float su = 0.0f;
+        for (int p = 0; p < 32; p++) {
+            sg += pg[(j * 32 + p) * 24 + t];
+            su += pu[(j * 32 + p) * 24 + t];
         }
-        t59[r * 4864 + o] = g / (1.0f + expf(-g)) * u;
+        t59[t * 4864 + blockIdx.x * 4 + j] = sg / (1.0f + expf(-sg)) * su;
     }
 }
 

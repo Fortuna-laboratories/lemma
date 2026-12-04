@@ -12,14 +12,16 @@ from pathlib import Path
 # (title, Lemma, torch.compile, PyTorch eager, jax.jit)
 SLIDES = [
     ("Training step, MLP on MNIST", 0.060, 0.188, 0.252, 0.130),
-    ("Transformer inference loop", 0.172, 0.382, 0.500, 0.224),
+    ("Transformer inference loop, 16 tokens", 0.098, 0.813, 1.060, 0.201),
+    ("Transformer decode step, cache of 16 rows", 0.107, 0.086, 0.099, 0.144),
+    ("Cumulative sum, 16,384 x 256, kernel alone", 0.058, 0.088, 2.105, 0.067),
     ("LeNet-style CNN", 0.049, 0.112, 0.082, 0.090),
     ("Small ResNet", 0.039, 0.116, 0.086, 0.101),
     ("Transformer encoder", 0.055, 0.154, 0.116, 0.097),
-    ("Qwen2.5-0.5B, generating a token", 1.88, 1.95, 5.05, 2.13),
-    ("Qwen2.5-0.5B, 24-token prompt", 3.29, 3.10, 4.87, 2.78),
-    ("Granite 3.1 1B-A400M, generating a token", 2.74, 2.31, 6.31, 2.12),
-    ("Granite 3.1 1B-A400M, 24-token prompt", 13.7, 5.37, 6.89, 5.52),
+    ("Qwen2.5-0.5B, generating a token", 1.93, 1.94, 5.03, 2.06),
+    ("Qwen2.5-0.5B, 24-token prompt", 2.80, 3.10, 4.93, 2.74),
+    ("Granite 3.1 1B-A400M, generating a token", 2.10, 2.31, 6.19, 2.07),
+    ("Granite 3.1 1B-A400M, 24-token prompt", 5.86, 5.37, 6.93, 5.49),
 ]
 ROWS = ["Lemma", "torch.compile", "PyTorch eager", "jax.jit"]
 

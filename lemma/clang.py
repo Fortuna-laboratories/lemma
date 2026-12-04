@@ -55,6 +55,7 @@ __device__ float fabsf(float);
 __device__ float fmaxf(float, float);
 __device__ float fminf(float, float);
 __device__ float fmaf(float, float, float);
+struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
 struct lemma_prelude_ends_here;
 """
 SENTINEL = "lemma_prelude_ends_here"
@@ -254,6 +255,8 @@ class _Reader:
         self.thread: dict[str, str] = {}     # declaration id -> threadIdx, blockIdx, ...
         self.builtin: dict[str, str] = {}    # declaration id -> built-in function
         self.user: dict[str, str] = {}       # declaration id -> user function
+        self.vectors: dict[str, str] = {}    # declaration id of a float4 -> our name for it
+        self.inputs: set[str] = set()        # the current kernel's `const float*` parameters, by our name
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -331,11 +334,14 @@ class _Reader:
         if kind == "global" and result != "void":
             self.fail("a kernel returns void")
         params, body = [], None
+        self.inputs = set()
         for k in d.get("inner", []):
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
                 params.append(Node("param", _ctype(k["type"]["qualType"], self.who), self.name(k)))
+                if kind == "global" and params[-1].type == "const float*":
+                    self.inputs.add(params[-1].value)
             elif k.get("kind") == "CompoundStmt":
                 body = self.stmt(k)
             elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "AlwaysInlineAttr"):
@@ -404,6 +410,8 @@ class _Reader:
         if (any(k["kind"] != "CUDASharedAttr" for k in attrs) or d.get("constexpr")
                 or storage not in ((None,) if not shared else (None, "static"))):
             self.fail(f"unsupported declaration of {d['name']}")
+        if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
+            return self.vector(d, inits)
         ctype = _ctype(d["type"]["qualType"], self.who)
         if shared and "[" not in ctype:
             self.fail("__shared__ declares a float array")
@@ -415,6 +423,58 @@ class _Reader:
             self.fail("an array has no initializer")
         init = tuple(self.value(k) for k in inits)
         return Node("decl", ctype, (self.name(d), shared), init)
+
+    def vector(self, d: dict, inits: list) -> Node:
+        """`float4 v = *(const float4*)(p + i);`, four floats read at once: v.x is p[i], v.y
+        is p[i + 1], v.z p[i + 2] and v.w p[i + 3]. It is read as those four reads. p is a
+        `const float*` parameter of the kernel, a buffer that no launch writes while it reads
+        it, so the four floats are what they were when the kernel began. The address must be
+        a multiple of 16 bytes, or the GPU stops the launch with an error: it is never read
+        from anywhere else. A float4 is only read, by its parts."""
+        why = "a float4 is declared as four floats read from a kernel's const float* parameter: `float4 v = *(const float4*)(p + i);`"
+        if len(inits) != 1 or d.get("init") != "c":
+            self.fail(why)
+        e = inits[0]
+        for kinds in (("ExprWithCleanups",), ("CallExpr", "CXXConstructExpr"), ("MaterializeTemporaryExpr",),
+                      ("ImplicitCastExpr",)):
+            # the copy that initializes it: clang spells it as a construction from the value read
+            if e.get("kind") in kinds:
+                inner = e.get("inner", [])
+                if len(inner) != 1 or (e.get("kind") == "ImplicitCastExpr" and e.get("castKind") != "NoOp"):
+                    self.fail(why)
+                e = inner[0]
+        while e.get("kind") == "ParenExpr" and len(e.get("inner", [])) == 1:
+            e = e["inner"][0]
+        if e.get("kind") != "UnaryOperator" or e.get("opcode") != "*" or len(e.get("inner", [])) != 1:
+            self.fail(why)
+        cast = e["inner"][0]
+        while cast.get("kind") == "ParenExpr" and len(cast.get("inner", [])) == 1:
+            cast = cast["inner"][0]
+        if (cast.get("kind") not in ("CStyleCastExpr", "CXXReinterpretCastExpr") or len(cast.get("inner", [])) != 1
+                or " ".join(cast["type"]["qualType"].split()) != "const float4 *"):
+            self.fail(why)
+        pointer = cast["inner"][0]
+        if " ".join(pointer.get("type", {}).get("qualType", "").split()) != "const float *":
+            self.fail(why)
+        base, offset = self.address(self.value(pointer), why)
+        name = self.name(d)
+        self.vectors[d["id"]] = name
+        decls = []
+        for k, part in enumerate("xyzw"):
+            at = Node("int", "int", k) if offset is None else Node("binary", offset.type, "+", (offset, Node("int", offset.type, k)))
+            decls.append(Node("decl", "float", (f"{name}.{part}", False), (Node("index", "float", "const", (base, at)),)))
+        return Node("block", value="declarations", kids=tuple(decls))
+
+    def address(self, node: Node, why: str) -> tuple[Node, Node | None]:
+        """A kernel's `const float*` parameter plus a whole number: the parameter and the number."""
+        if node.op == "var" and node.value in self.inputs:
+            return node, None
+        if node.op == "binary" and node.value == "+":
+            a, b = node.kids
+            if b.type in ("int", "uint"):
+                base, offset = self.address(a, why)
+                return base, b if offset is None else Node("binary", b.type, "+", (offset, b))
+        self.fail(why)
 
     def place(self, e: dict) -> Node:
         """Something assigned to: a variable or an element."""
@@ -465,7 +525,11 @@ class _Reader:
             ref = base.get("referencedDecl", {})
             if base.get("kind") == "DeclRefExpr" and ref.get("id") in self.thread and e.get("name") in ("x", "y", "z"):
                 return Node("thread", "uint", (self.thread[ref["id"]], e["name"]))
-            self.fail("the only members are threadIdx, blockIdx, blockDim and gridDim .x .y .z")
+            if base.get("kind") == "DeclRefExpr" and ref.get("id") in self.vectors and e.get("name") in ("x", "y", "z", "w"):
+                if place:
+                    self.fail("a float4 is only read")
+                return Node("var", "float", f"{self.vectors[ref['id']]}.{e['name']}")
+            self.fail("the only members are threadIdx, blockIdx, blockDim and gridDim .x .y .z, and a float4's .x .y .z .w")
         if kind == "ArraySubscriptExpr":
             base, index = self.value(kids[0]), self.value(kids[1])
             if not base.type.endswith("*") or index.type not in ("int", "uint"):

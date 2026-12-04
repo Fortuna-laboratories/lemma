@@ -114,8 +114,7 @@ def test_the_claim_states_a_recurrence_as_the_kernel_reads_it():
             in claim)
     # the output above it reads the recurrence one place below, as any definition
     assert "K.Def{K.Add{K.Local{0n, K.ICons{K.IVar{0n}, K.INil{}}}, K.Input{0n, K.ICons{K.IVar{0n}, K.INil{}}}}," in claim
-    assert "for ~lit_1: {n(0n) == 1n : Nat}" in claim                   # stated where a program has a recurrence
-    assert "lit_" not in prove.claim(spec, spec).text
+    assert "for ~lit_1: {n(0n) == 1n : Nat}" in claim                   # the value of each small literal
     assert "for +in_v0: {Nat.is_lt(v0, " in claim
 
 

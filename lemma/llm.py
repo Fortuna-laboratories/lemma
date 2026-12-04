@@ -95,9 +95,19 @@ What the proof can follow, and what it cannot yet:
   `float s = 0.0f; for (int t = 0; t < n; t++) {{ s += x[t * 16 + c]; ret[t * 16 + c] = s; }}`.
   That is n additions where a sum for every row takes n * (n + 1) / 2. The loop runs
   between constants or sizes, the float is declared just before it and assigned at the top
-  level of its body, and the update of one carried float does not read another.
+  level of its body. The update of one carried float may read another in one direction, so
+  an online softmax (a running maximum m, and a sum l and output o rescaled by
+  `expf(m - m_new)` as m grows, divided once at the end) is proved too; start m at the
+  first score, as the spec's maximum starts.
 - A thread may take its lane or block apart with `/` and `%` (`threadIdx.x / 4` as a row,
   `threadIdx.x % 4` as a column) and store at the index those parts give.
+- A thread may read four floats at once from an input or from a buffer an earlier launch
+  wrote, when the kernel takes it as `const float*`: `float4 v = *(const float4*)(p + i);`,
+  with i a multiple of 4, then `v.x`, `v.y`, `v.z`, `v.w` are p[i] to p[i + 3]. Four terms
+  of a sum at consecutive positions may be written out by hand (`v.x * w.x + ... + v.w * w.w`).
+  A warp whose 32 lanes each read four neighbouring floats of a long row, chunk after
+  chunk (`c * 128 + lane * 4`), reads it at full speed; add the lanes' partial sums through
+  `__shared__` memory.
 - A thread may keep several outputs in an array of its own. Write every element in a loop
   at its counter (`for (int b = 0; b < 4; b++) acc[b] = 0.0f;`), add to it the same way
   inside the loop over the terms or over the tiles (`acc[a * 4 + b] += x[a] * y[b];`), and

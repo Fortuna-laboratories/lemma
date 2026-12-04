@@ -268,7 +268,7 @@ def test_shipped_candidates_are_proved_at_full_size(monkeypatch):
     model(list(range(24)))
     units = {"arrive": (model.arrive(128), {1}), "attend_decode": (model.blocks[0][1], {8}),
              "embed": (model.embed, {1}), "attend": (model.blocks[0][0], {9}),
-             "experts": (model.blocks[0][2], {3, 5}), "logits": (model.logits, {2})}      # one token, and 24
+             "experts": (model.blocks[0][2], {3, 4}), "logits": (model.logits, {2})}      # one token, and 24
     for name, (unit, launches) in units.items():
         counts = set()
         for kernel in unit.kernels.values():

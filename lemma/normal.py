@@ -87,7 +87,14 @@ class _Normalizer:
             first = self.cong(lambda u: em.operation(x, u, self.render(x.b)), x.a, a, pa)
             second = self.cong(lambda u: em.operation(x, self.render(a), u), x.b, b, pb)
             p = self.trans(x, mid, y, first, second)
-            return (y, p) if isinstance(x, core.Select) else self.ring(x, y, p, axes)
+            if isinstance(x, core.Select):
+                return y, p
+            y, p = self.ring(x, y, p, axes)
+            if isinstance(y, core.Mul):
+                z, pz = self.exps(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
+            return y, p
         if isinstance(x, core.Reduction):
             return self._reduction(x, axes)
         raise TypeError(x)
@@ -104,6 +111,13 @@ class _Normalizer:
                 y, py = self.norm(plain, axes)
                 return y, self.trans(x, plain, y, pp, py)
         body, pb = self.norm(x.body, axes + [x.var])
+        gathered, pg = self.gather(body, axes + [x.var])
+        if pg is not None:
+            # terms written out one by one at consecutive positions are a sum: normalize it too
+            again, pa = self.norm(gathered, axes + [x.var])
+            pb = self.trans(x.body, body, gathered, pb, pg)
+            pb = self.trans(x.body, gathered, again, pb, pa)
+            body = again
         init, pi = self.norm(x.init, axes)
         size, combine = em.i(core.size_expr(x.size)), em.combine(x)
 
@@ -143,6 +157,167 @@ class _Normalizer:
         y = core.Add(zero, init)
         p = self.trans(x, hoisted, y, p, self.cong(lambda u: f"add({self.render(zero)}, {u})", x.init, init, pi))
         return self.ring(x, y, p, axes)
+
+    def gather(self, y, axes):
+        """Terms of `y` that are one term read at b consecutive positions e, e + 1, ...,
+        e + b - 1 of an index are the sum over r < b of that term at e + r. A kernel that
+        reads four floats at once (`float4`) writes such terms out by hand. Needs the values
+        of the literals 1 to b (`lit_`): a sum of b terms unfolds by computation only at the
+        number b itself. Return `y` with those terms replaced by the sum and the proof, or
+        (y, None)."""
+        terms = _summands(y)
+        if len(terms) < 2:
+            return y, None
+        known = {n for n, _ in self.prover.laws.declarations}
+        for base, template, members in _runs(terms):
+            b = len(members)
+            if any(f"lit_{j}" not in known for j in range(1, b + 1)):
+                continue
+            new, p = self._gathered(y, terms, base, template, members, axes)
+            if p is not None:
+                return new, p
+        return y, None
+
+    def _gathered(self, y, terms, base, template, members, axes):
+        em, render, b = self.em, self.render, len(members)
+        var = f"j{self.depth(axes)}"
+
+        def filled(index):
+            return core.map_reads(template, lambda r: core.Read(r.tensor, tuple(
+                index if i == _HOLE else i for i in r.idx)), lambda r: r)
+
+        body = filled(IBin("+", base, IVar(var)))
+        whole = core.Sum(var, b, body)
+
+        def at(index: str) -> str:
+            """The term with its consecutive index spelled as Bend text."""
+            return render(filled(IVar("GATHERED"))).replace("GATHERED", index)
+
+        e = em.i(base)
+        fun = f"~(+{var} => {render(body)})"
+        unfolded = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {b}n)"
+        # the sum of b terms, at the number b itself: z + f(0) + ... + f(b - 1), by computation
+        slots = [at(f"Nat.add({e}, {j}n)") for j in range(b)]
+        mine = [render(m) for m in members]
+
+        def chain(parts):
+            out = "c(0n)"
+            for part in parts:
+                out = f"add({out}, {part})"
+            return out
+
+        # each term of the unfolded sum is the term as the program reads it
+        proof = None
+        for j in range(b):
+            if j == 0:
+                step = f"Equal.cong(Nat, R, gat => {at('gat')}, Nat.add({e}, 0n), {e}, Lem.add_zero_r({e}))"
+            else:
+                nj = em.i(IConst(j))
+                step = (f"Equal.cong(Nat, R, gat => {at('gat')}, Nat.add({e}, {j}n), Nat.add({e}, {nj}), "
+                        f"Equal.cong(Nat, Nat, v => Nat.add({e}, v), {j}n, {nj}, Equal.sym(Nat, {nj}, {j}n, lit_{j})))")
+            before, after = chain(mine[:j] + slots[j:]), chain(mine[:j + 1] + slots[j + 1:])
+            context = chain(mine[:j] + ["u"] + slots[j + 1:])
+            step = f"Equal.cong(R, R, u => {context}, {slots[j]}, {mine[j]}, {step})"
+            proof = step if proof is None else f"Equal.trans(R, {unfolded}, {before}, {after}, {proof}, {step})"
+        # then without the zero
+        zeroed = core.ZERO
+        for m in members:
+            zeroed = core.Add(zeroed, m)
+        plain = members[0]
+        for m in members[1:]:
+            plain = core.Add(plain, m)
+        drop = algebra.proof(zeroed, plain, render)
+        if drop is None:
+            return y, None
+        drop = self.prover.named(zeroed, plain, axes, drop)
+        size = em.i(IConst(b))
+        resize = f"Equal.cong(Nat, R, m => P.sum(~R, ~add, ~(c(0n)), {fun}, m), {size}, {b}n, lit_{b})"
+        p = f"Equal.trans(R, {render(whole)}, {unfolded}, {render(zeroed)}, {resize}, {proof})"
+        p = f"Equal.trans(R, {render(whole)}, {render(zeroed)}, {render(plain)}, {p}, {drop})"
+        p = self.prover.named(whole, plain, axes, p)
+        p = f"Equal.sym(R, {render(whole)}, {render(plain)}, {p})"
+        # and in the order the terms stand in `y`
+        others = [t for t in terms if not any(t is m for m in members)]
+        if not others:
+            regrouped, new = plain, whole
+        else:
+            rest = others[0]
+            for t in others[1:]:
+                rest = core.Add(rest, t)
+            regrouped, new = core.Add(rest, plain), core.Add(rest, whole)
+            p = f"Equal.cong(R, R, u => add({render(rest)}, u), {render(plain)}, {render(whole)}, {p})"
+        if regrouped != y:
+            order = algebra.proof(y, regrouped, render)
+            if order is None:
+                return y, None
+            p = self.trans(y, regrouped, new, self.prover.named(y, regrouped, axes, order), p)
+        return new, self.prover.named(y, new, axes, p)
+
+    # -- exponentials, as an online softmax rescales them ----------------------------------
+
+    def exps(self, x, axes):
+        """`x` is a product in normal form. Its exponentials are one exponential of the sum
+        of their arguments (`exp_add`, read backwards), and an exponential that multiplies
+        a sum whose terms hold one moves into it (`Lem.sum_scale`, backwards), where it
+        joins theirs: exp(E_j - m) * exp(m - X) is exp(E_j - X). That is how a sum kept
+        relative to a running maximum is the same sum relative to the next one. Return the
+        new form and its proof, or (x, None)."""
+        if not self.linear and not self.expand:
+            return x, None
+        factors = _factors(x)
+        exps = [f for f in factors if _is_exp(f)]
+        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _has_exp(f.body)]
+        if exps and sums:
+            return self.absorb(x, factors, exps, sums[0], axes)
+        if len(exps) < 2:
+            return x, None
+        a, b = exps[0], exps[1]
+        rest = [f for f in factors if f is not a and f is not b]
+        grouped = core.Mul(core.Mul(a, b), _product(rest)) if rest else core.Mul(a, b)
+        p = None
+        if grouped != x:
+            steps = algebra.proof(x, grouped, self.render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(x, grouped, axes, steps)
+        joined = core.Fn("exp", core.Add(a.a, b.a))
+        ra, rb = self.render(a.a), self.render(b.a)
+        add = f"Equal.sym(R, fn(0n, add({ra}, {rb})), mul({self.render(a)}, {self.render(b)}), exp_add({ra}, {rb}))"
+        after = core.Mul(joined, _product(rest)) if rest else joined
+        if rest:
+            add = f"Equal.cong(R, R, u => mul(u, {self.render(_product(rest))}), {self.render(core.Mul(a, b))}, {self.render(joined)}, {add})"
+        p = self.trans(x, grouped, after, p, add)
+        y, py = self.norm(after, axes)
+        return y, self.trans(x, after, y, p, py)
+
+    def absorb(self, x, factors, exps, s, axes):
+        """`exps` times the sum `s`, among `factors`: the exponentials that do not read the
+        sum's variable move inside it."""
+        outside = [f for f in exps if s.var not in _free(f)]
+        if not outside:
+            return x, None
+        k = _product(outside)
+        rest = [f for f in factors if f is not s and not any(f is o for o in outside)]
+        grouped = core.Mul(core.Mul(k, s), _product(rest)) if rest else core.Mul(k, s)
+        p = None
+        if grouped != x:
+            steps = algebra.proof(x, grouped, self.render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(x, grouped, axes, steps)
+        inner = _rename(k, self.depth(axes + [s.var]))
+        moved = core.Sum(s.var, s.size, core.Mul(inner, s.body))
+        size = self.em.i(core.size_expr(s.size))
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"~(+{s.var} => {self.render(s.body)}), {size}, {self.render(k)})")
+        into = f"Equal.sym(R, {self.render(moved)}, {self.render(core.Mul(k, s))}, {scale})"
+        after = core.Mul(moved, _product(rest)) if rest else moved
+        if rest:
+            into = (f"Equal.cong(R, R, u => mul(u, {self.render(_product(rest))}), {self.render(core.Mul(k, s))}, "
+                    f"{self.render(moved)}, {into})")
+        p = self.trans(x, grouped, after, p, into)
+        y, py = self.norm(after, axes)
+        return y, self.trans(x, after, y, p, py)
 
     def finish(self, outer, axes):
         """A sum from zero whose terms are in normal form: taken in blocks it is one sum
@@ -236,6 +411,50 @@ class _Normalizer:
         return core.Sum(r, b, body, x.init), p
 
     def merge(self, outer, axes):
+        """`merge2`, and where it finds nothing in three sums nested, `deeper`."""
+        whole, p = self.merge2(outer, axes)
+        if p is None:
+            found = self.deeper(outer, axes)
+            if found is not None:
+                return found
+        return whole, p
+
+    def deeper(self, outer, axes):
+        """`outer` is sum over d < n of (sum over c < a of (sum over r < b of e)), from zero,
+        that does not merge as it stands: the digit d sits on r, as for a warp whose lanes
+        each read b consecutive floats of every chunk c. The outer two sums are exchanged
+        (`Lem.sum_swap`), the sums over d and r merged, and then the rest. Return the one
+        sum and the proof, or None."""
+        inner = outer.body
+        if not (isinstance(inner, core.Sum) and isinstance(inner.body, core.Sum)):
+            return None
+        if outer.init != core.ZERO or inner.init != core.ZERO or inner.body.init != core.ZERO:
+            return None
+        if not all(isinstance(x, int) for x in (outer.size, inner.size, inner.body.size)):
+            return None
+        d, n, c, a = outer.var, outer.size, inner.var, inner.size
+        em = self.em
+        checkpoint = len(self.prover.helpers)
+        middle = core.Sum(d, n, inner.body)
+        merged, pm = self.merge2(middle, axes + [c])
+        if pm is None:
+            del self.prover.helpers[checkpoint:]
+            return None
+        swapped, turned = core.Sum(c, a, middle), core.Sum(c, a, merged)
+        whole, pw = self.merge2(turned, axes)
+        if pw is None:
+            del self.prover.helpers[checkpoint:]
+            return None
+        na, nn = em.i(IConst(a)), em.i(IConst(n))
+        swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+                f"~(+{d} => +{c} => {self.render(inner.body)}), {nn}, {na})")
+        rows = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{c} => {self.render(middle)}), "
+                f"~(+{c} => {self.render(merged)}), ~(+{c} => {pm}), {na})")
+        p = self.trans(outer, swapped, turned, swap, rows)
+        p = self.trans(outer, turned, whole, p, pw)
+        return whole, self.prover.named(outer, whole, axes, p)
+
+    def merge2(self, outer, axes):
         """`outer` is sum over c < a of (sum over r < b of e), from zero. Its terms are the
         terms of one sum over k < a * b, with k = c * b + r, c = k / b and r = k % b.
         Return that sum, normalized, and the proof that `outer` equals it."""
@@ -334,11 +553,17 @@ class _Normalizer:
             old = _after_offset(body, stride, IVar(r))
             if old is None:
                 break
-            offset = old.a.a
+            first = old.a.a == stride           # spelled (c * b + x) + r: x moves in front first
+            offset = old.a.b if first else old.a.a
             new = IBin("+", offset, IBin("+", stride, IVar(r)))
             named = core.map_index(body, lambda i, old=old: _replace(i, old, IVar(u)))
-            step = (f"Equal.cong(Nat, R, {u} => {self.render(named)}, {em.i(old)}, {em.i(new)}, "
-                    f"Lem.add_assoc_nat({em.i(offset)}, {em.i(stride)}, {r}))")
+            assoc = f"Lem.add_assoc_nat({em.i(offset)}, {em.i(stride)}, {r})"
+            if first:
+                turned = IBin("+", IBin("+", offset, stride), IVar(r))
+                assoc = (f"Equal.trans(Nat, {em.i(old)}, {em.i(turned)}, {em.i(new)}, "
+                         f"Equal.cong(Nat, Nat, v => Nat.add(v, {r}), {em.i(old.a)}, {em.i(turned.a)}, "
+                         f"Lem.add_comm({em.i(stride)}, {em.i(offset)})), {assoc})")
+            step = f"Equal.cong(Nat, R, {u} => {self.render(named)}, {em.i(old)}, {em.i(new)}, {assoc})"
             after = core.subst(named, {u: new})
             p = self.trans(inner.body, body, after, p, step)
             body = after
@@ -426,8 +651,98 @@ class _Normalizer:
         return z, self.trans(x, y, z, p, self.prover.named(y, z, axes, steps))
 
 
+_HOLE = IVar("%gather")      # where a term reads its consecutive position (`gather`)
+
+
+def _summands(x) -> list:
+    return _summands(x.a) + _summands(x.b) if isinstance(x, core.Add) else [x]
+
+
+def _offset(i, base):
+    """j where the index `i` is base + j (base itself is j = 0), or None."""
+    if i == base:
+        return 0
+    if isinstance(i, IBin) and i.op == "+" and i.a == base and isinstance(i.b, IConst) and i.b.value > 0:
+        return i.b.value
+    return None
+
+
+def _template(term, base):
+    """(j, the term with each index base + j replaced by the hole), where the term's indices
+    are at base + j for one j only, or None."""
+    found = set()
+
+    def look(r):
+        for i in r.idx:
+            j = _offset(i, base)
+            if j is not None:
+                found.add(j)
+        return r
+
+    core.map_reads(term, look, lambda r: r)
+    if len(found) != 1:
+        return None
+    (j,) = found
+    template = core.map_reads(term, lambda r: core.Read(r.tensor, tuple(
+        _HOLE if _offset(i, base) == j else i for i in r.idx)), lambda r: r)
+    return j, template
+
+
+def _runs(terms):
+    """(base, template, the terms at base + 0, 1, ..., b - 1) for runs of at least two
+    terms, longest first. Terms with a reduction in them are left alone."""
+    plain = [t for t in terms if not _reduces(t)]
+    bases = []
+
+    def look(r):
+        for i in r.idx:
+            if isinstance(i, IBin) and i.op == "+" and isinstance(i.b, IConst) and i.b.value > 0 and i.a not in bases:
+                bases.append(i.a)
+        return r
+
+    for t in plain:
+        core.map_reads(t, look, lambda r: r)
+    found = []
+    for base in bases:
+        groups: dict = {}
+        for t in plain:
+            hit = _template(t, base)
+            if hit is not None:
+                groups.setdefault(hit[1], {}).setdefault(hit[0], t)
+        for template, at in groups.items():
+            run = []
+            while len(run) in at:
+                run.append(at[len(run)])
+            if len(run) >= 2:
+                found.append((base, template, run))
+    found.sort(key=lambda f: -len(f[2]))
+    return found
+
+
+def _reduces(x) -> bool:
+    if isinstance(x, core.Reduction):
+        return True
+    if isinstance(x, (core.Add, core.Mul, core.Select)):
+        return _reduces(x.a) or _reduces(x.b)
+    if isinstance(x, (core.Neg, core.Fn)):
+        return _reduces(x.a)
+    return False
+
+
 def join_digits(i, em, known):
     """Find a quotient and remainder that reconstruct an index, and return their equality proof."""
+    after = _joined_after(i)
+    if after is not None:
+        # (a + (y / b) * b) + y % b, as a block position after an offset spells it: a + y
+        old, a, y, b = after
+        if f"qr_{b}" not in known:
+            return None
+        times, rest = old.a.b, old.b
+        inner = IBin("+", times, rest)
+        equal = (f"Equal.trans(Nat, {em.i(old)}, Nat.add({em.i(a)}, {em.i(inner)}), Nat.add({em.i(a)}, {em.i(y)}), "
+                 f"Lem.add_assoc_nat({em.i(a)}, {em.i(times)}, {em.i(rest)}), "
+                 f"Equal.cong(Nat, Nat, v => Nat.add({em.i(a)}, v), {em.i(inner)}, {em.i(y)}, qr_{b}({em.i(y)})))")
+        return old, IBin("+", a, y), equal
     found = _joined(i)
     if found is None:
         return None
@@ -441,6 +756,24 @@ def join_digits(i, em, known):
         equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
                  f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
     return old, y, equal
+
+
+def _joined_after(i):
+    """The first place in the index `i` of the form (a + (y / b) * b) + y % b: (that
+    expression, a, y, b)."""
+    if isinstance(i, IBin):
+        if i.op == "+" and isinstance(i.a, IBin) and i.a.op == "+":
+            rest = i.b
+            if (isinstance(rest, IBin) and rest.op == "%" and isinstance(rest.b, IConst)
+                    and i.a.b == IBin("*", IBin("//", rest.a, rest.b), rest.b)):
+                return i, i.a.a, rest.a, rest.b.value
+        return _joined_after(i.a) or _joined_after(i.b)
+    if isinstance(i, core.IRead):
+        for x in i.idx:
+            found = _joined_after(x)
+            if found is not None:
+                return found
+    return None
 
 
 def _joined(i):
@@ -463,14 +796,15 @@ def _joined(i):
 
 
 def _after_offset(x, stride, r):
-    """The first index in the expression `x` of the form (offset + stride) + r."""
+    """The first index in the expression `x` of the form (offset + stride) + r or
+    (stride + offset) + r."""
     found = []
 
     def gi(i):
         if found:
             return
         if isinstance(i, IBin):
-            if i.op == "+" and i.b == r and isinstance(i.a, IBin) and i.a.op == "+" and i.a.b == stride:
+            if i.op == "+" and i.b == r and isinstance(i.a, IBin) and i.a.op == "+" and stride in (i.a.a, i.a.b):
                 found.append(i)
                 return
             gi(i.a), gi(i.b)
@@ -531,6 +865,14 @@ def _free(x) -> set:
 
     g(x, set())
     return out
+
+
+def _is_exp(x) -> bool:
+    return isinstance(x, core.Fn) and x.name == "exp"
+
+
+def _has_exp(x) -> bool:
+    return any(_is_exp(f) for f in _factors(x))
 
 
 def _factors(x) -> list:
