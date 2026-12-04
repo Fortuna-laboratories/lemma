@@ -108,6 +108,18 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 |---|---|---|
 | CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
+### Reviewing a PR that contains Pi's CUDA
+
+When Pi writes a kernel during `lm.compile`, the result is cached next to your file as `.lemma/<name>-<hash>/candidate.cu` (with `spec.lm`; the examples keep theirs under `examples/.lemma/`). Those files are what shows up in a PR.
+
+- **The `candidate.cu` is untrusted.** It is exactly the text Pi submitted, not Lemma output. Reading it line by line is not how it is validated: the Bend proof is the gate. Lemma re-checks a cached candidate before running it, and a candidate it cannot lift or prove is refused and never runs.
+- **The last submission lands, not the last check.** `check_kernel` only tests a snapshot. `submit_kernel()` saves the latest passing check, and when Pi stops Lemma verifies and installs the last explicit submission. With no submission, compilation raises `lemma.verify.Rejected`.
+- **Proof output is regenerated.** `PROOF.auto.bend`, `LAWS.bend` and `report.txt` are git-ignored, so the PR carries the CUDA and the spec, not the proof. The session transcript (`candidate.session`, `pi-sessions/`) is also kept out of git.
+- **Review the trusted code for real.** A new or changed kernel cannot make a wrong result pass, but a change to the code that reads or proves it can: the CUDA reader in [lemma/kernels.py](lemma/kernels.py) (and `clang.py`, `libclang_tree.py`), the tracer and lowering that produce the spec IR, and the Bend rules in `lemma/bend/`. The list is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
+- **A proof is not a performance or rounding claim.** It covers the compiled shapes over the reals. Rounding is not covered, and the numeric comparison on the tracing inputs only warns.
+
+This repo defines no CI check or merge policy for these PRs; the above is how the code behaves.
+
 
 
 
