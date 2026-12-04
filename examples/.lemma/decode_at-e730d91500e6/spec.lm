@@ -1,0 +1,44 @@
+input values: real[16,2,8]
+input token: real[2,16]
+input layer_v_weight: real[8,16]
+input position: index[1] < 16
+input keys: real[16,2,8]
+input layer_k_weight: real[8,16]
+input layer_q_weight: real[8,16]
+input layer_out_weight: real[16,8]
+input layer_up_weight: real[32,16]
+input layer_down_weight: real[16,32]
+def t0[v0:2, v1:16] = token[v0, v1] * token[v0, v1]
+def t1[v0:2, v1:1] = sum[v2:16](t0[v0, v2])
+def t2[v0:2, v1:1] = t1[v0, 0] * 0.0625
+def t3[v0:2, v1:1] = t2[v0, 0] + 9.999999747378752e-06
+def t4[v0:2, v1:1] = sqrt(t3[v0, 0])
+def t5[v0:2, v1:16] = token[v0, v1] / t4[v0, 0]
+def t6[v0:2, v1:8] = sum[v2:16](layer_v_weight[v1, v2] * t5[v0, v2])
+def ret2[v0:16, v1:2, v2:8] = select(v0 == position[0], t6[v1, v2], values[v0, v1, v2])
+def t7[v0:2, v1:8] = sum[v2:16](layer_k_weight[v1, v2] * t5[v0, v2])
+def ret1[v0:16, v1:2, v2:8] = select(v0 == position[0], t7[v1, v2], keys[v0, v1, v2])
+def t8[v0:2, v1:8] = sum[v2:16](layer_q_weight[v1, v2] * t5[v0, v2])
+def t9[v0:16, v1:2, v2:8] = t8[v1, v2] * ret1[v0, v1, v2]
+def t10[v0:16, v1:2, v2:1] = sum[v3:8](t9[v0, v1, v3])
+def t11[v0:16, v1:2, v2:1] = t10[v0, v1, 0] * 0.3535533845424652
+def t12[v0:2, v1:1] = max[v2:position[0]](init=t11[0, v0, 0], t11[v2 + 1, v0, 0])
+def t13[v0:16, v1:2, v2:1] = t11[v0, v1, 0] - t12[v1, 0]
+def t14[v0:16, v1:2, v2:1] = exp(t13[v0, v1, 0])
+def t15[v0:2, v1:1] = sum[v2:position[0] + 1](t14[v2, v0, 0])
+def t16[v0:16, v1:2, v2:1] = t14[v0, v1, 0] / t15[v1, 0]
+def t17[v0:16, v1:2, v2:8] = t16[v0, v1, 0] * ret2[v0, v1, v2]
+def t18[v0:2, v1:8] = sum[v2:position[0] + 1](t17[v2, v0, v1])
+def t19[v0:2, v1:16] = sum[v2:8](layer_out_weight[v1, v2] * t18[v0, v2])
+def t20[v0:2, v1:16] = token[v0, v1] + t19[v0, v1]
+def t21[v0:2, v1:16] = t20[v0, v1] * t20[v0, v1]
+def t22[v0:2, v1:1] = sum[v2:16](t21[v0, v2])
+def t23[v0:2, v1:1] = t22[v0, 0] * 0.0625
+def t24[v0:2, v1:1] = t23[v0, 0] + 9.999999747378752e-06
+def t25[v0:2, v1:1] = sqrt(t24[v0, 0])
+def t26[v0:2, v1:16] = t20[v0, v1] / t25[v0, 0]
+def t27[v0:2, v1:32] = sum[v2:16](layer_up_weight[v1, v2] * t26[v0, v2])
+def t28[v0:2, v1:32] = relu(t27[v0, v1])
+def t29[v0:2, v1:16] = sum[v2:32](layer_down_weight[v1, v2] * t28[v0, v2])
+def ret0[v0:2, v1:16] = t20[v0, v1] + t29[v0, v1]
+output ret0, ret1, ret2

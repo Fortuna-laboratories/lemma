@@ -182,17 +182,28 @@ layer = TransformerLayer(features=16, head=8, hidden=32)
 outputs = replay(lm.rand(2, 8, 16), layer)
 ```
 
-The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find the optimization (KV-caching) and for the verifier to prove that the new $O(N^2)$ algorithm is a valid solution.
+The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find a faster algorithm and for the verifier to prove it equal to the code above.
 
-> [!NOTE]
-> Not there yet. An earlier version of this section showed a Lemma time here (0.172 ms). It was measured on CUDA that Lemma generated itself from a saved loop rewrite, not on CUDA an LLM wrote, so it was withdrawn together with that generator. Today this function runs as written on the CPU, or with `loops=False` it is unrolled at the called shape for the LLM. The number comes back when the LLM's own CUDA for this loop is proved and measured.
+The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high) inside `lm.compile`, in one session of 6 minutes, and proved by Bend. It is the $O(N^2)$ algorithm in one launch: each output row computes only its own attention over the rows seen so far. It recomputes keys and values in every block instead of storing them once, so it is not a shared KV cache. The text names its length (`// lemma: size n x 1`), so the same bytes are read and proved again at each new length, with no new LLM session. It holds at most 16 rows: at 1, 8 and 16 tokens it is proved; at 2, 4 and 12 the proof search runs out of budget (a false negative); above 16 the reader refuses it.
 
-| Test done on a 5090 | Time |
+| Test done on a 5090, ms per call | 1 token | 8 tokens | 16 tokens |
+|---|---:|---:|---:|
+| Lemma, CUDA written by pi and proved | 0.085 | **0.091** | **0.098** |
+| `torch.compile` | **0.069** | 0.363 | 0.813 |
+| `torch.compile`, explicit KV cache | 0.071 | 0.429 | 0.969 |
+| PyTorch eager | 0.070 | 0.482 | 1.060 |
+
+Every row moves the same data: the input goes up, the outputs come down, the weights stay on the GPU. Lemma and PyTorch agree to 1.2e-6. [Benchmark](examples/benchmark_transformer.py) (`--tokens` sets the length).
+
+Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](examples/transformer.py): the token's key and value go into the cache row at `position`, given as data, and the token attends to rows 0..position. pi wrote its CUDA in one session and Bend proved it. pi's kernel writes the whole cache out with the new row (16 rows here); it does not use the in-place row update Lemma can also read and prove.
+
+| Test done on a 5090, ms per decode step, cache of 16 rows | Time |
 |---|---:|
-| `torch.compile` | 0.382 ms |
-| PyTorch eager | 0.500 ms |
+| Lemma, CUDA written by pi and proved | 0.107 |
+| `torch.compile` | **0.086** |
+| PyTorch eager | 0.101 |
 
-[Benchmark](examples/benchmark_transformer.py) code (PyTorch side only for now)
+The token and position go up, the output comes down, the cache and weights stay on the GPU. [Benchmark](examples/benchmark_decode.py)
 
 ### Inference benchmarks
 

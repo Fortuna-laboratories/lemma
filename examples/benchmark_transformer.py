@@ -127,11 +127,12 @@ if __name__ == "__main__":
     parser.add_argument("--output", help="Save the final outputs for a cross-environment comparison")
     parser.add_argument("--model", default="openai/gpt-5.4", help="The pi model that writes the CUDA on a cold cache")
     parser.add_argument("--effort", default="high")
+    parser.add_argument("--tokens", type=int, default=8, help="Sequence length")
     args = parser.parse_args()
     rng = np.random.default_rng(42)
     shapes = dict(q=(8, 16), k=(8, 16), v=(8, 16), out=(16, 8), up=(32, 16), down=(16, 32))
     weights = {k: rng.normal(0, s[1] ** -.5, s).astype("float32") for k, s in shapes.items()}
-    inputs = rng.normal(size=(WARMUPS + SAMPLES, 2, 8, 16)).astype("float32")
+    inputs = rng.normal(size=(WARMUPS + SAMPLES, 2, args.tokens, 16)).astype("float32")
     if args.backend in ("both", "lemma"):
         result = lemma_result = lemma_run(inputs, weights, args.model, args.effort)
     if args.backend in ("both", "torch"):

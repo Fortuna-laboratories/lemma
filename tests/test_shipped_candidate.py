@@ -111,8 +111,10 @@ def test_training_state_stays_on_the_gpu_between_steps(monkeypatch, candidate_ca
 def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
     """examples/transformer.py::replay runs the whole layer on every growing prefix. The
     candidate shipped for it at [2, 8, 16] was written by pi (gpt-6.2-sol) inside lm.compile
-    on 2026-12-03: one launch in which every output row computes only its own attention over
-    the rows seen so far. Here it is read and proved again, with the LLM off, and run."""
+    on 2026-12-04: one launch in which every output row computes only its own attention over
+    the rows seen so far. It names its length (`// lemma: size n x 1`), so the same text is
+    read and proved at 1 and 16 tokens too. Here it is read and proved again at each length,
+    with the LLM off, and run."""
     from examples import transformer
 
     monkeypatch.setenv("LEMMA_DEVICE", device)
@@ -123,17 +125,50 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
         shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
     layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
     replay = lm.compile(transformer.replay, model="test/model", effort="high")
-    x = lm.tensor(rng.normal(size=(2, 8, 16)))
-    first = replay(x, layer)
-    kernel = replay.last
-    assert os.path.isfile(os.path.join(kernel.dir, "candidate.cu")), "the spec's hash changed: no candidate for it"
-    assert replay.status == "verified", kernel.detail
-    assert len(kernel.ir.defs) == 45 and len(kernel.candidate.defs) == 12
-    assert "sum[v3:v0 + 1]" in kernel.candidate.text()          # over the rows seen so far
-    if device == "gpu":
-        assert isinstance(kernel.executor, gpu.GpuProgram), kernel.detail
-    again = replay(lm.tensor(x.numpy()), layer)                 # this call runs the candidate
-    for rows in (first, again):
-        assert type(rows) is tuple and len(rows) == 8
-        for end, row in enumerate(rows, 1):
-            np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=2e-4, atol=2e-5)
+    shipped = (Path(EXAMPLES) / ".lemma" / "replay-aa13a69a0887" / "candidate.cu").read_bytes()
+    for tokens in (8, 1, 16):
+        x = lm.tensor(rng.normal(size=(2, tokens, 16)))
+        first = replay(x, layer)
+        kernel = replay.last
+        assert os.path.isfile(os.path.join(kernel.dir, "candidate.cu")), "the spec's hash changed: no candidate for it"
+        assert replay.status == "verified", kernel.detail
+        assert Path(kernel.dir, "candidate.cu").read_bytes() == shipped       # the same text at every length
+        if tokens > 1:
+            assert "sum[v3:v0 + 1]" in kernel.candidate.text()                  # over the rows seen so far
+        if device == "gpu":
+            assert isinstance(kernel.executor, gpu.GpuProgram), kernel.detail
+        again = replay(lm.tensor(x.numpy()), layer)                             # this call runs the candidate
+        for rows in (first, again):
+            assert type(rows) is tuple and len(rows) == tokens
+            for end, row in enumerate(rows, 1):
+                np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.skipif(prove.bend_binary() is None, reason="bend is not installed")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(
+    not gpu.available(), reason="needs CuPy and a CUDA GPU"))])
+def test_decode_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
+    """examples/transformer.py::decode_at takes one token against a cache of 16 rows. The
+    candidate shipped for it was written by pi (gpt-6.2-sol) inside lm.compile on 2026-12-04:
+    one launch that writes the whole cache out with the new row at the position, then attends
+    to rows 0..position. Token by token it gives the rows of replay."""
+    from examples import transformer
+
+    monkeypatch.setenv("LEMMA_DEVICE", device)
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    cache = Path(os.environ["LEMMA_CACHE"])
+    for candidate in (Path(EXAMPLES) / ".lemma").glob("decode_at-*/candidate.cu"):
+        (cache / candidate.parent.name).mkdir(parents=True)
+        shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
+    layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
+    x = lm.tensor(rng.normal(size=(2, 6, 16)))
+    want = transformer.replay(x, layer)
+    step = lm.compile(transformer.decode_at, model="test/model", effort="high")
+    keys, values = lm.zeros(16, 2, 8), lm.zeros(16, 2, 8)
+    for t in range(6):
+        out, keys, values = step(x[:, t], keys, values, lm.tensor([t]), layer)
+        assert step.status == "verified", step.last.detail
+        if device == "gpu":
+            assert isinstance(step.last.executor, gpu.GpuProgram), step.last.detail
+        np.testing.assert_allclose(out.numpy(), want[t].numpy(), rtol=2e-4, atol=2e-5)
+    assert keys.numpy()[:6].any() and not keys.numpy()[6:].any()
