@@ -113,8 +113,9 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
     candidate shipped for it at [2, 8, 16] was written by pi (gpt-6.2-sol) inside lm.compile
     on 2026-12-04: one launch in which every output row computes only its own attention over
     the rows seen so far. It names its length (`// lemma: size n x 1`), so the same text is
-    read and proved at 1 and 16 tokens too. Here it is read and proved again at each length,
-    with the LLM off, and run."""
+    read and proved at other lengths too: 1, 5 and 16 tokens here (every length from 1 to 16
+    but 2, see tests/false_negatives/test_replay_padded_rows.py). Here it is read and proved
+    again at each length, with the LLM off, and run."""
     from examples import transformer
 
     monkeypatch.setenv("LEMMA_DEVICE", device)
@@ -126,7 +127,7 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
     layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
     replay = lm.compile(transformer.replay, model="test/model", effort="high")
     shipped = (Path(EXAMPLES) / ".lemma" / "replay-aa13a69a0887" / "candidate.cu").read_bytes()
-    for tokens in (8, 1, 16):
+    for tokens in (8, 1, 5, 16):
         x = lm.tensor(rng.normal(size=(2, tokens, 16)))
         first = replay(x, layer)
         kernel = replay.last

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import os
+import re
 
 from . import core, prove
 
@@ -79,6 +80,11 @@ class _Prover:
         self.helpers = []
         self.remaining = 0
         self.rendered: dict = {}
+        # What is known about the index variables in scope: var -> (bound, name of the premise
+        # that it is below the bound). The law's own variables are inside their axes when the
+        # law says so; a reduction's variable is below its length inside `Lem.sum_cong_below`.
+        self.facts: dict[str, tuple] = {}
+        self.premises: list[tuple[str, str]] = []      # (name, type), in binding order
 
     def render(self, x):
         # The expanded terms only read opaque tensors, common to both sides.
@@ -101,6 +107,9 @@ class _Prover:
         binders = [f"~{p}: {ty}" for p, ty in self.laws.declarations]
         binders.extend(f"+{v}: Nat" for v in axes)
         args = [f"~{p}" for p in self.laws.params] + list(axes)
+        for p, ty in self.premises:
+            binders.append(f"+{p}: {ty}")
+            args.append(p)
         if premise is not None:
             binders.append(f"{premise[0]}: {premise[1]}")
             args.append(premise[2])
@@ -178,6 +187,203 @@ class _Prover:
         return term
 
 
+    # -- remainders that are no-ops where they are read -------------------------------------
+
+    def strip(self, x, axes):
+        """Rewrite every index `y % b` in `x` whose y is below b where it is read (`lo_b`) to y.
+        Return the new expression and a proof of {x == new : R}, or None when nothing changed."""
+        em = self.emitter
+        if isinstance(x, core.Read):
+            current, proof = x, None
+            for axis in range(len(x.idx)):
+                while True:
+                    hit = self._joined(current.idx[axis]) or self._remainder(current.idx[axis])
+                    if hit is None:
+                        break
+                    old, plain, equal = hit
+                    hole = core.Read(current.tensor, current.idx[:axis] + (_put(current.idx[axis], old, core.IVar("u")),)
+                                     + current.idx[axis + 1:])
+                    dest = core.Read(current.tensor, current.idx[:axis] + (_put(current.idx[axis], old, plain),)
+                                     + current.idx[axis + 1:])
+                    step = f"Equal.cong(Nat, R, u => {self.render(hole)}, {em.i(old)}, {em.i(plain)}, {equal})"
+                    proof = step if proof is None else (f"Equal.trans(R, {self.render(x)}, {self.render(current)}, "
+                                                        f"{self.render(dest)}, {proof}, {step})")
+                    current = dest
+            return current, proof
+        if isinstance(x, (core.Neg, core.Fn)):
+            a, p = self.strip(x.a, axes)
+            if p is None:
+                return x, None
+            new = replace(x, a=a)
+            hole = em.operation(x, "u")
+            return new, f"Equal.cong(R, R, u => {hole}, {self.render(x.a)}, {self.render(a)}, {p})"
+        if isinstance(x, (core.Add, core.Mul, core.Select)):
+            a, pa = self.strip(x.a, axes)
+            b, pb = self.strip(x.b, axes)
+            if pa is None and pb is None:
+                return x, None
+            xa, xb, ya, yb = self.render(x.a), self.render(x.b), self.render(a), self.render(b)
+            mid = replace(x, a=a)
+            new = replace(x, a=a, b=b)
+            first = None if pa is None else f"Equal.cong(R, R, u => {em.operation(x, 'u', xb)}, {xa}, {ya}, {pa})"
+            second = None if pb is None else f"Equal.cong(R, R, u => {em.operation(x, ya, 'u')}, {xb}, {yb}, {pb})"
+            if first is None or second is None:
+                return new, first or second
+            return new, (f"Equal.trans(R, {self.render(x)}, {self.render(mid)}, {self.render(new)}, {first}, {second})")
+        if isinstance(x, core.Reduction):
+            init, pi = self.strip(x.init, axes)
+            var = x.var
+            size = em.i(core.size_expr(x.size))
+            below = f"below_{var}"
+            self.facts[var] = (core.size_expr(x.size), below)
+            self.premises.append((below, f"{{Nat.is_lt({var}, {size}) == True{{}} : Bool}}"))
+            try:
+                body, p = self.strip(x.body, axes + [var])
+                if p is not None and ("\n" in p or len(p) >= 1024):
+                    p = self.named(x.body, body, axes + [var], p)
+            finally:
+                self.premises.pop()
+                del self.facts[var]
+            started = replace(x, init=init)
+            first = None if pi is None else (
+                f"Equal.cong(R, R, u => P.sum(~R, ~{em.combine(x)}, ~(u), ~(+{var} => {self.render(x.body)}), {size}), "
+                f"{self.render(x.init)}, {self.render(init)}, {pi})")
+            if p is None:
+                return started, first
+            new = replace(started, body=body)
+            rest = self._terms(started, new, var, size, below, p)
+            if first is None:
+                return new, rest
+            return new, f"Equal.trans(R, {self.render(x)}, {self.render(started)}, {self.render(new)}, {first}, {rest})"
+        return x, None
+
+    def _terms(self, x, new, var, size, below, p):
+        """x and new differ in their terms only, by p (which may use that var is below size)."""
+        em = self.emitter
+        if re.search(rf"\b{below}\b", p):
+            return (f"Lem.sum_cong_below(~R, ~{em.combine(x)}, ~({self.render(x.init)}), "
+                    f"~(+{var} => {self.render(x.body)}), ~(+{var} => {self.render(new.body)}), "
+                    f"{size}, (+{var} => +{below} => {p}))")
+        return (f"Lem.sum_cong(~R, ~{em.combine(x)}, ~({self.render(x.init)}), "
+                f"~(+{var} => {self.render(x.body)}), ~(+{var} => {self.render(new.body)}), "
+                f"~(+{var} => {p}), {size})")
+
+    def _remainder(self, i):
+        """An occurrence `y % b` in the index i with y provably below b: (it, y, proof of {it == y : Nat})."""
+        if isinstance(i, core.IBin):
+            if (i.op == "%" and isinstance(i.b, core.IConst) and f"lo_{i.b.value}" in self._known()):
+                # 0 * c + y is y by computation: Bend reads both the same way
+                y = _computed(i.a)
+                lt = self._below(y, i.b.value)
+                if lt is not None:
+                    return i, y, f"lo_{i.b.value}({self.emitter.i(i.a)}, {lt})"
+            return self._remainder(i.a) or self._remainder(i.b)
+        return None
+
+    def _joined(self, i):
+        """An occurrence (y / b) * b + y % b in the index i: (it, y, proof of {it == y : Nat}) by `qr_b`."""
+        from . import normal
+        found = normal._joined(i)
+        if found is None or f"qr_{found[2]}" not in self._known():
+            return None
+        old, y, b, quotient_first = found
+        em = self.emitter
+        equal = f"qr_{b}({em.i(y)})"
+        if not quotient_first:               # spelled y % b + (y / b) * b
+            times = core.IBin("*", core.IBin("//", y, core.IConst(b)), core.IConst(b))
+            rest = core.IBin("%", y, core.IConst(b))
+            standard = core.IBin("+", times, rest)
+            equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
+                     f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
+        return old, y, equal
+
+    def _known(self):
+        return {name for name, _ in self.laws.declarations}
+
+    def _below(self, x, b, depth=0):
+        """A proof of {Nat.is_lt(x, n(b)) == True{} : Bool} from the facts in scope, or None."""
+        if depth > 8:
+            return None
+        em = self.emitter
+        nb = em.i(core.IConst(b))
+        known = self._known()
+        if x == core.IConst(0):
+            # every size is at least 1 (`n_succ`)
+            k = prove._nat(em.sid[b])
+            turn = (f"Equal.cong(Nat, Bool, u => Nat.is_lt(0n, u), 1n+np({k}), {nb}, "
+                    f"Equal.sym(Nat, {nb}, 1n+np({k}), n_succ({k})))")
+            return f"Equal.sym(Bool, True{{}}, Nat.is_lt(0n, {nb}), {turn})"
+        if isinstance(x, core.IVar) and x.name in self.facts:
+            bound, premise = self.facts[x.name]
+            if bound == core.IConst(b):
+                return premise
+            if isinstance(bound, core.IVar):
+                inner = self._below(bound, b, depth + 1)
+                if inner is not None:
+                    return f"Lem.lt_lt_trans({x.name}, {bound.name}, {nb}, {premise}, {inner})"
+                return None
+            # below w + 1, with w below b: below b
+            if _plus_one(bound) and "one" in known:
+                inner = self._below(bound.a, b, depth + 1)
+                if inner is None:
+                    return None
+                w = em.i(bound.a)
+                plain = (f"Equal.trans(Bool, Nat.is_lt({x.name}, Nat.add({w}, 1n)), Nat.is_lt({x.name}, {em.i(bound)}), "
+                         f"True{{}}, Equal.cong(Nat, Bool, u => Nat.is_lt({x.name}, u), Nat.add({w}, 1n), {em.i(bound)}, "
+                         f"{self._one_back(w)}), {premise})")
+                return f"Lem.lt_below_add_one({x.name}, {w}, {nb}, {plain}, {inner})"
+            return None
+        # y + 1 below b, with y below some w that is below b: 1 + y is below 1 + w, so below b
+        if _plus_one(x) and "one" in known and isinstance(x.a, core.IVar) and x.a.name in self.facts:
+            y = x.a.name
+            bound, premise = self.facts[y]
+            if not isinstance(bound, core.IVar):
+                return None
+            inner = self._below(bound, b, depth + 1)
+            if inner is None:
+                return None
+            # premise: {is_lt(y, w) == True}, which is {is_lt(1 + y, 1 + w) == True} by computation
+            succ = f"Lem.lt_below_succ(1n+{y}, {bound.name}, {nb}, {premise}, {inner})"
+            back = (f"Equal.cong(Nat, Bool, u => Nat.is_lt(u, {nb}), Nat.add({y}, 1n), {em.i(x)}, "
+                    f"{self._one_back(y)})")
+            via = (f"Equal.trans(Bool, Nat.is_lt(Nat.add({y}, 1n), {nb}), Nat.is_lt(1n+{y}, {nb}), True{{}}, "
+                   f"Equal.cong(Nat, Bool, u => Nat.is_lt(u, {nb}), Nat.add({y}, 1n), 1n+{y}, Lem.add_one_r({y})), {succ})")
+            return (f"Equal.trans(Bool, Nat.is_lt({em.i(x)}, {nb}), Nat.is_lt(Nat.add({y}, 1n), {nb}), True{{}}, "
+                    f"Equal.sym(Bool, Nat.is_lt(Nat.add({y}, 1n), {nb}), Nat.is_lt({em.i(x)}, {nb}), {back}), {via})")
+        return None
+
+    def _one_back(self, w):
+        """{Nat.add(w, 1n) == Nat.add(w, n(1)) : Nat}, from `one`."""
+        one = self.emitter.i(core.IConst(1))
+        return f"Equal.cong(Nat, Nat, u => Nat.add({w}, u), 1n, {one}, Equal.sym(Nat, {one}, 1n, one))"
+
+
+def _computed(i):
+    """i with 0 * c written 0 and 0 + y written y: Nat.mul and Nat.add compute on their
+    first argument, so Bend reads both the same way."""
+    if isinstance(i, core.IBin):
+        a, b = _computed(i.a), _computed(i.b)
+        if i.op == "*" and a == core.IConst(0):
+            return a
+        if i.op == "+" and a == core.IConst(0):
+            return b
+        return core.IBin(i.op, a, b)
+    return i
+
+
+def _plus_one(i):
+    return isinstance(i, core.IBin) and i.op == "+" and i.b == core.IConst(1) and isinstance(i.a, core.IVar)
+
+
+def _put(i, old, new):
+    """The index i with the occurrences of `old` replaced by `new`."""
+    if i == old:
+        return new
+    if isinstance(i, core.IBin):
+        return core.IBin(i.op, _put(i.a, old, new), _put(i.b, old, new))
+    return i
+
+
 def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts=False) -> str:
     """Construct a certificate for every outstanding IR equation, or report the open goal.
 
@@ -192,10 +398,20 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
         tensor = name.removeprefix("eq_")
         axes = laws.vars[tensor]
         prover.remaining = 2048
+        inside = laws.bounds.get(tensor, [])
+        shape = spec.get(tensor).shape
+        prover.facts = {v: (core.IConst(size), p) for v, size, (p, _) in zip(axes, shape, inside)}
+        prover.premises = list(inside)
         try:
             left = s.expand(spec.get(tensor))
             right = c.expand(cand.get(tensor))
-            body = prover.body(left, right, axes)
+            plain, stripped = prover.strip(right, axes)
+            body = prover.body(left, plain, axes)
+            if stripped is not None:
+                # left == plain by the search, plain == right where every remainder is a no-op
+                back = f"Equal.sym(R, {prover.render(right)}, {prover.render(plain)}, {stripped})"
+                body = back if body is None else (f"Equal.trans(R, {prover.render(left)}, {prover.render(plain)}, "
+                                                  f"{prover.render(right)}, {body}, {back})")
         except (RecursionError, prove.Unsupported) as e:
             reason = "IR nesting too deep" if isinstance(e, RecursionError) else str(e)
             raise prove.Unsupported(f"{name}: {reason}") from e
@@ -203,7 +419,7 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
             # Substitution can expose computations (e.g. select(0 == 0))
             # that Bend reduces itself. Only the checker can accept this step.
             body = "{==}"
-        definitions.append(f"def L.{name}({', '.join(laws.params + axes)}):\n  {body}\n")
+        definitions.append(f"def L.{name}({', '.join(laws.params + axes + [p for p, _ in inside])}):\n  {body}\n")
     header = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem",
               "import ./LAWS.bend as L", ""]
     return "\n".join(header + prover.helpers + definitions)

@@ -91,7 +91,7 @@ def test_a_wrong_candidate_is_refused_whatever_the_derivation_says(monkeypatch):
     good = prove.check(SPEC, CAND)
     assert not prove.check(SPEC, WRONG, good.certificate).ok
     # Even if the untrusted derivation simply asserts the claim, Bend has to agree.
-    params = ", ".join([a for a, _ in prove.PRE + prove.claim(SPEC, WRONG).hyps] + ["v0"])
+    params = ", ".join([a for a, _ in prove.PRE + prove.claim(SPEC, WRONG).hyps] + ["v0", "in_v0"])
     forged = ("import Base\nimport ./Kernel.bend as K\nimport ./LAWS.bend as L\nimport ./PROOF.bend as Pf\n"
               f"import ./CLAIM.bend as C\n\ndef C.same0({params}):\n  {{==}}\n")
     monkeypatch.setattr(glue, "flat", lambda *a, **k: forged)

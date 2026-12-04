@@ -1,12 +1,15 @@
 """The CUDA pi wrote for `replay` names its length n and stages a tile of 16 rows, row
-`(t / 16) % n` in each slot: at lengths that do not fill the tile, rows are repeated, and
+`slot % n` in each slot: at lengths that do not fill the tile, rows are repeated, and
 attention reads only the first end + 1 slots, which hold rows 0..end.
 
-At 1, 8 and 16 tokens the modulo is no work for the prover and the text is proved (see
-tests/test_shipped_candidate.py). At 2, 4 and 12 the candidate computes what the spec
-computes, as the run on the reference interpreter below shows, but the proof search runs
-out of budget: it would need `i < n` for the slot i a sum reads, to drop the modulo. When
-one of these starts to pass, its mark comes off.
+At an output row past the end the spec and this text read different rows, so the claim
+holds only inside the outputs: that is what the claim states (`in_v` premises). Inside,
+each `% n` is a no-op, because the slot read is below n (`lo_b`, the bound of a sum over
+the first end + 1 rows, and `one`). The proof writer rewrites them away first.
+
+Still refused at 2 tokens: there the reader itself folds the row read by the maximum,
+`(j + 1) % 2` with j below end below 2, to the constant 1, and showing that j + 1 is 1
+needs the value of the size 2, which a claim does not state.
 """
 import os
 
@@ -44,10 +47,19 @@ def test_the_text_computes_replay_at_a_length_that_does_not_fill_its_tile(tokens
         np.testing.assert_allclose(got[name], want[name], rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.xfail(strict=True, reason="known false negative: a row index modulo the length, read below it")
-@pytest.mark.parametrize("tokens", [2, 4, 12])
+@pytest.mark.parametrize("tokens", [4, 7, 12])
 def test_the_text_is_proved_at_a_length_that_does_not_fill_its_tile(tokens, monkeypatch, tmp_path):
     spec = spec_at(tokens, monkeypatch, tmp_path)
+    candidate, _ = kernels.lift(open(SHIPPED).read(), spec)
+    result = prove.check(spec, candidate)
+    assert result.ok and result.claim, result.reason
+    assert "for +in_v0: {Nat.is_lt(v0, " in result.claim          # the claim holds inside the output
+
+
+@pytest.mark.xfail(strict=True, reason="known false negative: the reader folds (j + 1) % 2 to 1, "
+                                       "which takes the value of the size 2 to prove")
+def test_the_text_is_proved_at_two_tokens(monkeypatch, tmp_path):
+    spec = spec_at(2, monkeypatch, tmp_path)
     candidate, _ = kernels.lift(open(SHIPPED).read(), spec)
     result = prove.check(spec, candidate)
     assert result.ok and result.claim, result.reason

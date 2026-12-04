@@ -98,6 +98,7 @@ class _Glue:
         }
         self.out = []
         self.done = {}      # (kind, tensor) -> lemma name
+        self.inside = {}    # tensor -> the premises its agree step takes after the indices
 
     # -- terms ---------------------------------------------------------------------------
 
@@ -152,9 +153,9 @@ class _Glue:
                     f"~({pi or '{==}'}), ~(+{x.var} => {pb or '{==}'}), {em.i(core.size_expr(x.size))})")
         return None
 
-    def lemma(self, key, vars, lhs, rhs, body):
+    def lemma(self, key, vars, lhs, rhs, body, premises=()):
         name = f"step{len(self.done)}"
-        binders = "".join(f", +{v}: Nat" for v in vars)
+        binders = "".join(f", +{v}: Nat" for v in vars) + "".join(f", +{a}: {ty}" for a, ty in premises)
         self.out.append(f"def {name}({self.decl}{binders}) -> {{{lhs} == {rhs} : R}}:\n  {body}\n")
         self.done[key] = name
 
@@ -211,13 +212,17 @@ class _Glue:
             p = self.cong(s.body, "S", "C", leaf)
             rest = back if p is None else f"Equal.trans(R, {a}, {b}, {rhs}, {p}, {back})"
             body = f"Equal.trans(R, {lhs}, {a}, {rhs}, {self.equation('S', name, s.vars)}, {rest})"
+            premises = ()
         else:
+            # An output that nothing reads may have its law only inside its axes, as the claim.
+            premises = self.laws.bounds.get(name, [])
             a, b = self.inlined_call("S", name, s.vars), self.inlined_call("C", name, s.vars)
-            proved = f"L.eq_{name}({', '.join([self.law_args] + list(s.vars))})"
+            proved = f"L.eq_{name}({', '.join([self.law_args] + list(s.vars) + [p for p, _ in premises])})"
             back = f"Equal.sym(R, {rhs}, {b}, {self.call(self.done['C', name], s.vars)})"
             body = (f"Equal.trans(R, {lhs}, {a}, {rhs}, {self.call(self.done['S', name], s.vars)}, "
                     f"Equal.trans(R, {a}, {b}, {rhs}, {proved}, {back}))")
-        self.lemma(("agree", name), s.vars, lhs, rhs, body)
+        self.lemma(("agree", name), s.vars, lhs, rhs, body, premises)
+        self.inside[name] = [p for p, _ in premises]
 
     def text(self):
         em = self.em
@@ -250,9 +255,13 @@ class _Glue:
         ground = prove.PRE_ARGS + "".join(f", ~{a}" for a, _ in self.claim.hyps)
         for law, name in zip(self.claim.names, self.claim.outputs, strict=True):
             vars = self.claim.vars[law]
+            premises = [p for p, _ in self.claim.inside.get(law, [])]
+            used = self.inside.get(name, [])
+            if any(p not in premises for p in used):
+                raise prove.Unsupported(f"the law for {name} assumes more than the claim")
             solved = f"~(+k => K.solves({prove.PRE_ARGS}, C.system(), k))"
-            call = ", ".join([ground, f"~({VALUE})", solved] + vars)
-            self.out.append(f"def C.{law}({', '.join(params + vars)}):\n  {self.done['agree', name]}({call})\n")
+            call = ", ".join([ground, f"~({VALUE})", solved] + vars + used)
+            self.out.append(f"def C.{law}({', '.join(params + vars + premises)}):\n  {self.done['agree', name]}({call})\n")
         return "\n".join(head + self.out)
 
 

@@ -24,7 +24,9 @@ The laws the gate obeys:
   G4  the model: every line of `AXIOMS` holds in the real numbers, and the
       generated hypotheses hold for this program's own sizes and index bounds.
       They are: `lt_` (an index input stays below its bound), `sz_` (a size
-      is the product of two others); only for a candidate that sums in
+      is the product of two others); only for programs that take a remainder
+      by b, `lo_b` (a number below b is its own remainder by b) and `one`
+      (the literal 1 is 1); only for a candidate that sums in
       blocks of b terms, `dm_b`: for r < b, position c * b + r has quotient
       c and remainder r by b; and, only for programs that take an index
       apart by b, `qr_b`: a number is its quotient by b times b plus its
@@ -144,6 +146,9 @@ class Laws:
     vars: dict[str, list[str]] = field(default_factory=dict)
     declarations: list[tuple[str, str]] = field(default_factory=list)
     proof_header: str = ""
+    # tensor -> premises after its index variables: each is inside its axis. Only an output
+    # that no definition reads has them; its law, like the claim, holds inside the output.
+    bounds: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
 
 
 def _nat(k: int) -> str:
@@ -168,6 +173,9 @@ class _Emitter:
         for i in spec.inputs:
             if i.bound is not None:
                 ints.add(i.bound)
+        for d in spec.defs:
+            if d.name in spec.outputs:
+                ints.update(d.shape)    # an output index is stated below its axis (`inside`)
         if any(v < 0 for v in ints):
             # n_succ says every size is at least 1; a negative literal would make it false.
             raise Unsupported("negative integer literal")
@@ -178,6 +186,11 @@ class _Emitter:
         for value in spec.inputs:
             if value.name in self.xid and len(value.shape) > 2:
                 raise Unsupported(f"{value.name} has {len(value.shape)} axes; an index input has at most 2")
+
+    def inside(self, vars, shape) -> list[tuple[str, str]]:
+        """For each index variable of an output, the premise that it is inside its axis."""
+        return [(f"in_{v}", f"{{Nat.is_lt({v}, n({_nat(self.sid[size])})) == True{{}} : Bool}}")
+                for v, size in zip(vars, shape, strict=True)]
 
     def i(self, e: IExpr) -> str:
         if isinstance(e, IVar):
@@ -435,6 +448,16 @@ def _hypotheses(em, spec):
         hyps.append((f"dm_{b}",
                      f"@c: Nat -> @r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> "
                      f"{{io(0n, {at}, {size}) == c : Nat}} & {{io(1n, {at}, {size}) == r : Nat}}"))
+    moduli = sorted(_moduli(spec) | _moduli(em.cand))
+    if moduli and 1 in em.sid:
+        # The literal 1 is 1. Stated only for programs that take a remainder: it is what
+        # carries "below t + 1" over to "at most t" when an index is bounded by another.
+        hyps.append(("one", f"{{n({_nat(em.sid[1])}) == 1n : Nat}}"))
+    for b in moduli:
+        # A number below b is its own remainder by b. Stated only where a program takes one.
+        size = f"n({_nat(em.sid[b])})"
+        hyps.append((f"lo_{b}",
+                     f"@r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> {{io(1n, r, {size}) == r : Nat}}"))
     for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
@@ -442,6 +465,25 @@ def _hypotheses(em, spec):
         hyps.append((f"qr_{b}",
                      f"@k: Nat -> {{Nat.add(Nat.mul(io(0n, k, {size}), {size}), io(1n, k, {size})) == k : Nat}}"))
     return hyps
+
+
+def _moduli(p: Program) -> set[int]:
+    """The constants b > 1 by which `p` takes a remainder of an index."""
+    found: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
+                found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
 
 
 def _digit_bases(p: Program) -> set[int]:
@@ -641,17 +683,24 @@ def _laws(spec, cand, *, cuts=False):
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
 
     vars: dict[str, list[str]] = {}
+    bounds: dict[str, list[tuple[str, str]]] = {}
+    read = set()
+    for d in spec.defs + cand.defs:
+        read |= set(core.reads_of(d.body))
     for name in todo:
         d = core.canon(sdefs[name])
         vars[name] = list(d.vars)
+        if name in spec.outputs and name not in read:
+            bounds[name] = em.inside(d.vars, d.shape)
         out.append(f"law eq_{name}:")
         out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
         out += [f"  for +{v}: Nat" for v in d.vars]
+        out += [f"  for +{a}: {ty}" for a, ty in bounds.get(name, [])]
         args = ", ".join([PRE_ARGS] + list(d.vars))
         out.append(f"  {{S_{name}({args}) == C_{name}({args}) : R}}")
         out.append("")
     return Laws("\n".join(out) + "\n", [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
-                proof_header=_CUTS_MARK if cuts else "")
+                proof_header=_CUTS_MARK if cuts else "", bounds=bounds)
 
 
 # --------------------------------------------------------------------------
@@ -676,6 +725,7 @@ class Claim:
     place: dict[str, dict[str, int]]    # side -> tensor -> distance from the top of system()
     vars: dict[str, list[str]]          # law -> its index variables
     outputs: list[str]
+    inside: dict[str, list[tuple[str, str]]] = field(default_factory=dict)   # law -> its premises after them
 
 
 class _Reifier:
@@ -785,9 +835,12 @@ def claim(spec: Program, cand: Program) -> Claim:
     """The statement the flat gate proves for this pair, and nothing less.
 
     system() holds the spec's definitions with the candidate's stacked on top,
-    all reading the same inputs. For every output and every index, the spec's
-    tensor and the candidate's tensor have the same Kernel.value, in every
-    model of the real numbers that satisfies the hypotheses. It depends on the
+    all reading the same inputs. For every output and every index inside it
+    (each index below its axis: the `in_v` premises), the spec's tensor and the
+    candidate's tensor have the same Kernel.value, in every model of the real
+    numbers that satisfies the hypotheses. Past the end of an output the two
+    may differ: a kernel that wraps or pads rows reads other elements there,
+    and nothing reads an output there. It depends on the
     two programs only: not on the proof, the lemmas, or how the proof is found.
     """
     return _claim(*_proof_programs(spec, cand))
@@ -837,7 +890,7 @@ def _claim(spec, cand, below=()):
     out.append("  K.End{}" + "}" * total)
     out.append("")
 
-    names, vars = [], {}
+    names, vars, inside = [], {}, {}
     shapes = {d.name: d.shape for d in spec.defs}
     for k, name in enumerate(spec.outputs):
         if shapes[name] != cand.shape_of(name):
@@ -847,21 +900,24 @@ def _claim(spec, cand, below=()):
         law = f"same{k}"
         names.append(law)
         vars[law] = vs
+        # Every output index is inside its axis: the outputs agree where they exist.
+        inside[law] = em.inside(vs, shapes[name])
         out.append(f"# output {name}")
         out.append(f"law {law}:")
         out += [f"  for ~{a}: {ty}" for a, ty in PRE + hyps]
         out += [f"  for +{v}: Nat" for v in vs]
+        out += [f"  for +{a}: {ty}" for a, ty in inside[law]]
         out.append(f"  {{K.value({PRE_ARGS}, system(), {_nat(place['S'][name])}, {idx}) == "
                    f"K.value({PRE_ARGS}, system(), {_nat(place['C'][name])}, {idx}) : R}}")
         out.append("")
-    return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs))
+    return Claim("\n".join(out), names, hyps, place, vars, list(spec.outputs), inside)
 
 
 def skeleton(l: Laws) -> str:
     """A PROOF.bend with every law left open."""
     out = ["import Base", "import ./Prelude.bend as P", "import ./Lemmas.bend as Lem", "import ./LAWS.bend as L", ""]
     for name in l.names:
-        vs = l.vars[name[3:]]
+        vs = l.vars[name[3:]] + [a for a, _ in l.bounds.get(name[3:], [])]
         out.append(f"def L.{name}({', '.join(l.params + vs)}):")
         out.append("  ?TODO")
         out.append("")

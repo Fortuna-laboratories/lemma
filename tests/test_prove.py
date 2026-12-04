@@ -55,7 +55,7 @@ BY_DISTRIB = (f"%mul_comm({A_}, {B_}) : {{mul(add({A_}, {B_}), {A_}) == add(mul(
 
 
 def proof_of(l: prove.Laws, body: str, name="ret") -> str:
-    params = ", ".join(l.params + l.vars[name])
+    params = ", ".join(l.params + l.vars[name] + [p for p, _ in l.bounds.get(name, [])])
     return HEAD + f"def L.eq_{name}({params}):\n  {body}\n"
 
 
@@ -389,7 +389,7 @@ def test_circular_proof_fails():
     k = trace()
     cand = cuda.lift(DROPPED, k.ir)
     l = prove.laws(k.ir, cand)
-    args = ", ".join(l.params + l.vars["ret"])
+    args = ", ".join(l.params + l.vars["ret"] + [p for p, _ in l.bounds.get("ret", [])])
     r = prove.check(k.ir, cand, proof_of(l, f"L.eq_ret({args})"))
     assert not r.ok and r.reason == "bend rejected the proof"
     assert "a call smaller than" in r.output            # refused by the termination check, not by a typo
