@@ -11,8 +11,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
-    <img src="docs/speedup-light.svg" alt="Median FP32 latency for eight benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit, each framework at its default settings. The tables below give the timings." width="640">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.gif">
+    <img src="docs/speedup-light.gif" alt="Median FP32 latency for eight benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit, each framework at its default settings. The tables below give the timings." width="640">
   </picture>
   <br><sub>RTX 5090, FP32, median ms, data already on the GPU. Each framework runs the code a user writes in it, at default settings, one size per model. Prompt passes are in the tables below.</sub>
 </p>
