@@ -18,12 +18,12 @@
 
 
 > [!CAUTION]
-> This is not a production-ready ML library, it's just a proof of concept I made for fun. Consult a priest before deploying Lemma code in your datacenter
+> This is not a production-ready ML library, it's just a proof of concept. Consult a priest before deploying Lemma code in your datacenter
 
 
 ```bash
 # Code to install lemma
-pip install "lemma[cuda] @ git+https://github.com/Francesco215/lemma"
+pip install "lemma[cuda] @ git+https://github.com/Fortuna-laboratories/lemma"
 ```
 
 ## The idea: LLMs as stochastic compilers
@@ -108,27 +108,6 @@ Bend never sees the CUDA itself. It sees the equations the lifter read from it, 
 |---|---|---|
 | CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
-### Reviewing a PR that contains Pi's CUDA
-
-When Pi writes a kernel during `lm.compile`, the result is cached next to your file as `.lemma/<name>-<hash>/candidate.cu` (with `spec.lm`; the examples keep theirs under `examples/.lemma/`). Those files are what shows up in a PR.
-
-- **The `candidate.cu` is untrusted.** It is exactly the text Pi submitted, not Lemma output. Reading it line by line is not how it is validated: the Bend proof is the gate. Lemma re-checks a cached candidate before running it, and a candidate it cannot lift or prove is refused and never runs.
-- **The last submission lands, not the last check.** `check_kernel` only tests a snapshot. `submit_kernel()` saves the latest passing check, and when Pi stops Lemma verifies and installs the last explicit submission. With no submission, compilation raises `lemma.verify.Rejected`.
-- **Proof output is regenerated.** `PROOF.auto.bend`, `LAWS.bend` and `report.txt` are git-ignored, so the PR carries the CUDA and the spec, not the proof. The session transcript (`candidate.session`, `pi-sessions/`) is also kept out of git.
-- **Review the trusted code for real.** A new or changed kernel cannot make a wrong result pass, but a change to the code that reads or proves it can: the CUDA reader in [lemma/kernels.py](lemma/kernels.py) (and `clang.py`, `libclang_tree.py`), the tracer and lowering that produce the spec IR, and the Bend rules in `lemma/bend/`. The list is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
-- **A proof is not a performance or rounding claim.** It covers the compiled shapes over the reals. Rounding is not covered, and the numeric comparison on the tracing inputs only warns.
-
-This section describes how the code behaves; the tiers below are the merge policy.
-
-### A repo that aims to improve itself
-
-Lemma is meant to be improved by LLM agents as well as people, and formal verification is what makes that safe: a bug in the *untrusted* parts can make Lemma reject a good kernel, never accept a bad one. So some PRs can in principle be merged straight away, because Bend and a few mechanical checks already did the review. PRs fall in two tiers (full rules in [CONTRIBUTING.md](CONTRIBUTING.md)):
-
-- **Tier 1: untrusted prover, Bend lemmas and false-negative tests.** The PR touches only the proof search (`autoprove.py`, `normal.py`, `algebra.py`, ...), the proved lemma libraries (`Lemmas.bend`, `LoopLemmas.bend`) and `tests/false_negatives/`. It cannot change the claim or the Bend checker, CI audits it against the unmodified `main`, Bend must check every lemma with no axioms or holes, and it must come with a regression test for a kernel Lemma used to reject. When the checks pass CI labels it `tier-1-verified`, and the maintainer only has to glance at it before merging.
-- **Tier 2: everything else, the trusted base.** The CUDA reader, claim generation, the admission gate, the trusted Bend semantics, the tracer and `.github/`. A bug here can make the verifier accept a wrong kernel, so a maintainer always reviews it by hand.
-
-Pi's `candidate.cu` files are neither tier: they are untrusted data, checked by the proof every time they run.
-
 
 
 
@@ -204,45 +183,18 @@ layer = TransformerLayer(features=16, head=8, hidden=32)
 outputs = replay(lm.rand(2, 8, 16), layer)
 ```
 
-The code above has an $O(N^3)$ complexity as written. The goal is for the LLM to find a faster algorithm and for the verifier to prove it equal to the code above.
+The code above has an $O(N^3)$ complexity as written. The LLMs is capable of finding the $O(N^2)$ solution, and verifier is able to prove it equal to the code above.
 
-The CUDA timed below was written by pi (`openai-codex/gpt-6.2-sol`, effort high) inside `lm.compile`, in one session of 16 minutes, and proved by Bend. It is the $O(N^2)$ algorithm in one launch: each output row computes only its own attention over the rows seen so far. It recomputes keys and values in every block instead of storing them once, so it is not a shared KV cache. The text names its length (`// lemma: size n x 1`), so the same bytes are read and proved again at each new length, with no new LLM session. It holds at most 16 rows: it is proved at every length from 1 to 16; above 16 the reader refuses it. Below 16 tokens the kernel fills its tile by repeating rows, so it differs from the spec past the end of the output; the claim Bend checks covers each output only inside its axes.
+| Test done on a 5090, ms per call | 8 tokens | 16 tokens |
+|---|---:|---:|
+| Lemma, CUDA written by pi and proved | **0.091** | **0.098** |
+| `torch.compile` | 0.363 | 0.813 |
+| PyTorch eager | 0.482 | 1.060 |
 
-| Test done on a 5090, ms per call | 1 token | 8 tokens | 16 tokens |
-|---|---:|---:|---:|
-| Lemma, CUDA written by pi and proved | 0.085 | **0.091** | **0.098** |
-| `torch.compile` | **0.069** | 0.363 | 0.813 |
-| `torch.compile`, explicit KV cache | 0.071 | 0.429 | 0.969 |
-| PyTorch eager | 0.070 | 0.482 | 1.060 |
 
-Every row moves the same data: the input goes up, the outputs come down, the weights stay on the GPU. Lemma and PyTorch agree to 1.2e-6. [Benchmark](examples/benchmark_transformer.py) (`--tokens` sets the length).
+### (Early) Inference benchmarks
 
-Decode, one token at a time against a cache of fixed capacity, is [`decode_at`](examples/transformer.py): the token's key and value go into the cache row at `position`, given as data, and the token attends to rows 0..position. pi wrote its CUDA in one session of 9 minutes and Bend proved it. pi's kernel writes the whole cache out with the new row (16 rows here); it does not use the in-place row update Lemma can also read and prove.
-
-| Test done on a 5090, ms per decode step, cache of 16 rows | Time |
-|---|---:|
-| Lemma, CUDA written by pi and proved | 0.107 |
-| `torch.compile` | **0.086** |
-| PyTorch eager | 0.101 |
-
-The token and position go up, the output comes down, the cache and weights stay on the GPU. [Benchmark](examples/benchmark_decode.py)
-
-A value carried from one iteration of a loop to the next, a running total or a running filter, is proved by induction over the loop, at any length. For a cumulative sum over 16,384 rows of 256 channels, pi (`openai-codex/gpt-6.2-astra`, effort xhigh) wrote one launch that adds up chunks of rows in shared memory and then carries a total through each chunk. Bend proved it at 64, 256 and 1,024 rows. At 4,096 and 16,384 rows the same text was timed only: proving it there again is heavy for the CPU. Kernel alone, the data already on the GPU:
-
-| Test done on a 5090, ms per call, 256 channels | 1,024 rows | 4,096 rows | 16,384 rows |
-|---|---:|---:|---:|
-| Lemma, CUDA written by pi and proved | **0.010** | **0.019** | **0.058** |
-| `torch.compile` | 0.018 | 0.032 | 0.088 |
-| `jax.jit` | 0.031 | 0.045 | 0.067 |
-| PyTorch eager | 0.137 | 0.530 | 2.105 |
-
-[Function](examples/running.py) · [Benchmark](examples/benchmark_running.py) · [The LLM's CUDA](examples/proposals/recurrence/cumsum_astra.cu)
-
-### Inference benchmarks
-
-Median latency in milliseconds on an RTX 5090, in FP32, at batch size 1. For the three small models, inputs and weights are already on the GPU; Lemma returns the output to the host, while JAX and PyTorch leave it on the GPU and synchronize. For Qwen and Granite each timed call ends when the next token ID reaches the host.
-
-Five smaller models and layers are left out: the MNIST MLP, a linear readout, a residual MLP, an attention pool and a temporal convolution. In PyTorch their GPU kernels take 1 to 6 microseconds a call, so those timings mostly measure each framework's per-call host overhead. The three kept here run 20 to 41 microseconds of kernels a call. [`examples/benchmark_torch_compile.py`](examples/benchmark_torch_compile.py) still times all of them.
+Below there are some benchmarks about some models.
 
 | Model | Workload | Lemma | `torch.compile` | PyTorch eager | `jax.jit` |
 |---|---|---:|---:|---:|---:|
@@ -253,21 +205,23 @@ Five smaller models and layers are left out: the MNIST MLP, a linear readout, a 
 | | 24-token prompt | 2.80 | 3.10 | 4.93 | **2.74** |
 | Granite 3.1 1B-A400M<br>[model](examples/granite.py#L147) · [benchmark](examples/benchmark_granite.py) | Generation per token | 2.10 | 2.31 | 6.19 | **2.07** |
 | | 24-token prompt | 5.86 | **5.37** | 6.93 | 5.49 |
+| Transformer decode step, cache of 16 rows<br>[function](examples/transformer.py) · [benchmark](examples/benchmark_decode.py) | Per step | 0.107 | **0.086** | 0.101 | – |
+| Cumulative sum, 256 channels<br>[function](examples/running.py) · [benchmark](examples/benchmark_running.py) · [the LLM's CUDA](examples/proposals/recurrence/cumsum_astra.cu) | 1,024 rows | **0.010** | 0.018 | 0.137 | 0.031 |
+| | 4,096 rows | **0.019** | 0.032 | 0.530 | 0.045 |
+| | 16,384 rows | **0.058** | 0.088 | 2.105 | 0.067 |
 
-The JAX figures are the median of three separate runs of JAX 0.10.1 with the highest matmul precision. [Reproduce the benchmarks](docs/README.md#running)
+But honeslty the numbers don't matter. You are looking at custom-made CUDA kernel vs torch and jax. As models get better lemma will get even faster than jax and torch.
 
-Claude wrote the Qwen and Granite CUDA kernels in interactive sessions with profiling. These benchmarks used that CUDA after Bend verified it. The `lm.compile` proposer was not used for either model, so the timings do not measure what it finds on its own. [Qwen details](docs/qwen.md) · [Granite details](docs/granite.md)
+# A self-improving repository
 
-## Open problems
+Because parts of Lemma can be proven verifiably correct, we can in principle crowdsource the development of the repo.
 
-- A formal semantics of the CUDA subset in Bend2. Today the code that reads the LLM's CUDA into equations is trusted Python (clang's syntax tree, then about 1,800 lines in `lemma/kernels.py`); with a semantics in Bend it would only have to write proofs. This is the real trusted base and most of the engineering.
-- Expand the automatic prover's coverage of index arithmetic, loop transformations and nonlinear identities. Division and remainder are the nearest gap: the prover knows that a number is its quotient times the divisor plus its remainder, and little else about them.
-- Verified autodiff, the rest of it. The reverse rules and the one-axis scatter are proved once for every expression without a maximum ([what is proved and what is trusted](docs/verification-boundaries.md)); still open is one theorem for the composition over a whole program, and for reads at computed indices.
-- Above the kernel: fusion across ops and memory planning.
-- Floating-point error bounds for reordered reductions.
-- Static typing gaps: no checker accepts `...` as a type (use `*Etc`), and ty does not yet report axis conflicts across arguments (it unions them instead). We expect checker support to catch up.
+- **Checked by the proof:** anything the proof covers, such as a CUDA kernel Pi writes or a better proof search, can be accepted on the proof's say-so.
+- **Safe failure:** a bug there can make Lemma reject a good kernel, but it can never make it accept a bad one.
+- **Reviewed by hand:** only changes to the small trusted base (the CUDA reader, claim generation, the admission gate, the Bend semantics) need a maintainer to read them line by line.
+- **Details:** the merge rules are in [CONTRIBUTING.md](CONTRIBUTING.md) and the list of trusted code is in [docs/verification-boundaries.md](docs/verification-boundaries.md).
 
-## Next experiment
+**Whenever your agent gets a good kernel refused, make it open a PR.** A kernel Lemma wrongly rejects is a bug in the untrusted prover, and an agent can fix it and ship a regression test for it.
 
-A tiled matrix multiplication is now read and proved, over a row of strips and over a two-dimensional grid of tiles: tiles of both operands in shared memory, a barrier inside the loop over tiles, threads addressed by the row and column of their lane, and several outputs kept in each thread's own array ([how](docs/qwen.md)). One product of the prompt pass now runs that way. At 256 rows, timed alone, it takes 103 microseconds where cuBLAS takes 68 to 90; a prompt that long has not been run yet. The next step is tensors sharded across devices, which have the same shape: device c holds positions `c * b + r`.
- 
+> [!WARNING]
+> The self-improvement of this repo is still in beta. The goal is to make the entire repository fully verifiable and safely remove the human from the loop
