@@ -123,3 +123,7 @@ Each proof takes under a second except the last. `jax.nn.dot_product_attention` 
 correctly (it is checked against XLA in test_stablehlo.py), but the encoder written with it
 was not proved within 13 minutes at 100 times the default search. That is a limit of the
 proof search, not a reading that is wrong.
+
+The JAX Qwen and Granite decoders in [jax_decoder.py](../examples/jax_decoder.py) are not
+tried. Their rotary step joins two halves of a vector with `jnp.concatenate`, which the reader
+refuses for numbers.

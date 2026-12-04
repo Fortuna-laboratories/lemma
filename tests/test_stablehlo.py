@@ -163,6 +163,12 @@ AGREE = {
                         {"x": R(1, 2, 6, 8)}),
     "max pooling, overlapping": (lambda x: lax.reduce_window(x, -jnp.inf, lax.max, (1, 3, 3), (1, 2, 2), "VALID"),
                                  {"x": R(2, 7, 9)}),
+    "a window of one, strided": (lambda x: lax.reduce_window(x, 0.5, lax.add, (1, 1), (2, 2), "VALID"),
+                                 {"x": R(5, 6)}),
+    "a max window from a number": (lambda x: lax.reduce_window(x, 0.25, lax.max, (2, 2), (1, 2), "VALID"),
+                                   {"x": R(5, 6)}),
+    "a max window of one": (lambda x: lax.reduce_window(x, 0.25, lax.max, (1,), (2,), "VALID")
+                            + lax.reduce_window(x, -jnp.inf, lax.max, (1,), (2,), "VALID"), {"x": R(7)}),
     "a window sum from a number, dilated": (
         lambda x: lax.reduce_window(x, 1.0, lax.add, (2, 2), (1, 1), "VALID", window_dilation=(1, 2)), {"x": R(5, 6)}),
     "a loop that updates a row in place": (

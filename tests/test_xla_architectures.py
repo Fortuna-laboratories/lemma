@@ -5,12 +5,16 @@ classifier (the jax.jit baselines of the benchmarks). Here `xla.compile` traces 
 model, lowers its JAX version to StableHLO at the same shapes, reads it back, and Bend must
 prove the two equal before XLA runs anything.
 
-As written, seven of the nine are proved. The ResNet and the transformer encoder are refused,
-and rightly: they take means with `jnp.mean`, which divides by the number of elements (36 for
-the ResNet's 6x6 map, 192 for the encoder's width). Lemma's `mean` multiplies by the FP32
-number nearest the reciprocal, a different real number, and the proof is over the reals. With
-the means written as Lemma writes them, both are proved; the encoder also spells its attention
-with einsum, as the Lemma model does, and needs a longer proof search than the default.
+As written, seven of the nine are proved. The ResNet and the transformer encoder are refused.
+Both take means with `jnp.mean`, which divides by the number of elements (36 for the ResNet's
+6x6 map, 192 for the encoder's width), while Lemma's `mean` multiplies by the FP32 number
+nearest the reciprocal: a different real number, and the proof is over the reals.
+
+For the ResNet that is the only obstacle: with its means written as Lemma writes them it is
+proved. The encoder has two more, both of the proof search rather than of the reading: written
+with `jax.nn.dot_product_attention` it was not proved even with 100 times the default search
+(a false negative), and with the attention spelled with einsum, as the Lemma model spells it,
+it is proved with 100 times the default search.
 """
 import numpy as np
 import pytest
@@ -62,7 +66,7 @@ def test_the_jax_reference_is_proved_and_xla_runs_it(name):
 
 
 @pytest.mark.parametrize("name", MEANS)
-def test_a_mean_that_divides_is_refused(name):
+def test_the_models_with_a_dividing_mean_are_refused(name):
     count, lemma_factors = {"image_resnet": (36, 2), "transformer_encoder": (192, 1)}[name]
     side = round(count ** (1 / lemma_factors))
     # Lemma's mean multiplies by float32(1/n) for each axis it averages; jnp.mean divides by n

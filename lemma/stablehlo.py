@@ -1280,11 +1280,11 @@ def _combiner(region, overwrite=False) -> str:
 def _highest(op) -> None:
     """Refuse a product at a precision that lets XLA round FP32 inputs."""
     ir, stablehlo = _mlir()[:2]
-    if "precision_config" in op.attributes:
-        for p in ir.ArrayAttr(op.attributes["precision_config"]):
-            if stablehlo.PrecisionAttr(p).value != "HIGHEST":
-                raise Reject(f"{op.name} at precision DEFAULT or HIGH, which lets XLA round FP32 inputs "
-                             "(TF32 on NVIDIA GPUs): lower under jax.default_matmul_precision('highest')")
+    # an absent precision_config means DEFAULT
+    precisions = list(ir.ArrayAttr(op.attributes["precision_config"])) if "precision_config" in op.attributes else []
+    if not precisions or any(stablehlo.PrecisionAttr(p).value != "HIGHEST" for p in precisions):
+        raise Reject(f"{op.name} at precision DEFAULT or HIGH, which lets XLA round FP32 inputs "
+                     "(TF32 on NVIDIA GPUs): lower under jax.default_matmul_precision('highest')")
 
 
 def _window(op, attr: str, n: int, default) -> list[int]:
