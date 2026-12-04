@@ -11,8 +11,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
-    <img src="docs/speedup-light.svg" alt="Median FP32 latency for eight benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit, each framework at its default settings. The tables below give the timings." width="640">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.gif">
+    <img src="docs/speedup-light.gif" alt="Median FP32 latency for eight benchmarks on an RTX 5090, comparing Lemma, torch.compile, PyTorch eager and jax.jit, each framework at its default settings. The tables below give the timings." width="640">
   </picture>
   <br><sub>RTX 5090, FP32, median ms, data already on the GPU. Each framework runs the code a user writes in it, at default settings, one size per model. Prompt passes are in the tables below.</sub>
 </p>
@@ -236,17 +236,6 @@ The models below spend most of their time in matrix products, where cuBLAS and c
 | | 16,384 rows | **0.058** | 0.088 | 2.105 | 0.067 |
 
 But honeslty the numbers don't matter. You are looking at custom-made CUDA kernel vs torch and jax. As models get better lemma will get even faster than jax and torch.
-
-# Vision
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/vision-dark.png">
-    <img src="docs/vision-light.png" alt="A box of Lemma code points down to an LLM, which writes the kernels, the sharding and the schedule. Five arrows lead from the LLM to NVIDIA GPU (tested), AMD GPU, TPU, Apple silicon and many GPUs (all planned)." width="890">
-  </picture>
-</p>
-
-The goal is a hardware-agnostic ML library that runs on any device and any number of devices. The LLM handles the multi-GPU sharding and scheduling, and every kernel is still proved. Today Lemma is tested only on one RTX 5090.
 
 # A self-improving repository
 
