@@ -4,8 +4,8 @@
 read once for all iterations, so its equations are the same at every length, and they
 have sums over the rows seen so far. The CUDA under examples/proposals/kv_cache projects
 each token once and lets row t attend to the first t + 1 rows: what a KV cache computes.
-The CUDA reader and Bend connect the two, and the claim Bend checks does not mention the
-length.
+The CUDA reader and Bend connect the two. The claim bounds the output row by the token
+count for that call.
 
 The kernels here are written by hand and stand in for an LLM's reply. Everything runs on
 the CPU: the CUDA is read and proved, never launched.
