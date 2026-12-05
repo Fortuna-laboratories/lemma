@@ -53,7 +53,7 @@ Bugs in Tier 2 can introduce **false positives** (soundness bugs), so Tier 2 PRs
 
 1. Reproduce the false negative as a minimal `(spec, candidate)` or lifted-CUDA test in `tests/false_negatives/test_<name>.py` (or un-`xfail` an existing case in `tests/false_negatives/`, such as `test_astra_cumsum.py`, `test_carried_prefix.py`, or `test_sums_and_maxima.py`).
 2. Improve proof search in one of the Tier 1 Python modules and/or add proved lemmas to `lemma/bend/Lemmas.bend` or `lemma/bend/LoopLemmas.bend`.
-   - If you fixed it locally via `.lemma/prover/` (`lemma.propose_proof()`), run `python -m lemma.prover_overlay --diff` to export the patch.
+   - If you fixed it locally via `.lemma/prover/` (`lemma.propose_proof()`), run `lemma prover diff` to export the patch.
 3. Verify locally:
    ```bash
    python scripts/check_tier1_pr.py --base origin/main

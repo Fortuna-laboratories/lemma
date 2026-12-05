@@ -81,6 +81,8 @@ def install(fn, bound, kernel):
     """A function that keeps its loops runs as written, on the CPU interpreter. Nothing is
     verified here and nothing is asked of the LLM: its CUDA is the only candidate Lemma
     accepts, and CUDA is read only against a flat trace so far (`loops=False`)."""
+    if verify.CLI_HOOK is not None:
+        verify.CLI_HOOK.control(kernel, fn)
     if os.environ.get('LEMMA_DEVICE', 'auto') == 'gpu':
         # Lemma writes no CUDA of its own, so there is nothing to run on the GPU, and the
         # call does not move to the CPU quietly.

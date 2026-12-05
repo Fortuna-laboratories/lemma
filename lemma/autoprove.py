@@ -1,6 +1,7 @@
 """Generate Bend certificates directly from the two tensor IR programs."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 import os
 import re
@@ -146,7 +147,8 @@ class _Prover:
                 return result
             del self.helpers[checkpoint:]
         return (algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
-                or self.appended(left, right, axes))
+                or self.blocked(left, right, axes) or self.appended(left, right, axes)
+                or self.shifted_one(left, right, axes))
 
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):
@@ -270,51 +272,54 @@ class _Prover:
 
     def appended(self, left, right, axes):
         """`whole == part`, where `whole` is a sum of N terms from zero and `part` starts at
-        the sum of the first M of those terms and adds the n terms after them, N being
-        n + M. That is a kernel that adds up the rows before its tile, in one sum or tile
-        by tile, and then carries a total through the rows of its tile. The first M terms
-        and the n after them are one sum (`Lem.sum_append`), M terms taken b at a time are
-        one sum (`Lem.sum_split`), and a quotient by b times b plus the remainder is the
-        number itself (`qr_b`)."""
-        if isinstance(right, core.Sum) and right.init != core.ZERO:
-            whole, part, flipped = left, right, False
-        elif isinstance(left, core.Sum) and left.init != core.ZERO:
-            whole, part, flipped = right, left, True
-        else:
-            return None
-        if not (isinstance(whole, core.Sum) and whole.init == core.ZERO):
-            return None
-        em, j, r = self.emitter, whole.var, part.var
-        total, count = core.size_expr(whole.size), core.size_expr(part.size)
+        the sum of the first M of those terms (either as a sum's `init` or as `start + tail`)
+        and adds the n terms after them, N being n + M."""
+        candidates = []
+        for w_cand, p_cand, fl in ((left, right, False), (right, left, True)):
+            if not (isinstance(w_cand, core.Sum) and w_cand.init == core.ZERO):
+                continue
+            if isinstance(p_cand, core.Sum) and p_cand.init != core.ZERO:
+                candidates.append((w_cand, p_cand, p_cand.init, p_cand, None, fl))
+            elif isinstance(p_cand, core.Add):
+                if isinstance(p_cand.b, core.Sum) and p_cand.b.init == core.ZERO:
+                    candidates.append((w_cand, p_cand, p_cand.a, p_cand.b, "lr", fl))
+                if isinstance(p_cand.a, core.Sum) and p_cand.a.init == core.ZERO:
+                    candidates.append((w_cand, p_cand, p_cand.b, p_cand.a, "rl", fl))
+        for whole, part, start, tail_sum, from_add, flipped in candidates:
+            proof = self._try_appended(whole, part, start, tail_sum, from_add, axes)
+            if proof is not None:
+                if flipped:
+                    proof = f"Equal.sym(R, {self.render(whole)}, {self.render(part)}, {proof})"
+                return self.named(left, right, axes, proof)
+        return None
+
+    def _try_appended(self, whole, part, start, tail_sum, from_add, axes):
+        em, j, r = self.emitter, whole.var, tail_sum.var
+        total, count = core.size_expr(whole.size), core.size_expr(tail_sum.size)
 
         def at(i):
             return core.subst(whole.body, {j: i})
 
         zero = "~(c(0n))"
-        for offset in _offsets(part.body, r):
-            if part.body == at(IBin("+", offset, IVar(r))):
-                turned = False
-            elif part.body == at(IBin("+", IVar(r), offset)):
-                turned = True
-            else:
+        for offset in _offsets(tail_sum.body, r):
+            shifted = at(IBin("+", offset, IVar(r)))
+            body_eq = self._expr_index_eq(shifted, tail_sum.body)
+            if body_eq is None:
                 continue
             m, n = em.i(offset), em.i(count)
             sizes = self._quotient_and_remainder(count, offset, total)
             if sizes is None:
                 continue
-            # the first M terms: as `part` starts from them
             first = core.Sum(j, core.literal(offset), whole.body)
-            start = part.init
             f = f"~(+{j} => {self.render(whole.body)})"
             if start == first:
                 prefix = None
             else:
-                prefix = self._in_blocks(first, start, at, f) or self.body(first, start, axes)
+                prefix = self.body(first, start, axes) or self._split_and_match(first, start, at, f, axes)
                 if prefix is None:
                     continue
-            shifted = at(IBin("+", offset, IVar(r)))
             tail = f"P.sum(~R, ~add, {zero}, ~(+{r} => {self.render(shifted)}), {n})"
-            rest = self.render(core.Sum(r, part.size, part.body))
+            rest = self.render(core.Sum(r, tail_sum.size, tail_sum.body))
             w, t, i, p = self.render(whole), self.render(first), self.render(start), self.render(part)
             e1 = f"P.sum(~R, ~add, {zero}, {f}, Nat.add({n}, {m}))"
             steps = [(e1, f"Equal.sym(R, {e1}, {w}, Equal.cong(Nat, R, m => P.sum(~R, ~add, {zero}, {f}, m), "
@@ -322,53 +327,353 @@ class _Prover:
                      (f"add({t}, {tail})", f"Lem.sum_append(~R, ~add, {zero}, ~add_assoc, ~add_zero, {f}, {m}, {n})")]
             if prefix is not None:
                 steps.append((f"add({i}, {tail})", f"Equal.cong(R, R, u => add(u, {tail}), {t}, {i}, {prefix})"))
-            if turned:
-                k = "moved"
-                pointwise = (f"Equal.cong(Nat, R, {k} => {self.render(at(IVar(k)))}, Nat.add({m}, {r}), "
-                             f"Nat.add({r}, {m}), Lem.add_comm({m}, {r}))")
+            if body_eq != "{==}":
                 terms = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{r} => {self.render(shifted)}), "
-                         f"~(+{r} => {self.render(part.body)}), ~(+{r} => {pointwise}), {n})")
+                         f"~(+{r} => {self.render(tail_sum.body)}), ~(+{r} => {body_eq}), {n})")
                 steps.append((f"add({i}, {rest})", f"Equal.cong(R, R, u => add({i}, u), {tail}, {rest}, {terms})"))
-            steps.append((f"add({rest}, {i})", f"add_comm({i}, {rest})"))
-            init = (f"Lem.sum_init(~R, ~add, {zero}, ~add_assoc, ~add_comm, ~add_zero, "
-                    f"~(+{r} => {self.render(part.body)}), {n}, {i})")
-            steps.append((p, f"Equal.sym(R, {p}, add({rest}, {i}), {init})"))
+            if from_add == "rl":
+                steps.append((p, f"add_comm({i}, {rest})"))
+            elif from_add is None:
+                steps.append((f"add({rest}, {i})", f"add_comm({i}, {rest})"))
+                init = (f"Lem.sum_init(~R, ~add, {zero}, ~add_assoc, ~add_comm, ~add_zero, "
+                        f"~(+{r} => {self.render(tail_sum.body)}), {n}, {i})")
+                steps.append((p, f"Equal.sym(R, {p}, add({rest}, {i}), {init})"))
             here, proof = steps[0]
             for there, step in steps[1:]:
                 proof = f"Equal.trans(R, {w}, {here}, {there}, {proof}, {step})"
                 here = there
-            if flipped:
-                proof = f"Equal.sym(R, {w}, {p}, {proof})"
-            return self.named(left, right, axes, proof)
+            return proof
         return None
 
-    def _quotient_and_remainder(self, count, offset, total):
-        """A proof of {count + offset == total : Nat} where count is y % b, offset is
-        (y / b) * b and total is y; or None."""
-        if not (isinstance(count, IBin) and count.op == "%" and isinstance(count.b, IConst)):
+    def _split_and_match(self, first, start, at, f, axes):
+        """Split a block-sized sum `Sum(a * b, f)` into `Sum(a, Sum(b, f(c*b + r)))`, then
+        recursively prove that equal to a multi-level `start` (e.g. 2-level prefix or 3-deep blocks)."""
+        size = core.size_expr(first.size)
+        if not (isinstance(size, IBin) and size.op == "*"):
             return None
-        y, b = count.a, count.b
-        if y != total or offset != IBin("*", IBin("//", y, b), b) or f"qr_{b.value}" not in self.known:
+        if not (isinstance(start, core.Add) or (isinstance(start, core.Sum) and isinstance(start.body, core.Sum))):
             return None
+        a, b = size.a, size.b
+        j = first.var
+        inner_var = f"j{int(j[1:]) + 1}" if j.startswith("j") and j[1:].isdigit() else f"{j}_in"
+        inner = core.Sum(inner_var, core.literal(b), at(IBin("+", IBin("*", IVar(j), b), IVar(inner_var))))
+        split1 = core.Sum(j, core.literal(a), inner)
         em = self.emitter
-        n, m = em.i(count), em.i(offset)
-        return (f"Equal.trans(Nat, Nat.add({n}, {m}), Nat.add({m}, {n}), {em.i(total)}, "
-                f"Lem.add_comm({n}, {m}), qr_{b.value}({em.i(y)}))")
+        p_split = f"Lem.sum_split(~R, ~add, ~(c(0n)), ~add_assoc, ~add_zero, {f}, {em.i(a)}, {em.i(b)})"
+        p_rest = self.body(split1, start, axes)
+        if p_rest is None:
+            return None
+        return f"Equal.trans(R, {self.render(first)}, {self.render(split1)}, {self.render(start)}, {p_split}, {p_rest})"
 
-    def _in_blocks(self, first, start, at, f):
-        """A proof of {first == start : R} where `first` is one sum over a * b terms and
-        `start` adds the same terms b at a time, a being any number; or None."""
-        inner = start.body if isinstance(start, core.Sum) else None
-        if not (isinstance(inner, core.Sum) and start.init == core.ZERO and inner.init == core.ZERO
-                and isinstance(inner.size, int)):
-            return None
-        a, b = core.size_expr(start.size), IConst(inner.size)
-        if core.size_expr(first.size) != IBin("*", a, b):
-            return None
-        if inner.body != at(IBin("+", IBin("*", IVar(start.var), b), IVar(inner.var))):
+    def blocked(self, left, right, axes):
+        """`whole == nested`, where `whole` is one sum from zero and `nested` is a double sum
+        from zero over blocks (direct, size-commuted, factored via `sz_*` / `mul_distrib_r`,
+        or loop-swapped via `Lem.sum_swap`)."""
+        for whole, nested, flipped in ((left, right, False), (right, left, True)):
+            if not (isinstance(whole, core.Sum) and whole.init == core.ZERO
+                    and isinstance(nested, core.Sum) and nested.init == core.ZERO
+                    and isinstance(nested.body, core.Sum) and nested.body.init == core.ZERO):
+                continue
+            proof = self._try_blocked(whole, nested, axes)
+            if proof is not None:
+                if flipped:
+                    proof = f"Equal.sym(R, {self.render(whole)}, {self.render(nested)}, {proof})"
+                return self.named(left, right, axes, proof)
+        return None
+
+    def _try_blocked(self, whole, nested, axes):
+        em, j = self.emitter, whole.var
+        inner = nested.body
+        o, i = nested.var, inner.var
+        N = core.size_expr(whole.size)
+        a, b = core.size_expr(nested.size), core.size_expr(inner.size)
+        zero = "~(c(0n))"
+        wb = whole.body
+        if (isinstance(wb, core.Reduction) and wb.var in (o, i)
+                and isinstance(inner.body, core.Reduction) and inner.body.var not in (o, i, j)):
+            nv = inner.body.var
+            wb = replace(wb, var=nv, body=core.subst(wb.body, {wb.var: IVar(nv)}))
+        f = f"~(+{j} => {self.render(wb)})"
+
+        def at(idx):
+            return core.subst(wb, {j: idx})
+
+        # Path A: direct sum_split(a, b) where N == a * b (possibly via mul_comm / sz_* / mul_distrib_r)
+        size_eq = _nat_eq(em, N, IBin("*", a, b), self.known)
+        if size_eq is not None:
+            expected = at(IBin("+", IBin("*", IVar(o), b), IVar(i)))
+            inner_eq = self._expr_index_eq(expected, inner.body)
+            if inner_eq is not None:
+                a_s, b_s = em.i(a), em.i(b)
+                w_s = self.render(whole)
+                e1 = f"P.sum(~R, ~add, {zero}, {f}, Nat.mul({a_s}, {b_s}))"
+                split_term = core.Sum(o, nested.size, core.Sum(i, inner.size, expected))
+                e2 = self.render(split_term)
+                steps = []
+                if size_eq != "{==}":
+                    steps.append((e1, f"Equal.cong(Nat, R, m => P.sum(~R, ~add, {zero}, {f}, m), {em.i(N)}, Nat.mul({a_s}, {b_s}), {size_eq})"))
+                steps.append((e2, f"Lem.sum_split(~R, ~add, {zero}, ~add_assoc, ~add_zero, {f}, {a_s}, {b_s})"))
+                if inner_eq != "{==}":
+                    e3 = self.render(nested)
+                    in_cong = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{i} => {self.render(expected)}), "
+                               f"~(+{i} => {self.render(inner.body)}), ~(+{i} => {inner_eq}), {b_s})")
+                    out_cong = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{o} => {self.render(split_term.body)}), "
+                                f"~(+{o} => {self.render(inner)}), ~(+{o} => {in_cong}), {a_s})")
+                    steps.append((e3, out_cong))
+                here, proof = steps[0]
+                for there, step in steps[1:]:
+                    proof = f"Equal.trans(R, {w_s}, {here}, {there}, {proof}, {step})"
+                    here = there
+                return proof
+
+        # Path B: swapped sums — N == b * a, sum_split(b, a) then Lem.sum_swap(b, a)
+        size_eq_sw = _nat_eq(em, N, IBin("*", b, a), self.known)
+        if size_eq_sw is not None:
+            expected_sw = at(IBin("+", IBin("*", IVar(i), a), IVar(o)))
+            inner_eq_sw = self._expr_index_eq(expected_sw, inner.body)
+            if inner_eq_sw is not None:
+                a_s, b_s = em.i(a), em.i(b)
+                w_s = self.render(whole)
+                e1 = f"P.sum(~R, ~add, {zero}, {f}, Nat.mul({b_s}, {a_s}))"
+                pre_swap = core.Sum(i, inner.size, core.Sum(o, nested.size, expected_sw))
+                post_swap = core.Sum(o, nested.size, core.Sum(i, inner.size, expected_sw))
+                e2, e3 = self.render(pre_swap), self.render(post_swap)
+                g_lam = f"~(+{i} => +{o} => {self.render(expected_sw)})"
+                steps = []
+                if size_eq_sw != "{==}":
+                    steps.append((e1, f"Equal.cong(Nat, R, m => P.sum(~R, ~add, {zero}, {f}, m), {em.i(N)}, Nat.mul({b_s}, {a_s}), {size_eq_sw})"))
+                steps.append((e2, f"Lem.sum_split(~R, ~add, {zero}, ~add_assoc, ~add_zero, {f}, {b_s}, {a_s})"))
+                steps.append((e3, f"Lem.sum_swap(~R, ~add, {zero}, ~add_assoc, ~add_comm, ~add_zero, {g_lam}, {b_s}, {a_s})"))
+                if inner_eq_sw != "{==}":
+                    e4 = self.render(nested)
+                    in_cong = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{i} => {self.render(expected_sw)}), "
+                               f"~(+{i} => {self.render(inner.body)}), ~(+{i} => {inner_eq_sw}), {b_s})")
+                    out_cong = (f"Lem.sum_cong(~R, ~add, {zero}, ~(+{o} => {self.render(post_swap.body)}), "
+                                f"~(+{o} => {self.render(inner)}), ~(+{o} => {in_cong}), {a_s})")
+                    steps.append((e4, out_cong))
+                here, proof = steps[0]
+                for there, step in steps[1:]:
+                    proof = f"Equal.trans(R, {w_s}, {here}, {there}, {proof}, {step})"
+                    here = there
+                return proof
+        return None
+
+    def _expr_index_eq(self, lhs, rhs):
+        """Proof of {lhs == rhs : R} when both expressions have identical structure and differ
+        only in index expressions provably equal by `_nat_eq`; or None."""
+        if lhs == rhs:
+            return "{==}"
+        if type(lhs) is not type(rhs):
             return None
         em = self.emitter
-        return f"Lem.sum_split(~R, ~add, ~(c(0n)), ~add_assoc, ~add_zero, {f}, {em.i(a)}, {em.i(b)})"
+        if isinstance(lhs, core.Read):
+            if lhs.tensor != rhs.tensor or len(lhs.idx) != len(rhs.idx):
+                return None
+            cur, proof = lhs, None
+            for ax in range(len(lhs.idx)):
+                if cur.idx[ax] == rhs.idx[ax]:
+                    continue
+                p_idx = _nat_eq(em, cur.idx[ax], rhs.idx[ax], self.known)
+                if p_idx is None:
+                    return None
+                hole = core.Read(cur.tensor, cur.idx[:ax] + (IVar("u"),) + cur.idx[ax + 1:])
+                dest = core.Read(cur.tensor, cur.idx[:ax] + (rhs.idx[ax],) + cur.idx[ax + 1:])
+                step = f"Equal.cong(Nat, R, u => {self.render(hole)}, {em.i(cur.idx[ax])}, {em.i(rhs.idx[ax])}, {p_idx})"
+                proof = step if proof is None else (
+                    f"Equal.trans(R, {self.render(lhs)}, {self.render(cur)}, {self.render(dest)}, {proof}, {step})"
+                )
+                cur = dest
+            return proof or "{==}"
+        if isinstance(lhs, core.Reduction):
+            if lhs.var != rhs.var or lhs.size != rhs.size:
+                return None
+            p_init = self._expr_index_eq(lhs.init, rhs.init)
+            p_body = self._expr_index_eq(lhs.body, rhs.body)
+            if p_init is None or p_body is None:
+                return None
+            comb = em.combine(lhs)
+            sz = em.i(core.size_expr(lhs.size))
+            if p_init == "{==}":
+                return (f"Lem.sum_cong(~R, ~{comb}, ~({self.render(lhs.init)}), ~(+{lhs.var} => {self.render(lhs.body)}), "
+                        f"~(+{lhs.var} => {self.render(rhs.body)}), ~(+{lhs.var} => {p_body}), {sz})")
+            return (f"Lem.sum_ext(~R, ~{comb}, ~({self.render(lhs.init)}), ~({self.render(rhs.init)}), "
+                    f"~(+{lhs.var} => {self.render(lhs.body)}), ~(+{lhs.var} => {self.render(rhs.body)}), "
+                    f"~({p_init}), ~(+{lhs.var} => {p_body}), {sz})")
+        if isinstance(lhs, core.Fn) and lhs.name != rhs.name:
+            return None
+        if isinstance(lhs, core.Select) and (lhs.i, lhs.j) != (rhs.i, rhs.j):
+            return None
+        if isinstance(lhs, (core.Neg, core.Fn)):
+            p = self._expr_index_eq(lhs.a, rhs.a)
+            if p is None:
+                return None
+            return f"Equal.cong(R, R, u => {em.operation(lhs, 'u')}, {self.render(lhs.a)}, {self.render(rhs.a)}, {p})"
+        if isinstance(lhs, (core.Add, core.Mul, core.Select)):
+            pa = self._expr_index_eq(lhs.a, rhs.a)
+            pb = self._expr_index_eq(lhs.b, rhs.b)
+            if pa is None or pb is None:
+                return None
+            mid = replace(lhs, a=rhs.a)
+            sa = None if pa == "{==}" else f"Equal.cong(R, R, u => {em.operation(lhs, 'u', self.render(lhs.b))}, {self.render(lhs.a)}, {self.render(rhs.a)}, {pa})"
+            sb = None if pb == "{==}" else f"Equal.cong(R, R, u => {em.operation(lhs, self.render(rhs.a), 'u')}, {self.render(lhs.b)}, {self.render(rhs.b)}, {pb})"
+            if sa is None:
+                return sb or "{==}"
+            if sb is None:
+                return sa
+            return f"Equal.trans(R, {self.render(lhs)}, {self.render(mid)}, {self.render(rhs)}, {sa}, {sb})"
+        return None
+
+    def shifted_one(self, left, right, axes):
+        """A reduction starting one term later than another (`Lem.sum_shift_one`):
+        `P.sum(combine, init_l, r => f(r + 1), m) == P.sum(combine, init_r, j => f(j), n)`
+        where `1 + m == n` and `combine(init_r, f(0)) == init_l`."""
+        if not (isinstance(left, core.Reduction) and type(left) is type(right)):
+            return None
+        for shifted, whole, flipped in ((left, right, False), (right, left, True)):
+            proof = self._try_shift_one(shifted, whole, axes)
+            if proof is not None:
+                if flipped:
+                    proof = f"Equal.sym(R, {self.render(shifted)}, {self.render(whole)}, {proof})"
+                return self.named(left, right, axes, proof)
+        return None
+
+    def _try_shift_one(self, shifted, whole, axes):
+        if "lit_1" not in self.known:
+            return None
+        em, j, r = self.emitter, whole.var, shifted.var
+        sl, sr = core.size_expr(shifted.size), core.size_expr(whole.size)
+        sl_s, sr_s = em.i(sl), em.i(sr)
+        n1 = em.i(IConst(1))
+        if sr == IBin("+", sl, IConst(1)):
+            to_1n = f"Equal.cong(Nat, Nat, u => Nat.add({sl_s}, u), {n1}, 1n, lit_1)"
+            sr_to_succ = f"Equal.trans(Nat, {sr_s}, Nat.add({sl_s}, 1n), 1n+{sl_s}, {to_1n}, Lem.add_one_r({sl_s}))"
+            size_eq = f"Equal.sym(Nat, {sr_s}, 1n+{sl_s}, {sr_to_succ})"
+        elif sr == IBin("+", IConst(1), sl):
+            sr_to_succ = f"Equal.cong(Nat, Nat, u => Nat.add(u, {sl_s}), {n1}, 1n, lit_1)"
+            size_eq = f"Equal.sym(Nat, {sr_s}, 1n+{sl_s}, {sr_to_succ})"
+        elif isinstance(sl, IConst) and isinstance(sr, IConst) and sr.value == sl.value + 1:
+            if sl.value == 0:
+                size_eq = f"Equal.sym(Nat, {sr_s}, 1n, lit_1)"
+            elif f"lit_{sl.value}" in self.known and f"lit_{sr.value}" in self.known:
+                step1 = f"Equal.cong(Nat, Nat, u => 1n+u, {sl_s}, {sl.value}n, lit_{sl.value})"
+                step2 = f"Equal.sym(Nat, {sr_s}, {sr.value}n, lit_{sr.value})"
+                size_eq = f"Equal.trans(Nat, 1n+{sl_s}, {sr.value}n, {sr_s}, {step1}, {step2})"
+            else:
+                return None
+        else:
+            return None
+
+        def at(i):
+            return core.subst(whole.body, {j: i})
+
+        if shifted.body == at(IBin("+", IVar(r), IConst(1))):
+            idx_l = f"Nat.add({r}, {n1})"
+            idx_eq = (f"Equal.trans(Nat, {idx_l}, Nat.add({r}, 1n), 1n+{r}, "
+                      f"Equal.cong(Nat, Nat, u => Nat.add({r}, u), {n1}, 1n, lit_1), Lem.add_one_r({r}))")
+        elif shifted.body == at(IBin("+", IConst(1), IVar(r))):
+            idx_l = f"Nat.add({n1}, {r})"
+            idx_eq = f"Equal.cong(Nat, Nat, u => Nat.add(u, {r}), {n1}, 1n, lit_1)"
+        else:
+            return None
+
+        f0 = at(IConst(0))
+        f0_s = self.render(f0)
+        init_l_s, init_r_s = self.render(shifted.init), self.render(whole.init)
+        if isinstance(whole, core.Sum):
+            base = self.body(core.Add(whole.init, f0), shifted.init, axes)
+            if base is None:
+                f0_c = core.map_index(f0, _computed)
+                init_l_c = core.map_index(shifted.init, _computed)
+                base = self.body(core.Add(whole.init, f0_c), init_l_c, axes)
+            if base is None:
+                return None
+        elif isinstance(whole, core.Max):
+            idem = (f"Lem.max_idem(~R, ~add, ~mul, ~neg, ~fn, ~(c(0n)), ~add_assoc, ~add_comm, "
+                    f"~add_zero, ~add_neg, ~mul_comm, ~distrib, ~relu_step, {f0_s})")
+            if whole.init == f0 and shifted.init == f0:
+                base = idem
+            else:
+                f0_c = core.map_index(f0, _computed)
+                init_r_c = core.map_index(whole.init, _computed)
+                init_l_c = core.map_index(shifted.init, _computed)
+                pr = "{==}" if init_r_c == f0_c else self.body(whole.init, f0, axes)
+                pl = "{==}" if f0_c == init_l_c else self.body(f0, shifted.init, axes)
+                if pr is None or pl is None:
+                    return None
+                c_rf = f"add({f0_s}, fn(4n, add({init_r_s}, neg({f0_s}))))"
+                c_ff = f"add({f0_s}, fn(4n, add({f0_s}, neg({f0_s}))))"
+                s1 = f"Equal.cong(R, R, u => add({f0_s}, fn(4n, add(u, neg({f0_s})))), {init_r_s}, {f0_s}, {pr})"
+                base = (f"Equal.trans(R, {c_rf}, {c_ff}, {init_l_s}, {s1}, "
+                        f"Equal.trans(R, {c_ff}, {f0_s}, {init_l_s}, {idem}, {pl}))")
+        else:
+            return None
+
+        comb = em.combine(whole)
+        k = "moved"
+        f_body_k = self.render(at(IVar(k)))
+        f_lam = f"(+{k} => {f_body_k})"
+        e0 = self.render(shifted)
+        e1 = f"P.sum(~R, ~{comb}, ~({init_l_s}), ~(+{r} => ({f_lam})(1n+{r})), {sl_s})"
+        e2 = f"P.sum(~R, ~{comb}, ~({init_r_s}), ~{f_lam}, 1n+{sl_s})"
+        e3 = self.render(whole)
+        pointwise = f"Equal.cong(Nat, R, {k} => {f_body_k}, {idx_l}, 1n+{r}, {idx_eq})"
+        p1 = (f"Lem.sum_cong(~R, ~{comb}, ~({init_l_s}), ~(+{r} => {self.render(shifted.body)}), "
+              f"~(+{r} => ({f_lam})(1n+{r})), ~(+{r} => {pointwise}), {sl_s})")
+        p2 = f"Lem.sum_shift_one(~R, ~{comb}, ~({init_l_s}), ~({init_r_s}), ~{f_lam}, ~({base}), {sl_s})"
+        p3 = f"Equal.cong(Nat, R, m => P.sum(~R, ~{comb}, ~({init_r_s}), ~{f_lam}, m), 1n+{sl_s}, {sr_s}, {size_eq})"
+        return f"Equal.trans(R, {e0}, {e1}, {e3}, {p1}, Equal.trans(R, {e1}, {e2}, {e3}, {p2}, {p3}))"
+
+    def _quotient_and_remainder(self, count, offset, total):
+        """A proof of {count + offset == total : Nat} by repeatedly collapsing matching
+        `(y // b) * b` + `y % b == y` pairs (`qr_b`) up to addition AC."""
+        em = self.emitter
+        cur_expr = IBin("+", count, offset)
+        cur_leaves = _nat_add_leaves(cur_expr)
+        proof = None
+        start_s = em.i(cur_expr)
+        while True:
+            found = None
+            for idx_rem, t in enumerate(cur_leaves):
+                if isinstance(t, IBin) and t.op == "%" and isinstance(t.b, IConst) and f"qr_{t.b.value}" in self.known:
+                    qb = IBin("*", IBin("//", t.a, t.b), t.b)
+                    for idx_qb, u in enumerate(cur_leaves):
+                        if idx_qb != idx_rem and u == qb:
+                            found = (idx_qb, idx_rem, t.a, t.b, qb, t)
+                            break
+                if found is not None:
+                    break
+            if found is None:
+                break
+            idx_qb, idx_rem, y, b, qb, rem = found
+            rest = [x for k, x in enumerate(cur_leaves) if k not in (idx_qb, idx_rem)]
+            pair = IBin("+", qb, rem)
+            reordered = pair if not rest else _build_add([pair, *rest])
+            reduced = y if not rest else _build_add([y, *rest])
+            p_ac = _nat_add_eq(em, cur_expr, reordered)
+            if p_ac is None:
+                return None
+            qr = f"qr_{b.value}({em.i(y)})"
+            if not rest:
+                p_qr = qr
+            else:
+                rest_s = em.i(_build_add(rest))
+                p_qr = f"Equal.cong(Nat, Nat, u => Nat.add(u, {rest_s}), {em.i(pair)}, {em.i(y)}, {qr})"
+            step = p_qr if p_ac == "{==}" else (
+                f"Equal.trans(Nat, {em.i(cur_expr)}, {em.i(reordered)}, {em.i(reduced)}, {p_ac}, {p_qr})"
+            )
+            proof = step if proof is None else (
+                f"Equal.trans(Nat, {start_s}, {em.i(cur_expr)}, {em.i(reduced)}, {proof}, {step})"
+            )
+            cur_expr = reduced
+            cur_leaves = _nat_add_leaves(cur_expr)
+        if proof is None:
+            return None
+        p_end = _nat_add_eq(em, cur_expr, total)
+        if p_end is None:
+            return None
+        if p_end == "{==}":
+            return proof
+        return f"Equal.trans(Nat, {start_s}, {em.i(cur_expr)}, {em.i(total)}, {proof}, {p_end})"
 
     # -- remainders that are no-ops where they are read -------------------------------------
 
@@ -716,8 +1021,203 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     return "\n".join(header + prover.helpers + definitions)
 
 
+def _nat_add_leaves(e) -> list:
+    if isinstance(e, IBin) and e.op == "+":
+        return _nat_add_leaves(e.a) + _nat_add_leaves(e.b)
+    return [e]
+
+
+def _build_add(leaves: list):
+    """Build a right-nested `IBin('+', ...)` tree matching `_right_str`."""
+    out = leaves[-1]
+    for item in reversed(leaves[:-1]):
+        out = IBin("+", item, out)
+    return out
+
+
+def _right_str(strs: list[str]) -> str:
+    out = strs[-1]
+    for s in reversed(strs[:-1]):
+        out = f"Nat.add({s}, {out})"
+    return out
+
+
+def _nat_trans(a: str, b: str, c: str, p1: str | None, p2: str | None) -> str | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    return f"Equal.trans(Nat, {a}, {b}, {c}, {p1}, {p2})"
+
+
+def _nat_to_right(em, e) -> tuple[list, str | None]:
+    """Flatten `e` into a right-nested `Nat.add` spine, returning `(leaves, proof)`."""
+    if not (isinstance(e, IBin) and e.op == "+"):
+        return [e], None
+    la, pa = _nat_to_right(em, e.a)
+    lb, pb = _nat_to_right(em, e.b)
+    sa_orig, sb_orig = em.i(e.a), em.i(e.b)
+    sa_list = [em.i(x) for x in la]
+    sb_list = [em.i(x) for x in lb]
+    ra, rb = _right_str(sa_list), _right_str(sb_list)
+    start = f"Nat.add({sa_orig}, {sb_orig})"
+    cur, p = start, None
+    if pa is not None:
+        nxt = f"Nat.add({ra}, {sb_orig})"
+        step = f"Equal.cong(Nat, Nat, u => Nat.add(u, {sb_orig}), {sa_orig}, {ra}, {pa})"
+        p = _nat_trans(start, cur, nxt, p, step)
+        cur = nxt
+    if pb is not None:
+        nxt = f"Nat.add({ra}, {rb})"
+        step = f"Equal.cong(Nat, Nat, u => Nat.add({ra}, u), {sb_orig}, {rb}, {pb})"
+        p = _nat_trans(start, cur, nxt, p, step)
+        cur = nxt
+
+    def assoc_append(xs: list[str]) -> str | None:
+        if len(xs) == 1:
+            return None
+        head, tail = xs[0], xs[1:]
+        r_tail = _right_str(tail)
+        r_app = _right_str(tail + sb_list)
+        s1 = f"Lem.add_assoc_nat({head}, {r_tail}, {rb})"
+        s2 = assoc_append(tail)
+        if s2 is None:
+            return s1
+        mid = f"Nat.add({head}, Nat.add({r_tail}, {rb}))"
+        end = f"Nat.add({head}, {r_app})"
+        lift = f"Equal.cong(Nat, Nat, u => Nat.add({head}, u), Nat.add({r_tail}, {rb}), {r_app}, {s2})"
+        return f"Equal.trans(Nat, Nat.add(Nat.add({head}, {r_tail}), {rb}), {mid}, {end}, {s1}, {lift})"
+
+    p_app = assoc_append(sa_list)
+    final_s = _right_str(sa_list + sb_list)
+    p = _nat_trans(start, cur, final_s, p, p_app)
+    return la + lb, p
+
+
+def _nat_swap_adj(strs: list[str], idx: int) -> str:
+    """Proof of `{_right_str(strs) == _right_str(swapped_at_idx) : Nat}`."""
+    if idx == 0:
+        x, y = strs[0], strs[1]
+        if len(strs) == 2:
+            return f"Lem.add_comm({x}, {y})"
+        rest = _right_str(strs[2:])
+        t0 = f"Nat.add({x}, Nat.add({y}, {rest}))"
+        t1 = f"Nat.add(Nat.add({x}, {y}), {rest})"
+        t2 = f"Nat.add(Nat.add({y}, {x}), {rest})"
+        t3 = f"Nat.add({y}, Nat.add({x}, {rest}))"
+        s1 = f"Equal.sym(Nat, {t1}, {t0}, Lem.add_assoc_nat({x}, {y}, {rest}))"
+        s2 = f"Equal.cong(Nat, Nat, u => Nat.add(u, {rest}), Nat.add({x}, {y}), Nat.add({y}, {x}), Lem.add_comm({x}, {y}))"
+        s3 = f"Lem.add_assoc_nat({y}, {x}, {rest})"
+        return f"Equal.trans(Nat, {t0}, {t1}, {t3}, {s1}, Equal.trans(Nat, {t1}, {t2}, {t3}, {s2}, {s3}))"
+    sub = _nat_swap_adj(strs[1:], idx - 1)
+    swapped_tail = list(strs[1:])
+    swapped_tail[idx - 1], swapped_tail[idx] = swapped_tail[idx], swapped_tail[idx - 1]
+    return f"Equal.cong(Nat, Nat, u => Nat.add({strs[0]}, u), {_right_str(strs[1:])}, {_right_str(swapped_tail)}, {sub})"
+
+
+def _nat_add_eq(em, lhs, rhs) -> str | None:
+    """Prove `{em.i(lhs) == em.i(rhs) : Nat}` by `Nat.add` associativity and commutativity."""
+    if lhs == rhs:
+        return "{==}"
+    la, pa = _nat_to_right(em, lhs)
+    lb, pb = _nat_to_right(em, rhs)
+    if Counter(la) != Counter(lb):
+        return None
+    cur = list(la)
+    cur_strs = [em.i(x) for x in cur]
+    start_r = _right_str(cur_strs)
+    cur_r, p_mid = start_r, None
+    for target_pos, want in enumerate(lb):
+        j = cur.index(want, target_pos)
+        while j > target_pos:
+            step = _nat_swap_adj(cur_strs, j - 1)
+            cur[j - 1], cur[j] = cur[j], cur[j - 1]
+            cur_strs[j - 1], cur_strs[j] = cur_strs[j], cur_strs[j - 1]
+            nxt_r = _right_str(cur_strs)
+            p_mid = _nat_trans(start_r, cur_r, nxt_r, p_mid, step)
+            cur_r = nxt_r
+            j -= 1
+    end_r = _right_str([em.i(x) for x in lb])
+    p_back = None if pb is None else f"Equal.sym(Nat, {em.i(rhs)}, {end_r}, {pb})"
+    out = _nat_trans(em.i(lhs), start_r, end_r, pa, p_mid)
+    out = _nat_trans(em.i(lhs), end_r, em.i(rhs), out, p_back)
+    return out or "{==}"
+
+
+def _nat_eq(em, lhs, rhs, known: set[str], depth: int = 0) -> str | None:
+    """Prove `{em.i(lhs) == em.i(rhs) : Nat}` using `Nat.add` AC, `mul_comm_nat`,
+    `mul_assoc_nat`, `mul_distrib_r`, and `sz_*` size-factor hypotheses."""
+    if depth > 6:
+        return None
+    if lhs == rhs:
+        return "{==}"
+    p_ac = _nat_add_eq(em, lhs, rhs)
+    if p_ac is not None:
+        return p_ac
+    # Size factor axiom: c == x * y or x * y == c
+    if isinstance(lhs, IConst) and isinstance(rhs, IBin) and rhs.op == "*" and isinstance(rhs.a, IConst) and isinstance(rhs.b, IConst):
+        key = f"sz_{lhs.value}_{rhs.a.value}_{rhs.b.value}"
+        if key in known:
+            return key
+    if isinstance(rhs, IConst) and isinstance(lhs, IBin) and lhs.op == "*" and isinstance(lhs.a, IConst) and isinstance(lhs.b, IConst):
+        key = f"sz_{rhs.value}_{lhs.a.value}_{lhs.b.value}"
+        if key in known:
+            return f"Equal.sym(Nat, {em.i(rhs)}, {em.i(lhs)}, {key})"
+    # Right-distributivity: (p + q) * b == p * b + q * b (either direction)
+    if isinstance(lhs, IBin) and lhs.op == "*" and isinstance(lhs.a, IBin) and lhs.a.op == "+":
+        expanded = IBin("+", IBin("*", lhs.a.a, lhs.b), IBin("*", lhs.a.b, lhs.b))
+        p_rest = _nat_eq(em, expanded, rhs, known, depth + 1)
+        if p_rest is not None:
+            p_dist = f"Lem.mul_distrib_r({em.i(lhs.a.a)}, {em.i(lhs.a.b)}, {em.i(lhs.b)})"
+            return p_dist if p_rest == "{==}" else (
+                f"Equal.trans(Nat, {em.i(lhs)}, {em.i(expanded)}, {em.i(rhs)}, {p_dist}, {p_rest})"
+            )
+    if isinstance(rhs, IBin) and rhs.op == "*" and isinstance(rhs.a, IBin) and rhs.a.op == "+":
+        rev = _nat_eq(em, rhs, lhs, known, depth + 1)
+        if rev is not None:
+            return f"Equal.sym(Nat, {em.i(rhs)}, {em.i(lhs)}, {rev})"
+    # Associativity on product: (p * q) * r == p * (q * r) (either direction)
+    if isinstance(lhs, IBin) and lhs.op == "*" and isinstance(lhs.a, IBin) and lhs.a.op == "*":
+        reassoc = IBin("*", lhs.a.a, IBin("*", lhs.a.b, lhs.b))
+        p_rest = _nat_eq(em, reassoc, rhs, known, depth + 1)
+        if p_rest is not None:
+            p_asc = f"Lem.mul_assoc_nat({em.i(lhs.a.a)}, {em.i(lhs.a.b)}, {em.i(lhs.b)})"
+            return p_asc if p_rest == "{==}" else (
+                f"Equal.trans(Nat, {em.i(lhs)}, {em.i(reassoc)}, {em.i(rhs)}, {p_asc}, {p_rest})"
+            )
+    if isinstance(rhs, IBin) and rhs.op == "*" and isinstance(rhs.a, IBin) and rhs.a.op == "*":
+        rev = _nat_eq(em, rhs, lhs, known, depth + 1)
+        if rev is not None:
+            return f"Equal.sym(Nat, {em.i(rhs)}, {em.i(lhs)}, {rev})"
+    # Structural congruence + commutativity for `+` and `*`
+    if isinstance(lhs, IBin) and isinstance(rhs, IBin) and lhs.op == rhs.op and lhs.op in ("+", "*"):
+        fn = "Nat.add" if lhs.op == "+" else "Nat.mul"
+        comm = "Lem.add_comm" if lhs.op == "+" else "Lem.mul_comm_nat"
+        # Direct order
+        pa = _nat_eq(em, lhs.a, rhs.a, known, depth + 1)
+        pb = _nat_eq(em, lhs.b, rhs.b, known, depth + 1)
+        if pa is not None and pb is not None:
+            sa, sb, ra, rb = em.i(lhs.a), em.i(lhs.b), em.i(rhs.a), em.i(rhs.b)
+            s1 = None if pa == "{==}" else f"Equal.cong(Nat, Nat, u => {fn}(u, {sb}), {sa}, {ra}, {pa})"
+            s2 = None if pb == "{==}" else f"Equal.cong(Nat, Nat, u => {fn}({ra}, u), {sb}, {rb}, {pb})"
+            return _nat_trans(em.i(lhs), f"{fn}({ra}, {sb})", em.i(rhs), s1, s2) or "{==}"
+        # Swapped order
+        pa = _nat_eq(em, lhs.a, rhs.b, known, depth + 1)
+        pb = _nat_eq(em, lhs.b, rhs.a, known, depth + 1)
+        if pa is not None and pb is not None:
+            sa, sb, ra, rb = em.i(lhs.a), em.i(lhs.b), em.i(rhs.a), em.i(rhs.b)
+            sw = f"{comm}({sa}, {sb})"
+            mid0 = f"{fn}({sb}, {sa})"
+            mid1 = f"{fn}({ra}, {sa})"
+            s1 = None if pb == "{==}" else f"Equal.cong(Nat, Nat, u => {fn}(u, {sa}), {sb}, {ra}, {pb})"
+            s2 = None if pa == "{==}" else f"Equal.cong(Nat, Nat, u => {fn}({ra}, u), {sa}, {rb}, {pa})"
+            tail = _nat_trans(mid0, mid1, em.i(rhs), s1, s2)
+            return _nat_trans(em.i(lhs), mid0, em.i(rhs), sw, tail)
+    return None
+
+
 def _offsets(x, var) -> list:
-    """Every index expression m that `x` reads at `m + var` or `var + m`, m not mentioning var."""
+    """Every index expression m that `x` reads at `m + var` (up to `+` AC), m not mentioning var."""
     found: list = []
 
     def mentions(i):
@@ -732,6 +1232,14 @@ def _offsets(x, var) -> list:
     def walk(i):
         if isinstance(i, IBin):
             if i.op == "+":
+                leaves = _nat_add_leaves(i)
+                if IVar(var) in leaves:
+                    idx = leaves.index(IVar(var))
+                    others = [t for k, t in enumerate(leaves) if k != idx]
+                    if others and not any(mentions(t) for t in others):
+                        other = _build_add(others)
+                        if other not in found:
+                            found.append(other)
                 for mine, other in ((i.a, i.b), (i.b, i.a)):
                     if mine == IVar(var) and not mentions(other) and other not in found:
                         found.append(other)

@@ -307,7 +307,7 @@ def test_pi_workspace_propose_proof_flow_and_guided_messages(tmp_path, monkeypat
         assert ok_pass, msg_pass
         assert "PASS." in msg_pass
         assert "checked by Bend against the stock claim" in msg_pass
-        assert "prover_overlay --diff" in msg_pass
+        assert "lemma prover diff" in msg_pass
         assert "Tier 1 PR" in msg_pass
         seen["pass"] = msg_pass
 

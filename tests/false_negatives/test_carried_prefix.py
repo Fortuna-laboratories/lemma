@@ -8,7 +8,7 @@ of the next b (`autoprove.appended`). The first is the shape that is fast on lon
 sequences: a prefix per tile, then a total carried inside the tile.
 
 The third starts its sum at the first term and adds the rest, with a bound that depends
-on the thread. It is still not proved.
+on the thread (`autoprove.shifted_one`, `Lemmas.sum_shift_one`).
 
 The kernels are pi's, as it wrote them. They are read and checked on the CPU only.
 """
@@ -88,10 +88,7 @@ def test_the_text_computes_the_cumulative_sum(what, spec):
         np.testing.assert_allclose(got[name], want[name], rtol=1e-4, atol=1e-4)
 
 
-UNPROVED = pytest.mark.xfail(strict=True, reason="a sum that starts from its first term, with a varying bound")
-
-
-@pytest.mark.parametrize("what", [pytest.param(w, marks=UNPROVED) if "first term" in w else w for w in TEXTS])
+@pytest.mark.parametrize("what", TEXTS)
 def test_the_text_is_proved(what, spec, monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     candidate, _ = kernels.lift(TEXTS[what], spec)

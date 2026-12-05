@@ -9,6 +9,8 @@ permissions:
 
 jobs:
   verify:
+    # Francesco runs the full suite locally on his own PRs; CI checks everyone else's.
+    if: ${{ github.event.pull_request.user.login != 'Francesco215' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

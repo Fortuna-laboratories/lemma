@@ -3,9 +3,7 @@ import os
 from pathlib import Path
 import pickle
 import shlex
-import statistics
 import sys
-import time
 
 from . import cuda, gpu, kernels, llm, prove, prover_overlay, verify
 
@@ -46,8 +44,10 @@ def propose(directory, options, fn, kernel, refused=None):
     if workspace:
         prompt += f"""
 Read function.py for context and spec.lm for the equations.
-Edit candidate.cu and call check_kernel() to check a snapshot. For standalone profiling,
-{shlex.quote(sys.executable)} check.py runs the same check in this directory.
+Edit candidate.cu and call check_kernel() to check a snapshot. check_kernel proves it and
+does not time it. To measure a version, run a profiler (ncu or nsys) on
+{shlex.quote(sys.executable)} check.py, which runs the same check in this directory and
+launches a proved candidate.cu once on the GPU.
 """
     else:
         prompt += f"\nPython function:\n{source}\n\nspec.lm:\n{spec.text()}\n"
@@ -60,7 +60,7 @@ Edit candidate.cu and call check_kernel() to check a snapshot. For standalone pr
         device = cp.cuda.Device()
         props = cp.cuda.runtime.getDeviceProperties(device.id)
         prompt += f"Target: {props['name']} (SM {device.compute_capability}, {props['multiProcessorCount']} SMs).\n"
-    prompt += "Optimize latency. check_kernel reports each passing version's latency on the target device: compare them.\n"
+    prompt += "Optimize latency. check_kernel does not time kernels: measure them with a profiler.\n"
     def propose_proof_tool(*, overwrite=False):
         target = prover_overlay.propose_proof(overwrite=overwrite, _quiet=True)
         if workspace_dir:
@@ -70,17 +70,6 @@ Edit candidate.cu and call check_kernel() to check a snapshot. For standalone pr
     return llm.generate(directory, options, prompt, lambda src: check_source(spec, first, src, workspace=workspace),
                         prepare_workspace=prepare if workspace else None,
                         propose_proof=propose_proof_tool if workspace else None)
-
-
-def _latency(run, inputs):
-    # GpuProgram returns host outputs after a blocking copy.
-    run(inputs)
-    samples = []
-    for _ in range(9):
-        start = time.perf_counter_ns()
-        run(inputs)
-        samples.append((time.perf_counter_ns() - start) / 1000)
-    return statistics.median(samples)
 
 
 def _false_negative_hint(workspace: bool) -> str:
@@ -100,7 +89,8 @@ def _false_negative_hint(workspace: bool) -> str:
 
 
 def check_source(spec, first, src, *, workspace=False):
-    """Check this exact snapshot and measure its latency when CUDA is available."""
+    """Prove this exact snapshot and, on the GPU, run it once on the tracing inputs (a numeric
+    cross-check that only warns, and a launch for a profiler to measure). Nothing is timed."""
     from . import core
 
     inputs, expected = first
@@ -126,13 +116,10 @@ def check_source(spec, first, src, *, workspace=False):
     if prover_overlay.has_local_edits():
         note += (
             " Verified using local `.lemma/prover/` edits (checked by Bend against the stock claim). "
-            "If the solution is elegant and general, you can run `python -m lemma.prover_overlay --diff` "
+            "If the solution is elegant and general, you can run `lemma prover diff` "
             "and open a Tier 1 PR to contribute to Lemma (see CONTRIBUTING.md)."
         )
-    if use_gpu:
-        run.immutable_inputs = True
-        return f"PASS. GPU median, same inputs, host outputs: {_latency(run, inputs):.2f} us.{note}"
-    return f"PASS. Checked on CPU. GPU latency unavailable.{note}"
+    return f"PASS. Proved{' and run once on the GPU' if use_gpu else ', checked on the CPU'}.{note}"
 
 
 def check():
