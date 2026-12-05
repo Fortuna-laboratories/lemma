@@ -30,7 +30,7 @@ def ae_lt(a, e, A, S, ha, hp2, hp3):
 law magic:
   for ~io: Nat -> Nat -> Nat -> Nat
   for ~f_floor: @x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> {Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}
-  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}
   for ~f_modlt: @k: Nat -> @b: Nat -> {Nat.is_lt(io(1n, k, 1n+b), 1n+b) == True{} : Bool}
   for +M: Nat
   for +dp: Nat
@@ -57,7 +57,7 @@ def magic(io, f_floor, f_qr, f_modlt, M, dp, S, e, A, hp1, hp2, hp3, a, ha):
            Equal.trans(Nat, Nat.mul(a, Nat.mul(M, 1n+dp)), Nat.mul(a, Nat.add(S, e)), Nat.add(aS, ae),
              Equal.cong(Nat, Nat, v => Nat.mul(a, v), Nat.mul(M, 1n+dp), Nat.add(S, e), hp1),
              Ring.mul_add(a, S, e)))
-  +qr = f_qr(a, 1n+dp)
+  +qr = f_qr(a, dp)
   # lower: (Q S) 1n+dp == (Q 1n+dp) S <= a S <= a S + a e == (a M) 1n+dp
   +swapA = Equal.trans(Nat, Nat.mul(Nat.mul(Q, S), 1n+dp), Nat.mul(Q, Nat.mul(S, 1n+dp)), Nat.mul(Qd, S),
              Ring.mul_assoc(Q, S, 1n+dp),

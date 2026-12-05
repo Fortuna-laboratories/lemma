@@ -25,7 +25,7 @@ law div196:
   for ~f_divlt: @a: Nat -> @b: Nat -> @c: Nat -> {Nat.is_lt(a, Nat.mul(c, b)) == True{} : Bool} -> {Nat.is_lt(io(0n, a, b), c) == True{} : Bool}
   for ~f_wrap: @x: Nat -> {Nat.is_lt(x, Wmax) == True{} : Bool} -> {io(7n, x, 0n) == x : Nat}
   for ~f_floor: @x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> {Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}
-  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}
   for ~f_modlt: @k: Nat -> @b: Nat -> {Nat.is_lt(io(1n, k, 1n+b), 1n+b) == True{} : Bool}
   # the constants: M = 1402438301, W = 2^32, S = 2^38, T31 = 2^31, A = 2^31, Wmax = 2^32 - 1
   for ~c_magic: {Nat.mul(M, 196n) == Nat.add(S, 52n) : Nat}
