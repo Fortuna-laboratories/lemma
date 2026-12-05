@@ -64,13 +64,14 @@ in order.
 
 class Jitted:
     def __init__(self, fn, model: str | None, effort: str, token_budget: int | None,
-                 bounds: dict[str, int] | None):
+                 bounds: dict[str, int] | None, workspace: bool | None = None):
         import jax
         from . import llm
         self.fn = fn
         self.jitted = jax.jit(fn)
         self.options = llm.Options(model, effort, token_budget) if model is not None else None
         self.bounds = dict(bounds or {})
+        self.workspace = workspace
         self.specs: dict = {}
         self.lock = threading.Lock()
         functools.update_wrapper(self, fn)
@@ -138,8 +139,14 @@ class Jitted:
         s.run = proved.executable                         # the last step: calls switch here
 
     def _propose(self, s: Specialization) -> None:
+        import json
+        import os
+        import shlex
+        import sys
+        import jax
         from . import llm
         spec = s.reference
+        workspace = self.workspace if self.workspace is not None else os.environ.get("LEMMA_PI_WORKSPACE") == "1"
 
         def check(source):
             try:
@@ -149,16 +156,37 @@ class Jitted:
                 raise ValueError(str(e)) from e
             return f"PASS: proved equal ({result.reason})."
 
+        def prepare(work: Path) -> None:
+            (work / "function.py").write_text(llm._source(self.fn))
+            (work / "spec.lm").write_text(spec.text())
+            (work / "reference.mlir").write_text(s.text)
+            (work / "inputs.json").write_text(json.dumps([(i.name, list(i.shape), i.kind, i.bound)
+                                                          for i in spec.inputs]))
+            (work / "run.py").write_text(_RUN.replace("LEMMA_ROOT", repr(str(Path(__file__).resolve().parents[1]))))
+
+        device = jax.devices()[0]
         prompt = PROMPT_HEAD + xla.PROMPT.format(
             inputs=", ".join(i.name for i in spec.inputs), outputs=", ".join(spec.outputs),
             source=llm._source(self.fn), spec=spec.text())
         prompt += f"\nThe StableHLO XLA compiles for it:\n{s.text}\n"
+        prompt += (f"\nTarget: {device.device_kind} ({xla.target_platform()}). The reference already runs as XLA "
+                   "compiles it, after XLA's own fusion and algebraic simplification: a rewrite XLA already does "
+                   "(fusing elementwise work, folding constants, batching the same products) buys nothing. Look "
+                   "for what XLA does not do, and measure before you submit.\n")
+        if workspace:
+            prompt += (f"\nYour directory holds function.py, spec.lm, reference.mlir and inputs.json. Write "
+                       f"candidate.py there. `{shlex.quote(sys.executable)} run.py reference N` and `... run.py "
+                       "candidate N` run each version N times on the GPU, with the inputs already on it and "
+                       "results waited for, as the user's calls would run them. Lemma does not time anything: "
+                       "measure with a profiler (nsys or ncu, if installed) or your own timing around run.py. "
+                       "The GPU is shared: run one measurement at a time.\n")
         prompt += ("check_kernel and submit_kernel take the complete Python module as text; a check lowers "
                    "and proves it and says why when it is refused.\n")
         try:
             s.directory.mkdir(parents=True, exist_ok=True)
             (s.directory / "reference.mlir").write_text(s.text)
-            source, _ = llm.generate(s.directory, self.options, prompt, check)
+            source, _ = llm.generate(s.directory, self.options, prompt, check,
+                                     prepare_workspace=prepare if workspace else None)
             proved = xla.prove_source(spec, source, numpy=False)
             (s.directory / "candidate.py").write_text(source)
             (s.directory / "candidate.mlir").write_text(proved.text)
@@ -178,10 +206,45 @@ class Jitted:
 
 
 def jit(fn=None, *, model: str | None = None, effort: str = "high", token_budget: int | None = None,
-        bounds: dict[str, int] | None = None):
+        bounds: dict[str, int] | None = None, workspace: bool | None = None):
     """`jax.jit(fn)`, until a JAX candidate is proved equal to what XLA compiles for `fn`;
     then the proved candidate, compiled by XLA. `bounds` gives each int32 argument (by its
-    flattened name) the bound its values are below."""
+    flattened name) the bound its values are below. `workspace` (default: LEMMA_PI_WORKSPACE=1)
+    gives pi a terminal, its files, and run.py to run either version on the GPU for measuring."""
     if fn is None:
-        return lambda f: jit(f, model=model, effort=effort, token_budget=token_budget, bounds=bounds)
-    return Jitted(fn, model, effort, token_budget, bounds)
+        return lambda f: jit(f, model=model, effort=effort, token_budget=token_budget, bounds=bounds,
+                             workspace=workspace)
+    return Jitted(fn, model, effort, token_budget, bounds, workspace)
+
+
+# pi's run.py in its workspace: runs the reference or its candidate.py on the GPU, as compiled
+# StableHLO (the way lemma.jax.jit runs a proved candidate), for a profiler or its own timing.
+_RUN = """import importlib.util, inspect, json, sys
+sys.path.insert(0, LEMMA_ROOT)
+import numpy as np
+import jax
+from lemma import xla
+
+which = sys.argv[1] if len(sys.argv) > 1 else "candidate"
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+inputs = json.load(open("inputs.json"))
+rng = np.random.default_rng(0)
+args = {name: jax.device_put(rng.standard_normal(shape, dtype=np.float32) if kind == "real"
+                             else rng.integers(0, bound, shape).astype(np.int32))
+        for name, shape, kind, bound in inputs}
+if which == "reference":
+    text, order = open("reference.mlir").read(), [name for name, *_ in inputs]
+else:
+    spec = importlib.util.spec_from_file_location("candidate", "candidate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    params = list(inspect.signature(module.candidate).parameters)
+    order = [p if p in args else p + "_" for p in params]
+    structs = [jax.ShapeDtypeStruct(args[o].shape, args[o].dtype) for o in order]
+    with jax.default_matmul_precision("highest"):
+        text = jax.jit(module.candidate, keep_unused=True).lower(*structs).as_text()
+run = xla.compile_text(text, numpy=False)
+for _ in range(n):
+    jax.block_until_ready(run(*[args[o] for o in order]))
+print(f"ran {which} {n} times")
+"""

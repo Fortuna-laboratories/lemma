@@ -286,23 +286,38 @@ missing = [p for p, n in zip(params, names) if n not in shapes]
 if missing:
     raise SystemExit(f"candidate takes {missing}, which the spec has no input for; its inputs are {sorted(shapes)}")
 structs = [jax.ShapeDtypeStruct(shapes[n][0], jnp.float32 if shapes[n][1] == "real" else jnp.int32) for n in names]
+platform = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
 with jax.default_matmul_precision("highest"):
-    text = jax.jit(fn, keep_unused=True).lower(*structs).as_text()
+    traced = jax.jit(fn, keep_unused=True).trace(*structs)
+    # for the target platform, on the CPU: lowering needs no device, so a busy GPU cannot fail it
+    text = (traced.lower(lowering_platforms=(platform,)) if platform else traced.lower()).as_text()
 json.dump({"params": params, "text": text}, open(sys.argv[3], "w"))
 """
 
 
-def lower_source(source: str, spec: Program, timeout: float = 300) -> tuple[str, list[str]]:
+def target_platform() -> str:
+    """The platform JAX lowers for on its default device: cuda, rocm, cpu, tpu."""
+    import jax
+    device = jax.devices()[0]
+    if device.platform == "gpu":
+        return "rocm" if "rocm" in device.client.platform_version.lower() else "cuda"
+    return device.platform
+
+
+def lower_source(source: str, spec: Program, timeout: float = 300,
+                 platform: str | None = None) -> tuple[str, list[str]]:
     """Python source defining `candidate(...)` in JAX, lowered in a separate process at the
-    spec's shapes: the StableHLO text and the spec input each argument is."""
+    spec's shapes: the StableHLO text and the spec input each argument is. The process uses
+    the CPU only and lowers for `platform` (by default the platform JAX runs on here)."""
+    platform = platform or target_platform()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         (work / "candidate.py").write_text(source)
         (work / "spec.json").write_text(json.dumps([(i.name, list(i.shape), i.kind) for i in spec.inputs]))
-        env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="")
+        env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="", JAX_PLATFORMS="cpu")
         try:
             run = subprocess.run([sys.executable, "-I", "-c", _LOWER, str(work / "candidate.py"),
-                                  str(work / "spec.json"), str(work / "out.json")],
+                                  str(work / "spec.json"), str(work / "out.json"), platform],
                                  cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             raise verify.Rejected(f"lowering the candidate took more than {timeout:.0f} s") from e
