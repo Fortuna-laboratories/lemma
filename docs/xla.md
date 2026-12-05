@@ -55,6 +55,108 @@ and the transformer encoder included, between 9 s and 4 minutes each; XLA's outp
 match the NumPy references to 5e-7. What it submitted is in
 [examples/proposals/jax](../examples/proposals/jax).
 
+## lemma.jax.jit: JAX as the front end
+
+`lemma.jax.jit` is `jax.jit` with Lemma looking for a faster version. The reference is what
+XLA compiles for the function itself, read into Lemma's IR. No Lemma code is written.
+
+```python
+import lemma.jax
+
+@lemma.jax.jit(model="openai-codex/gpt-6.2-sol")
+def step(params, x):
+    ...
+```
+
+Calls run `jax.jit(step)` as before. On the first call at a signature, the function is
+lowered (matrix products at HIGHEST) and its StableHLO is read. With a model, pi writes a
+JAX `candidate(...)` in a background thread. Its arguments are the flattened arguments,
+named by pytree path (`params['w']` is `params_w`). Bend must prove it equal to the
+reference. From then on, calls at that signature run the proved StableHLO, compiled by XLA,
+with results put back in the original pytree. `step.wait()` waits for pi, and
+`step.status()` says what runs and why. Proved candidates are saved under `.lemma/jax/` and
+proved again in a later process before they run. Without a model, only saved candidates
+are used. A function whose StableHLO is not read stays `jax.jit`'s, with a warning.
+
+## Two JAX functions, no Lemma function
+
+`lemma equiv` proves two JAX programs equal to each other. Neither side is a Lemma program.
+
+### Two commands, run unchanged
+
+Give it the command you run and the command for the optimized version, each quoted or not:
+
+```bash
+lemma python train.py model=naive -- --steps 10  python train.py model=fast
+lemma equiv --fn attention "uv run naive.py" "uv run fast.py"
+```
+
+Without quotes, the second command starts at the next occurrence of the first one's first
+word (`python`, `uv`, ...). Each command runs as it is (Hydra overrides, flags, pytrees of
+parameters), with JAX told to dump every module it hands to XLA (`JAX_DUMP_IR_TO`) and to
+lower matrix products at precision HIGHEST (`JAX_DEFAULT_MATMUL_PRECISION`), the only
+precision the reader reads. No line of either program changes.
+
+Each jitted function compiled by both runs is compared, matched by name; JAX's one-operation
+helpers (`jnp.zeros` and the like) are skipped. `--fn NAME` compares one function and stops
+each run as soon as it is compiled, so a training script does not train; `--fn REF:CAND`
+pairs two names. Arguments are matched by position and named after their pytree path
+(`params['w']` is `params_w`). An int32 argument holds indices and needs `--bound NAME=N`.
+
+### Two functions in files
+
+```bash
+lemma equiv examples/equiv/naive.py examples/equiv/fast.py        # the functions
+lemma python examples/equiv/naive.py python examples/equiv/fast.py   # the scripts, run
+```
+
+A file that defines one function can be named alone; otherwise write `FILE.py:FUNCTION`. The
+shapes come from `--input` flags, or else from a dict `INPUTS = {name: shape}` in the
+reference file (a string such as `"i32[16]<1000"` for an index input):
+
+```bash
+lemma equiv examples/jax_attention.py:naive examples/jax_attention.py:fast \
+    --input x=f32[8,256,512] --input w_qkv=f32[512,1536] --input w_out=f32[512,512]
+```
+
+Both functions are lowered with `xla.lower` and read by the same reader. The `--input` flags
+stand in for the spec: they give each argument's name, shape and kind (`f32[...]`, or
+`i32[...]<BOUND` for indices below BOUND). The reference is read first. The candidate is then
+read against the reference's program, so it takes none of the reference's names. Bend must
+derive the usual claim: the two programs' outputs have the same value at every index, over
+the reals, at those shapes. It does not promise the same FP32 bits. The exit code is 0 when
+proved, 1 when the candidate is refused, and 2 when the reference cannot be read. `--save DIR`
+writes both StableHLO texts, both programs as read, and `CLAIM.bend`.
+
+[jax_attention.py](../examples/jax_attention.py) has a multi-head self-attention written
+plainly (`naive`) and rewritten to do less work (`fast`). `fast` uses one fused QKV product,
+puts the 1/8 scale on q instead of on the scores, and normalises after `p @ v`, so the T x T
+probabilities are never formed. These are savings on paper: they have not been timed, and
+XLA fuses both versions. `core.cost`, which counts reads too, does not show a saving. It is proved equal to `naive` in about a second. Three
+one-line edits of `fast` are refused. `wrong_layout` reads the fused weights in Megatron's
+(head, q/k/v, D) order. `wrong_axis` sums the softmax over queries. `wrong_scale` scales by
+1/sqrt(M) instead of 1/sqrt(D).
+
+Two limits of the proof search, both false negatives:
+
+- **Direction.** With `fast` as the reference and `naive` as the candidate, the proof is not
+  found. The claim is symmetric, but the proof search is not, and some facts the proof may
+  assume (the `dm_` block facts) are chosen from the candidate side. If a pair is refused,
+  try it the other way round.
+- **A Python loop over heads.** `per_head_loop` adds each head's share of the output
+  projection in an unrolled loop. It is refused against any version with the heads as an
+  axis: the proof search finds no proof that the sum over the head axis is the loop's terms.
+  It has a rule that unrolls a short sum a kernel writes out by hand (`float4`), but it does
+  not get through this pair, at head widths 16 or 64, in either direction. This is a gap in
+  the proof search, not in the reading.
+
+The verifier does not care where the IR comes from, in this sense: the claim is built from
+the two programs alone, and a Lemma trace, the CUDA reader and the StableHLO reader all
+produce the same IR. What changes is the trust. Here the StableHLO reader is trusted on
+both sides, and no Lemma tracer is involved. A reading mistake common to both sides could
+make two different JAX programs read as equal. Which side is which matters only to whether
+a proof is found, never to whether an accepted claim is true.
+
 ## What is trusted
 
 - **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any

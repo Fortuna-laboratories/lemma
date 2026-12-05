@@ -49,3 +49,16 @@ If you'd rather keep your optimized kernel and teach Lemma how to prove it:
 
 5. **Resetting:**
    Unset `LEMMA_PROVER_DIR` (and optionally delete `.lemma/prover/` or call `lemma.prover_overlay.reset_prover(delete=True)`) to return to stock Lemma.
+
+## Known false negatives
+
+- **A sum over a small axis written out term by term.** A JAX function that loops over
+  attention heads in Python and adds each head's output projection is not proved equal to one
+  that contracts over a head axis (`per_head_loop` in
+  [examples/jax_attention.py](../examples/jax_attention.py)). The prover would have to unroll
+  `sum[h:4](...)` into four terms and substitute each literal head into the index arithmetic.
+  Its rule for short sums written out by hand (`float4`) does not get through this pair, even
+  when every offset is a small literal.
+- **The direction of a proof.** Between two programs that are both read from JAX
+  (`lemma equiv`), a proof found with one as the reference may not be found the other way
+  round: the proof search is not symmetric.
