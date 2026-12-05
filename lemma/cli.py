@@ -3,7 +3,7 @@
     lemma spec   SCRIPT [--kernel NAME] [--all] [-- ARGS]        trace the script, print each kernel's spec
     lemma verify SCRIPT CUDA [--kernel NAME] [--prover DIR] [--save] [-- ARGS]
                                                          prove CUDA equal to one kernel's spec
-    lemma equiv  REF.py:FN CAND.py:FN --input NAME=f32[..] ...
+    lemma equiv  REF.py[:FN] CAND.py[:FN] [--input NAME=f32[..] ...]
                                                          prove two JAX functions compute the same reals
     lemma prover init [DIR] [--overwrite]                copy the editable Tier 1 prover files
     lemma prover diff [DIR]                              the overlay as a patch against Lemma
@@ -287,11 +287,13 @@ def _inputs(specs: list[str]) -> dict[str, tuple]:
 
 
 def _function(ref: str):
-    """`path.py:name` as the function it names, the module run as a library (not __main__)."""
+    """`FILE.py:NAME`, or `FILE.py` defining one public function, as (function, module); the
+    module is run as a library (not as __main__)."""
     import importlib.util
-    path, _, name = ref.rpartition(":")
-    if not path or not name:
-        raise ValueError(f"{ref!r}: write FILE.py:FUNCTION")
+    import inspect
+    path, name = ref, None
+    if not Path(ref).is_file() and ":" in ref:
+        path, _, name = ref.rpartition(":")
     file = Path(path).resolve()
     if not file.is_file():
         raise ValueError(f"no such file: {path}")
@@ -299,10 +301,33 @@ def _function(ref: str):
     spec = importlib.util.spec_from_file_location(f"_lemma_equiv_{abs(hash(str(file)))}", file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if name is None:
+        own = [n for n, f in vars(module).items() if inspect.isfunction(f) and not n.startswith("_")
+               and f.__module__ == module.__name__]
+        if len(own) != 1:
+            raise ValueError(f"{path} defines {len(own)} functions ({', '.join(own) or 'none'}): "
+                             f"name one as {path}:FUNCTION")
+        name = own[0]
     fn = getattr(module, name, None)
     if not callable(fn):
         raise ValueError(f"{path} defines no function {name}")
-    return fn
+    return fn, module
+
+
+def _module_inputs(module) -> list[str]:
+    """A module's `INPUTS` as --input flags: {name: shape} for FP32, or {name: "i32[16]<1000"}."""
+    given = getattr(module, "INPUTS", None)
+    if given is None:
+        return []
+    if not isinstance(given, dict):
+        raise ValueError(f"INPUTS in {module.__file__} is not a dict of name: shape")
+    out = []
+    for n, v in given.items():
+        if isinstance(v, str):
+            out.append(f"{n}={v}")
+        else:
+            out.append(f"{n}=f32[{','.join(str(int(d)) for d in v)}]")
+    return out
 
 
 def cmd_equiv(a) -> int:
@@ -318,10 +343,12 @@ def cmd_equiv(a) -> int:
         return ERROR
     from . import xla
     try:
-        inputs = _inputs(a.input)
+        (reference, ref_module), (candidate, cand_module) = _function(a.reference), _function(a.candidate)
+        # The shapes: --input flags, else INPUTS in the reference file, else in the candidate's.
+        inputs = _inputs(a.input or _module_inputs(ref_module) or _module_inputs(cand_module))
         if not inputs:
-            raise ValueError("give the input shapes, one --input NAME=f32[...] per argument")
-        reference, candidate = _function(a.reference), _function(a.candidate)
+            raise ValueError("give the input shapes: --input NAME=f32[...] per argument, or a dict "
+                             "INPUTS = {name: shape} in the reference file")
     except Exception as e:                                  # noqa: BLE001 (the user's files)
         print(f"lemma: {e}", file=sys.stderr)
         return ERROR
@@ -425,8 +452,8 @@ def parser() -> argparse.ArgumentParser:
     v.set_defaults(run=cmd_verify)
 
     e = sub.add_parser("equiv", help="prove two JAX functions compute the same reals (exit 0 proved, 1 refused)")
-    e.add_argument("reference", help="FILE.py:FUNCTION, the function to compare with")
-    e.add_argument("candidate", help="FILE.py:FUNCTION, the function proved equal to it")
+    e.add_argument("reference", help="FILE.py:FUNCTION (or FILE.py with one function), the function to compare with")
+    e.add_argument("candidate", help="FILE.py:FUNCTION (or FILE.py with one function), proved equal to it")
     e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
                    help="one per argument, by parameter name: NAME=f32[d0,d1,...], or NAME=i32[d0,...]<BOUND "
                         "for indices below BOUND")

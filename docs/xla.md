@@ -61,6 +61,14 @@ match the NumPy references to 5e-7. What it submitted is in
 is a Lemma program.
 
 ```bash
+lemma equiv examples/equiv/naive.py examples/equiv/fast.py
+```
+
+A file that defines one function can be named alone; otherwise write `FILE.py:FUNCTION`. The
+shapes come from `--input` flags, or else from a dict `INPUTS = {name: shape}` in the
+reference file (a string such as `"i32[16]<1000"` for an index input):
+
+```bash
 lemma equiv examples/jax_attention.py:naive examples/jax_attention.py:fast \
     --input x=f32[8,256,512] --input w_qkv=f32[512,1536] --input w_out=f32[512,512]
 ```

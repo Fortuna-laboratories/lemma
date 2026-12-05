@@ -73,6 +73,17 @@ def test_unread_reference():
         xla.prove_pair(jnp.tanh, jnp.tanh, {"x": ((4,), "real")})
 
 
+def test_cli_two_files(capsys):
+    """`lemma equiv naive.py fast.py`: one function per file, shapes from INPUTS."""
+    from pathlib import Path
+    here = Path(FILE).parent / "equiv"
+    assert cli.main(["equiv", str(here / "naive.py"), str(here / "fast.py")]) == cli.PROVED
+    assert "PROVED" in capsys.readouterr().out
+    # A file with several functions must name one.
+    assert cli.main(["equiv", FILE, str(here / "fast.py")]) == cli.ERROR
+    assert "name one" in capsys.readouterr().err
+
+
 def test_cli_exit_codes(tmp_path, capsys):
     proved = cli.main(["equiv", f"{FILE}:naive", f"{FILE}:fast", *FLAGS, "--save", str(tmp_path)])
     out = capsys.readouterr().out
