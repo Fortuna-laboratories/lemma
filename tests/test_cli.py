@@ -17,11 +17,11 @@ import lemma as lm
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 
-@lm.compile(model="none", effort="low")
+@lm.compile
 def add(x, y):
     return x + y
 
-@lm.compile(model="none", effort="low")
+@lm.compile
 def double(x):
     return x * 2.0
 
@@ -166,7 +166,7 @@ def test_saved_candidate_is_proved_again_and_used_by_a_normal_run(work, capsys):
     def add(x, y):
         return x + y
     add.__code__ = add.__code__.replace(co_filename=str(work / "script.py"))
-    f = lm.compile(add, model="none", effort="low")
+    f = lm.compile(add)
     f(lm.rand(3), lm.rand(3))
     assert f.status == "verified", f.last.detail
     assert "bend: ALL PROOFS CHECK" in (Path(f.last.dir) / "report.txt").read_text()
@@ -177,7 +177,7 @@ def test_spec_names_a_loop_read_once_for_its_rows(work, capsys):
         "import lemma as lm\n"
         "from examples import transformer\n"
         "layer = transformer.TransformerLayer(8, 4, 16)\n"
-        "f = lm.compile(transformer.replay, model='none', effort='low')\n"
+        "f = lm.compile(transformer.replay)\n"
         "f(lm.rand(1, 2, 8), layer)\n")
     os.environ.setdefault("LEMMA_CACHE", str(work / ".lemma"))
     try:
