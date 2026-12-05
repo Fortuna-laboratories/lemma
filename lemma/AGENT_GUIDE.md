@@ -123,3 +123,7 @@ cannot follow the rewrite. There are three ways forward.
   cupy runs kernels.
 - `lemma rules` prints the CUDA subset and the rewrites the proof follows.
 - `lemma guide` prints this file.
+- `lemma equiv REF.py:FN CAND.py:FN --input x=f32[8,128] ...` proves two JAX functions
+  compute the same reals at those shapes, with no Lemma function: both are lowered with
+  jax.jit and read by the StableHLO reader (docs/xla.md). Exit 0 proved, 1 refused, 2 when
+  the reference cannot be read. Index arguments are `ids=i32[16]<BOUND`.

@@ -55,6 +55,51 @@ and the transformer encoder included, between 9 s and 4 minutes each; XLA's outp
 match the NumPy references to 5e-7. What it submitted is in
 [examples/proposals/jax](../examples/proposals/jax).
 
+## Two JAX functions, no Lemma function
+
+`lemma equiv` (or `xla.prove_pair`) proves two JAX functions equal to each other. Neither side
+is a Lemma program.
+
+```bash
+lemma equiv examples/jax_attention.py:naive examples/jax_attention.py:fast \
+    --input x=f32[8,256,512] --input w_qkv=f32[512,1536] --input w_out=f32[512,512]
+```
+
+Both functions are lowered with `xla.lower` and read by the same reader. The `--input` flags
+stand in for the spec: they give each argument's name, shape and kind (`f32[...]`, or
+`i32[...]<BOUND` for indices below BOUND). The reference is read first. The candidate is then
+read against the reference's program, so it takes none of the reference's names. Bend must
+derive the usual claim: the two programs' outputs have the same value at every index, over
+the reals, at those shapes. It does not promise the same FP32 bits. The exit code is 0 when
+proved, 1 when the candidate is refused, and 2 when the reference cannot be read. `--save DIR`
+writes both StableHLO texts, both programs as read, and `CLAIM.bend`.
+
+[jax_attention.py](../examples/jax_attention.py) has a multi-head self-attention written
+plainly (`naive`) and written for speed (`fast`). `fast` uses one fused QKV product, puts
+the 1/8 scale on q instead of on the scores, and normalises after `p @ v`, so the T x T
+probabilities are never formed. It is proved equal to `naive` in about a second. Three
+one-line edits of `fast` are refused. `wrong_layout` reads the fused weights in Megatron's
+(head, q/k/v, D) order. `wrong_axis` sums the softmax over queries. `wrong_scale` scales by
+1/sqrt(M) instead of 1/sqrt(D).
+
+Two limits of the proof search, both false negatives:
+
+- **Direction.** With `fast` as the reference and `naive` as the candidate, the proof is not
+  found. The claim is symmetric, but the proof search is not, and some facts the proof may
+  assume (the `dm_` block facts) are chosen from the candidate side. If a pair is refused,
+  try it the other way round.
+- **A Python loop over heads.** `per_head_loop` adds each head's share of the output
+  projection in an unrolled loop. It is refused against any version with the heads as an
+  axis, because the prover has no rule that unrolls a sum over a small axis into its terms.
+  This is a gap in the proof search, not in the reading. It is refused at head widths 16 and 64.
+
+The verifier does not care where the IR comes from, in this sense: the claim is built from
+the two programs alone, and a Lemma trace, the CUDA reader and the StableHLO reader all
+produce the same IR. What changes is the trust. Here the StableHLO reader is trusted on
+both sides, and no Lemma tracer is involved. A reading mistake common to both sides could
+make two different JAX programs read as equal. Which side is which matters only to whether
+a proof is found, never to whether an accepted claim is true.
+
 ## What is trusted
 
 - **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any

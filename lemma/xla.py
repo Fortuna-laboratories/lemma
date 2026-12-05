@@ -115,6 +115,71 @@ def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
     return Proved(text, program, result, params, lowered.compile())
 
 
+
+@dataclass
+class Pair:
+    """Two JAX functions Bend proved equal: the reference and the candidate as the reader
+    read them, the StableHLO each was read from, and the result with its claim."""
+    reference: Program
+    candidate: Program
+    reference_text: str
+    candidate_text: str
+    result: _prove.Result
+
+
+class Unread(Exception):
+    """The reference side could not be lowered or read, so there is nothing to compare with."""
+
+
+def interface(inputs: dict[str, tuple]) -> list:
+    """`{name: (shape, kind[, bound])}` as the IR inputs of a pair of JAX functions; kind is
+    "real" (FP32) or "index" (int32, every value in [0, bound))."""
+    from .core import Input
+    out = []
+    for name, (shape, kind, *bound) in inputs.items():
+        if kind not in ("real", "index"):
+            raise ValueError(f"input {name}: kind {kind!r} is neither 'real' nor 'index'")
+        if kind == "index" and not bound:
+            raise ValueError(f"input {name}: an index input needs a bound (every value below it)")
+        out.append(Input(compiler._ident(name), tuple(int(n) for n in shape), kind,
+                         int(bound[0]) if kind == "index" else None))
+    return out
+
+
+def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
+    """Prove two JAX functions compute the same reals at the given input shapes, with no
+    Lemma function on either side.
+
+    Both are lowered by `lower` (FP32, matmuls at HIGHEST) and read by the same trusted
+    reader. The reference is read first, against an interface that only gives the inputs
+    and the shapes of its results; the candidate is then read against the reference's
+    program, so that it takes no name the reference uses, and Bend proves the claim that
+    both programs' outputs have the same value at every index. Raises `Unread` when the
+    reference is not read, `verify.Rejected` when the candidate is not read or not proved."""
+    import jax
+    from .core import Const, Def
+
+    given = Program(interface(inputs), [], [])
+    try:
+        lowered, params = lower(reference, given)
+        results = jax.tree_util.tree_leaves(lowered.out_info)
+    except verify.Rejected as e:
+        raise Unread(str(e)) from e
+    names = ["out"] if len(results) == 1 else [f"out{k}" for k in range(len(results))]
+    # Placeholders that give the reader the shape of each result; the reference's program
+    # replaces them with what @main computes.
+    shapes = [Def(n, tuple(f"v{j}" for j in range(len(r.shape))), tuple(r.shape), Const(0.0))
+              for n, r in zip(names, results)]
+    text = lowered.as_text()
+    try:
+        ref = stablehlo.lift(text, Program(given.inputs, shapes, names), params)
+    except stablehlo.Reject as e:
+        raise Unread(f"the StableHLO of {reference.__name__} is not read: {e}") from e
+    lowered_c, params_c = lower(candidate, ref)
+    text_c = lowered_c.as_text()
+    cand, result = _check_text(ref, text_c, params_c, candidate.__name__)
+    return Pair(ref, cand, text, text_c, result)
+
 # The JAX an LLM writes is run in a process of its own, only to lower it: what it does there
 # cannot reach the proof, which reads the text the process prints, and nothing of it runs here
 # but that text, compiled by XLA.

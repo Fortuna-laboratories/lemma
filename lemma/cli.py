@@ -3,6 +3,8 @@
     lemma spec   SCRIPT [--kernel NAME] [--all] [-- ARGS]        trace the script, print each kernel's spec
     lemma verify SCRIPT CUDA [--kernel NAME] [--prover DIR] [--save] [-- ARGS]
                                                          prove CUDA equal to one kernel's spec
+    lemma equiv  REF.py:FN CAND.py:FN --input NAME=f32[..] ...
+                                                         prove two JAX functions compute the same reals
     lemma prover init [DIR] [--overwrite]                copy the editable Tier 1 prover files
     lemma prover diff [DIR]                              the overlay as a patch against Lemma
     lemma rules                                          the CUDA Lemma reads and proves
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import runpy
 import sys
 import traceback
@@ -259,6 +262,112 @@ def cmd_verify(a) -> int:
                 os.environ["LEMMA_PROVER_DIR"] = saved_env
 
 
+_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+
+
+def _inputs(specs: list[str]) -> dict[str, tuple]:
+    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs."""
+    out = {}
+    for text in specs:
+        m = _TYPE.match(text.replace(" ", ""))
+        if m is None:
+            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
+        shape = tuple(int(n) for n in m["shape"].split(",") if n)
+        if m["dtype"] == "f32":
+            if m["bound"] is not None:
+                raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
+            out[m["name"]] = (shape, "real")
+        else:
+            if m["bound"] is None:
+                raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
+            out[m["name"]] = (shape, "index", int(m["bound"]))
+        if m["name"] in list(out)[:-1]:
+            raise ValueError(f"--input {m['name']} is given twice")
+    return out
+
+
+def _function(ref: str):
+    """`path.py:name` as the function it names, the module run as a library (not __main__)."""
+    import importlib.util
+    path, _, name = ref.rpartition(":")
+    if not path or not name:
+        raise ValueError(f"{ref!r}: write FILE.py:FUNCTION")
+    file = Path(path).resolve()
+    if not file.is_file():
+        raise ValueError(f"no such file: {path}")
+    sys.path.insert(0, str(file.parent))
+    spec = importlib.util.spec_from_file_location(f"_lemma_equiv_{abs(hash(str(file)))}", file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fn = getattr(module, name, None)
+    if not callable(fn):
+        raise ValueError(f"{path} defines no function {name}")
+    return fn
+
+
+def cmd_equiv(a) -> int:
+    from . import core, prove, verify
+    if prove.bend_binary() is None:
+        print("lemma: Bend was not found, so nothing can be proved. Install it: "
+              "curl -fsSL https://bend-lang.com/install.sh | sh (or set LEMMA_BEND)", file=sys.stderr)
+        return ERROR
+    try:
+        import jax  # noqa: F401
+    except ImportError:
+        print('lemma: JAX is not installed: pip install "lemma-ml[xla]"', file=sys.stderr)
+        return ERROR
+    from . import xla
+    try:
+        inputs = _inputs(a.input)
+        if not inputs:
+            raise ValueError("give the input shapes, one --input NAME=f32[...] per argument")
+        reference, candidate = _function(a.reference), _function(a.candidate)
+    except Exception as e:                                  # noqa: BLE001 (the user's files)
+        print(f"lemma: {e}", file=sys.stderr)
+        return ERROR
+    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else 'i32'}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
+                      for n, v in inputs.items())
+    try:
+        pair = xla.prove_pair(reference, candidate, inputs)
+    except xla.Unread as e:
+        print(f"lemma: the reference {a.reference} is not read, so there is nothing to compare with:\n  {e}",
+              file=sys.stderr)
+        return ERROR
+    except verify.Rejected as e:
+        print(f"REFUSED  {a.candidate}  against  {a.reference}")
+        print(f"  inputs {shown}")
+        # The gate's explanation speaks of a spec and CUDA; here both sides are JAX.
+        why = (str(e).replace("equal to the spec", "equal to the reference")
+               .replace("Your CUDA, as read back:", "The candidate, as read:")
+               .replace("The spec:", "The reference:").replace("the spec", "the reference"))
+        lines = [ln for ln in why.rstrip().splitlines() if ln.strip(" ^")]     # no runs of carets
+        print("  " + "\n".join(ln if len(ln) < 2000 else ln[:2000] + " ..." for ln in lines))
+        print()
+        print("Not proved is not proved different: the prover may lack a rule for a rewrite that is right "
+              "(a false negative). Swapping the two sides can help, as the proof search is directed.")
+        return REFUSED
+    except Exception:                                       # noqa: BLE001 (JAX tracing the user's code)
+        traceback.print_exc()
+        print("\nlemma: lowering a function with jax.jit failed", file=sys.stderr)
+        return ERROR
+    print(f"PROVED  {a.candidate}  equals  {a.reference}")
+    print(f"  inputs    {shown}")
+    print("  meaning   the same real numbers at every output index, at these shapes; FP32 results "
+          "may still differ by rounding")
+    print(f"  reference {len(pair.reference.defs)} tensors, cost {core.cost(pair.reference):,} scalar ops")
+    print(f"  candidate {len(pair.candidate.defs)} tensors, cost {core.cost(pair.candidate):,} scalar ops")
+    if a.save:
+        out = Path(a.save)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "reference.mlir").write_text(pair.reference_text)
+        (out / "candidate.mlir").write_text(pair.candidate_text)
+        (out / "reference.lm").write_text(pair.reference.text())
+        (out / "candidate.lm").write_text(pair.candidate.text())
+        (out / "CLAIM.bend").write_text(pair.result.claim)
+        print(f"  saved     {_relative(str(out))}: both StableHLO texts, both programs as read, CLAIM.bend")
+    return PROVED
+
+
 def cmd_prover(a) -> int:
     from . import prover_overlay
     target = Path(a.dir).expanduser().resolve() if a.dir else prover_overlay.default_prover_dir()
@@ -314,6 +423,16 @@ def parser() -> argparse.ArgumentParser:
     v.add_argument("--save", action="store_true", help="when proved, save it as the kernel's candidate.cu, "
                    "so that running the script uses it")
     v.set_defaults(run=cmd_verify)
+
+    e = sub.add_parser("equiv", help="prove two JAX functions compute the same reals (exit 0 proved, 1 refused)")
+    e.add_argument("reference", help="FILE.py:FUNCTION, the function to compare with")
+    e.add_argument("candidate", help="FILE.py:FUNCTION, the function proved equal to it")
+    e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
+                   help="one per argument, by parameter name: NAME=f32[d0,d1,...], or NAME=i32[d0,...]<BOUND "
+                        "for indices below BOUND")
+    e.add_argument("--save", metavar="DIR", help="when proved, write both StableHLO texts, both programs "
+                   "as read, and CLAIM.bend to DIR")
+    e.set_defaults(run=cmd_equiv)
 
     pr = sub.add_parser("prover", help="the local Tier 1 prover overlay, for verifier false negatives")
     pr.add_argument("action", choices=("init", "diff"))
