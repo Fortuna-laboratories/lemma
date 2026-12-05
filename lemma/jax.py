@@ -153,10 +153,11 @@ class Jitted:
         def check(source):
             try:
                 text, params = xla.lower_source(source, spec)
-                _, result = xla._check_text(spec, text, params, "candidate")
+                # in a process of its own: a proof search that runs away is a refusal pi hears about
+                reason = xla.check_isolated(spec, text, params, "candidate", memory_gb=6, timeout=300)
             except verify.Rejected as e:
                 raise ValueError(str(e)) from e
-            return f"PASS: proved equal ({result.reason})."
+            return f"PASS: proved equal ({reason})."
 
         def prepare(work: Path) -> None:
             (work / "function.py").write_text(llm._source(self.fn))
