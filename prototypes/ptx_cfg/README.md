@@ -128,7 +128,7 @@ is a fact Python checks on the numbers, as the `sz_` facts are. Everything else 
   lane bound of 2^20 (the shift may then wrap) are refused.
 * Magic-number division: the Granlund–Montgomery theorem, proved once (`bend/Magic.bend`):
   if M d = S + e and e A <= S, then floor(a M / S) = floor(a / d) for every a < A. It
-  uses about 40 lemmas on naturals (`NatLt`, `NatLe`, `NatRing`), all proved.
+  uses 35 lemmas on naturals (`NatLt`, `NatLe`, `NatRing`), all proved.
 * nvcc's real `a / 196` from `image_resnet.cu` (`mul.hi.s32` with 1402438301, two shifts, an
   add) is proved equal to `a / 196` for 0 <= a < 2^31, in 0.1 s (`bend/MagicUse.bend`). The
   per-constant premises are M·196 = 2^38 + 52 and 52·2^31 <= 2^38, checked in Python. A wrong
