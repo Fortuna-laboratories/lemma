@@ -53,6 +53,8 @@ class Specialization:
     order: list[str] = field(default_factory=list)        # the candidate's argument order
     thread: threading.Thread | None = None
     lowered: object = None                                # JAX's Lowered, for XLA's optimized HLO
+    perm: list[int] = field(default_factory=list)
+    indices: list = field(default_factory=list)
     in_tree: object = None
 
 
@@ -83,26 +85,24 @@ class Jitted:
         if kwargs:
             return self.jitted(*args, **kwargs)
         leaves, tree = jax.tree.flatten(args)
-        key = (tree, tuple((np.shape(x), np.result_type(x).str) for x in leaves))
-        with self.lock:
-            s = self.specs.get(key)
-            if s is None:
-                s = self.specs[key] = self._specialize(args)
+        # the signature, cheaply: jax.jit itself costs about 15 us a call, and this is on top of it
+        key = (tree, tuple((x.shape, x.dtype) if hasattr(x, "dtype") else (np.shape(x), type(x)) for x in leaves))
+        s = self.specs.get(key)
+        if s is None:
+            with self.lock:
+                s = self.specs.get(key)
+                if s is None:
+                    s = self.specs[key] = self._specialize(args)
         run = s.run
         if run is None:
             return self.jitted(*args)
-        by_name = dict(zip(s.params, leaves))
-        out = run(*[self._argument(s, name, by_name[name]) for name in s.order])
-        return jax.tree.unflatten(s.out_tree, out)
-
-    def _argument(self, s: Specialization, name: str, value):
-        given = s.reference.input(name)
-        if given.kind == "index":
+        for k, name, bound in s.indices:
             # The proof reads indices below their bound, where XLA's clamping never acts.
-            a = np.asarray(value)
-            if a.size and (a.min() < 0 or a.max() >= given.bound):
-                raise IndexError(f"argument {name}: values must be in [0, {given.bound})")
-        return value
+            a = np.asarray(leaves[k])
+            if a.size and (a.min() < 0 or a.max() >= bound):
+                raise IndexError(f"argument {name}: values must be in [0, {bound})")
+        out = run(*[leaves[k] for k in s.perm])
+        return jax.tree.unflatten(s.out_tree, out)
 
     def _specialize(self, args) -> Specialization:
         import jax
@@ -117,7 +117,9 @@ class Jitted:
             s.note = f"stays jax.jit's: its StableHLO is not read ({e})"
             warnings.warn(f"lemma.jax.jit({self.fn.__name__}): {s.note}", stacklevel=3)
             return s
-        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # named by the program read, not the text: the text carries source locations, which
+        # change with every caller
+        digest = hashlib.sha256((s.reference.text() + repr(s.params)).encode()).hexdigest()[:16]
         s.directory = verify._cache_base(self.fn) / "jax" / f"{self.fn.__name__}-{digest}"
         saved = s.directory / "candidate.py"
         if saved.is_file():
@@ -137,6 +139,9 @@ class Jitted:
 
     def _install(self, s: Specialization, proved: xla.Proved) -> None:
         s.order = proved.params
+        s.perm = [s.params.index(name) for name in proved.params]       # candidate argument -> leaf
+        s.indices = [(k, i.name, i.bound) for k, i in enumerate(s.reference.input(n) for n in s.params)
+                     if i.kind == "index"]
         s.note = f"runs a candidate Bend proved equal ({proved.result.reason})"
         s.run = proved.executable                         # the last step: calls switch here
 
@@ -278,7 +283,7 @@ else:
     structs = [jax.ShapeDtypeStruct(args[o].shape, args[o].dtype) for o in order]
     with jax.default_matmul_precision("highest"):
         text = jax.jit(module.candidate, keep_unused=True).lower(*structs).as_text()
-run = xla.compile_text(text, numpy=False)
+run = xla.jit_text(text)
 for _ in range(n):
     jax.block_until_ready(run(*[args[o] for o in order]))
 print(f"ran {which} {n} times")

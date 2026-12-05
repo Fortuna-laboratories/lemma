@@ -399,12 +399,50 @@ def check_isolated(spec: Program, text: str, params: list[str], who: str = "cand
     return message
 
 
+def jit_text(text: str):
+    """StableHLO text as a jitted JAX function of the arguments' arrays, returning a tuple of
+    the results: the module goes through `jax.export`, so calls take jax.jit's C++ dispatch
+    (about 0.1 ms less per call than `compile_text` with many arguments). The jitted
+    program is a call of the module's @main: the text that was read, unchanged."""
+    import dataclasses
+    import io
+    import jax
+    import jax.numpy as jnp
+    from jax import export
+    from jax._src.interpreters import mlir
+    from jaxlib.mlir import ir
+
+    module, context = stablehlo.parse(text)
+    with context:
+        main = next(op for op in module.body.operations
+                    if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main")
+        block = main.regions[0].blocks[0]
+        ret = block.operations[len(block.operations) - 1]
+
+        def aval(t):
+            kind, shape = stablehlo._type(t)
+            return jax.ShapeDtypeStruct(shape, {"real": jnp.float32, "int": jnp.int32, "bool": jnp.bool_}[kind])
+
+        ins = [aval(a.type) for a in block.arguments]
+        outs = [aval(v.type) for v in ret.operands]
+    # An exported function of the same signature, whose module is then replaced by ours.
+    shell = export.export(jax.jit(lambda *a: tuple(jnp.zeros(o.shape, o.dtype) for o in outs),
+                                  keep_unused=True))(*ins)
+    with mlir.make_ir_context():
+        ours = ir.Module.parse(text)
+        buffer = io.BytesIO()
+        ours.operation.write_bytecode(buffer)
+    exported = dataclasses.replace(shell, mlir_module_serialized=buffer.getvalue())
+    return jax.jit(exported.call)
+
+
 def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
-    StableHLO that was proved."""
+    StableHLO that was proved (with `numpy=False`, as a jitted function that leaves the
+    results on the device)."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
-    return Proved(text, program, result, params, compile_text(text, numpy))
+    return Proved(text, program, result, params, compile_text(text) if numpy else jit_text(text))
 
 
 def install(kernel, candidate) -> Proved:
