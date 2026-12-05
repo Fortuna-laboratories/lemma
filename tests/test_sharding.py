@@ -133,12 +133,7 @@ def test_every_case_is_listed(cases):
 WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
 # Not read whatever they compute (none at present).
 UNSUPPORTED: set = set()
-# Read correctly and right, not proved yet, on a mesh where the axis splits the value: a scan
-# inside a shard_map body carries each device's block, a recurrence over (step, device,
-# column), and Bend pairs a recurrence only with one of the spec's of the same shape (step,
-# column).
-FALSE_NEGATIVES = {"scan_layer/scan_in_shard_map": "a recurrence over (step, device, column), the spec's over "
-                                                   "(step, column)"}
+
 
 
 @needs_bend
