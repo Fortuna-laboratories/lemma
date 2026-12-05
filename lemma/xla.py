@@ -180,6 +180,83 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
     cand, result = _check_text(ref, text_c, params_c, candidate.__name__)
     return Pair(ref, cand, text, text_c, result)
 
+
+def signature(text: str, bounds: dict[str, int] | None = None):
+    """The interface of a lowered module, read from its @main: an IR input for each argument,
+    named after the argument's location (JAX's pytree path, `params['w']` as `params_w`), and
+    the shape of each result. An int32 argument holds indices and needs its bound in `bounds`
+    (by name, or by position as `arg<k>`); any other element type is not read."""
+    import re as _re
+    from .core import Input
+    bounds = dict(bounds or {})
+    module, context = stablehlo.parse(text)
+    with context:
+        main = None
+        for op in module.body.operations:
+            if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main":
+                main = op
+        if main is None:
+            raise stablehlo.Reject("no function @main")
+        block = main.regions[0].blocks[0]
+        inputs, params, used = [], [], set()
+        for k, a in enumerate(block.arguments):
+            kind, shape = stablehlo._type(a.type)
+            m = _re.match(r'loc\("(.*)"\)$', str(a.location))
+            path = m.group(1) if m else f"arg{k}"
+            name = _re.sub(r"\W+", "_", path).strip("_") or f"arg{k}"
+            if not _re.match(r"[A-Za-z_]", name):
+                name = f"a_{name}"
+            name = compiler._ident(name)
+            while name in used:
+                name += "_"
+            used.add(name)
+            if kind == "real":
+                inputs.append(Input(name, shape))
+            elif kind == "int":
+                bound = bounds.get(path, bounds.get(name, bounds.get(f"arg{k}")))
+                if bound is None:
+                    raise stablehlo.Reject(f"argument {k} ({path}) holds int32 indices: give the bound every "
+                                           f"value is below, --bound {name}=N")
+                inputs.append(Input(name, shape, "index", int(bound)))
+            else:
+                raise stablehlo.Reject(f"argument {k} ({path}) is {a.type}: Lemma reads FP32 and int32 arguments")
+            params.append(name)
+        ret = block.operations[len(block.operations) - 1]
+        results = [stablehlo._type(v.type) for v in ret.operands]
+    for kind, _ in results:
+        if kind != "real":
+            raise stablehlo.Reject("a result is not FP32: Lemma compares FP32 results only")
+    return inputs, params, [shape for _, shape in results]
+
+
+def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = None,
+                who: tuple[str, str] = ("the reference", "the candidate")) -> Pair:
+    """Prove two lowered modules (StableHLO text, as JAX hands it to XLA) compute the same
+    reals. The arguments are matched by position and must have the same types; the
+    reference's argument names name both. Raises `Unread` when the reference is not read,
+    `verify.Rejected` when the candidate is not read or not proved."""
+    from .core import Const, Def
+    try:
+        inputs, params, shapes = signature(reference, bounds)
+        names = ["out"] if len(shapes) == 1 else [f"out{k}" for k in range(len(shapes))]
+        holders = [Def(n, tuple(f"v{j}" for j in range(len(sh))), sh, Const(0.0)) for n, sh in zip(names, shapes)]
+        ref = stablehlo.lift(reference, Program(inputs, holders, names), params)
+    except stablehlo.Reject as e:
+        raise Unread(f"{who[0]} is not read: {e}") from e
+    try:
+        cand_inputs, _, cand_shapes = signature(candidate, {i.name: i.bound for i in inputs if i.kind == "index"})
+    except stablehlo.Reject as e:
+        raise verify.Rejected(f"{who[1]} is not read: {e}") from e
+    theirs = [(i.kind, i.shape) for i in cand_inputs]
+    ours = [(i.kind, i.shape) for i in inputs]
+    if theirs != ours:
+        raise verify.Rejected(f"{who[1]} takes {len(theirs)} arguments {theirs}, {who[0]} {len(ours)} {ours}: "
+                              "the arguments are matched by position")
+    if cand_shapes != shapes:
+        raise verify.Rejected(f"{who[1]} returns shapes {cand_shapes}, {who[0]} {shapes}")
+    program, result = _check_text(ref, candidate, params, who[1])
+    return Pair(ref, program, reference, candidate, result)
+
 # The JAX an LLM writes is run in a process of its own, only to lower it: what it does there
 # cannot reach the proof, which reads the text the process prints, and nothing of it runs here
 # but that text, compiled by XLA.

@@ -100,3 +100,44 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert cli.main(["equiv", f"{FILE}:naive", f"{FILE}:fast", "--input", "x=f64[4]"]) == cli.ERROR
     assert cli.main(["equiv", f"{FILE}:naive", f"{FILE}:fast", "--input", "ids=i32[4]"]) == cli.ERROR
     capsys.readouterr()
+
+
+# -- the command form: two runs, unchanged --------------------------------------------------
+
+STEP = """import sys, jax, jax.numpy as jnp
+@jax.jit
+def step(params, x):
+    return {body}
+params = {{"w": jnp.ones((4, 3)), "b": jnp.zeros(3)}}
+print(step(params, jnp.ones((2, 4))), sys.argv[1:])
+"""
+
+
+def _script(tmp_path, name, body):
+    f = tmp_path / name
+    f.write_text(STEP.format(body=body))
+    return str(f)
+
+
+def test_split_commands():
+    from lemma.capture import split
+    assert split(["python", "a.py", "x=1", "--", "--y", "python", "b.py"]) == (
+        ["python", "a.py", "x=1", "--", "--y"], ["python", "b.py"])
+    assert split(["python a.py x=1", "python b.py"]) == (["python", "a.py", "x=1"], ["python", "b.py"])
+    assert split(["uv", "run", "a.py", "uv run b.py"]) == (["uv", "run", "a.py"], ["uv", "run", "b.py"])
+    with pytest.raises(ValueError):
+        split(["python", "a.py"])
+
+
+def test_cli_two_commands(tmp_path, monkeypatch, capsys):
+    import sys
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")          # two tiny runs
+    a = _script(tmp_path, "a.py", 'jnp.exp(x @ params["w"] + params["b"]).sum(-1)')
+    b = _script(tmp_path, "b.py", '(jnp.exp(x @ params["w"]) * jnp.exp(params["b"])).sum(-1)')
+    wrong = _script(tmp_path, "c.py", '(jnp.exp(x @ params["w"]) * jnp.exp(2.0 * params["b"])).sum(-1)')
+    py = sys.executable
+    assert cli.main([py, a, "model=naive", "--", "--x", py, b, "model=fast"]) == cli.PROVED
+    out = capsys.readouterr().out
+    assert "PROVED  candidate step  equals  reference step" in out and "params_w f32[4, 3]" in out
+    assert cli.main(["--fn", "step", f"{py} {a}", f"{py} {wrong}"]) == cli.REFUSED
+    assert "REFUSED" in capsys.readouterr().out

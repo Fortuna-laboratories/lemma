@@ -18,3 +18,11 @@ def attention(x, w_qkv, w_out):
 
     o = jax.vmap(head, in_axes=1, out_axes=2)(wq, wk, wv)
     return o.reshape(b, t, m) @ w_out
+
+
+if __name__ == "__main__":                 # as a user runs it: python naive.py
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    args = [rng.standard_normal(s, dtype=np.float32) for s in INPUTS.values()]
+    print(jax.jit(attention)(*args).shape)

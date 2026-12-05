@@ -57,11 +57,34 @@ match the NumPy references to 5e-7. What it submitted is in
 
 ## Two JAX functions, no Lemma function
 
-`lemma equiv` (or `xla.prove_pair`) proves two JAX functions equal to each other. Neither side
-is a Lemma program.
+`lemma equiv` proves two JAX programs equal to each other. Neither side is a Lemma program.
+
+### Two commands, run unchanged
+
+Give it the command you run and the command for the optimized version, each quoted or not:
 
 ```bash
-lemma equiv examples/equiv/naive.py examples/equiv/fast.py
+lemma python train.py model=naive -- --steps 10  python train.py model=fast
+lemma equiv --fn attention "uv run naive.py" "uv run fast.py"
+```
+
+Without quotes, the second command starts at the next occurrence of the first one's first
+word (`python`, `uv`, ...). Each command runs as it is (Hydra overrides, flags, pytrees of
+parameters), with JAX told to dump every module it hands to XLA (`JAX_DUMP_IR_TO`) and to
+lower matrix products at precision HIGHEST (`JAX_DEFAULT_MATMUL_PRECISION`), the only
+precision the reader reads. No line of either program changes.
+
+Each jitted function compiled by both runs is compared, matched by name; JAX's one-operation
+helpers (`jnp.zeros` and the like) are skipped. `--fn NAME` compares one function and stops
+each run as soon as it is compiled, so a training script does not train; `--fn REF:CAND`
+pairs two names. Arguments are matched by position and named after their pytree path
+(`params['w']` is `params_w`). An int32 argument holds indices and needs `--bound NAME=N`.
+
+### Two functions in files
+
+```bash
+lemma equiv examples/equiv/naive.py examples/equiv/fast.py        # the functions
+lemma python examples/equiv/naive.py python examples/equiv/fast.py   # the scripts, run
 ```
 
 A file that defines one function can be named alone; otherwise write `FILE.py:FUNCTION`. The
