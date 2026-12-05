@@ -248,6 +248,25 @@ def _blank_comments(src: str) -> str:
     return "".join(out)
 
 
+def _crossed_lines(src: str) -> set[int]:
+    """The lines on which a comment spanning more than one line begins or ends."""
+    out, pos = set(), 0
+    while pos < len(src):
+        if src.startswith("//", pos):
+            end = src.find("\n", pos)
+            pos = len(src) if end < 0 else end
+        elif src.startswith("/*", pos):
+            end = src.find("*/", pos + 2)
+            end = len(src) if end < 0 else end + 2
+            first, last = src.count("\n", 0, pos), src.count("\n", 0, end)
+            if first != last:
+                out.update((first, last))
+            pos = end
+        else:
+            pos += 1
+    return out
+
+
 def without_compiler_hints(src: str) -> str:
     """The text the reader reads: hints that change only how NVRTC compiles the CUDA, not
     what it computes, are blanked out with spaces. NVRTC still compiles the text as written.
@@ -261,9 +280,15 @@ def without_compiler_hints(src: str) -> str:
     Any other `#pragma` or `__restrict__` is left in place, and `screen` refuses it."""
     code = _blank_comments(src)
     lines = src.split("\n")
+    crossed = _crossed_lines(src)
     for k, line in enumerate(code.split("\n")):
-        if _PRAGMA_UNROLL.match(line):
-            lines[k] = " " * len(lines[k])
+        # A comment that runs on to another line is one space to the preprocessor, so the
+        # directive goes on past it: `#pragma unroll /*` + `*/ o[t] = 0.0f;` is one pragma
+        # to NVRTC. Such a line is left as it is, and `screen` refuses it.
+        if _PRAGMA_UNROLL.match(line) and k not in crossed:
+            # Only the pragma itself: a comment on the line stays as written, so the reader
+            # and NVRTC still agree on where every comment begins and ends.
+            lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
     src = "\n".join(lines)
     spots = []
     for m in _KERNEL_HEAD.finditer(code):
@@ -511,6 +536,14 @@ class _Reader:
         if " ".join(pointer.get("type", {}).get("qualType", "").split()) != "const float *":
             self.fail(why)
         base, offset = self.address(self.value(pointer), why)
+        stack = [offset]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "call":
+                    # The offset is read once by C++ and once for each of the four floats here.
+                    self.fail("a float4 is read at an address that calls no function")
+                stack.extend(n.kids)
         name = self.name(d)
         self.vectors[d["id"]] = name
         decls = []

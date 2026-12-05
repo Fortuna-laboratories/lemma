@@ -72,8 +72,14 @@ class Resident:
 
 
 class ResidentIndex(Resident):
-    """Indices on the device, as 32-bit integers: what a kernel takes as an index input."""
-    __slots__ = ()
+    """Indices on the device, as 32-bit integers: what a kernel takes as an index input.
+    Every one is in [0, bound): `as_index` makes them so. A call checks that against the
+    bound its proof assumes, as an upload checks indices from the host."""
+    __slots__ = ("bound",)
+
+    def __init__(self, alloc, offset: int, n: int, stream, bound: int):
+        super().__init__(alloc, offset, n, stream)
+        self.bound = bound
 
     def download(self, shape, dtype) -> np.ndarray:
         import cupy as cp
@@ -111,7 +117,24 @@ def as_index(values: Resident, bound: int) -> ResidentIndex:
     if values.n:
         _as_index_kernel(((values.n + 255) // 256,), (256,),
                          (out, np.uint64(values.ptr), np.int32(values.n), np.int32(bound)))
-    return ResidentIndex(out, 0, values.n, cp.cuda.get_current_stream())
+    return ResidentIndex(out, 0, values.n, cp.cuda.get_current_stream(), bound)
+
+
+def _admit(expected: tuple, given: Resident) -> None:
+    """Whether a tensor already on the device may be read in place as an input, expected as
+    (name, kind, size, bound): the same kind and size, and, for indices, inside the bound
+    the proof assumes (`lt_<name>`). Indices made for a longer axis come down and are
+    checked, as an upload is; those made for this axis or a shorter one are not."""
+    name, kind, size, bound = expected
+    index = isinstance(given, ResidentIndex)
+    if index != (kind == "index"):
+        raise TypeError(f"input {name}: expected {'indices' if kind == 'index' else 'numbers'} on the device")
+    if given.n != size:
+        raise ValueError(f"input {name}: {given.n} elements on the device for a tensor of {size}")
+    if index and bound is not None and given.bound > bound:
+        a = given.download((given.n,), np.int32)
+        if a.size and (a.min() < 0 or a.max() >= bound):
+            raise IndexError(f"input {name}: values must be in [0, {bound})")
 
 
 class _Packed:
@@ -200,6 +223,7 @@ class GpuProgram:
         import cupy as cp
         self.cp = cp
         self.prog = prog
+        self.expected = {i.name: (i.name, i.kind, core._size(i.shape), i.bound) for i in prog.inputs}
         self.source = src            # the text NVRTC compiles
         self.launches = []           # (name, the buffers it is passed, kernel, grid, block)
         # Outputs that are an input updated in place (`// lemma: update OUTPUT INPUT`), as
@@ -343,7 +367,12 @@ class GpuProgram:
         input may be a `Resident` from an earlier call: its kernels then read it in place."""
         cp = self.cp
         stream = cp.cuda.get_current_stream()
-        found = {n: g.ptr for n, g in inputs.items() if isinstance(g, Resident)}
+        found = {}
+        for n, g in inputs.items():
+            if isinstance(g, Resident):
+                if n in self.expected:
+                    _admit(self.expected[n], g)
+                found[n] = g.ptr
         try:
             self._upload({n: g for n, g in inputs.items() if n not in found and n not in self.updated})
         except BaseException:

@@ -198,6 +198,14 @@ def test_the_gpu_turns_numbers_into_indices_where_they_are(monkeypatch, tmp_path
         np.testing.assert_array_equal(got, table.numpy()[[0, 6, 2, 7, 0]])
     assert isinstance(index._v.device, gpu.ResidentIndex)
     assert index.numpy().tolist() == [0, 6, 2, 7, 0]
+    # Indices made for a longer axis are checked against the proof's bound, as indices from
+    # the host are: 18 is past the 8 rows (Francesco215/lemma#14).
+    longer = doubled.as_index(20)
+    assert isinstance(longer._v.device, gpu.ResidentIndex)
+    with pytest.raises(IndexError):
+        rows(longer)
+    inside = numbers(lm.tensor(np.array([0.0, 3.0, 1.0, 2.0, 0.0], dtype=np.float32))).as_index(20)
+    np.testing.assert_array_equal(rows(inside).numpy(), table.numpy()[[0, 6, 2, 4, 0]])
 
     # The device and the host round the same way, halves included, and both stay inside the axis.
     @lm.compile(loops=False, model="test/model", effort="high")

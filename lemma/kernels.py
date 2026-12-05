@@ -1174,6 +1174,9 @@ class _Kernel:
             return                  # C runs no iteration: its start and its bound were read, its body is not
         stores, barrier = self._effects(body)
         if stores and trip is None and self.whole() is not None and start == self.env["%lane"]:
+            if self._calls_in(init.kids[0]):
+                # The start is read again in the split position: a call in it would run twice.
+                self.fail("a loop that strides from the lane starts at a value that calls a function")
             self.split()                    # each block strides over its own lanes
             start = self.value(init.kids[0])
         if barrier:
@@ -1395,9 +1398,26 @@ class _Kernel:
             frame.deltas = {k: [one(x) for x in terms] for k, terms in frame.deltas.items()}
             frame.adds = {k: [(where, one(x)) for where, x in terms] for k, terms in frame.adds.items()}
 
+    def terms(self) -> list:
+        """The terms the enclosing sums have collected so far, frame by frame."""
+        return [({k: list(v) for k, v in f.deltas.items()}, {k: list(v) for k, v in f.adds.items()})
+                for f in self.frames]
+
+    def untouched(self, saved: list):
+        """Put back the terms collected before a branch or a loop over the thread's values.
+        `narrowed`, `shift` and `domain_loop` rewrite the thread's variables in everything it
+        holds, these terms included; that rewriting holds only inside, and the terms were
+        collected for every thread. Terms added inside are kept as they are."""
+        for frame, (deltas, adds) in zip(self.frames, saved):
+            for k, old in deltas.items():
+                frame.deltas[k][:len(old)] = old
+            for k, old in adds.items():
+                frame.adds[k][:len(old)] = old
+
     def domain_loop(self, name, start, stop, stride, trip, body):
         """A loop around stores: its counter tells the executions apart."""
         outer_env, outer_ranges, outer_domain = dict(self.env), dict(self.ranges), list(self.domain)
+        outer_terms = self.terms()
         limit = _constant(stop)
         atom = next(iter(start))[0] if len(start) == 1 and next(iter(start.values())) == 1 and len(next(iter(start))) == 1 else None
         if trip is not None:
@@ -1430,6 +1450,7 @@ class _Kernel:
             self.nested -= 1
             self.frames.pop()
         self.env, self.ranges, self.domain = outer_env, outer_ranges, outer_domain
+        self.untouched(outer_terms)
 
     def carried_loop(self, name, start, stride, trip, body):
         """A loop around stores that carries floats from one iteration to the next:
@@ -1741,6 +1762,9 @@ class _Kernel:
         try:
             verdict = self.decide(self.condition(cond))
         except _Split:
+            if self._calls_in(cond):
+                # The condition is read again in the split position: a call in it would run twice.
+                self.fail("a condition on the lane or the block of a thread calls a function")
             self.split()
             verdict = self.decide(self.condition(cond))
         if verdict is True:
@@ -1767,6 +1791,7 @@ class _Kernel:
         for body, lower in ((low, True), (high, False)):
             if body is None:
                 continue
+            terms = self.terms()
             if lower:
                 self.ranges[v] = c
                 self.narrowed(v)
@@ -1780,6 +1805,7 @@ class _Kernel:
                 self.nested -= 1
                 self.frames.pop()
             self.env, self.ranges, self.domain = dict(saved[0]), dict(saved[1]), list(saved[2])
+            self.untouched(terms)
 
     def guarded(self, body: Node, top: bool):
         """A branch every thread takes."""
@@ -1904,6 +1930,11 @@ class _Kernel:
     def value(self, e: Node):
         op = e.op
         if op == "int":
+            # Integers are read as natural numbers, which C's int and unsigned agree with only
+            # up to INT_MAX: `int big = 4294967295u;` is -1 on the GPU. Every operation that
+            # can grow a number is checked against INT_MAX, and so is every literal.
+            if not 0 <= e.value <= INT_MAX:
+                self.fail(f"the integer literal {e.value} is past INT_MAX")
             return ipoly.const(e.value)
         if op == "float":
             v = float(np.float32(e.value))
@@ -1921,6 +1952,8 @@ class _Kernel:
                 if k is None:
                     self.fail("only a constant integer is converted to float")
                 return Const(float(np.float32(k)))
+            if isinstance(a, dict):
+                self.checked(a)     # int and unsigned hold the same number only up to INT_MAX
             return a
         if op == "unary":
             a = self.value(e.kids[0])
