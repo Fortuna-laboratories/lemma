@@ -113,8 +113,20 @@ def divides(c: int, p: Poly) -> bool:
     return all(k % c == 0 for _, k in p.terms)
 
 
+def _gcd_out(p: Poly, c: int):
+    """p = g * p' and c = g * c' for the largest g dividing c and every coefficient."""
+    from math import gcd
+    g = c
+    for _, k in p.terms:
+        g = gcd(g, k)
+    if g <= 1:
+        return p, c, 1
+    return Poly.of({m: k // g for m, k in p.terms}), c // g, g
+
+
 def div(p: Poly, c: int, R: Ranges) -> Poly:
     """floor(p / c) for p >= 0."""
+    p, c, _ = _gcd_out(p, c)
     if c == 1:
         return p
     q = Poly.of({m: k // c for m, k in p.terms if k % c == 0})
@@ -131,6 +143,11 @@ def div(p: Poly, c: int, R: Ranges) -> Poly:
 
 
 def mod(p: Poly, c: int, R: Ranges) -> Poly:
+    p, c, g = _gcd_out(p, c)
+    if g > 1:
+        return mod(p, c, R) * const(g)
+    if c == 1:
+        return const(0)
     q = Poly.of({m: k // c for m, k in p.terms if k % c == 0})
     rest = p - q * const(c)
     lo, hi = R.of(rest)

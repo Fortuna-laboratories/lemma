@@ -37,6 +37,8 @@ class Loop:
     trips: int
     ints: dict          # register -> Poly over the iteration variable and thread variables
     floats: dict        # register -> core.Expr over the same
+    post: str | None = None       # the block the loop leaves to, read from the invariant at m = T
+    shared: dict = field(default_factory=dict)   # phase -> shared array -> (element IExpr -> Expr)
 
 
 @dataclass
@@ -119,10 +121,20 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     tshape = tuple(n for _, n in thread_vars)
     sites = []                         # (buffer, element Poly, vars, shapes, value, site id)
 
-    def store_events(path, vars_, shape_, sub=None):
+    shared_sites = []                  # (phase, array, element, vars, shape, value, invariant)
+    block_vars = tuple(v for v in tv if v.startswith("t"))
+
+    def store_events(path, vars_, shape_, sub=None, lp=None):
         for k, (space, buf, e, val) in enumerate(path.stores):
             if space == "bar":
-                raise Unknown("barriers are not in this driver")
+                continue
+            if space.startswith("shared@"):
+                phase = int(space.split("@")[1])
+                inv = (lp.shared.get(phase + 1, {}) if lp else {}).get(buf)
+                if inv is None or sub:
+                    raise Unknown(f"a store to {buf} in phase {phase}: no invariant for what the next phase reads")
+                shared_sites.append((phase, buf, e, vars_, shape_, val, inv))
+                continue
             if sub:
                 e = _sub_poly(e, sub, R)
                 val = F(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}))
@@ -174,10 +186,24 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         for r, p in lp.ints.items():
             regs[r] = I(p, 64 if r.startswith("%rd") else 32)
         for r, e in lp.floats.items():
-            regs[r] = F(e)
+            regs[r] = F(ints.canonical(e, R))
         mv = (lp.var,) + tv
         go_round = [m for m in range(lp.trips) if m + 1 < lp.trips]
-        for path in symbolic.explore(kernel, lp.head, regs, set(heads), mem):
+        cuts = set(heads) | ({lp.post} if lp.post else set())
+
+        def lmem():
+            m = mem()
+            m.shared_inv = lp.shared
+            return m
+
+        body = symbolic.explore(kernel, lp.head, regs, cuts, lmem)
+        around = [p for p in body if p.end == lp.head]
+        # the way out computes the same registers (the test is the body's last instruction):
+        # then the step condition holds for every m, the last included
+        out_same = bool(lp.post) and len(around) == 1 and all(
+            o.end == lp.post and all(o.regs[r] == around[0].regs[r] for r in list(lp.ints) + list(lp.floats))
+            for o in body if o.end != lp.head)
+        for path in body:
             taken_at = [m for m in range(lp.trips)
                         if all(_holds(p, R, {lp.var: m}) == t for p, t in path.conds)]
             if taken_at:                    # every access in bounds for the iterations that take this path
@@ -196,30 +222,72 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     rep.int_checks.append((f"step {r}", got, ok))
                     if not ok:
                         raise Unknown(f"step: {r} is {got}, the invariant says {_sub_poly(want, nxt, R)}")
+                n_step = lp.trips if out_same else lp.trips - 1
                 for r, want in lp.floats.items():
-                    rep.float_vcs.append((f"step_{r[1:]}", mv, (lp.trips - 1,) + tshape, path.regs[r].e,
+                    rep.float_vcs.append((f"step_{r[1:]}", mv, (n_step,) + tshape, path.regs[r].e,
                                           ints.canonical(core.subst(want, {lp.var: IBin("+", IVar(lp.var), IConst(1))}), R)))
                 continue
             ok = taken_at == [lp.trips - 1]
             rep.int_checks.append((f"{lp.head}: leaves exactly at m = {lp.trips - 1}", path.conds, ok))
             if not ok:
                 raise Unknown(f"the loop leaves at m in {taken_at[:5]}, not at {lp.trips - 1} only")
-            if path.end != "ret":
+            if lp.post:
+                if path.end != lp.post or not out_same:
+                    raise Unknown("the way out does not compute what going round does")
+            elif path.end != "ret":
                 raise Unknown("one loop per kernel in this driver")
+        # shared memory: in no phase does a thread load an array that a thread stores, the
+        # phase the loop wraps around in (its last and its first) counted as one
+        for p in around:
+            last = max([ph for ph, _, _ in p.log] + [0])
+            nb = sum(1 for st in p.stores if st[0] == "bar")
+            phases = {}
+            for ph, buf, kind in p.log:
+                key = 0 if ph == nb else ph
+                phases.setdefault((key, buf), set()).add(kind)
+            for (ph, buf), kinds in phases.items():
+                ok = kinds != {"ld", "st"}
+                rep.int_checks.append((f"phase {ph}: {buf} is loaded or stored, not both", kinds, ok))
+                if not ok:
+                    raise Unknown(f"{buf} is loaded and stored in one phase")
         # stores: those every path of an iteration makes run for every m; those only the path
         # that goes round makes, for m < T - 1; those only the way out makes, at m = T - 1
-        body = symbolic.explore(kernel, lp.head, regs, set(heads), mem)
         lists = [p.stores for p in body]
         n = 0
         while all(len(l) > n for l in lists) and all(l[n] == lists[0][n] for l in lists):
             n += 1
-        store_events(symbolic.Path(lp.head, lp.head, {}, [], lists[0][:n]), mv, (lp.trips,) + tshape)
+        store_events(symbolic.Path(lp.head, lp.head, {}, [], lists[0][:n]), mv, (lp.trips,) + tshape, lp=lp)
         for p in body:
             if p.end == lp.head:
-                store_events(symbolic.Path(lp.head, lp.head, {}, [], p.stores[n:]), mv, (lp.trips - 1,) + tshape)
+                store_events(symbolic.Path(lp.head, lp.head, {}, [], p.stores[n:]), mv, (lp.trips - 1,) + tshape, lp=lp)
             else:
                 store_events(symbolic.Path(lp.head, "ret", {}, [], p.stores[n:]), tv, tshape,
-                             sub={lp.var: const(lp.trips - 1)})
+                             sub={lp.var: const(lp.trips - 1)}, lp=lp)
+        if lp.post:                   # after the loop: the registers are the invariant at m = T
+            last = {lp.var: const(lp.trips)}
+            after = {r: v for r, v in regs.items() if r not in lp.ints and r not in lp.floats}
+            for r, p in lp.ints.items():
+                after[r] = I(_sub_poly(p, last, R), 64 if r.startswith("%rd") else 32)
+            for r, e in lp.floats.items():
+                after[r] = F(ints.canonical(core.subst(e, {lp.var: IConst(lp.trips)}), R))
+            for path in symbolic.explore(kernel, lp.post, after, set(heads), mem):
+                if path.end != "ret" or path.conds:
+                    raise Unknown("after the loop: straight to ret in this driver")
+                for buf, e, size in path.bounds:
+                    symbolic.in_bounds(R, buf, e, size)
+                store_events(path, tv, tshape)
+
+    # shared memory: each phase's stores give the next phase's invariant, every element once
+    groups = {}
+    for phase, buf, e, vars_, shape_, val, inv in shared_sites:
+        want = ints.canonical(inv(ints.to_iexpr(e)), R)
+        rep.float_vcs.append((f"shared_{buf[-1]}{phase}_{len(rep.float_vcs)}", vars_, shape_, val.e, want))
+        groups.setdefault((phase, buf), []).append((buf, e, block_vars, tuple(dict(zip(vars_, shape_))[v] for v in block_vars), ""))
+    for (phase, buf), mine in groups.items():
+        ok, why = _one_writer(mine, int(np.prod(shapes[buf])), R)
+        rep.int_checks.append((f"phase {phase}: the block's threads store each element of {buf} once", why, ok))
+        if not ok:
+            raise Unknown(f"{buf}: {why}")
 
     # stores: values ---------------------------------------------------------------------
     for buf, e, vars_, shape_, val, site in sites:
@@ -255,19 +323,32 @@ def _one_writer(stores, size, R):
     digits = {}
     offsets = []
     for buf, e, vars_, shape_, site in stores:
-        lin = {}
-        c0 = 0
+        rng = dict(zip(vars_, shape_))
+        lin, c0, digits_of = {}, 0, {}
         for mono, c in e.terms:
             if mono == ():
                 c0 = c
-            elif len(mono) == 1 and mono[0].kind == "var":
-                lin[mono[0].name] = c
+                continue
+            a = mono[0] if len(mono) == 1 else None
+            if a is not None and a.kind == "var":
+                lin[a.name] = (c, rng.get(a.name))
+                digits_of.setdefault(a.name, []).append(("all", None))
+            elif (a is not None and a.kind in ("div", "mod") and len(a.arg.terms) == 1
+                  and a.arg.terms[0][1] == 1 and len(a.arg.terms[0][0]) == 1 and a.arg.terms[0][0][0].kind == "var"):
+                v = a.arg.terms[0][0][0].name          # a digit of a variable: v // c or v % c
+                if v not in rng or rng[v] % a.c:
+                    return False, f"digit {a} of {v} does not divide its range"
+                lin[repr(a)] = (c, rng[v] // a.c if a.kind == "div" else a.c)
+                digits_of.setdefault(v, []).append((a.kind, a.c))
             else:
-                return False, f"element {e} is not linear in the thread and loop variables"
-        rng = dict(zip(vars_, shape_))
-        if set(lin) != set(vars_):
+                return False, f"element {e} is not linear in the thread and loop variables and their digits"
+        for v in vars_:                                  # each variable: itself, or both its digits by one base
+            ds = digits_of.get(v, [])
+            if ds != [("all", None)] and sorted(ds) != [("div", ds[0][1]), ("mod", ds[0][1])]:
+                return False, f"element {e} does not number {v} one to one"
+        if set(digits_of) != set(vars_):
             return False, f"element {e} does not use every variable of {vars_}"
-        d = tuple(sorted((c, rng[v]) for v, c in lin.items()))
+        d = tuple(sorted(lin.values()))
         if base is None:
             base = d
         elif d != base:

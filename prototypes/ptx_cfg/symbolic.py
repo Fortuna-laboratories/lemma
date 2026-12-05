@@ -179,6 +179,7 @@ class Path:
     conds: list                 # (P, taken: bool)
     stores: list                # (space, buffer, element index Poly, value)
     bounds: list = field(default_factory=list)   # (buffer, element, size) every access must be inside
+    log: list = field(default_factory=list)      # (phase, shared array, 'ld' | 'st')
     barriers: int = 0
 
 
@@ -195,6 +196,7 @@ class _Mem:
     def __init__(self, kernel, ids: dict, params: dict, shapes: dict, R: Ranges, dom):
         self.k, self.ids, self.params, self.shapes, self.R, self.dom = kernel, ids, params, shapes, R, dom
         self.stores, self.barriers, self.bounds = [], 0, []
+        self.phase, self.shared_inv, self.log = 0, {}, []
         self.loaded_shared = []
 
     written = ()
@@ -202,6 +204,7 @@ class _Mem:
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
         m.stores, m.written, m.bounds = list(self.stores), self.written, list(self.bounds)
+        m.phase, m.shared_inv, m.log = self.phase, self.shared_inv, list(self.log)
         return m
 
     def special(self, s):
@@ -249,8 +252,14 @@ class _Mem:
         if sp != space:
             raise Unknown("address space")
         if space == "shared":
-            self.loaded_shared.append(e)
-            return F(Read("%shared:" + buf, tuple(ints.to_iexpr(i) for i in self.index(buf, e, True))))
+            # what the phase invariant says this element holds: established by the stores of
+            # the phase before (checked in vc.py), unchanged since (no store in this phase)
+            self.index(buf, e, True)
+            inv = self.shared_inv.get(self.phase, {}).get(buf)
+            if inv is None:
+                raise Unknown(f"a load of {buf} in phase {self.phase}, for which no invariant says what it holds")
+            self.log.append((self.phase, buf, "ld"))
+            return F(ints.canonical(inv(ints.to_iexpr(e)), self.R))
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
         return F(Read(buf, tuple(ints.to_iexpr(i) for i in self.index(buf, e, True))))
@@ -258,10 +267,14 @@ class _Mem:
     def store(self, space, base, offset, value, ins):
         buf, sp, e = self._split(base.p + const(offset))
         self.index(buf, e, True)
+        if space == "shared":
+            self.log.append((self.phase, buf, "st"))
+            space = f"shared@{self.phase}"
         self.stores.append((space, buf, e, value))
 
     def barrier(self, ins):
         self.stores.append(("bar", None, None, None))
+        self.phase += 1
 
 
 def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
@@ -271,13 +284,13 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     def go(label, regs, conds, mem, first):
         while True:
             if label in cutpoints and not first:
-                out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds))
+                out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log))
                 return
             first = False
             block = kernel.blocks[label]
             for ins in block.instrs:
                 if ins.op[0] == "ret":
-                    out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds))
+                    out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log))
                     return
                 if ins.op[0] == "bra":
                     if ins.guard is None:
