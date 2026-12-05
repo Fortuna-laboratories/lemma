@@ -352,6 +352,53 @@ def compile_text(text: str, numpy: bool = True):
     return run
 
 
+_ISOLATED = r"""
+import pickle, resource, sys
+limit = int(sys.argv[3])
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+spec, text, params, who = pickle.load(open(sys.argv[1], "rb"))
+from lemma import verify, xla
+try:
+    _, result = xla._check_text(spec, text, params, who)
+    out = ("ok", result.reason)
+except verify.Rejected as e:
+    out = ("refused", str(e))
+except MemoryError:
+    out = ("refused", f"{who}: the proof search ran out of memory ({limit >> 30} GB); try a form closer to the reference")
+pickle.dump(out, open(sys.argv[2], "wb"))
+"""
+
+
+def check_isolated(spec: Program, text: str, params: list[str], who: str = "candidate",
+                   memory_gb: float = 6, timeout: float = 600) -> str:
+    """`_check_text` in a process of its own, with a memory limit and a time limit: a proof
+    search that runs away is a refusal, not the end of the caller. Returns the proof's
+    reason, or raises `verify.Rejected`. Lemma's checks are CPU work, so the child never
+    touches the GPU."""
+    import pickle
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        (work / "in.pkl").write_bytes(pickle.dumps((spec, text, params, who)))
+        env = dict(os.environ, JAX_PLATFORMS="cpu")
+        try:
+            run = subprocess.run([sys.executable, "-c", _ISOLATED, str(work / "in.pkl"), str(work / "out.pkl"),
+                                  str(int(memory_gb * 2**30))], env=env, capture_output=True, text=True,
+                                 timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise verify.Rejected(f"{who}: the proof took more than {timeout:.0f} s; try a form closer to "
+                                  "the reference") from e
+        if not (work / "out.pkl").exists():
+            tail = "\n".join((run.stderr or run.stdout).strip().splitlines()[-5:])
+            if "MemoryError" in tail or "bad_alloc" in tail or run.returncode < 0:
+                raise verify.Rejected(f"{who}: the proof search ran out of memory ({memory_gb:g} GB); try a "
+                                      "form closer to the reference")
+            raise verify.Rejected(f"{who}: the check failed:\n{tail}")
+        status, message = pickle.loads((work / "out.pkl").read_bytes())
+    if status != "ok":
+        raise verify.Rejected(message)
+    return message
+
+
 def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
     StableHLO that was proved."""
