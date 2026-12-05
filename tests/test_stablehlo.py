@@ -474,3 +474,57 @@ def test_a_parameter_the_spec_lacks_is_refused(rng):
     spec = traced(lambda a: a * 2.0, [real(rng, 3)])
     with pytest.raises(verify.Rejected, match="no input for"):
         xla.prove(spec, lambda b: b * 2.0)
+
+
+# -- an LLM writes the JAX ---------------------------------------------------------------------
+
+MLP_SOURCE = """
+import jax, jax.numpy as jnp
+
+def candidate(x, w, b, v):
+    return jax.nn.softmax(jax.nn.relu(x @ w + b) @ v)
+"""
+
+
+def agent(monkeypatch, *sources):
+    """Stand in for pi: check each source in turn, then submit the last that passed."""
+    from lemma import llm
+    replies = []
+
+    def run(work, options, prompt, tools, *, workspace):
+        (work / "transcript" / "fixture.jsonl").write_text("{}\n")
+        assert "def candidate(" in prompt and "spec.lm" in prompt
+        for source in sources:
+            replies.append(tools.call("check_kernel", source))
+        tools.call("submit_kernel")
+    monkeypatch.setattr(llm, "_run_pi", run)
+    return replies
+
+
+@needs_bend
+def test_compile_asks_the_model_and_runs_the_text_it_proved(monkeypatch, rng, tmp_path):
+    wrong = MLP_SOURCE.replace("+ b", "- b")
+    replies = agent(monkeypatch, wrong, MLP_SOURCE)
+    f = xla.compile(mlp, model="test/model")
+    args = [rng.standard_normal(s).astype(np.float32) for s in [(4, 8), (8, 16), (16,), (16, 3)]]
+    f(*map(lm.tensor, args))
+    assert f.status == "verified", f.last.detail
+    assert not replies[0][0] and "not proved equal" in replies[0][1]
+    assert replies[1][0] and "PASS" in replies[1][1]
+    with jax.default_matmul_precision("highest"):
+        want = np.asarray(jax.jit(mlp_jax)(*args))
+    np.testing.assert_allclose(f(*map(lm.tensor, args)).numpy(), want, rtol=1e-5, atol=1e-6)
+    saved = list(tmp_path.rglob("candidate.py"))
+    assert len(saved) == 1 and saved[0].read_text() == MLP_SOURCE
+    assert (saved[0].parent / "candidate.mlir").read_text().startswith("module")
+
+
+@needs_bend
+def test_the_candidate_runs_apart_from_lemma(monkeypatch, rng):
+    """The LLM's Python is run in a process of its own, only to lower it: it cannot import
+    Lemma, so it cannot touch the proof."""
+    sneaky = "import lemma\n" + MLP_SOURCE
+    replies = agent(monkeypatch, sneaky)
+    with pytest.raises(ValueError, match="without submitting"):
+        xla.compile(mlp, model="test/model")(*PROVED["mlp with softmax"][2](rng))
+    assert not replies[0][0] and "No module named 'lemma'" in replies[0][1]

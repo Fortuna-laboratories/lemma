@@ -39,6 +39,22 @@ keep their names. Captured tensors use their path with `_` for `.`, so `self.fc.
 returns what the Lemma function returns, in the same order. A Lemma function that returns one
 tuple of rows (`running.smooth`) is matched by a JAX function that returns those rows stacked.
 
+## An LLM writes the JAX
+
+`xla.compile(fn, model="openai-codex/gpt-6.2-sol")` asks the model, through pi, for a module that
+defines `candidate(...)`, with the same check and submit tools as for CUDA. Each check runs the
+module in a process of its own (`python -I`, without Lemma) only to lower it with `jax.jit`;
+Lemma reads the StableHLO that process prints, proves it, and on success compiles that very
+text with XLA. The model's Python never runs in Lemma's process. A proved candidate is saved
+as `candidate.py` and `candidate.mlir` next to the spec, and proved again when a later process
+loads it.
+
+On 2026-12-05 gpt-6.2-sol (effort high) wrote JAX for all nine models of
+[jax_architectures.py](../examples/jax_architectures.py), and every one was proved, the ResNet
+and the transformer encoder included, between 9 s and 4 minutes each; XLA's outputs on the GPU
+match the NumPy references to 5e-7. What it submitted is in
+[examples/proposals/jax](../examples/proposals/jax).
+
 ## What is trusted
 
 - **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any
