@@ -579,6 +579,7 @@ class _Normalizer:
             # (d, c, r, s) read at (d * b + r, c * e + s), takes two exchanges. Where nothing
             # more merges, `turned`, one sum fewer than `outer`, is the result.
             whole, pw = self.merge(turned, axes)
+            whole = _rename(whole, self.depth(axes))    # the exchanged sums, named for their depth
         na, nn = em.i(IConst(a)), em.i(IConst(n))
         swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
                 f"~(+{d} => +{c} => {self.render(inner.body)}), {nn}, {na})")

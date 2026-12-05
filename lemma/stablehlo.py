@@ -588,6 +588,7 @@ class _Reader:
                 continue
             coords.update(_digits(IBin("//", i, IConst(n)), axes, sizes))
             local.append(IBin("%", i, IConst(n)))
+        coords.update({a: IConst(0) for a, n in sizes.items() if n == 1 and a not in coords})
         unknown = {a: self.var() for a in sizes if a not in coords}
         coords.update({a: IVar(u) for a, u in unknown.items()})
         e = core.subst(v.at(tuple(local)), {_u(mesh, a): c for a, c in coords.items()})
@@ -637,9 +638,9 @@ class _Reader:
 
         def over_group(v, idx):
             """v at idx on every device of this one's group, summed (or the maximum)."""
-            rs = {a: self.var() for a in axes}
+            rs = {a: self.var() for a in axes if sizes[a] > 1}     # one device: the value itself
             e = self.on(v, idx, {a: IVar(r) for a, r in rs.items()})
-            for a in reversed(axes):
+            for a in reversed(list(rs)):
                 if combiner == "stablehlo.add":
                     e = Sum(rs[a], sizes[a], e)
                 else:
@@ -1509,12 +1510,15 @@ def _u(mesh, axis) -> str:
 
 
 def _coords(mesh) -> dict:
-    """This device's coordinates: {axis: its variable}."""
-    return {a: IVar(_u(mesh, a)) for a, _ in mesh}
+    """This device's coordinates: {axis: its variable}, or 0 along an axis of one device."""
+    return {a: IVar(_u(mesh, a)) if n > 1 else IConst(0) for a, n in mesh}
 
 
 def _linear(axes, device: dict, sizes: dict) -> IExpr:
     """The number of a device among those that differ along `axes`, the first axis slowest."""
+    axes = [a for a in axes if sizes[a] > 1]          # an axis of one device adds nothing
+    if not axes:
+        return IConst(0)
     e = device[axes[0]]
     for a in axes[1:]:
         e = iadd(imul(e, IConst(sizes[a])), device[a])
@@ -1523,7 +1527,8 @@ def _linear(axes, device: dict, sizes: dict) -> IExpr:
 
 def _digits(k: IExpr, axes, sizes: dict) -> dict:
     """The coordinates along `axes` of device number k (the inverse of `_linear`)."""
-    coords, stride = {}, 1
+    coords, stride = {a: IConst(0) for a in axes if sizes[a] == 1}, 1
+    axes = [a for a in axes if sizes[a] > 1]
     for a in reversed(axes):
         coords[a] = IBin("//", k, IConst(stride)) if a == axes[0] else IBin("%", IBin("//", k, IConst(stride)), IConst(sizes[a]))
         stride *= sizes[a]

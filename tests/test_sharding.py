@@ -12,6 +12,7 @@ own, since the device count is fixed when JAX starts. Here:
 * Bend proves the right ones equal to the Lemma function, and refuses the wrong ones.
 """
 import inspect
+import os
 import json
 import subprocess
 import sys
@@ -32,11 +33,25 @@ needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
 CASES = Path(__file__).with_name("sharding_cases.py")
 
 
+# The mesh shapes (data, model) every case is run on: six devices as 2 x 3 (the sizes all
+# differ there), and other shapes, with axes of size 1 among them.
+MESHES = ["2,3", "4,1", "1,4", "2,2", "3,2", "2,4"]
+_RUNS: dict = {}
+
+
+def lowered(mesh: str, tmp: Path) -> dict:
+    """Every case lowered and run by XLA on this mesh, in a process of its own."""
+    if mesh not in _RUNS:
+        out = tmp / f"cases-{mesh.replace(',', 'x')}.json"
+        subprocess.run([sys.executable, str(CASES), str(out)], check=True, timeout=600,
+                       env={**os.environ, "LEMMA_MESH": mesh})
+        _RUNS[mesh] = json.loads(out.read_text())
+    return _RUNS[mesh]
+
+
 @pytest.fixture(scope="module")
 def cases(tmp_path_factory):
-    out = tmp_path_factory.mktemp("sharding") / "cases.json"
-    subprocess.run([sys.executable, str(CASES), str(out)], check=True, timeout=600)
-    return json.loads(out.read_text())
+    return lowered("2,3", tmp_path_factory.mktemp("sharding"))
 
 
 NAMES = [
@@ -53,13 +68,6 @@ NAMES = [
     "variance/psum_over_model", "embedding/ids_over_six", "embedding/table_columns", "attention/queries_over_data",
     "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
     "layer/loop_in_body", "layer/shard_map_in_loop"]
-
-# Read correctly and true, but not proved: gaps in the proof search. None at present; the
-# eight there were (a softmax without the maximum subtracted, a pmax, means of means, sums
-# over two mesh axes, an index in three digits, a negation inside a sum over devices) are
-# closed in the prover (normal.py, prove.py, Lemmas.bend).
-FALSE_NEGATIVES: dict[str, str] = {}
-
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
@@ -79,42 +87,39 @@ def test_every_case_is_listed(cases):
     assert {c["spec"] for c in cases.values()} == set(SPECS)
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_reading_gives_what_xla_gives(cases, name):
-    c = cases[name]
-    if c["expect"] == "unread":
-        with pytest.raises(stablehlo.Reject):
-            xla.read_reference(c["text"], c["bounds"])
-        return
-    program, params = xla.read_reference(c["text"], c["bounds"])
-    inputs = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
-    got = core.run(program, inputs)[program.outputs[0]]
-    np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
-
-
-# The programs that compute other numbers than their Lemma function: the refused ones, and
-# three the reader does not read.
+# The programs that compute other numbers than their Lemma function on the 2 x 3 mesh: the
+# refused ones, and three the reader does not read.
 WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis", "elementwise/ppermute"}
-
-
-@pytest.mark.parametrize("name", NAMES)
-def test_lemma_is_the_ground_truth(cases, name):
-    """On six devices XLA gives what the Lemma function gives, for the programs that are
-    right, and other numbers for the wrong ones."""
-    c = cases[name]
-    spec, inputs, _ = spec_and_inputs(c)
-    want = core.run(spec, inputs)[spec.outputs[0]]
-    right = np.allclose(np.asarray(c["result"]), want, rtol=1e-4, atol=1e-5)
-    assert right == (c["expect"] != "refused" and name not in WRONG)
+# Not read whatever they compute: ppermute, a shard_map over some of the mesh's axes, loops.
+UNSUPPORTED = {"elementwise/ppermute", "layer/some_axes_manual", "layer/loop_in_body", "layer/shard_map_in_loop"}
 
 
 @needs_bend
-@pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.xfail(reason=FALSE_NEGATIVES[n], strict=True))
-                                  if n in FALSE_NEGATIVES else n for n in NAMES])
-def test_proved_against_lemma(cases, name):
-    c = cases[name]
-    spec, _, params = spec_and_inputs(c)
-    if c["expect"] == "proved":
+@pytest.mark.parametrize("mesh", MESHES)
+@pytest.mark.parametrize("name", NAMES)
+def test_proved_exactly_when_right(tmp_path_factory, mesh, name):
+    """On each mesh: the reading gives what XLA computes on the devices; and the program is
+    proved equal to its Lemma function exactly when XLA's numbers are Lemma's (the wrong ones
+    are refused, by the reader or by Bend). On 2 x 3 the right and wrong ones are the ones
+    the cases say."""
+    c = lowered(mesh, tmp_path_factory.getbasetemp())[name]
+    spec, inputs, params = spec_and_inputs(c)
+    want = core.run(spec, inputs)[spec.outputs[0]]
+    right = np.allclose(np.asarray(c["result"]), want, rtol=1e-4, atol=1e-5)
+    if mesh == "2,3":
+        assert right == (c["expect"] != "refused" and name not in WRONG)
+    try:
+        program = stablehlo.lift(c["text"], spec, params)
+    except stablehlo.Reject:
+        assert name in UNSUPPORTED or not right, "a right program is not read"
+        return
+    # on 2 x 3 they are refused; on a mesh where an axis has one device JAX may write them
+    # without the shard_map, and what is read must then be right like the rest
+    assert name not in UNSUPPORTED or mesh != "2,3", "read, where it should be refused"
+    data = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
+    got = core.run(program, data)[program.outputs[0]]
+    np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
+    if right:
         xla._check_text(spec, c["text"], params, name)
     else:
         with pytest.raises(verify.Rejected):

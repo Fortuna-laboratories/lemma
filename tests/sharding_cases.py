@@ -8,14 +8,18 @@ Each case names the Lemma function in sharding_specs.py that is its ground truth
 the same arguments in the same order). For each case this writes the StableHLO JAX hands XLA,
 the inputs, and what XLA computes on the six devices; it does not import Lemma.
 
-Sizes all differ (batch 4, features 6, hidden 12, vocabulary 10) so that a device number read
-as an offset, or two mesh axes read in the wrong order, gives other numbers.
+The mesh is 2 x 3 (data, model), or what LEMMA_MESH says ("4,1", "2,4", ...). The sizes
+follow from it, and differ from each other at 2 x 3 (batch 4, features 6, hidden 12,
+vocabulary 10) so that a device number read as an offset, or two mesh axes read in the wrong
+order, gives other numbers.
 """
 import json
 import os
 import sys
 
-os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
+A, M = (int(v) for v in os.environ.get("LEMMA_MESH", "2,3").split(","))
+N = A * M                                           # devices
+os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + f" --xla_force_host_platform_device_count={N}"
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import numpy as np  # noqa: E402
@@ -24,9 +28,9 @@ import jax.numpy as jnp  # noqa: E402
 from jax import lax, shard_map  # noqa: E402
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P  # noqa: E402
 
-B, D, H, V = 4, 6, 12, 10
-MESH = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Auto,) * 2)
-EXPLICIT = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Explicit,) * 2)
+B, D, H, V = 2 * A, N, 2 * N, 10
+MESH = jax.make_mesh((A, M), ("data", "model"), axis_types=(AxisType.Auto,) * 2)
+EXPLICIT = jax.make_mesh((A, M), ("data", "model"), axis_types=(AxisType.Explicit,) * 2)
 rng = np.random.default_rng(0)
 
 
@@ -36,11 +40,11 @@ def real(*shape):
 
 x, y = real(B, D), real(B, D)
 w, w2 = real(D, H), real(H, D)
-SIX = real(6, D)                                    # 6 rows, one for each device
+SIX = real(N, D)                                    # one row for each device
 table = real(V, D)
-ids = np.array([0, 9, 3, 9, 1, 7], np.int32)
-labels = np.array([0, 11, 5, 7], np.int32)
-q, kt, v = real(4, 2), real(2, 6), real(6, 3)
+ids = np.array(([0, 9, 3, 9, 1, 7] * N)[:N], np.int32)
+labels = np.array(([0, H - 1, 5 % H, 7 % H] * B)[:B], np.int32)
+q, kt, v = real(2 * A, 2), real(2, 2 * M), real(2 * M, 3)
 
 CASES = {}
 
@@ -236,12 +240,12 @@ case("attention/context_parallel", "attention", smap(context_parallel, (ROWS, CO
 # -- not read ---------------------------------------------------------------------------------
 
 case("elementwise/ppermute", "elementwise",
-     smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % 3) for j in range(3)]), (BOTH, BOTH), BOTH),
+     smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % M) for j in range(M)]), (BOTH, BOTH), BOTH),
      (x, y), expect="unread")
 case("layer/some_axes_manual", "layer",
      shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w), expect="unread")
 case("layer/loop_in_body", "layer",
-     smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // 2, H), jnp.float32)),
+     smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // A, H), jnp.float32)),
           (ROWS, P()), ROWS, check=False), (x, w), expect="unread")
 
 
