@@ -7,7 +7,7 @@ with invariants at the jump targets (Floyd-style; translation validation). The p
 
 ## Verdict
 
-It works on the two shapes tried, and it removes the loop problem from the trusted reader.
+It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.
 Every loop becomes the same thing, a jump back to a cutpoint, so no reader rule has to
 recognise loop forms. The cost moves into integer and bit arithmetic: nvcc rewrites `/`, `%`
 and `+` as shifts, masks, `or` and magic multiplies, and inlines `expf` as a float bit trick.
