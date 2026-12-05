@@ -11,13 +11,15 @@ matched tensors become common cut points for the proof. (The ResNet, which avera
 map with one `jnp.mean` over both axes where the Lemma model averages one axis and then the
 other, is proved too: 1/6 * 1/6 = 1/36 is a product of constants the prover states.)
 """
+import inspect
+
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from lemma import verify, xla  # noqa: E402
+from lemma import compiler, prove, prover_overlay, stablehlo, verify, xla  # noqa: E402
 from examples import historical_architectures, small_architectures  # noqa: E402
 from examples.jax_architectures import MODELS, conv  # noqa: E402
 
@@ -112,6 +114,86 @@ def test_the_encoder_with_a_wrong_attention_is_refused():
     # The structural match proposes the attention output anyway; Bend rejects its equality.
     with pytest.raises(verify.Rejected, match="not proved equal"):
         compiled("transformer_encoder", transformer_encoder_unscaled)
+
+
+def _pair(candidate):
+    """(the traced Lemma model, the candidate read against it), without running either."""
+    case = CASES["transformer_encoder"]
+    args = case.inputs(0)
+    comp = compiler.Compiled(case.model, loops=False, options=None)
+    bound = dict(zip(inspect.signature(case.model).parameters, args))
+    cells, _, opaque = comp._discover(bound)
+    assert opaque is None
+    _, kernel = comp._trace(args, {}, bound, cells)
+    spec = kernel.ir
+    lowered, params = xla.lower(candidate, spec)
+    return spec, stablehlo.lift(lowered.as_text(), spec, params)
+
+
+def test_the_encoder_proof_replays_with_the_original_claim():
+    spec, candidate = _pair(MODELS["transformer_encoder"])
+    result = prove.check(spec, candidate)
+    assert result.ok and result.claim, result.reason
+    assert result.claim == prove.claim(spec, candidate).text
+    replay = prove.check(spec, candidate, result.certificate)
+    assert replay.ok and replay.claim == result.claim, replay.reason
+
+
+def two_block_encoder(x, positions, wq, wk, wv, wo, gain1, bias1, up, up_bias, down,
+                      down_bias, gain2, bias2, classifier, class_bias):
+    """Two post-norm blocks with the same weights, then the pooled classifier."""
+    from lemma.nn import functional as F
+    from lemma.types import einsum
+
+    def norm(a, gain, bias):
+        centered = a - a.mean(-1, keepdim=True)
+        variance = (centered * centered).mean(-1, keepdim=True)
+        return centered / (variance + 1e-5).sqrt() * gain + bias
+
+    x = x + positions
+    for _ in range(2):
+        q = einsum("t d, d h k -> h t k", x, wq)
+        k = einsum("s d, d h k -> h s k", x, wk)
+        v = einsum("s d, d h k -> h s k", x, wv)
+        scores = einsum("h t k, h s k -> h t s", q, k) * (wq.shape[-1] ** -0.5)
+        heads = einsum("h t s, h s k -> h t k", F.softmax(scores, -1), v)
+        x = norm(x + einsum("h t k, h k d -> t d", heads, wo), gain1, bias1)
+        ff = (x @ up + up_bias).relu() @ down + down_bias
+        x = norm(x + ff, gain2, bias2)
+    return x.mean(0) @ classifier + class_bias
+
+
+def two_block_encoder_jax(x, positions, wq, wk, wv, wo, gain1, bias1, up, up_bias, down,
+                          down_bias, gain2, bias2, classifier, class_bias):
+    def norm(a, gain, bias):
+        centered = a - a.mean(axis=-1, keepdims=True)
+        return centered * jax.lax.rsqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5) * gain + bias
+
+    x = x + positions
+    for _ in range(2):
+        q, k, v = (jnp.einsum("td,dhk->thk", x, w) for w in (wq, wk, wv))
+        attention = jax.nn.dot_product_attention(q, k, v)
+        x = norm(x + jnp.einsum("thk,hkd->td", attention, wo), gain1, bias1)
+        ff = jax.nn.relu(x @ up + up_bias) @ down + down_bias
+        x = norm(x + ff, gain2, bias2)
+    return x.mean(0) @ classifier + class_bias
+
+
+def test_the_encoder_is_proved_through_a_prover_overlay(tmp_path):
+    overlay = prover_overlay.propose_proof(tmp_path / "prover", _quiet=True)
+    try:
+        f, args = compiled("transformer_encoder", MODELS["transformer_encoder"])
+        assert f.status == "verified", f.last.detail
+    finally:
+        prover_overlay.reset_prover()
+
+
+def test_two_blocks_are_proved():
+    args = CASES["transformer_encoder"].inputs(0)
+    f = xla.compile(two_block_encoder, two_block_encoder_jax, loops=False)
+    out = f(*args)
+    want = two_block_encoder_jax(*(a.numpy() for a in args))
+    np.testing.assert_allclose(out.numpy(), want, rtol=1e-4, atol=1e-5)
 
 
 def test_the_resnet_with_two_means_is_proved():

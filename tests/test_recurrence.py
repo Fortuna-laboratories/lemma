@@ -231,6 +231,19 @@ def test_a_recurrence_that_steps_otherwise_is_refused(what, wrong, rng, strict):
     assert not r.ok and r.claim is None
 
 
+def test_alignment_is_bounded_on_a_large_identical_expression():
+    """Trying both operand orders on every addition is exponential without a budget."""
+    import time
+    x = Input("x", (256,), "real")
+    body = Read("x", (IConst(0),))
+    for i in range(1, 256):
+        body = Add(body, Read("x", (IConst(i),)))
+    p = Program([x], [Def("ret", (), (1,), body)], ["ret"])
+    start = time.perf_counter()
+    assert recur.align(p, p, budget=2_000) == {}
+    assert time.perf_counter() - start < 1.0
+
+
 def test_blocks_of_a_sum_are_found_inside_a_step_and_never_of_length_zero():
     """Found by an outside review: `dm_b` was not stated for a sum taken in blocks inside a
     recurrence's step, and a sum of no terms read at `c * 0 + r` made the claim crash."""

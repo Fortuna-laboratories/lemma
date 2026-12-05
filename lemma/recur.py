@@ -204,7 +204,10 @@ def reshape(spec: Program, cand: Program, pairs: dict[str, str]) -> dict[str, tu
     return found
 
 
-def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
+ALIGN_BUDGET = 20_000        # node visits per call: a structural guess, not a proof
+
+
+def align(spec: Program, cand: Program, taken=(), budget: int = ALIGN_BUDGET) -> dict[str, str]:
     """Candidate tensor -> the spec tensor it computes, by structure alone.
 
     Two independently lowered programs name their intermediates differently, and a
@@ -223,6 +226,14 @@ def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
     names tensors already paired elsewhere (the recurrences `pair` matched).
     """
     taken = set(taken)
+    left = [budget]
+
+    def spend() -> bool:
+        if left[0] <= 0:
+            return False
+        left[0] -= 1
+        return True
+
     sdefs, cdefs = {d.name: d for d in spec.defs}, {d.name: d for d in cand.defs}
     inputs = {i.name for i in spec.inputs}
     mine: dict[str, str] = {}            # spec name -> candidate name
@@ -245,6 +256,8 @@ def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
         return core.subst_i(core.size_expr(a), sub) == core.size_expr(b)
 
     def walk(a: Expr, b: Expr, alpha: dict[str, str]) -> int:
+        if not spend():
+            return 0
         if isinstance(a, core.Read) and isinstance(b, core.Read):
             if a.tensor in inputs or b.tensor in inputs:
                 return 1 if a.tensor == b.tensor else 0
@@ -292,6 +305,8 @@ def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
         return ("m", name) if name in theirs else ("c", name)
 
     def key(e: Expr, side: str, bound: dict[str, str], depth: int = 0):
+        if not spend():
+            return ("budget",)
         if isinstance(e, core.Read):
             return ("r", token(e.tensor, side))
         if isinstance(e, core.Const):
@@ -316,9 +331,13 @@ def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
     def forward() -> int:
         added = 0
         for s in spec.defs:
+            if left[0] <= 0:
+                return added
             if s.name in mine or s.name in taken or not usable(s):
                 continue
             for c in cand.defs:
+                if left[0] <= 0:
+                    return added
                 if c.name in theirs or c.name in taken or not usable(c) or c.shape != s.shape:
                     continue
                 sb = {v: f"a{k}" for k, v in enumerate(s.vars)}
@@ -331,8 +350,8 @@ def align(spec: Program, cand: Program, taken=()) -> dict[str, str]:
 
     for a, b in zip(spec.outputs, cand.outputs, strict=True):
         propose(a, b)
-    while True:
-        while queue:
+    while left[0] > 0:
+        while queue and left[0] > 0:
             sn, cn = queue.popleft()
             walk(sdefs[sn].body, cdefs[cn].body, dict(zip(sdefs[sn].vars, cdefs[cn].vars)))
         if not forward():
