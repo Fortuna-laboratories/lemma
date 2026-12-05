@@ -321,12 +321,15 @@ def _function(ref: str):
     return fn, module
 
 
-def _framework(*modules) -> str:
-    """"torch" when the files import PyTorch and not JAX, else "jax"."""
+def _framework(*modules) -> str | None:
+    """"torch" when the files use PyTorch and not JAX, "jax" when they use JAX and not PyTorch
+    (or neither), None when they use both: then --framework says which semantics to read."""
     import types
     roots = {v.__name__.partition(".")[0] for m in modules for v in vars(m).values() if isinstance(v, types.ModuleType)}
     roots |= {getattr(v, "__module__", "").partition(".")[0] for m in modules for v in vars(m).values()}
-    return "torch" if "torch" in roots and "jax" not in roots else "jax"
+    if "torch" in roots and "jax" in roots:
+        return None
+    return "torch" if "torch" in roots else "jax"
 
 
 def _module_inputs(module) -> list[str]:
@@ -399,8 +402,10 @@ def cmd_equiv(a) -> int:
         f.add_argument("candidate")
         f.add_argument("--input", action="append", default=[])
         f.add_argument("--save")
+        f.add_argument("--framework", choices=("torch", "jax"))
         b = f.parse_args(a.rest)
         b.input, b.save = a.input + b.input, b.save or a.save
+        b.framework = b.framework or a.framework
         return _equiv_files(b)
     if not _have_jax():
         return ERROR
@@ -430,7 +435,14 @@ def _equiv_files(a) -> int:
         return ERROR
     shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else v[3]}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
                       for n, v in inputs.items())
-    if _framework(ref_module, cand_module) == "torch":
+    framework = a.framework or _framework(ref_module, cand_module)
+    if framework is None:
+        print("lemma: the files use both PyTorch and JAX, whose operations mean different things (transpose(0, 1) "
+              "swaps two axes in PyTorch and is the identity permutation in JAX): say which with "
+              "--framework torch or --framework jax", file=sys.stderr)
+        return ERROR
+    print(f"framework {'PyTorch: torch.export, read in Core ATen' if framework == 'torch' else 'JAX: jax.jit, read in StableHLO'}")
+    if framework == "torch":
         return _equiv_torch(a, reference, candidate, inputs, shown)
     if not _have_jax():
         return ERROR
@@ -649,6 +661,8 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
                    help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...], or "
                         "NAME=i32[d0,...]<BOUND for indices below BOUND (i64 too, for PyTorch)")
+    e.add_argument("--framework", choices=("torch", "jax"), help="file form: read the files as PyTorch or as JAX "
+                   "(needed when they import both)")
     e.add_argument("--save", metavar="DIR", help="keep the dumps, and for each proved pair both StableHLO "
                    "texts, both programs as read, and CLAIM.bend, in DIR")
     e.add_argument("rest", nargs=argparse.REMAINDER, help="the two commands (or the two files)")

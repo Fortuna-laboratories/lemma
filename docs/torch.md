@@ -34,8 +34,15 @@ The exit code is 0 when proved, 1 when refused, 2 when the reference could not b
 
 The candidate's arguments are paired with the reference's by position, and both must take
 their arguments and return their results in the same structure (the same keywords in the same
-order, the same keys of a returned dict); otherwise the proof is refused. Each example tensor is
-copied before export, so one tensor given for two arguments is still two inputs.
+order, the same keys of a returned dict); otherwise the proof is refused.
+
+Examples that share memory (one tensor given for two arguments, or a view of another) are
+refused, since torch.export would read them as one input. They are not copied either: the
+program is exported at the examples as given, with their strides, and the claim covers inputs
+of the same shapes, element types and device. A program that checks its inputs' strides is
+refused. Two arguments whose names become one identifier (`i` and `i_`) are refused, and so are
+integers that a 32 bit index would wrap. When the files of `lemma equiv` import both PyTorch
+and JAX, `--framework torch` or `--framework jax` says which to read; the verdict names it.
 
 Two modules are compared as functions of the same weights. Their parameters and buffers are
 bound by name and must hold equal values; otherwise the proof is refused. The command line

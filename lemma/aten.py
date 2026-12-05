@@ -89,11 +89,23 @@ def export(fn, args, kwargs=None):
     Core ATen: the program `lift` reads."""
     torch = _torch()
     module = fn if isinstance(fn, torch.nn.Module) else _Function(fn)
-    # each example tensor its own copy: torch.export folds arguments that are one tensor into
-    # one input, and the claim is about inputs that only share shapes and element types
+    # The examples are exported as they are: a copy could change what the function sees (its
+    # strides, requires_grad) and so the program recorded. But torch.export folds arguments
+    # that share memory into one input, which would prove the claim only where they are equal:
+    # examples that share memory, with each other or with the module's tensors, are refused.
     from torch.utils import _pytree
-    args, kwargs = _pytree.tree_map_only(torch.Tensor, lambda t: t.detach().clone(),
-                                         (tuple(args), dict(kwargs or {})))
+    args, kwargs = tuple(args), dict(kwargs or {})
+    seen = {}
+    leaves = [("an argument", t) for t in _pytree.tree_leaves((args, kwargs)) if isinstance(t, torch.Tensor)]
+    leaves += [(f"the module's {n}", t) for n, t in [*module.named_parameters(), *module.named_buffers()]]
+    for what, t in leaves:
+        if not t.untyped_storage().nbytes():
+            continue
+        key = t.untyped_storage().data_ptr()
+        if key in seen and "an argument" in (what, seen[key]):
+            raise Reject(f"{what} shares memory with {seen[key]}: give each argument a tensor of its own "
+                         "(torch.export would read them as one input)")
+        seen.setdefault(key, what)
     program = torch.export.export(module, args, kwargs)
     return program.run_decompositions(decompositions())
 
@@ -219,8 +231,9 @@ def placeholders(program) -> list[tuple[str, str, object]]:
             name, role = compiler._ident(node.name), "input"
         else:
             raise Reject(f"input {node.name} is a {s.kind.name}: parameters, buffers and tensors are read")
-        while name in used:
-            name += "_"
+        if name in used:
+            raise Reject(f"two inputs are both named {name} once made identifiers (as {node.name} is): "
+                         "rename one, so that each binds one input")
         used.add(name)
         out.append((name, role, node))
     return out
@@ -248,7 +261,8 @@ def signature(program, bounds: dict[str, int] | None = None):
         if kind == "real":
             inputs.append(Input(name, shape))
         elif kind == "int":
-            bound = bounds.get(name, bounds.get(node.name, bounds.get(f"arg{k}")))
+            # by the argument's own name first, then its position, then the identifier made of it
+            bound = bounds.get(node.name, bounds.get(f"arg{k}", bounds.get(name)))
             if bound is None:
                 raise Reject(f"input {k} ({name}) holds indices: give the bound every value is below, "
                              f"--bound {name}=N")
@@ -515,6 +529,9 @@ class _Reader(stablehlo._Reader):
         if isinstance(x, (_Real, _Int, _Bool)):
             return x
         if index and isinstance(x, int) and not isinstance(x, bool):
+            # a number PyTorch narrows to an int32 tensor's type wraps around: refused
+            if not -INDEX_MAX - 1 <= x <= INDEX_MAX:
+                raise Reject(f"{what} with the integer {x}, outside the range of a 32 bit integer")
             return _Int((), lambda idx, c=x: IConst(c), x, x)
         return stablehlo._real_splat((), _fp32(x, what))
 
@@ -566,6 +583,12 @@ class _Reader(stablehlo._Reader):
         return self.reshape(value, shape)
 
     def dims(self, dim, rank, what) -> list[int]:
+        if rank == 0:
+            # a scalar: dim 0 or -1 (or none) names no axis
+            given = [] if dim is None else [dim] if isinstance(dim, int) else list(dim)
+            if any(d not in (0, -1) for d in given):
+                raise Reject(f"{what}: axis {dim!r} of a scalar")
+            return []
         if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
             return list(range(rank))
         dims = [dim] if isinstance(dim, int) else list(dim)
@@ -617,7 +640,12 @@ _NOTHING = object()          # what an operation that only checks returns
 @_op("aten._assert_tensor_metadata.default", reads=("a", "size", "stride", "dtype", "device", "layout"))
 def _assert_metadata(r, node, a, size, stride, dtype, device, layout):
     # a check that the tensor is what export saw, which stops the program if not: it computes
-    # nothing, and what follows is read as if it passed
+    # nothing, and what follows is read as if it passed. Its size, element type and layout are
+    # fixed by the interface (static shapes, FP32 or index tensors, dense); its device is the
+    # examples' (docs/torch.md). Strides are not in the interface: a program that checks them
+    # would stop on inputs the other program takes.
+    if stride is not None:
+        raise Reject("a check of strides: the claim is about values, and says nothing of strides")
     return _NOTHING
 
 
@@ -740,10 +768,9 @@ def _where(r, node, condition, self, other):
     return r.select(r.expand_to(cond, shape), r.expand_to(a, shape), r.expand_to(b, shape), shape)
 
 
-def _filled(r, shape, value, dtype, what):
-    torch = _torch()
-    kind = "real" if dtype is None and isinstance(value, float) else \
-        _kind(dtype if dtype is not None else (torch.bool if isinstance(value, bool) else torch.int64))
+def _filled(r, node, shape, value, dtype, what):
+    # the element type torch.export gives the result (the default dtype where none is given)
+    kind = _kind(dtype if dtype is not None else _val(node).dtype)
     if kind == "real":
         return stablehlo._real_splat(tuple(shape), _fp32(value, what))
     if kind == "bool":
@@ -755,21 +782,18 @@ def _filled(r, shape, value, dtype, what):
 
 @_op("aten.scalar_tensor.default", reads=("s", "dtype", "layout", "device", "pin_memory"))
 def _scalar_tensor(r, node, s, dtype, layout, device, pin_memory):
-    return _filled(r, (), s, dtype, "scalar_tensor")
+    return _filled(r, node, (), s, dtype, "scalar_tensor")
 
 
 @_op("aten.full.default", reads=("size", "fill_value", "dtype", "layout", "device", "pin_memory"))
 def _full(r, node, size, fill_value, dtype, layout, device, pin_memory):
-    return _filled(r, size, fill_value, dtype, "full")
+    return _filled(r, node, size, fill_value, dtype, "full")
 
 
 @_op("aten.full_like.default", reads=("self", "fill_value", "dtype", "layout", "device", "pin_memory",
                                       "memory_format"))
 def _full_like(r, node, self, fill_value, dtype, layout, device, pin_memory, memory_format):
-    torch = _torch()
-    if dtype is None:
-        dtype = torch.float32 if isinstance(self, _Real) else torch.int64 if isinstance(self, _Int) else torch.bool
-    return _filled(r, self.shape, fill_value, dtype, "full_like")
+    return _filled(r, node, self.shape, fill_value, dtype, "full_like")
 
 
 @_op("aten._to_copy.default", reads=("self", "dtype", "layout", "device", "pin_memory", "memory_format"))
@@ -974,6 +998,9 @@ def _softmax(r, node, self, dim, half_to_float):
     if half_to_float:
         raise Reject("softmax with half_to_float")
     x = r.tensor(self, "softmax")
+    if not x.shape:                          # of a scalar: the same over one element
+        _dim(dim, 0, "softmax")
+        return r.view(r.softmax(None, r.view(x, (1,)), 0), ())
     return r.softmax(node, x, _dim(dim, len(x.shape), "softmax"))
 
 
@@ -982,6 +1009,9 @@ def _log_softmax(r, node, self, dim, half_to_float):
     if half_to_float:
         raise Reject("log_softmax with half_to_float")
     x = r.tensor(self, "log_softmax")
+    if not x.shape:                          # of a scalar: the same over one element
+        _dim(dim, 0, "log_softmax")
+        return r.view(_log_softmax(r, None, r.view(x, (1,)), 0, False), ())
     d = _dim(dim, len(x.shape), "log_softmax")
     c = r.centered(x, d)
     e = r.define(x.shape, lambda idx: Fn("exp", c.at(idx)))
@@ -1082,6 +1112,8 @@ def _arange(r, node, start, end, step, dtype, layout, device, pin_memory):
     if start < 0 or step < 1 or end <= start:
         raise Reject(f"arange({start}, {end}, {step})")
     n = -(-(end - start) // step)
+    if start + (n - 1) * step > INDEX_MAX:
+        raise Reject(f"arange({start}, {end}, {step}) passes 2^31 - 1, where a 32 bit integer wraps around")
     return _Int((n,), lambda idx: core.iadd(core.imul(idx[0], IConst(step)), IConst(start)), start,
                 start + (n - 1) * step)
 

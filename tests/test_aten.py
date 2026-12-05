@@ -463,12 +463,22 @@ def test_results_are_paired_by_their_structure_not_their_order():
         lt.prove_pair(lambda x: {"a": x + 1.0, "b": x * 2.0}, lambda x: {"b": x + 1.0, "a": x * 2.0}, (torch.randn(4),))
 
 
-@needs_bend
-def test_one_example_tensor_given_twice_is_still_two_inputs():
+def test_one_example_tensor_given_for_two_arguments_is_refused():
+    """torch.export would read them as one input; copying them instead could change the program
+    (strides, requires_grad), so they are refused."""
     x = torch.randn(4, 8)
-    with pytest.raises(verify.Rejected, match="not proved equal"):
+    with pytest.raises(lt.Unread, match="shares memory"):
         lt.prove_pair(lambda q, k, v: torch.softmax(q @ k.T, -1) @ v,
                       lambda q, k, v: torch.softmax(k @ q.T, -1) @ v, (x, x, x))
+    with pytest.raises(lt.Unread, match="shares memory"):
+        lt.prove_pair(lambda a, b: a + b, lambda a, b: a + b, (x, x[1:]))
+
+
+@needs_bend
+def test_the_examples_are_exported_as_given():
+    v = torch.tensor([1.0, 0.0, 2.0, 0.0])[::2]                # not contiguous
+    with pytest.raises(verify.Rejected, match="not proved equal"):
+        lt.prove_pair(lambda x: x, lambda x: x if x.is_contiguous() else -x, (v,))
 
 
 @needs_bend
@@ -494,3 +504,63 @@ def test_reshape_and_squeeze_of_no_axes_as_exported_without_decomposition():
     program = aten.read_reference(torch.export.export(_ReshapeSqueeze(), (torch.randn(6),)))[0]
     x = np.arange(6, dtype=np.float32)
     np.testing.assert_allclose(core.run(program, {"x": x})["out"], x.reshape(3, 1, 2))
+
+
+# -- found in the review of PR 24 ----------------------------------------------------------------
+
+@needs_bend
+def test_integers_that_wrap_in_32_bits_are_refused():
+    x, y = torch.randn(2), torch.tensor([0, 1], dtype=torch.int32)
+    with pytest.raises(verify.Rejected, match="32 bit"):
+        lt.prove_pair(lambda y, x: x, lambda y, x: torch.where(y < 2**31, x, -x), (y, x), bounds={"y": 2})
+    with pytest.raises(verify.Rejected, match="wraps around"):
+        lt.prove_pair(lambda x: x, lambda x: torch.where(torch.arange(2**31, 2**31 + 2, dtype=torch.int32) >= 0, x, -x),
+                      (x,))
+
+
+def test_two_arguments_that_make_one_identifier_are_refused():
+    i, x = torch.tensor([0, 1]), torch.randn(2)
+    with pytest.raises(lt.Unread, match="both named i_"):
+        lt.prove_pair(lambda i, i_, x: x, lambda i, i_, x: torch.where(i < 2, x, -x), (i, i.clone(), x),
+                      bounds={"i": 10, "i_": 2})
+
+
+def test_a_bound_is_found_by_the_argument_s_own_name():
+    ep = aten.export(lambda y, z: TF.embedding(y, z), (torch.tensor([0, 1]), torch.randn(3, 2)))
+    inputs = aten.signature(ep, {"y": 3, "arg0": 1})[0]
+    assert inputs[0].bound == 3
+
+
+@needs_bend
+def test_a_lemma_spec_with_arguments_that_make_one_identifier_is_not_bound_by_guess():
+    c = lm.compile(lambda k1, k1_: k1 - k1_, loops=False, model="test/model", effort="high")
+    c(lm.tensor(np.array([1.0, 2.0])), lm.tensor(np.array([3.0, 8.0])))
+    with pytest.raises(verify.Rejected, match="both named"):
+        lt.prove(c.last.ir, lambda k1, k1_: k1_ - k1, (torch.tensor([1.0, 2.0]), torch.tensor([3.0, 8.0])))
+
+
+def test_a_check_of_strides_is_refused():
+    with pytest.raises(aten.Reject, match="strides"):
+        lift(lambda x: torch.ops.aten._assert_tensor_metadata(x, stride=[4, 1]) or x * 1.0, {"x": R(4, 4)})
+
+
+@needs_bend
+def test_scalars():
+    s = (torch.tensor(1.5),)
+    for f in (lambda x: x.sum(0), lambda x: x.mean(-1), lambda x: x.amax(0), lambda x: x.softmax(0),
+              lambda x: TF.log_softmax(x, 0)):
+        assert lt.prove_pair(f, f, s).result.ok
+    assert lt.prove_pair(lambda x: x + torch.scalar_tensor(1), lambda x: x + 1.0, (torch.randn(2),)).result.ok
+
+
+@needs_bend
+def test_cli_files_that_import_both_frameworks_need_one_named(tmp_path, capsys):
+    pytest.importorskip("jax")
+    from lemma import cli
+    ref, cand = tmp_path / "ref.py", tmp_path / "cand.py"
+    ref.write_text("import torch\nimport jax\n\ndef f(x):\n    return x\n")
+    cand.write_text("import torch\nimport jax\n\ndef f(x):\n    return x.transpose(0, 1)\n")
+    assert cli.main(["equiv", str(ref), str(cand), "--input", "x=f32[2,2]"]) == cli.ERROR
+    assert "--framework" in capsys.readouterr().err
+    assert cli.main(["equiv", str(ref), str(cand), "--input", "x=f32[2,2]", "--framework", "torch"]) == cli.REFUSED
+    assert "framework PyTorch" in capsys.readouterr().out
