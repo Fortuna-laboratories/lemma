@@ -229,20 +229,28 @@ def signature(text: str, bounds: dict[str, int] | None = None):
     return inputs, params, [shape for _, shape in results]
 
 
+def read_reference(text: str, bounds: dict[str, int] | None = None) -> tuple[Program, list[str]]:
+    """A lowered module read as a program of its own: inputs named after @main's arguments
+    (`signature`), outputs `out` (or `out0`, `out1`, ...). Raises `stablehlo.Reject`."""
+    from .core import Const, Def
+    inputs, params, shapes = signature(text, bounds)
+    names = ["out"] if len(shapes) == 1 else [f"out{k}" for k in range(len(shapes))]
+    # Placeholders that give the reader each result's shape; the program read replaces them.
+    holders = [Def(n, tuple(f"v{j}" for j in range(len(sh))), sh, Const(0.0)) for n, sh in zip(names, shapes)]
+    return stablehlo.lift(text, Program(inputs, holders, names), params), params
+
+
 def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = None,
                 who: tuple[str, str] = ("the reference", "the candidate")) -> Pair:
     """Prove two lowered modules (StableHLO text, as JAX hands it to XLA) compute the same
     reals. The arguments are matched by position and must have the same types; the
     reference's argument names name both. Raises `Unread` when the reference is not read,
     `verify.Rejected` when the candidate is not read or not proved."""
-    from .core import Const, Def
     try:
-        inputs, params, shapes = signature(reference, bounds)
-        names = ["out"] if len(shapes) == 1 else [f"out{k}" for k in range(len(shapes))]
-        holders = [Def(n, tuple(f"v{j}" for j in range(len(sh))), sh, Const(0.0)) for n, sh in zip(names, shapes)]
-        ref = stablehlo.lift(reference, Program(inputs, holders, names), params)
+        ref, params = read_reference(reference, bounds)
     except stablehlo.Reject as e:
         raise Unread(f"{who[0]} is not read: {e}") from e
+    inputs, shapes = ref.inputs, [ref.shape_of(n) for n in ref.outputs]
     try:
         cand_inputs, _, cand_shapes = signature(candidate, {i.name: i.bound for i in inputs if i.kind == "index"})
     except stablehlo.Reject as e:
@@ -305,9 +313,10 @@ def lower_source(source: str, spec: Program, timeout: float = 300) -> tuple[str,
     return out["text"], _bind(spec, out["params"], "candidate")
 
 
-def compile_text(text: str):
+def compile_text(text: str, numpy: bool = True):
     """XLA's executable for StableHLO text, on JAX's default device: a function of the
-    arguments' arrays that returns the results' arrays."""
+    arguments' arrays that returns the results' arrays (NumPy arrays, or with `numpy=False`
+    JAX arrays left on the device)."""
     import jax
     from jax._src import compiler as jax_compiler, xla_bridge
     from jax._src.interpreters import mlir
@@ -323,17 +332,17 @@ def compile_text(text: str):
     def run(*args):
         arrays = [jax.device_put(a, device) for a in args]
         results = executable.execute_sharded(arrays).disassemble_into_single_device_arrays()
-        return tuple(np.asarray(r[0]) for r in results)
+        return tuple(np.asarray(r[0]) if numpy else r[0] for r in results)
 
     return run
 
 
-def prove_source(spec: Program, source: str) -> Proved:
+def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
     StableHLO that was proved."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
-    return Proved(text, program, result, params, compile_text(text))
+    return Proved(text, program, result, params, compile_text(text, numpy))
 
 
 def install(kernel, candidate) -> Proved:
