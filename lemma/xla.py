@@ -115,6 +115,156 @@ def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
     return Proved(text, program, result, params, lowered.compile())
 
 
+
+@dataclass
+class Pair:
+    """Two JAX functions Bend proved equal: the reference and the candidate as the reader
+    read them, the StableHLO each was read from, and the result with its claim."""
+    reference: Program
+    candidate: Program
+    reference_text: str
+    candidate_text: str
+    result: _prove.Result
+
+
+class Unread(Exception):
+    """The reference side could not be lowered or read, so there is nothing to compare with."""
+
+
+def interface(inputs: dict[str, tuple]) -> list:
+    """`{name: (shape, kind[, bound])}` as the IR inputs of a pair of JAX functions; kind is
+    "real" (FP32) or "index" (int32, every value in [0, bound))."""
+    from .core import Input
+    out = []
+    for name, (shape, kind, *bound) in inputs.items():
+        if kind not in ("real", "index"):
+            raise ValueError(f"input {name}: kind {kind!r} is neither 'real' nor 'index'")
+        if kind == "index" and not bound:
+            raise ValueError(f"input {name}: an index input needs a bound (every value below it)")
+        out.append(Input(compiler._ident(name), tuple(int(n) for n in shape), kind,
+                         int(bound[0]) if kind == "index" else None))
+    return out
+
+
+def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
+    """Prove two JAX functions compute the same reals at the given input shapes, with no
+    Lemma function on either side.
+
+    Both are lowered by `lower` (FP32, matmuls at HIGHEST) and read by the same trusted
+    reader. The reference is read first, against an interface that only gives the inputs
+    and the shapes of its results; the candidate is then read against the reference's
+    program, so that it takes no name the reference uses, and Bend proves the claim that
+    both programs' outputs have the same value at every index. Raises `Unread` when the
+    reference is not read, `verify.Rejected` when the candidate is not read or not proved."""
+    import jax
+    from .core import Const, Def
+
+    given = Program(interface(inputs), [], [])
+    try:
+        lowered, params = lower(reference, given)
+        results = jax.tree_util.tree_leaves(lowered.out_info)
+    except verify.Rejected as e:
+        raise Unread(str(e)) from e
+    names = ["out"] if len(results) == 1 else [f"out{k}" for k in range(len(results))]
+    # Placeholders that give the reader the shape of each result; the reference's program
+    # replaces them with what @main computes.
+    shapes = [Def(n, tuple(f"v{j}" for j in range(len(r.shape))), tuple(r.shape), Const(0.0))
+              for n, r in zip(names, results)]
+    text = lowered.as_text()
+    try:
+        ref = stablehlo.lift(text, Program(given.inputs, shapes, names), params)
+    except stablehlo.Reject as e:
+        raise Unread(f"the StableHLO of {reference.__name__} is not read: {e}") from e
+    lowered_c, params_c = lower(candidate, ref)
+    text_c = lowered_c.as_text()
+    cand, result = _check_text(ref, text_c, params_c, candidate.__name__)
+    return Pair(ref, cand, text, text_c, result)
+
+
+def signature(text: str, bounds: dict[str, int] | None = None):
+    """The interface of a lowered module, read from its @main: an IR input for each argument,
+    named after the argument's location (JAX's pytree path, `params['w']` as `params_w`), and
+    the shape of each result. An int32 argument holds indices and needs its bound in `bounds`
+    (by name, or by position as `arg<k>`); any other element type is not read."""
+    import re as _re
+    from .core import Input
+    bounds = dict(bounds or {})
+    module, context = stablehlo.parse(text)
+    with context:
+        main = None
+        for op in module.body.operations:
+            if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main":
+                main = op
+        if main is None:
+            raise stablehlo.Reject("no function @main")
+        block = main.regions[0].blocks[0]
+        inputs, params, used = [], [], set()
+        for k, a in enumerate(block.arguments):
+            kind, shape = stablehlo._type(a.type)
+            m = _re.match(r'loc\("(.*)"\)$', str(a.location))
+            path = m.group(1) if m else f"arg{k}"
+            name = _re.sub(r"\W+", "_", path).strip("_") or f"arg{k}"
+            if not _re.match(r"[A-Za-z_]", name):
+                name = f"a_{name}"
+            name = compiler._ident(name)
+            while name in used:
+                name += "_"
+            used.add(name)
+            if kind == "real":
+                inputs.append(Input(name, shape))
+            elif kind == "int":
+                bound = bounds.get(path, bounds.get(name, bounds.get(f"arg{k}")))
+                if bound is None:
+                    raise stablehlo.Reject(f"argument {k} ({path}) holds int32 indices: give the bound every "
+                                           f"value is below, --bound {name}=N")
+                inputs.append(Input(name, shape, "index", int(bound)))
+            else:
+                raise stablehlo.Reject(f"argument {k} ({path}) is {a.type}: Lemma reads FP32 and int32 arguments")
+            params.append(name)
+        ret = block.operations[len(block.operations) - 1]
+        results = [stablehlo._type(v.type) for v in ret.operands]
+    for kind, _ in results:
+        if kind != "real":
+            raise stablehlo.Reject("a result is not FP32: Lemma compares FP32 results only")
+    return inputs, params, [shape for _, shape in results]
+
+
+def read_reference(text: str, bounds: dict[str, int] | None = None) -> tuple[Program, list[str]]:
+    """A lowered module read as a program of its own: inputs named after @main's arguments
+    (`signature`), outputs `out` (or `out0`, `out1`, ...). Raises `stablehlo.Reject`."""
+    from .core import Const, Def
+    inputs, params, shapes = signature(text, bounds)
+    names = ["out"] if len(shapes) == 1 else [f"out{k}" for k in range(len(shapes))]
+    # Placeholders that give the reader each result's shape; the program read replaces them.
+    holders = [Def(n, tuple(f"v{j}" for j in range(len(sh))), sh, Const(0.0)) for n, sh in zip(names, shapes)]
+    return stablehlo.lift(text, Program(inputs, holders, names), params), params
+
+
+def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = None,
+                who: tuple[str, str] = ("the reference", "the candidate")) -> Pair:
+    """Prove two lowered modules (StableHLO text, as JAX hands it to XLA) compute the same
+    reals. The arguments are matched by position and must have the same types; the
+    reference's argument names name both. Raises `Unread` when the reference is not read,
+    `verify.Rejected` when the candidate is not read or not proved."""
+    try:
+        ref, params = read_reference(reference, bounds)
+    except stablehlo.Reject as e:
+        raise Unread(f"{who[0]} is not read: {e}") from e
+    inputs, shapes = ref.inputs, [ref.shape_of(n) for n in ref.outputs]
+    try:
+        cand_inputs, _, cand_shapes = signature(candidate, {i.name: i.bound for i in inputs if i.kind == "index"})
+    except stablehlo.Reject as e:
+        raise verify.Rejected(f"{who[1]} is not read: {e}") from e
+    theirs = [(i.kind, i.shape) for i in cand_inputs]
+    ours = [(i.kind, i.shape) for i in inputs]
+    if theirs != ours:
+        raise verify.Rejected(f"{who[1]} takes {len(theirs)} arguments {theirs}, {who[0]} {len(ours)} {ours}: "
+                              "the arguments are matched by position")
+    if cand_shapes != shapes:
+        raise verify.Rejected(f"{who[1]} returns shapes {cand_shapes}, {who[0]} {shapes}")
+    program, result = _check_text(ref, candidate, params, who[1])
+    return Pair(ref, program, reference, candidate, result)
+
 # The JAX an LLM writes is run in a process of its own, only to lower it: what it does there
 # cannot reach the proof, which reads the text the process prints, and nothing of it runs here
 # but that text, compiled by XLA.
@@ -163,9 +313,10 @@ def lower_source(source: str, spec: Program, timeout: float = 300) -> tuple[str,
     return out["text"], _bind(spec, out["params"], "candidate")
 
 
-def compile_text(text: str):
+def compile_text(text: str, numpy: bool = True):
     """XLA's executable for StableHLO text, on JAX's default device: a function of the
-    arguments' arrays that returns the results' arrays."""
+    arguments' arrays that returns the results' arrays (NumPy arrays, or with `numpy=False`
+    JAX arrays left on the device)."""
     import jax
     from jax._src import compiler as jax_compiler, xla_bridge
     from jax._src.interpreters import mlir
@@ -181,17 +332,17 @@ def compile_text(text: str):
     def run(*args):
         arrays = [jax.device_put(a, device) for a in args]
         results = executable.execute_sharded(arrays).disassemble_into_single_device_arrays()
-        return tuple(np.asarray(r[0]) for r in results)
+        return tuple(np.asarray(r[0]) if numpy else r[0] for r in results)
 
     return run
 
 
-def prove_source(spec: Program, source: str) -> Proved:
+def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
     StableHLO that was proved."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
-    return Proved(text, program, result, params, compile_text(text))
+    return Proved(text, program, result, params, compile_text(text, numpy))
 
 
 def install(kernel, candidate) -> Proved:
