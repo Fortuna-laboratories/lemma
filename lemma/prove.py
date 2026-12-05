@@ -76,6 +76,7 @@ three.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -83,6 +84,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
@@ -512,6 +514,11 @@ def _hypotheses(em, spec):
         size = f"n({_nat(em.sid[b])})"
         hyps.append((f"lo_{b}",
                      f"@r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> {{io(1n, r, {size}) == r : Nat}}"))
+    for name, a, b, product in constant_products(em):
+        # A product of two constants that is a third constant of the programs, in the reals:
+        # 0.5 * 0.5 is 0.25, 0.5 * (1 / 3) is 1 / 6. Constants are otherwise opaque. Stated
+        # only where the programs hold all three, and checked in exact rational arithmetic.
+        hyps.append((name, f"{{mul({em.e(a, '')}, {em.e(b, '')}) == {em.e(product, '')} : R}}"))
     for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
@@ -522,6 +529,54 @@ def _hypotheses(em, spec):
 
 
 SMALL = 64      # the largest literal whose value a claim states (`lit_`)
+
+
+def constant_value(x: Expr) -> Fraction | None:
+    """The exact real a constant atom stands for: a constant, or the reciprocal of a nonzero
+    constant. None for anything else."""
+    if isinstance(x, Const) and math.isfinite(x.value):
+        return Fraction(x.value)
+    if (isinstance(x, Fn) and x.name == "recip" and isinstance(x.a, Const) and math.isfinite(x.a.value)
+            and x.a.value != 0):
+        return 1 / Fraction(x.a.value)
+    return None
+
+
+def constant_name(em, a: Expr, b: Expr) -> str:
+    """The hypothesis that a * b is a constant of the programs (`constant_products`)."""
+    def key(x):
+        return f"c{em.cid[x.value]}" if isinstance(x, Const) else f"r{em.cid[x.a.value]}"
+    return f"cm_{key(a)}_{key(b)}"
+
+
+def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
+    """(name, a, b, c) for each two constant atoms a, b of the two programs whose product in
+    the reals is a third one, c (a constant, a reciprocal, or 1)."""
+    atoms: dict = {}
+
+    def visit(x):
+        if constant_value(x) is not None:
+            atoms[x] = constant_value(x)
+        for child in (getattr(x, "a", None), getattr(x, "b", None), getattr(x, "body", None),
+                      getattr(x, "init", None), getattr(x, "base", None), getattr(x, "step", None)):
+            if isinstance(child, Expr):
+                visit(child)
+
+    for d in em.spec.defs + em.cand.defs:
+        visit(d.body)
+    atoms = {x: v for x, v in atoms.items() if v not in (0, 1)}
+    by_value = {}
+    for x, v in sorted(atoms.items(), key=lambda kv: repr(kv[0])):
+        by_value.setdefault(v, x)
+    by_value.setdefault(Fraction(1), Const(1.0))
+    out = []
+    ordered = sorted(atoms, key=repr)
+    for i, a in enumerate(ordered):
+        for b in ordered[i:]:
+            c = by_value.get(atoms[a] * atoms[b])
+            if c is not None and c != a and c != b:
+                out.append((constant_name(em, a, b), a, b, c))
+    return out
 
 
 def _moduli(p: Program) -> set[int]:

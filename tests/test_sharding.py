@@ -55,18 +55,14 @@ NAMES = [
     "layer/loop_in_body", "layer/shard_map_in_loop"]
 
 # True, and read correctly (the reading gives XLA's numbers and Lemma's), but not proved yet:
-# gaps in the proof search. Each cause was checked on a small program: the first three are
-# refused on one device as well; the others come from splitting the work over devices.
+# gaps in the proof search, each checked on a small program.
 SOFTMAX = "a softmax that does not subtract the maximum, against Lemma's, which does (refused on one device too)"
 FALSE_NEGATIVES = {
     "softmax/vocab_parallel": SOFTMAX,
     "attention/context_parallel": SOFTMAX,
-    "cross_entropy/negated_per_row": "-(a) summed against -(sum of a) (refused on one device too)",
     "softmax/vocab_parallel_pmax": "a maximum split into maxima over devices (pmax)",
     "column_sums/reduce_scatter_six": "an index in three digits, v // 6 * 6 + v // 2 % 3 * 2 + v % 2, joined back to v",
-    "sum_loss/both_axes": "sums over (data, model, row, column) that must be exchanged to give (row, column)",
-    "mean_loss/pmean": "a mean of means: 0.5 * sum(0.5 * ...) is not 0.25 * sum(...), Bend's constants are opaque",
-    "feature_mean/local_mean": "a mean of means: (1/3) * sum(0.5 * ...) is not (1/6) * sum(...)",
+    "cross_entropy/negated_per_row": "each row's term negated inside the sum over devices (proved on one device)",
 }
 
 
