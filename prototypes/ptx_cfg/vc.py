@@ -1,0 +1,345 @@
+"""Floyd-style verification conditions for a PTX graph against a Lemma spec.
+
+The proposer (an LLM, here a person) gives, at each loop head, the value of every
+register the loop changes on entry to iteration m, and the number of iterations T.
+The verifier then checks, path by path between cutpoints:
+
+  entry   the registers on reaching the head are the invariant at m = 0
+  step    after iteration m the loop goes round again exactly when m + 1 < T, and the
+          registers are then the invariant at m + 1
+  stores  every value stored is the spec's value at the element stored, and the
+          stores of all threads and iterations write each output element exactly once
+  exit    what runs after the loop, from the invariant at m = T - 1
+
+Integer conditions are decided here (polynomials over bounded atoms, `ints.py`); every
+float condition is one flat equation, and all of them go to Lemma's flat gate together,
+which accepts only when Bend derives the claim.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from lemma import core, prove
+from lemma.core import Def, IBin, IConst, IVar, Input, Program
+import ints
+from ints import Poly, Ranges, Unknown, const, var
+import symbolic
+from symbolic import F, I, P
+
+
+@dataclass
+class Loop:
+    head: str
+    var: str
+    trips: int
+    ints: dict          # register -> Poly over the iteration variable and thread variables
+    floats: dict        # register -> core.Expr over the same
+
+
+@dataclass
+class Report:
+    int_checks: list = field(default_factory=list)
+    float_vcs: list = field(default_factory=list)     # (name, vars, shape, from the PTX, wanted)
+    stores: list = field(default_factory=list)        # (buffer, Poly element, var ranges, site)
+    result: object = None
+
+
+def _sub_poly(p: Poly, m: dict, R) -> Poly:
+    out = const(0)
+    for mono, c in p.terms:
+        t = const(c)
+        for a in mono:
+            if a.kind == "var":
+                t = t * (m[a.name] if a.name in m else var(a.name))
+            elif a.kind == "div":
+                t = t * ints.div(_sub_poly(a.arg, m, R), a.c, R)
+            else:
+                t = t * ints.mod(_sub_poly(a.arg, m, R), a.c, R)
+        out = out + t
+    return out
+
+
+def _holds(p: P, R: Ranges, env: dict):
+    """Evaluate a comparison at concrete values of its variables."""
+    def ev(x):
+        q = _sub_poly(x.p, {k: const(v) for k, v in env.items()}, R)
+        if q.const() is None:
+            raise Unknown(f"condition {x.p} depends on more than {sorted(env)}")
+        return q.const()
+    a, b = ev(p.a), ev(p.b)
+    r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[p.cmp]
+    return r != p.neg
+
+
+def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600):
+    rep = Report()
+    thread_vars, ranges, ids = [], {}, {}
+    for axis, n in zip("xyz", grid):
+        ids[f"%nctaid.{axis}"] = I(const(n), 32)
+        if n > 1:
+            ranges[f"b{axis}"] = (0, n - 1); thread_vars.append((f"b{axis}", n))
+            ids[f"%ctaid.{axis}"] = I(var(f"b{axis}"), 32)
+        else:
+            ids[f"%ctaid.{axis}"] = I(const(0), 32)
+    for axis, n in zip("xyz", block):
+        ids[f"%ntid.{axis}"] = I(const(n), 32)
+        if n > 1:
+            ranges[f"t{axis}"] = (0, n - 1); thread_vars.append((f"t{axis}", n))
+            ids[f"%tid.{axis}"] = I(var(f"t{axis}"), 32)
+        else:
+            ids[f"%tid.{axis}"] = I(const(0), 32)
+    for axis in "xyz":
+        ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
+        ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
+    params, shapes = {}, {}
+    for p, ty in kernel.params:
+        buf = names[p]
+        ranges["@" + buf] = (1 << 32, 1 << 44)
+        params[p] = I(var("@" + buf), 64)
+        shapes[buf] = spec.shape_of(buf)
+    for s, nbytes in kernel.shared.items():
+        ranges["&" + s] = (0, 1 << 16)
+        shapes[s] = (nbytes // 4,)
+    for lp in loops:
+        ranges[lp.var] = (0, lp.trips - 1)
+    R = Ranges(ranges)
+    dom = symbolic.Terms(R)
+    heads = {lp.head: lp for lp in loops}
+    outputs = set(spec.outputs)
+
+    def mem():
+        m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
+        m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
+        return m
+
+    tv = tuple(v for v, _ in thread_vars)
+    tshape = tuple(n for _, n in thread_vars)
+    sites = []                         # (buffer, element Poly, vars, shapes, value, site id)
+
+    def store_events(path, vars_, shape_, sub=None):
+        for k, (space, buf, e, val) in enumerate(path.stores):
+            if space == "bar":
+                raise Unknown("barriers are not in this driver")
+            if sub:
+                e = _sub_poly(e, sub, R)
+                val = F(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}))
+            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}"))
+
+    # entry ------------------------------------------------------------------------------
+    pre = None
+    for path in symbolic.explore(kernel, kernel.entry, {}, set(heads), mem):
+        for p, taken in path.conds:
+            if _holds(p, R, {}) != taken:
+                raise Unknown("a condition before the loop depends on the thread (not in this driver)")
+        for buf, e, size in path.bounds:
+            symbolic.in_bounds(R, buf, e, size)
+        if path.end == "ret":
+            store_events(path, tv, tshape)
+            continue
+        lp = heads[path.end]
+        at0 = {lp.var: const(0)}
+        for r, want in lp.ints.items():
+            got = path.regs[r].p
+            ok = got == _sub_poly(want, at0, R)
+            rep.int_checks.append((f"entry {r}", got, ok))
+            if not ok:
+                raise Unknown(f"entry: {r} is {got}, the invariant says {_sub_poly(want, at0, R)}")
+        for r, want in lp.floats.items():
+            rep.float_vcs.append((f"entry_{r[1:]}", tv, tshape, path.regs[r].e,
+                                  ints.canonical(core.subst(want, {lp.var: IConst(0)}), R)))
+        store_events(path, tv, tshape)
+        pre = path.regs
+
+    # loops ------------------------------------------------------------------------------
+    def written_from(head):
+        """Every register an instruction reachable from `head` writes."""
+        seen, todo, out = set(), [head], set()
+        while todo:
+            b = todo.pop()
+            if b in seen:
+                continue
+            seen.add(b)
+            for ins in kernel.blocks[b].instrs:
+                if ins.op[0] not in ("st", "bra", "bar", "ret") and ins.args and isinstance(ins.args[0], str):
+                    out.add(ins.args[0])
+            todo.extend(kernel.blocks[b].succ)
+        return out
+
+    for lp in loops:
+        # a register the loop (or anything after it) may write holds only what the invariant says
+        regs = {r: v for r, v in pre.items() if r not in written_from(lp.head)}
+        for r, p in lp.ints.items():
+            regs[r] = I(p, 64 if r.startswith("%rd") else 32)
+        for r, e in lp.floats.items():
+            regs[r] = F(e)
+        mv = (lp.var,) + tv
+        go_round = [m for m in range(lp.trips) if m + 1 < lp.trips]
+        for path in symbolic.explore(kernel, lp.head, regs, set(heads), mem):
+            taken_at = [m for m in range(lp.trips)
+                        if all(_holds(p, R, {lp.var: m}) == t for p, t in path.conds)]
+            if taken_at:                    # every access in bounds for the iterations that take this path
+                Rp = Ranges({**R.r, lp.var: (min(taken_at), max(taken_at))})
+                for buf, e, size in path.bounds:
+                    symbolic.in_bounds(Rp, buf, e, size)
+            if path.end == lp.head:
+                ok = taken_at == go_round
+                rep.int_checks.append((f"{lp.head}: goes round exactly when m + 1 < {lp.trips}", path.conds, ok))
+                if not ok:
+                    raise Unknown(f"the loop goes round at m in {taken_at[:5]}..., not exactly m + 1 < {lp.trips}")
+                nxt = {lp.var: var(lp.var) + const(1)}
+                for r, want in lp.ints.items():
+                    got = path.regs[r].p
+                    ok = got == _sub_poly(want, nxt, R)
+                    rep.int_checks.append((f"step {r}", got, ok))
+                    if not ok:
+                        raise Unknown(f"step: {r} is {got}, the invariant says {_sub_poly(want, nxt, R)}")
+                for r, want in lp.floats.items():
+                    rep.float_vcs.append((f"step_{r[1:]}", mv, (lp.trips - 1,) + tshape, path.regs[r].e,
+                                          ints.canonical(core.subst(want, {lp.var: IBin("+", IVar(lp.var), IConst(1))}), R)))
+                continue
+            ok = taken_at == [lp.trips - 1]
+            rep.int_checks.append((f"{lp.head}: leaves exactly at m = {lp.trips - 1}", path.conds, ok))
+            if not ok:
+                raise Unknown(f"the loop leaves at m in {taken_at[:5]}, not at {lp.trips - 1} only")
+            if path.end != "ret":
+                raise Unknown("one loop per kernel in this driver")
+        # stores: those every path of an iteration makes run for every m; those only the path
+        # that goes round makes, for m < T - 1; those only the way out makes, at m = T - 1
+        body = symbolic.explore(kernel, lp.head, regs, set(heads), mem)
+        lists = [p.stores for p in body]
+        n = 0
+        while all(len(l) > n for l in lists) and all(l[n] == lists[0][n] for l in lists):
+            n += 1
+        store_events(symbolic.Path(lp.head, lp.head, {}, [], lists[0][:n]), mv, (lp.trips,) + tshape)
+        for p in body:
+            if p.end == lp.head:
+                store_events(symbolic.Path(lp.head, lp.head, {}, [], p.stores[n:]), mv, (lp.trips - 1,) + tshape)
+            else:
+                store_events(symbolic.Path(lp.head, "ret", {}, [], p.stores[n:]), tv, tshape,
+                             sub={lp.var: const(lp.trips - 1)})
+
+    # stores: values ---------------------------------------------------------------------
+    for buf, e, vars_, shape_, val, site in sites:
+        if buf not in outputs:
+            raise Unknown(f"store to {buf}, which is not an output")
+        d = spec.get(buf)
+        idx = symbolic._Mem.index(mem(), buf, e, defer=True)   # bounds: checked per path
+        want = core.subst(d.body, {v: ints.to_iexpr(i) for v, i in zip(d.vars, idx)})
+        rep.float_vcs.append((f"store_{len(rep.stores)}", vars_, shape_, val.e, want))
+        rep.stores.append((buf, e, vars_, shape_, site))
+
+    # stores: each output element exactly once -----------------------------------------
+    for out in outputs:
+        mine = [s for s in rep.stores if s[0] == out]
+        ok, why = _one_writer(mine, int(np.prod(spec.shape_of(out))), R)
+        if not ok:
+            ok, why = _enumerated(mine, int(np.prod(spec.shape_of(out))), R, why)
+        rep.int_checks.append((f"{out}: every element written exactly once", why, ok))
+        if not ok:
+            raise Unknown(f"{out}: {why}")
+
+    # floats: one flat gate call ---------------------------------------------------------
+    rep.result = [(v[0],) + _flat(spec, [v], timeout) for v in rep.float_vcs]    # one claim per condition
+    return rep
+
+
+def _one_writer(stores, size, R):
+    """The stores' element polynomials, over their variables and store sites, are a
+    mixed-radix numbering of 0 .. size - 1: each element once."""
+    if not stores:
+        return False, "no store"
+    base = None
+    digits = {}
+    offsets = []
+    for buf, e, vars_, shape_, site in stores:
+        lin = {}
+        c0 = 0
+        for mono, c in e.terms:
+            if mono == ():
+                c0 = c
+            elif len(mono) == 1 and mono[0].kind == "var":
+                lin[mono[0].name] = c
+            else:
+                return False, f"element {e} is not linear in the thread and loop variables"
+        rng = dict(zip(vars_, shape_))
+        if set(lin) != set(vars_):
+            return False, f"element {e} does not use every variable of {vars_}"
+        d = tuple(sorted((c, rng[v]) for v, c in lin.items()))
+        if base is None:
+            base = d
+        elif d != base:
+            return False, "store sites number their elements differently"
+        offsets.append(c0)
+    offsets.sort()
+    radix = list(base)
+    if len(offsets) > 1:
+        step = offsets[1] - offsets[0]
+        if offsets != list(range(offsets[0], offsets[0] + step * len(offsets), step)):
+            return False, f"store sites at offsets {offsets} are not evenly spaced"
+        radix.append((step, len(offsets)))
+    if offsets[0] != 0:
+        return False, "the first element written is not 0"
+    radix.sort()
+    stride = 1
+    for c, n in radix:
+        if c != stride:
+            return False, f"digits {radix} skip or repeat elements"
+        stride *= n
+    if stride != size:
+        return False, f"digits {radix} cover {stride} elements of {size}"
+    return True, f"mixed radix {radix}"
+
+
+def _shared(got, earlier):
+    """`got` with each subterm that an earlier condition's PTX side computed (the value
+    a register held when it was stored) read from that condition's tensor instead. The
+    PTX computes each value once; so does the program the flat gate sees."""
+    for name, vars_, value in earlier:
+        if got == value:
+            return core.Read(name, tuple(IVar(v) for v in vars_))
+    if isinstance(got, (core.Add, core.Mul)):
+        return type(got)(_shared(got.a, earlier), _shared(got.b, earlier))
+    if isinstance(got, (core.Neg,)):
+        return core.Neg(_shared(got.a, earlier))
+    if isinstance(got, core.Fn):
+        return core.Fn(got.name, _shared(got.a, earlier))
+    return got
+
+
+def _enumerated(stores, size, R, why):
+    """Every element each store site writes, over its whole box of variables, counted:
+    each output element must be written exactly once. Exhaustive at this shape."""
+    count = np.zeros(size, np.int64)
+    for buf, e, vars_, shape_, site in stores:
+        grids = np.meshgrid(*[np.arange(n) for n in shape_], indexing="ij")
+        env = dict(zip(vars_, grids))
+        vals = np.zeros(grids[0].shape if grids else (), np.int64)
+        for mono, c in e.terms:
+            t = np.full(vals.shape, c, np.int64)
+            for a in mono:
+                if a.kind != "var":
+                    return False, f"{why}; element {e} has a division (no enumeration here)"
+                t = t * env[a.name]
+            vals = vals + t
+        np.add.at(count, vals.reshape(-1), 1)
+    if (count != 1).any():
+        return False, f"{why}; enumerated: {int((count == 0).sum())} elements unwritten, {int((count > 1).sum())} written twice"
+    return True, f"enumerated at this shape ({why})"
+
+
+def _flat(spec, vcs, timeout, share=False):
+    defs_a, defs_b, earlier = [], [], []
+    vcs = sorted(vcs, key=lambda v: not v[0].startswith("store"))     # stores first: steps reuse them
+    for name, vars_, shape_, got, want in vcs:
+        defs_a.append(Def(name, tuple(vars_), tuple(shape_), want))
+        body = _shared(got, [(n, v, g) for n, v, s, g in earlier
+                             if v == tuple(vars_) and all(a >= b for a, b in zip(s, shape_))]) if share else got
+        defs_b.append(Def(name, tuple(vars_), tuple(shape_), body))
+        earlier.append((name, tuple(vars_), tuple(shape_), got))
+    a = Program(list(spec.inputs), defs_a, [d.name for d in defs_a])
+    b = Program(list(spec.inputs), defs_b, [d.name for d in defs_b])
+    os.environ["LEMMA_STRICT"] = "1"
+    return prove.check(a, b, timeout=timeout), a, b
