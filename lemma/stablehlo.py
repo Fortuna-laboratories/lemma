@@ -264,9 +264,7 @@ _ATTRS = {
 
 class _Reader:
     def __init__(self, module, spec: Program, params: list[str] | None):
-        self.spec = spec
-        self.funcs = {}
-        self.meshes = {}         # sdy.mesh name -> ((axis, size), ...)
+        self.start(spec, params)
         ir = _mlir()[0]
         attrs = module.operation.attributes
         if "mhlo.num_replicas" in attrs and ir.IntegerAttr(attrs["mhlo.num_replicas"]).value != 1:
@@ -281,6 +279,12 @@ class _Reader:
             self.funcs[name] = op
         if "main" not in self.funcs:
             raise Reject("no function @main")
+
+    def start(self, spec: Program, params: list[str] | None):
+        """The state of a reading: the spec, the input each argument is, the definitions made."""
+        self.spec = spec
+        self.funcs = {}
+        self.meshes = {}         # sdy.mesh name -> ((axis, size), ...)
         self.params = [i.name for i in spec.inputs] if params is None else list(params)
         self.inputs = {i.name: i for i in spec.inputs}
         self.taken = set(self.inputs) | set(spec.outputs) | {d.name for d in spec.defs}
@@ -976,6 +980,9 @@ class _Reader:
     # -- arithmetic -------------------------------------------------------------------------
 
     def convert(self, x, kind, shape, op):
+        return self.convert_to(x, kind, shape, str(op.results[0].type))
+
+    def convert_to(self, x, kind, shape, what: str):
         if isinstance(x, _Real) and kind == "real":
             return x
         if isinstance(x, _Int) and kind == "int":
@@ -996,7 +1003,7 @@ class _Reader:
             # one integer, the same everywhere (pmean divides by the number of devices so): that
             # number, which FP32 holds exactly
             return _real_splat(shape, float(x.lo))
-        raise Reject(f"convert to {op.results[0].type}: the calculus does not turn indices into numbers "
+        raise Reject(f"convert to {what}: the calculus does not turn indices into numbers "
                      "or numbers into indices")
 
     def arithmetic(self, op, name, args, shape) -> _Real:
@@ -1061,11 +1068,18 @@ class _Reader:
         direction = stablehlo.ComparisonDirectionAttr(op.attributes["comparison_direction"]).value
         if not isinstance(a, _Int) or not isinstance(b, _Int):
             raise Reject(f"compare {direction} of numbers: only comparisons of indices are read")
-        _use(a, b)
         if "compare_type" in op.attributes:
             ctype = stablehlo.ComparisonTypeAttr(op.attributes["compare_type"]).value
             if ctype not in ("SIGNED", "UNSIGNED", "NOTYPE"):
                 raise Reject(f"compare of type {ctype}")
+        return self.compare_indices(direction, a, b, shape)
+
+    def compare_indices(self, direction: str, a, b, shape) -> _Bool:
+        """a <direction> b (EQ, NE, LT, LE, GT, GE) of two index values: decided from their
+        intervals, or an equality of two indices."""
+        if not isinstance(a, _Int) or not isinstance(b, _Int):
+            raise Reject(f"compare {direction} of numbers: only comparisons of indices are read")
+        _use(a, b)
         if direction in ("GT", "GE"):
             a, b, direction = b, a, {"GT": "LT", "GE": "LE"}[direction]
         known = None
@@ -1142,7 +1156,11 @@ class _Reader:
         dims = _ints(op.attributes["dimensions"])
         if sorted(set(dims)) != sorted(dims) or any(not 0 <= d < len(x.shape) for d in dims):
             raise Reject("reduce: bad dimensions")
-        combiner = _combiner(op.regions[0])
+        return self.reduction(op, x, init, dims, _combiner(op.regions[0]), shape)
+
+    def reduction(self, op, x, init, dims, combiner: str, shape):
+        """x reduced over the axes `dims` from `init` with `combiner` (stablehlo.add or
+        stablehlo.maximum; and, or for conditions known everywhere); `op` names the result."""
         if isinstance(x, _Bool):
             if combiner not in ("stablehlo.and", "stablehlo.or") or x.known is None or init.known is None:
                 raise Reject("reduce of conditions that depend on the element")
@@ -1190,6 +1208,13 @@ class _Reader:
         lb, rb = list(dn.lhs_batching_dimensions), list(dn.rhs_batching_dimensions)
         lc, rc = list(dn.lhs_contracting_dimensions), list(dn.rhs_contracting_dimensions)
         _highest(op)
+        return self.contraction(op, lhs, rhs, lb, rb, lc, rc, shape)
+
+    def contraction(self, op, lhs, rhs, lb, rb, lc, rc, shape):
+        """The products of lhs and rhs summed over the paired contracting axes lc, rc, with the
+        batch axes lb, rb paired and leading: dot_general's result; `op` names it."""
+        if not isinstance(lhs, _Real) or not isinstance(rhs, _Real):
+            raise Reject("dot_general of indices")
         if len(lb) != len(rb) or len(lc) != len(rc):
             raise Reject("dot_general: unpaired dimensions")
         lfree = [d for d in range(len(lhs.shape)) if d not in lb and d not in lc]
