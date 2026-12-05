@@ -1,9 +1,14 @@
 """Instantiate checked reduction identities on unfolded, alpha-aligned IR."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 
-from . import core, prove
+from . import algebra, core, normal, prove
+
+
+# Limit the size of the proof that spells out each prefix of the sum.
+MAX_UNROLLED_TERMS = 8
 
 
 def _initialized_sum(s, other, em):
@@ -112,3 +117,63 @@ def proof(left: core.Expr, right: core.Expr, emitter: prove._Emitter) -> str | N
                 return f"Equal.sym(R, {emitter.e(s, 'S')}, {emitter.e(other, 'S')}, {term})"
             return term
     return None
+
+
+def unrolled(left, right, axes, prover):
+    """Prove a small fixed sum equal to its explicitly added terms."""
+    for s, other, reverse in ((left, right, False), (right, left, True)):
+        if isinstance(s, core.Sum) and isinstance(other, core.Add):
+            term = _unrolled_sum(s, other, axes, prover)
+            if term is not None:
+                return prover.sym(s, other, term) if reverse else term
+    return None
+
+
+def _unrolled_sum(s, other, axes, prover):
+    if not isinstance(s.size, int) or not 2 <= s.size <= MAX_UNROLLED_TERMS:
+        return None
+    if any(f"lit_{i}" not in prover.known for i in range(1, s.size + 1)):
+        return None
+
+    terms = [core.subst(s.body, {s.var: core.IConst(i)}) for i in range(s.size)]
+    prefixes = [s.init]
+    for term in terms:
+        prefixes.append(core.Add(prefixes[-1], term))
+    plain = prefixes[-1]
+    expected = Counter(t for t in normal._summands(plain) if t != core.ZERO)
+    actual = Counter(t for t in normal._summands(other) if t != core.ZERO)
+    if expected != actual:
+        return None
+    render = prover.render
+    order = algebra.proof(plain, other, render)
+    if order is None:
+        return None
+
+    body, init = render(s.body), render(s.init)
+
+    def fold(count):
+        return f"P.sum(~R, ~add, ~({init}), ~(+{s.var} => {body}), {count})"
+
+    # The literal-size sum computes one term at a time. Rewrite each new
+    # concrete index to the corresponding opaque literal in the claim.
+    hole = "UNROLLED_INDEX"
+    template = render(core.subst(s.body, {s.var: core.IVar(hole)}))
+    unfolded = "{==}"  # a one-term prefix computes directly at index 0
+    for i in range(1, s.size):
+        concrete, opaque = f"{i}n", prover.emitter.i(core.IConst(i))
+        raw = template.replace(hole, concrete)
+        before, after = render(prefixes[i]), render(prefixes[i + 1])
+        prefix = (f"Equal.cong(R, R, sum_prefix => add(sum_prefix, {raw}), "
+                  f"{fold(concrete)}, {before}, {unfolded})")
+        index = f"Equal.sym(Nat, {opaque}, {concrete}, lit_{i})"
+        element = (f"Equal.cong(Nat, R, {s.var} => add({before}, {body}), "
+                   f"{concrete}, {opaque}, {index})")
+        unfolded = (f"Equal.trans(R, {fold(f'{i + 1}n')}, add({before}, {raw}), "
+                    f"{after}, {prefix}, {element})")
+
+    opaque, concrete = prover.emitter.i(core.IConst(s.size)), f"{s.size}n"
+    size = (f"Equal.cong(Nat, R, sum_count => {fold('sum_count')}, "
+            f"{opaque}, {concrete}, lit_{s.size})")
+    expanded = f"Equal.trans(R, {render(s)}, {fold(concrete)}, {render(plain)}, {size}, {unfolded})"
+    regrouped = prover.named(plain, other, axes, order)
+    return f"Equal.trans(R, {render(s)}, {render(plain)}, {render(other)}, {expanded}, {regrouped})"
