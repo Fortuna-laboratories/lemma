@@ -52,6 +52,8 @@ class Specialization:
     run: object = None                                    # the proved executable, once there is one
     order: list[str] = field(default_factory=list)        # the candidate's argument order
     thread: threading.Thread | None = None
+    lowered: object = None                                # JAX's Lowered, for XLA's optimized HLO
+    in_tree: object = None
 
 
 PROMPT_HEAD = """The correctness reference below (spec.lm) is not Lemma code: it was read from the
@@ -108,7 +110,7 @@ class Jitted:
             lowered = jax.jit(self.fn, keep_unused=True).lower(*args)
         # with locations: each argument's is its pytree path, which names it
         text = lowered.as_text(debug_info=True)
-        s = Specialization(text, lowered.out_tree)
+        s = Specialization(text, lowered.out_tree, lowered=lowered, in_tree=jax.tree.structure(args))
         try:
             s.reference, s.params = xla.read_reference(text, self.bounds)
         except stablehlo.Reject as e:
@@ -164,6 +166,26 @@ class Jitted:
                                                           for i in spec.inputs]))
             (work / "run.py").write_text(_RUN.replace("LEMMA_ROOT", repr(str(Path(__file__).resolve().parents[1]))))
 
+        # Where pi starts: XLA's own optimized program for the reference, and the user's function
+        # itself as a candidate that already passes, when it can be lowered on its own.
+        try:
+            optimized = s.lowered.compile().as_text()
+        except Exception:                                 # noqa: BLE001 (best effort context)
+            optimized = None
+        seed = _seed(self.fn, s, spec)
+        if seed is not None:
+            try:
+                check(seed)
+            except ValueError:
+                seed = None
+
+        def prepare_all(work: Path) -> None:
+            prepare(work)
+            if optimized:
+                (work / "xla_optimized.hlo").write_text(optimized)
+            if seed:
+                (work / "candidate.py").write_text(seed)
+
         device = jax.devices()[0]
         prompt = PROMPT_HEAD + xla.PROMPT.format(
             inputs=", ".join(i.name for i in spec.inputs), outputs=", ".join(spec.outputs),
@@ -173,6 +195,18 @@ class Jitted:
                    "compiles it, after XLA's own fusion and algebraic simplification: a rewrite XLA already does "
                    "(fusing elementwise work, folding constants, batching the same products) buys nothing. Look "
                    "for what XLA does not do, and measure before you submit.\n")
+        if seed:
+            prompt += ("\nA starting point that already passes check_kernel: the user's own function over the "
+                       "flattened arguments" + (" (candidate.py in your directory)." if workspace else
+                                                f":\n{seed}\n") +
+                       " Improve on it; the proof must hold at every step you submit.\n")
+        if optimized:
+            if workspace:
+                prompt += ("\nxla_optimized.hlo is what XLA makes of the reference after its own passes: its "
+                           "fusions, layouts and library calls. Beat that, not the unoptimized text.\n")
+            else:
+                prompt += ("\nWhat XLA makes of the reference after its own passes (fusions, library calls); "
+                           f"beat this, not the unoptimized text:\n{optimized[:20000]}\n")
         if workspace:
             prompt += (f"\nYour directory holds function.py, spec.lm, reference.mlir and inputs.json. Write "
                        f"candidate.py there. `{shlex.quote(sys.executable)} run.py reference N` and `... run.py "
@@ -186,7 +220,7 @@ class Jitted:
             s.directory.mkdir(parents=True, exist_ok=True)
             (s.directory / "reference.mlir").write_text(s.text)
             source, _ = llm.generate(s.directory, self.options, prompt, check,
-                                     prepare_workspace=prepare if workspace else None)
+                                     prepare_workspace=prepare_all if workspace else None)
             proved = xla.prove_source(spec, source, numpy=False)
             (s.directory / "candidate.py").write_text(source)
             (s.directory / "candidate.mlir").write_text(proved.text)
@@ -248,3 +282,37 @@ for _ in range(n):
     jax.block_until_ready(run(*[args[o] for o in order]))
 print(f"ran {which} {n} times")
 """
+
+
+def _seed(fn, s: Specialization, spec: Program) -> str | None:
+    """The user's whole module, with `candidate` over the flattened arguments calling the
+    user's function: a first candidate that passes, when the module lowers on its own (a
+    plain top-level function in a file that imports without side effects)."""
+    import inspect
+    import pickle
+    import re
+    if fn.__qualname__ != fn.__name__ or fn.__name__ == "candidate":
+        return None
+    try:
+        source = Path(inspect.getsourcefile(fn)).read_text()
+        tree = pickle.dumps(s.in_tree)
+    except (OSError, TypeError, pickle.PicklingError):
+        return None
+    # the module as pi's process imports it: without Lemma, so without lemma.jax.jit around fn
+    source = re.sub(r"(?m)^\s*@lemma\.jax\.jit.*\n", "", source)
+    source = re.sub(r"(?m)^\s*(import lemma\b.*|from lemma\b.*)$", "", source)
+    names = ", ".join(spec.inputs[k].name for k in range(len(spec.inputs)))
+    one = len(spec.outputs) == 1
+    return (source.rstrip() + f"""
+
+
+# Added by Lemma: the function above over the flattened arguments, as check_kernel takes it.
+import pickle as _pickle
+import jax as _jax
+_TREE = _pickle.loads({tree!r})
+
+
+def candidate({names}):
+    out = _jax.tree.leaves({fn.__name__}(*_jax.tree.unflatten(_TREE, [{names}])))
+    return {"out[0]" if one else "tuple(out)"}
+""")
