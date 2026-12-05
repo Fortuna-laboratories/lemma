@@ -32,9 +32,14 @@ lemma equiv ref.py cand.py --input x=f32[4,10] --input y=i64[4]<10
 The exit code is 0 when proved, 1 when refused, 2 when the reference could not be read.
 `FILE.py:Name` may name an `nn.Module` class, which is made with no arguments.
 
+The candidate's arguments are paired with the reference's by position, and both must take
+their arguments and return their results in the same structure (the same keywords in the same
+order, the same keys of a returned dict); otherwise the proof is refused. Each example tensor is
+copied before export, so one tensor given for two arguments is still two inputs.
+
 Two modules are compared as functions of the same weights. Their parameters and buffers are
 bound by name and must hold equal values; otherwise the proof is refused. The command line
-gives the candidate module the reference's weights. A tensor the function makes from numbers
+gives the candidate module the reference's weights. An index parameter or buffer must hold only indices below its bound. A tensor the function makes from numbers
 (`torch.tensor(16.0)`) is part of the program, read as its value, and refused unless it is one
 number repeated.
 
@@ -75,7 +80,7 @@ multi-head attention.
 - PyTorch's ATen kernels, which compute those operations when the program runs. This is the
   same trust as XLA for JAX and nvcc for CUDA.
 - [aten.py](../lemma/aten.py), the reader (Tier 2). [test_aten.py](../tests/test_aten.py)
-  checks every reading against PyTorch's own result on small inputs, with index inputs at 0
+  checks the readings against PyTorch's own result on small inputs, with index inputs at 0
   and at their largest value.
 
 ## What is read

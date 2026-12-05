@@ -119,6 +119,9 @@ AGREE = {
     "where and zeros_like of a view": (lambda a, b, y: torch.where(y == 3, a.view(5), b) + torch.zeros_like(a.view(5)),
                                        {"a": R(5, 1), "b": R(5), "y": Ix(5, 5)}),
     "a constant tensor": (lambda a: a / torch.sqrt(torch.tensor(16.0)) + torch.tensor(2.0), {"a": R(3)}),
+    "logical_not, int narrowing, sum of everything": (
+        lambda a, y: torch.where(torch.logical_not(y.to(torch.int32) == 2), a, -a) + a.sum(),
+        {"a": R(5), "y": Ix(5, 5)}),
     "a linear layer on a batch of sequences": (Linear3(), {"x": R(2, 5, 4)}),
     "constants": (lambda a: a + torch.zeros_like(a) + torch.full((3, 4), 2.0) + torch.ones(4), {"a": R(3, 4)}),
     "attention": (lambda q, k, v: TF.scaled_dot_product_attention(q, k, v), {"q": R(2, 3, 5, 16), "k": R(2, 3, 6, 16),
@@ -436,3 +439,58 @@ def test_cli_two_module_classes_share_the_reference_weights(tmp_path, capsys):
                     "        self.fc = torch.nn.Linear(4, 3)\n\n    def forward(self, x):\n"
                     "        return x @ self.fc.weight.T + self.fc.bias\n")
     assert cli.main(["equiv", f"{ref}:Net", f"{cand}:Net", "--input", "x=f32[2,5,4]"]) == cli.PROVED, capsys.readouterr()
+
+
+# -- how the two programs are paired (found in review) -------------------------------------------
+
+class IndexBuffer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("idx", torch.tensor([7, 7, 7]))
+
+    def forward(self, x):
+        return x * 1.0
+
+
+class IndexBufferCompared(IndexBuffer):
+    def forward(self, x):
+        return torch.where(self.idx < 5, x, -x)
+
+
+@needs_bend
+def test_results_are_paired_by_their_structure_not_their_order():
+    with pytest.raises(verify.Rejected, match="different structures"):
+        lt.prove_pair(lambda x: {"a": x + 1.0, "b": x * 2.0}, lambda x: {"b": x + 1.0, "a": x * 2.0}, (torch.randn(4),))
+
+
+@needs_bend
+def test_one_example_tensor_given_twice_is_still_two_inputs():
+    x = torch.randn(4, 8)
+    with pytest.raises(verify.Rejected, match="not proved equal"):
+        lt.prove_pair(lambda q, k, v: torch.softmax(q @ k.T, -1) @ v,
+                      lambda q, k, v: torch.softmax(k @ q.T, -1) @ v, (x, x, x))
+
+
+@needs_bend
+def test_programs_exported_with_keywords_in_another_order_are_refused():
+    x, a, b = torch.randn(3), torch.randn(3), torch.randn(3)
+    ref = aten.export(lambda x, a, b: a - b, (x,), {"a": a, "b": b})
+    cand = aten.export(lambda x, a, b: b - a, (x,), {"b": b, "a": a})
+    with pytest.raises(verify.Rejected, match="different structure"):
+        lt.prove_programs(ref, cand)
+
+
+def test_an_index_buffer_must_be_inside_its_bound():
+    with pytest.raises(lt.Unread, match="outside"):
+        lt.prove_pair(IndexBuffer(), IndexBufferCompared(), (torch.randn(3),), bounds={"self_idx": 5})
+
+
+class _ReshapeSqueeze(nn.Module):
+    def forward(self, x):
+        return torch.ops.aten.squeeze.dims(torch.ops.aten.reshape.default(x, [3, 1, 2]), [])
+
+
+def test_reshape_and_squeeze_of_no_axes_as_exported_without_decomposition():
+    program = aten.read_reference(torch.export.export(_ReshapeSqueeze(), (torch.randn(6),)))[0]
+    x = np.arange(6, dtype=np.float32)
+    np.testing.assert_allclose(core.run(program, {"x": x})["out"], x.reshape(3, 1, 2))

@@ -67,6 +67,14 @@ def binding(reference, candidate) -> list[str]:
     would be proved equal as functions of tensors they do not share. The function's own
     arguments are bound by position."""
     import torch
+    # the same structure of arguments (keyword names in the same order) and of results (a
+    # dict's keys, a tuple's nesting): the inputs and the outputs are then paired by position
+    if reference.call_spec.in_spec != candidate.call_spec.in_spec:
+        raise verify.Rejected("the two programs were exported at arguments of different structure: "
+                              f"{reference.call_spec.in_spec} and {candidate.call_spec.in_spec}")
+    if reference.call_spec.out_spec != candidate.call_spec.out_spec:
+        raise verify.Rejected("the two programs return their results in different structures: "
+                              f"{reference.call_spec.out_spec} and {candidate.call_spec.out_spec}")
     ref_holders, cand_holders = aten.placeholders(reference), aten.placeholders(candidate)
     ref_state, cand_state = aten.module_state(reference), aten.module_state(candidate)
     if set(ref_state) != set(cand_state):

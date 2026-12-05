@@ -89,7 +89,12 @@ def export(fn, args, kwargs=None):
     Core ATen: the program `lift` reads."""
     torch = _torch()
     module = fn if isinstance(fn, torch.nn.Module) else _Function(fn)
-    program = torch.export.export(module, tuple(args), dict(kwargs or {}))
+    # each example tensor its own copy: torch.export folds arguments that are one tensor into
+    # one input, and the claim is about inputs that only share shapes and element types
+    from torch.utils import _pytree
+    args, kwargs = _pytree.tree_map_only(torch.Tensor, lambda t: t.detach().clone(),
+                                         (tuple(args), dict(kwargs or {})))
+    program = torch.export.export(module, args, kwargs)
     return program.run_decompositions(decompositions())
 
 
@@ -362,7 +367,8 @@ class _Reader(stablehlo._Reader):
         if len(set(self.params)) != len(self.params):
             raise Reject("an input is bound to two arguments")
         env = {node: _constant(value) for node, value in constants(self.program)}
-        for name, (_, _, node) in zip(self.params, holders):
+        targets = {node: s.target for node, s in _holders(self.program)}
+        for name, (_, role, node) in zip(self.params, holders):
             spec_input = self.inputs.get(name)
             if spec_input is None:
                 raise Reject(f"input {node.name}: the spec has no input {name}")
@@ -378,6 +384,12 @@ class _Reader(stablehlo._Reader):
                 if kind != "int":
                     raise Reject(f"input {name} is {val.dtype}; the spec's input holds indices")
                 hi = INDEX_MAX if spec_input.bound is None else spec_input.bound - 1
+                if role in ("parameter", "buffer"):
+                    # its value is known: the proof holds only if every index in it is in range
+                    held = state(self.program, targets[node])
+                    if held.numel() and (int(held.min()) < 0 or int(held.max()) > hi):
+                        raise Reject(f"{name} holds indices in [{int(held.min())}, {int(held.max())}], "
+                                     f"outside [0, {hi}]: give a bound above every index it holds")
                 env[node] = _Int(shape, lambda idx, n=name: IRead(n, tuple(idx)), 0, hi)
         results = _results(self.program)
         if len(results) != len(self.spec.outputs):
@@ -783,7 +795,12 @@ def _copy(r, node, self, memory_format=None):
 # -- layout
 
 
-@_op("aten.view.default", "aten._unsafe_view.default", "aten.reshape.default", reads=("self", "size"))
+@_op("aten.reshape.default", reads=("self", "shape"))
+def _reshape(r, node, self, shape):
+    return _view(r, node, self, shape)
+
+
+@_op("aten.view.default", "aten._unsafe_view.default", reads=("self", "size"))
 def _view(r, node, self, size):
     n = math.prod(self.shape)
     size = list(size)
@@ -824,7 +841,9 @@ def _unsqueeze(r, node, self, dim):
 
 @_op("aten.squeeze.dims", "aten.squeeze.dim", "aten.squeeze.default", reads=("self", "dim"))
 def _squeeze(r, node, self, dim=None):
-    dims = range(len(self.shape)) if dim is None else r.dims(dim, len(self.shape), "squeeze")
+    # no dims: every axis of one; an empty list of dims: none
+    dims = range(len(self.shape)) if dim is None else [] if isinstance(dim, (list, tuple)) and not dim \
+        else r.dims(dim, len(self.shape), "squeeze")
     return r.view(self, tuple(n for d, n in enumerate(self.shape) if not (d in dims and n == 1)))
 
 
