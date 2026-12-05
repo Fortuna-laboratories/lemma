@@ -95,9 +95,12 @@ def _check_text(spec: Program, text: str, params: list[str], who: str):
     """Read StableHLO text and prove it; the program read and Bend's result, or `Rejected`."""
     try:
         program = stablehlo.lift(text, spec, params)
+        # a result a shard_map declares the same on every device is also an output over the
+        # devices; the spec says what it is there (its own output)
+        claimed = stablehlo.widen(spec, program)
     except stablehlo.Reject as e:
         raise verify.Rejected(f"the StableHLO of {who} is not read: {e}") from e
-    result = _prove.check(spec, program)
+    result = _prove.check(claimed, program)
     if not result.ok:
         raise verify.Rejected(f"{who} is not proved equal to the spec: {result.reason}"
                               + (f"\n{verify._explain(spec, program, result) or ''}"))
@@ -172,7 +175,7 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
               for n, r in zip(names, results)]
     text = lowered.as_text()
     try:
-        ref = stablehlo.lift(text, Program(given.inputs, shapes, names), params)
+        ref = stablehlo.reference(stablehlo.lift(text, Program(given.inputs, shapes, names), params))
     except stablehlo.Reject as e:
         raise Unread(f"the StableHLO of {reference.__name__} is not read: {e}") from e
     lowered_c, params_c = lower(candidate, ref)
@@ -237,7 +240,7 @@ def read_reference(text: str, bounds: dict[str, int] | None = None) -> tuple[Pro
     names = ["out"] if len(shapes) == 1 else [f"out{k}" for k in range(len(shapes))]
     # Placeholders that give the reader each result's shape; the program read replaces them.
     holders = [Def(n, tuple(f"v{j}" for j in range(len(sh))), sh, Const(0.0)) for n, sh in zip(names, shapes)]
-    return stablehlo.lift(text, Program(inputs, holders, names), params), params
+    return stablehlo.reference(stablehlo.lift(text, Program(inputs, holders, names), params)), params
 
 
 def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = None,
@@ -270,6 +273,13 @@ def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = 
 # but that text, compiled by XLA.
 _LOWER = r"""
 import importlib.util, inspect, json, sys
+class NoLemma:
+    # Lemma may be installed in this Python (pip install lemma-ml): the candidate still
+    # cannot import it. The proof is made in the parent process in any case.
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] == "lemma":
+            raise ModuleNotFoundError("No module named 'lemma'", name=name)
+sys.meta_path.insert(0, NoLemma())
 spec = json.load(open(sys.argv[2]))
 import jax, jax.numpy as jnp
 jax.config.update("jax_enable_x64", False)

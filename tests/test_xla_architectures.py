@@ -5,16 +5,13 @@ classifier (the jax.jit baselines of the benchmarks). Here `xla.compile` traces 
 model, lowers its JAX version to StableHLO at the same shapes, reads it back, and Bend must
 prove the two equal before XLA runs anything.
 
-As written, seven of the nine are proved. The ResNet and the transformer encoder are refused,
-by the proof search rather than for computing other numbers; both take means by dividing, as
-Lemma's `mean` does, so the reals are the same:
-
-* the ResNet averages its 6x6 map with one `jnp.mean` over both axes (a division by 36) where
-  the Lemma model averages one axis and then the other (two divisions by 6). The prover has
-  no rule for 1/6 * 1/6 = 1/36. Written as two means, it is proved.
-* the encoder writes its attention with `jax.nn.dot_product_attention`, whose layout the
-  search does not get through; with the attention spelled with einsum, as the Lemma model
-  spells it, it is proved with 100 times the default search.
+As written, eight of the nine are proved. The transformer encoder is refused, by the proof
+search rather than for computing other numbers: it writes its attention with
+`jax.nn.dot_product_attention`, whose layout the search does not get through; with the
+attention spelled with einsum, as the Lemma model spells it, it is proved with 100 times the
+default search. (The ResNet, which averages its 6x6 map with one `jnp.mean` over both axes
+where the Lemma model averages one axis and then the other, is proved: 1/6 * 1/6 = 1/36 is a
+product of constants the prover states.)
 """
 import numpy as np
 import pytest
@@ -35,9 +32,9 @@ CASES = {c.name: c for c in (*small_architectures.cases(), *historical_architect
 # Proved as written. `streaming_sum_pool` is traced flat: Lemma does not read its Python loop as
 # equations (it runs on the interpreter in the benchmarks), so its rows are compared one by one.
 PROVED = ("linear_readout", "residual_mlp", "attention_pool", "temporal_conv", "streaming_sum_pool",
-          "mnist_mlp", "lenet_mnist")
+          "mnist_mlp", "lenet_mnist", "image_resnet")
 # Refused as written: false negatives of the proof search.
-REFUSED = ("image_resnet", "transformer_encoder")
+REFUSED = ("transformer_encoder",)
 
 
 def as_tuple(x):
