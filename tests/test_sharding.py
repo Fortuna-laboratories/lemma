@@ -68,7 +68,10 @@ NAMES = [
     "variance/psum_over_model", "embedding/ids_over_six", "embedding/table_columns", "attention/queries_over_data",
     "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
     "elementwise/axis_index_blocks", "elementwise/ppermute_there_and_back", "matmul/all_to_all",
-    "scan_layer/shard_map_in_scan", "scan_layer/scan_in_shard_map"]
+    "scan_layer/shard_map_in_scan", "scan_layer/scan_in_shard_map", "matmul/all_gather_returned",
+    "matmul/all_to_all_returned", "matmul/all_to_all_two_axes", "elementwise/all_to_all_same_dimension",
+    "elementwise/axis_index_rows", "elementwise/ppermute_data_there_and_back", "elementwise/ppermute_data",
+    "scan_layer/psum_in_shard_map_in_scan", "scan_layer/psum_in_scan_in_shard_map"]
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
@@ -113,8 +116,7 @@ def test_proved_exactly_when_right(tmp_path_factory, mesh, name):
     spec, inputs, params = spec_and_inputs(c)
     want = core.run(spec, inputs)[spec.outputs[0]]
     right = np.allclose(np.asarray(c["result"]), want, rtol=1e-4, atol=1e-5)
-    if mesh == "2,3":
-        assert right == (c["expect"] != "refused" and name not in WRONG)
+    assert right == (c["expect"] != "refused" and name not in WRONG) or mesh != "2,3"
     try:
         program = stablehlo.lift(c["text"], spec, params)
     except stablehlo.Reject:

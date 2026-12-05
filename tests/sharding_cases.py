@@ -268,9 +268,41 @@ def rows_to_columns(x, w):
 
 case("matmul/all_to_all", "matmul", smap(rows_to_columns, (P(None, "model"), P()), P("model", None)), (SIX, w))
 
+case("matmul/all_gather_returned", "matmul",
+     smap(lambda x, w: lax.all_gather(x @ w, "model", axis=1, tiled=True), (ROWS, COLS), ROWS, check=False), (x, w))
+case("matmul/all_to_all_returned", "matmul",
+     smap(lambda x, w: lax.all_to_all(x @ w, "model", 0, 1, tiled=True), (P(), COLS), P("model", None)), (SIX, w))
+case("matmul/all_to_all_two_axes", "matmul",
+     smap(lambda x, w: lax.all_to_all(x, ("data", "model"), 0, 1, tiled=True) @ w, (P(None, ("data", "model")), P()),
+          P(("data", "model"), None)), (SIX, w))
+case("elementwise/all_to_all_same_dimension", "elementwise",
+     smap(lambda x, y: lax.all_to_all(x * y + x, "model", 1, 1, tiled=True), (BOTH, BOTH), BOTH),
+     (real(B, M * M), real(B, M * M)),
+     expect="refused" if M > 1 else "proved")
+
+
+def own_rows(x, y):
+    """Each device takes its own block of rows by its number along 'data'."""
+    k = lax.axis_index("data") * (B // A)
+    xs, ys = (lax.dynamic_slice_in_dim(a, k, B // A, axis=0) for a in (x, y))
+    return xs * ys + xs
+
+
+case("elementwise/axis_index_rows", "elementwise", smap(own_rows, (P(), P()), ROWS, check=False), (x, y))
+
+
+def data_there_and_back(x, y):
+    forward = [(j, (j + 1) % A) for j in range(A)]
+    return lax.ppermute(lax.ppermute(x * y + x, "data", forward), "data", [(t, s) for s, t in forward])
+
+
+case("elementwise/ppermute_data_there_and_back", "elementwise", smap(data_there_and_back, (BOTH, BOTH), BOTH), (x, y))
+case("elementwise/ppermute_data", "elementwise",
+     smap(lambda x, y: lax.ppermute(x * y + x, "data", [(j, (j + 1) % A) for j in range(A)]), (BOTH, BOTH), BOTH),
+     (x, y), expect="refused" if A > 1 else "proved")
 case("elementwise/ppermute", "elementwise",
      smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % M) for j in range(M)]), (BOTH, BOTH), BOTH),
-     (x, y), expect="refused")
+     (x, y), expect="refused" if M > 1 else "proved")
 case("layer/some_axes_manual", "layer",
      shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w))
 
@@ -296,6 +328,26 @@ def scan_inside(x, w, state):
 
 
 case("scan_layer/scan_in_shard_map", "scan_layer", scan_inside, (x, w, state))
+
+
+def psum_in_shard_map_in_scan(x, w, state):
+    """A contraction split over 'model' with a psum, in a shard_map in each step of a scan."""
+    step = smap(lambda s, row, w: 0.5 * s + relu(lax.psum(row @ w, "model")), (P(), P("model"), P("model", None)),
+                P())
+    return lax.scan(lambda s, row: (step(s, row, w),) * 2, state, x)[1]
+
+
+case("scan_layer/psum_in_shard_map_in_scan", "scan_layer", psum_in_shard_map_in_scan, (x, w, state))
+
+
+def psum_in_scan_in_shard_map(x, w, state):
+    """The same, the scan inside one shard_map body: its state the same on every device."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(lax.psum(row @ w, "model")),) * 2, state, x)[1]
+    return smap(body, (P(None, "model"), P("model", None), P()), P())(x, w, state)
+
+
+case("scan_layer/psum_in_scan_in_shard_map", "scan_layer", psum_in_scan_in_shard_map, (x, w, state))
 
 
 def main(path):

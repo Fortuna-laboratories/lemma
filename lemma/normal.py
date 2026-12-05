@@ -35,8 +35,9 @@ from .core import IBin, IConst, IVar
 
 
 class _Normalizer:
-    def __init__(self, prover, expand: bool, linear: bool = False):
+    def __init__(self, prover, expand: bool, linear: bool = False, unshifted: bool = False):
         self.prover, self.em, self.expand, self.linear = prover, prover.emitter, expand, linear
+        self.unshifted = unshifted          # the last pass: softmax denominators without their shift
         self.cache: dict = {}
 
     def render(self, x) -> str:
@@ -76,7 +77,7 @@ class _Normalizer:
             a, p = self.norm(x.a, axes)
             code = em.operation(x, "{}")
             y, p = core.Fn(x.name, a), self.cong(lambda u: code.format(u), x.a, a, p)
-            if x.name == "recip" and (self.linear or self.expand):
+            if x.name == "recip" and self.unshifted:
                 z, pz = self.unshift(y, axes)
                 if pz is not None:
                     return z, self.trans(x, y, z, p, pz)
@@ -1122,8 +1123,11 @@ def _rename(x, depth: int):
 
 def proof(left, right, axes, prover) -> str | None:
     """A Bend proof that `left == right`, or None when their normal forms differ."""
-    for linear, expand in ((False, False), (False, True), (True, False), (True, True)):
-        normalizer = _Normalizer(prover, expand, linear)
+    # The last pass takes the maximum out of softmax denominators (`unshift`); tried only where
+    # the others fail, as it makes every other proof longer.
+    for linear, expand, unshifted in ((False, False, False), (False, True, False), (True, False, False),
+                                      (True, True, False), (True, True, True)):
+        normalizer = _Normalizer(prover, expand, linear, unshifted)
         checkpoint = len(prover.helpers)
         a, pa = normalizer.norm(left, list(axes))
         b, pb = normalizer.norm(right, list(axes))

@@ -22,7 +22,8 @@ two indices (`one_hot`), which the calculus has (`Select`).
                exponential, log, sqrt, rsqrt, logistic, log_plus_one, exponential_minus_one,
                maximum, select, convert (FP32 to FP32, boolean to FP32, an integer constant to FP32)
     indices    constant, iota, add, multiply, maximum, minimum, compare, select, clamp, and, or,
-               not, convert (maximum, minimum, compare and clamp only where the intervals decide them)
+               not, convert, divide and remainder by a positive constant (maximum, minimum,
+               compare and clamp only where the intervals decide them)
     layout     broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (read
                only at a constant position along the joined axis)
     reductions reduce (add, or maximum), dot_general, convolution (VALID, one group),
@@ -30,8 +31,11 @@ two indices (`one_hot`), which the calculus has (`Select`).
     lookups    gather, dynamic_update_slice, scatter (add, or one overwrite)
     control    func.call (inlined), while (a counted loop: see `_Reader.loop`)
     devices    sdy.mesh, sdy.sharding_constraint (the identity), sdy.manual_computation
-               (shard_map: see `_Reader.manual`), all_reduce (add, or maximum), all_gather,
-               reduce_scatter (add), over mesh axes, inside shard_map only
+               (shard_map, over every axis of its mesh or some: see `_Reader.manual`), and
+               inside a shard_map only: all_reduce (add, or maximum), all_gather,
+               reduce_scatter (add), all_to_all, over mesh axes; collective_permute as a
+               cyclic shift along one axis (ppermute); partition_id (axis_index), divided
+               and reduced into this device's coordinates
 
 Sharding annotations (`sdy.sharding` on arguments and results, `sdy.sharding_constraint`)
 say where XLA's partitioner is to put each block of a value, and nothing about its value:
@@ -326,14 +330,14 @@ class _Reader:
         self.defs.append(Def(name, kept + vars_, tuple(self.mesh[int(u[1:])][1] for u in kept) + tuple(shape), body))
         return _Real(shape, lambda idx: Read(name, tuple(IVar(u) for u in kept) + tuple(idx)))
 
-    def on(self, v: _Real, idx, coords: dict) -> Expr:
+    def on(self, v: _Real, idx, coords: dict, mesh) -> Expr:
         """Element idx of v on the device whose coordinates along some mesh axes are `coords`
         ({axis: index}) and along the others are this device's. The index may itself depend
         on this device, so v is read at fresh variables first, its coordinates replaced, and
         then the index put in."""
         ps = [self.var() for _ in idx]
         e = v.at(tuple(IVar(p) for p in ps))
-        e = core.subst(e, {_u(self.mesh, a): c for a, c in coords.items()})
+        e = core.subst(e, {_u(mesh, a): c for a, c in coords.items()})
         return core.subst(e, dict(zip(ps, idx)))
 
     # -- the program ------------------------------------------------------------------------
@@ -355,6 +359,8 @@ class _Reader:
             if spec_input is None:
                 raise Reject(f"argument {name}: the spec has no input of that name")
             kind, shape = _type(a.type)
+            if isinstance(a.type.element_type, ir.IntegerType) and a.type.element_type.is_unsigned:
+                raise Reject(f"argument {name} holds unsigned integers: index inputs are int32")
             if shape != tuple(spec_input.shape):
                 raise Reject(f"argument {name} has shape {list(shape)}, the spec's input {list(spec_input.shape)}")
             if spec_input.kind == "real":
@@ -444,8 +450,8 @@ class _Reader:
                 raise Reject("partition_id outside a shard_map body over every axis of its mesh")
             sizes = dict(self.mesh)
             n = math.prod(sizes.values())
-            axes = tuple(a for a, _ in self.mesh)
-            return [_Int((), lambda idx: _linear(axes, _coords(self.mesh), sizes), 0, n - 1, device=axes)]
+            mesh, axes = self.mesh, tuple(a for a, _ in self.mesh)
+            return [_Int((), lambda idx: _linear(axes, _coords(mesh), sizes), 0, n - 1, device=axes)]
         if name == "stablehlo.while":
             return self.loop(op, args, env)
         if name == "stablehlo.constant":
@@ -611,13 +617,15 @@ class _Reader:
         if tuple(want) != tuple(shape):
             raise Reject("all_to_all: result shape")
 
+        mesh = self.mesh            # values may be read after the shard_map (in a loop): keep it
+
         def at(idx):
             sender = _digits(IBin("//", idx[concat], IConst(width)), axes, sizes)
             inner = list(idx)
             inner[concat] = IBin("%", idx[concat], IConst(width))
             # this device's block of the sender's value
-            inner[split] = iadd(imul(_linear(axes, _coords(self.mesh), sizes), IConst(block)), inner[split])
-            return self.on(v, tuple(inner), sender)
+            inner[split] = iadd(imul(_linear(axes, _coords(mesh), sizes), IConst(block)), inner[split])
+            return self.on(v, tuple(inner), sender, mesh)
 
         return _Real(tuple(shape), at)
 
@@ -653,7 +661,8 @@ class _Reader:
                         return base
                     here = _coords(self.mesh)[axis]
                     back = IBin("%", iadd(here, IConst(sizes[k] - shift)), IConst(sizes[k]))
-                    value = self.define(shape, lambda idx: self.on(base, idx, {axis: back}))
+                    mesh = self.mesh
+                    value = self.define(shape, lambda idx: self.on(base, idx, {axis: back}, mesh))
                     return _Shifted(shape, value.at, base=base, axis=axis, shift=shift)
         raise Reject("collective_permute that is not a cyclic shift along one mesh axis")
 
@@ -703,7 +712,8 @@ class _Reader:
             if a.sub_axis_info is not None:
                 raise Reject(f"{name} over part of a mesh axis")
             axes.append(a.name)
-        sizes = dict(self.mesh)
+        mesh = self.mesh            # values may be read after the shard_map (in a loop): keep it
+        sizes = dict(mesh)
         if not axes or len(set(axes)) != len(axes) or any(a not in sizes for a in axes):
             raise Reject(f"{name} over mesh axes {axes}, which are not all manual axes of the shard_map")
         if len(args) != 1 or not isinstance(args[0], _Real):
@@ -719,7 +729,7 @@ class _Reader:
         def over_group(v, idx):
             """v at idx on every device of this one's group, summed (or the maximum)."""
             rs = {a: self.var() for a in axes if sizes[a] > 1}     # one device: the value itself
-            e = self.on(v, idx, {a: IVar(r) for a, r in rs.items()})
+            e = self.on(v, idx, {a: IVar(r) for a, r in rs.items()}, mesh)
             for a in reversed(list(rs)):
                 if combiner == "stablehlo.add":
                     e = Sum(rs[a], sizes[a], e)
@@ -747,14 +757,14 @@ class _Reader:
                 def at(idx, v=v):
                     m = v.shape[d]
                     return self.on(v, tuple(IBin("%", i, IConst(m)) if k == d else i for k, i in enumerate(idx)),
-                                   _digits(IBin("//", idx[d], IConst(m)), axes, sizes))
+                                   _digits(IBin("//", idx[d], IConst(m)), axes, sizes), mesh)
                 out.append(_Real(shape, at))
             else:
                 if v.shape[d] != n * shape[d]:
                     raise Reject("reduce_scatter: result shape")
 
                 def at(idx, v=v, m=shape[d]):
-                    start = imul(_linear(axes, _coords(self.mesh), sizes), IConst(m))
+                    start = imul(_linear(axes, _coords(mesh), sizes), IConst(m))
                     return over_group(v, tuple(iadd(start, i) if k == d else i for k, i in enumerate(idx)))
                 out.append(self.define(shape, at))
         return out
@@ -1018,14 +1028,15 @@ class _Reader:
         c), where c is the number of devices along the last of those axes: the number along
         the first ones (or the last ones). That is how axis_index takes a coordinate apart
         from partition_id."""
-        sizes, axes = dict(self.mesh), list(a.device)
+        mesh = self.mesh
+        sizes, axes = dict(mesh), list(a.device)
         for cut in range(len(axes) + 1):
             if math.prod(sizes[x] for x in axes[cut:]) == c:
                 keep = tuple(axes[:cut] if quotient else axes[cut:])
                 if not keep:
                     return _int_splat(shape, 0)
                 n = math.prod(sizes[x] for x in keep)
-                return _Int(shape, lambda idx: _linear(keep, _coords(self.mesh), sizes), 0, n - 1, device=keep)
+                return _Int(shape, lambda idx: _linear(keep, _coords(mesh), sizes), 0, n - 1, device=keep)
         return None
 
     def compare(self, op, a, b, shape) -> _Bool:
@@ -1500,8 +1511,13 @@ class _Reader:
                 vars_ = tuple(f"v{k}" for k in range(len(a.shape) + 1))
                 rest = tuple(IVar(v) for v in vars_[1:])
                 step = _previous(steps[p], s, {q: names[q] for q in steps}, stack_names)
+                base = a.at(rest)
+                if any(_mentions(e, f"u{k}") and f"u{k}" not in {u for u, _ in here}
+                       for e in (base, step) for k in range(len(self.mesh or ()))):
+                    raise Reject("a loop in a shard_map body whose recurrence depends on the device in a way "
+                                 "that is not read")
                 self.defs.append(Def(s, (vars_[0], *(u for u, _ in here), *vars_[1:]),
-                                     (n + 1, *(m for _, m in here), *a.shape), Scan(a.at(rest), step)))
+                                     (n + 1, *(m for _, m in here), *a.shape), Scan(base, step)))
                 results.append(_Real(a.shape, lambda idx, s=s: Read(s, (IConst(n), *dev, *idx))))
             else:
                 results.append(None)

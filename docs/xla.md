@@ -185,20 +185,21 @@ longer checks this). A missing psum, or a psum over the wrong axis, is refused t
 The ground truth is Lemma. tests/test_sharding.py has 16 Lemma functions
 (tests/sharding_specs.py: elementwise, exp/log, matrix product, layer, MLP, column sums,
 softmax, silu, cross-entropy, embedding, two losses, a mean and a variance over features,
-attention, and a layer scanned along rows, which Lemma keeps as a loop) and 56 JAX programs
+attention, and a layer scanned along rows, which Lemma keeps as a loop) and 62 JAX programs
 that compute them (tests/sharding_cases.py): jit shardings, sharding constraints, explicit
 sharding, and shard_map for blocks, a contraction split with psum or psum_scatter, gathered
 weights, FSDP over both axes, Megatron's MLP, data-parallel losses, vocabulary-parallel
 softmax (with and without a pmax), a variance over sharded features, sharded ids, attention
 with sharded queries, gathered keys or context parallel, blocks taken by axis_index, ppermute
-shifts, all_to_all, a shard_map over one of the mesh's axes, a shard_map inside a scan and a
-scan inside a shard_map.
+shifts along either axis, all_to_all (over one axis or two, or returned as it is), a shard_map
+over one of the mesh's axes, a shard_map inside a scan and a scan inside a shard_map, each with
+and without a psum inside.
 
 Each program runs on six meshes of virtual CPU devices, (data, model) = 2x3, 4x1, 1x4, 2x2,
 3x2 and 2x4, with sizes that follow the mesh. On each, the reading must give what XLA
 computes on the devices, and the program must be proved equal to its Lemma function exactly
 when XLA's numbers are Lemma's; otherwise it is refused (by the reader, as a missing psum
-is, or by Bend). All 336 checks pass but one case on five meshes: a scan inside a shard_map
+is, or by Bend). All 372 checks pass but one case on five meshes: a scan inside a shard_map
 body carries each device's block, a recurrence over (step, device, column), and Bend pairs a
 recurrence only with a spec recurrence of the same shape (step, column). It is read
 correctly and refused, a false negative.
@@ -226,6 +227,12 @@ lemma python examples/sharding/one_device.py python examples/sharding/megatron.p
 
 proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
 
+Two readings keep device bookkeeping in the reader instead of leaving index arithmetic to
+Bend: partition_id divided and reduced by the device counts of trailing mesh axes is read as
+this device's coordinates along the leading or trailing axes (not as `(u0 * 3 + u1) % 3`), and
+a ppermute of a ppermute along the same axis is read as one shift (not as nested `%`). Both
+are exact; moving them to the prover would need modular arithmetic on device coordinates.
+
 Read: partition_id (axis_index, as this device's digits along the mesh), collective_permute
 as a cyclic shift along one axis (ppermute; a shift of a shift is one shift), all_to_all, a
 shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
@@ -237,7 +244,7 @@ running a proved program on several devices is not done here.
 
 ## What is trusted
 
-- **The reader** (`lemma/stablehlo.py`, about 1,300 lines of code, 230 of them for several devices). It is a whitelist: any
+- **The reader** (`lemma/stablehlo.py`, about 1,420 lines of code, 350 of them for several devices). It is a whitelist: any
   operation, attribute or element type it does not list is refused, with the reason.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
@@ -253,7 +260,7 @@ inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other pre
 | Kind | Operations |
 |---|---|
 | Numbers | constants (one number repeated), add, subtract, multiply, divide, negate, exp, log, sqrt, rsqrt, logistic, log1p, expm1, maximum (`max(x, 0)` is `relu`), select, convert |
-| Indices | iota, add, multiply, compare, select, clamp, maximum, minimum, and, or, not |
+| Indices | iota, add, multiply, divide and remainder by a constant, compare, select, clamp, maximum, minimum, and, or, not |
 | Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
 | Reductions | reduce with add or maximum, dot_general, convolution (VALID, one group, any layout, stride and kernel dilation), reduce_window with add or maximum (pooling, VALID) |
 | Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |
