@@ -157,13 +157,78 @@ both sides, and no Lemma tracer is involved. A reading mistake common to both si
 make two different JAX programs read as equal. Which side is which matters only to whether
 a proof is found, never to whether an accepted claim is true.
 
+## Several devices
+
+JAX hands XLA one of two kinds of multi-device program, and the reader reads both.
+
+- **Sharding annotations** (`jax.jit(..., in_shardings=...)`, `NamedSharding`,
+  `with_sharding_constraint`, `jax.sharding.reshard`, explicit sharding): the StableHLO is
+  the single-device program plus `sdy.mesh`, `sdy.sharding` attributes and
+  `sdy.sharding_constraint` operations, with no collective in it. These say where the blocks
+  go and nothing about the values, so the reader passes over them and only the math remains.
+  XLA's partitioner (Shardy) adds the collectives afterwards and is trusted, like XLA's other
+  passes.
+- **shard_map**: an `sdy.manual_computation` whose body is the code each device runs, with
+  `all_reduce` (psum, pmax), `all_gather` and `reduce_scatter` (psum_scatter) written out
+  over mesh axes. Here the scheduling does not disappear on its own: the reader reads the
+  body for a device that stands for all of them, its mesh coordinates the leading axes of
+  every definition, a psum the sum over those coordinates and a gather an index taken apart
+  into a device and an offset. Bend then has to show that a sum split over devices is the
+  sum, the same work it does for a tiled kernel.
+
+A shard_map result that `out_specs` declares the same on every device along an axis is read
+only if it does not depend on the device along that axis (with `check_vma=False`, JAX no
+longer checks this). A missing psum, or a psum over the wrong axis, is refused there.
+
+### Tested against Lemma
+
+The ground truth is Lemma. tests/test_sharding.py has 15 Lemma functions
+(tests/sharding_specs.py: elementwise, exp/log, matrix product, layer, MLP, column sums,
+softmax, silu, cross-entropy, embedding, two losses, a mean and a variance over features,
+attention) and 50 JAX programs that compute them on a 2 x 3 mesh of virtual CPU devices
+(tests/sharding_cases.py): jit shardings, sharding constraints, explicit sharding, and
+shard_map for blocks, a contraction split with psum or psum_scatter, gathered weights, FSDP
+over both axes, Megatron's MLP, data-parallel losses, vocabulary-parallel softmax, a variance
+over sharded features, sharded ids, attention with sharded queries or gathered keys. For each,
+the reading gives what XLA computes on the six devices, Lemma gives the same numbers (other
+numbers for the wrong ones), and Bend proves it equal to the Lemma function or refuses it.
+
+| | programs |
+|---|---|
+| proved equal to the Lemma function | 32 |
+| refused: other numbers (relu before the psum, a local softmax denominator, keys gathered in the wrong order, a psum of local means) | 4 |
+| not read: a missing psum, a psum over the wrong axis, ppermute, a shard_map over some axes, a loop inside or around a shard_map | 6 |
+| read and true, not proved yet | 8 |
+
+The eight are gaps in the proof search, each checked on a small program. Three are refused on
+one device as well: a softmax that does not subtract the maximum (vocabulary-parallel softmax
+and context-parallel attention written that way) against Lemma's, which does, and a loss
+negated row by row. Five come from splitting over devices: a maximum split into maxima
+(`pmax`), an index in three digits (a psum_scatter over both axes), sums that must be
+exchanged (a psum over both axes between local sums), and means of means (`pmean` of a local
+mean: `0.5 * sum(0.5 * ...)` is not `0.25 * sum(...)` to Bend, whose constants are opaque).
+
+```bash
+lemma python examples/sharding/one_device.py python examples/sharding/megatron.py
+```
+
+proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
+
+Not read yet: `ppermute` (collective_permute), `axis_index` (partition_id), `all_to_all`, a
+shard_map over some of the mesh's axes, a loop inside a shard_map body or a shard_map inside a
+loop, parts of a mesh axis, unreduced (partial-sum) shardings. `xla.compile_text` runs on one
+device: an annotated module runs there, a shard_map module is refused by XLA, so running a
+proved program on several devices is not done here.
+
 ## What is trusted
 
-- **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any
+- **The reader** (`lemma/stablehlo.py`, about 1,300 lines of code, 230 of them for several devices). It is a whitelist: any
   operation, attribute or element type it does not list is refused, with the reason.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
   passes run after it, the way nvcc runs after the CUDA reader.
+- On several devices, XLA's partitioner (it adds the collectives that sharding annotations
+  imply) and its collectives (an all_reduce sums what each device holds).
 
 `xla.lower` lowers matrix products at precision HIGHEST. Without it, XLA may round FP32
 inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other precision.
@@ -209,7 +274,8 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
   `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
-- Integers turned into numbers or numbers into integers. Integers other than int32 (FP32
+- Integers turned into numbers or numbers into integers, except one integer constant turned
+  into a number (`pmean` divides by the number of devices so). Integers other than int32 (FP32
   only also means `jax_enable_x64` off).
 
 ## Same reals, or refused

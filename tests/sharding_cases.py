@@ -1,0 +1,277 @@
+"""JAX programs sharded over a 2 x 3 mesh of virtual CPU devices, for test_sharding.py.
+
+Run as a script, in a process of its own (XLA_FLAGS must be set before JAX starts):
+
+    python tests/sharding_cases.py OUT.json
+
+Each case names the Lemma function in sharding_specs.py that is its ground truth (it takes
+the same arguments in the same order). For each case this writes the StableHLO JAX hands XLA,
+the inputs, and what XLA computes on the six devices; it does not import Lemma.
+
+Sizes all differ (batch 4, features 6, hidden 12, vocabulary 10) so that a device number read
+as an offset, or two mesh axes read in the wrong order, gives other numbers.
+"""
+import json
+import os
+import sys
+
+os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+
+import numpy as np  # noqa: E402
+import jax  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+from jax import lax, shard_map  # noqa: E402
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P  # noqa: E402
+
+B, D, H, V = 4, 6, 12, 10
+MESH = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Auto,) * 2)
+EXPLICIT = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Explicit,) * 2)
+rng = np.random.default_rng(0)
+
+
+def real(*shape):
+    return rng.standard_normal(shape).astype(np.float32)
+
+
+x, y = real(B, D), real(B, D)
+w, w2 = real(D, H), real(H, D)
+SIX = real(6, D)                                    # 6 rows, one for each device
+table = real(V, D)
+ids = np.array([0, 9, 3, 9, 1, 7], np.int32)
+labels = np.array([0, 11, 5, 7], np.int32)
+q, kt, v = real(4, 2), real(2, 6), real(6, 3)
+
+CASES = {}
+
+
+def case(name, spec, fn, args, expect="proved", explicit=False, bounds=None):
+    """`spec`: the Lemma function in sharding_specs.py. `expect`: proved, refused (read, and
+    not equal to the spec), or unread. `bounds`: the bound of each int32 argument, by position."""
+    CASES[name] = dict(spec=spec, fn=fn, args=args, expect=expect, explicit=explicit, bounds=bounds or {})
+
+
+def smap(f, in_specs, out_specs, check=True):
+    return shard_map(f, mesh=MESH, in_specs=in_specs, out_specs=out_specs, check_vma=check)
+
+
+def jit(f, *in_specs):
+    return jax.jit(f, in_shardings=tuple(NamedSharding(MESH, s) for s in in_specs))
+
+
+def relu(a):
+    return jnp.maximum(a, 0.0)
+
+
+def layer(x, w):
+    return relu(x @ w)
+
+
+ROWS, COLS, BOTH, ALL = P("data", None), P(None, "model"), P("data", "model"), P(("data", "model"))
+
+# -- elementwise ------------------------------------------------------------------------------
+
+case("elementwise/jit_both_axes", "elementwise", jit(lambda x, y: x * y + x, BOTH, BOTH), (x, y))
+case("elementwise/shard_map_blocks", "elementwise", smap(lambda x, y: x * y + x, (BOTH, BOTH), BOTH), (x, y))
+case("exp_log/rows_over_six", "exp_log", smap(lambda x: jnp.log(jnp.exp(x) + 1.0), (P(("data", "model"), None),),
+                                              P(("data", "model"), None)), (SIX,))
+case("exp_log/constraint", "exp_log",
+     lambda x: jnp.log(lax.with_sharding_constraint(jnp.exp(x), NamedSharding(MESH, BOTH)) + 1.0), (x,))
+
+# -- matrix products --------------------------------------------------------------------------
+
+case("matmul/jit_rows_and_columns", "matmul", jit(lambda x, w: x @ w, ROWS, COLS), (x, w))
+case("matmul/explicit_reshard", "matmul", lambda x, w: jax.sharding.reshard(x @ w, BOTH), (x, w), explicit=True)
+case("matmul/explicit_out_sharding", "matmul", lambda x, w: jnp.dot(x, w, out_sharding=P(None, "model")), (x, w),
+     explicit=True)
+case("matmul/output_blocks", "matmul", smap(lambda x, w: x @ w, (ROWS, COLS), BOTH), (x, w))
+case("matmul/contraction_psum", "matmul", smap(lambda x, w: lax.psum(x @ w, "model"), (BOTH, P("model", None)), ROWS),
+     (x, w))
+case("matmul/contraction_reduce_scatter", "matmul",
+     smap(lambda x, w: lax.psum_scatter(x @ w, "model", scatter_dimension=1, tiled=True), (BOTH, P("model", None)),
+          BOTH), (x, w))
+case("matmul/gathered_weights", "matmul",
+     smap(lambda x, w: x @ lax.all_gather(w, "model", axis=1, tiled=True), (ROWS, COLS), ROWS, check=False), (x, w))
+case("matmul/gathered_in_wrong_order", "matmul",
+     smap(lambda x, w: x @ lax.all_gather(w, "model", axis=0).transpose(1, 2, 0).reshape(D, H),
+          (ROWS, COLS), ROWS, check=False), (x, w), expect="refused")
+case("matmul/fsdp_gather_both_axes", "matmul",
+     smap(lambda x, w: x @ lax.all_gather(w, ("data", "model"), axis=0, tiled=True), (P(("data", "model")), ALL),
+          P(("data", "model")), check=False), (SIX, w))
+case("matmul/missing_psum", "matmul", smap(lambda x, w: x @ w, (BOTH, P("model", None)), ROWS, check=False), (x, w),
+     expect="unread")
+case("matmul/psum_over_wrong_axis", "matmul",
+     smap(lambda x, w: lax.psum(x @ w, "data"), (BOTH, P("model", None)), ROWS, check=False), (x, w), expect="unread")
+
+# -- layers -----------------------------------------------------------------------------------
+
+case("layer/jit", "layer", jit(layer, ROWS, COLS), (x, w))
+case("layer/hidden_over_model", "layer", smap(layer, (ROWS, COLS), BOTH), (x, w))
+case("layer/relu_before_psum", "layer",
+     smap(lambda x, w: lax.psum(relu(x @ w), "model"), (BOTH, P("model", None)), ROWS), (x, w), expect="refused")
+
+
+def megatron(x, w, w2):
+    return lax.psum(layer(x, w) @ w2, "model")
+
+
+case("mlp/megatron", "mlp", smap(megatron, (ROWS, COLS, P("model", None)), ROWS), (x, w, w2))
+case("mlp/megatron_reduce_scatter", "mlp",
+     smap(lambda x, w, w2: lax.psum_scatter(layer(x, w) @ w2, "model", scatter_dimension=1, tiled=True),
+          (ROWS, COLS, P("model", None)), BOTH), (x, w, w2))
+case("mlp/fsdp", "mlp",
+     smap(lambda x, w, w2: layer(x, lax.all_gather(w, "data", axis=0, tiled=True))
+          @ lax.all_gather(w2, "data", axis=0, tiled=True), (ROWS, P("data", None), P("data", None)), ROWS,
+          check=False), (x, w, w2))
+case("mlp/jit", "mlp", jit(lambda x, w, w2: layer(x, w) @ w2, ROWS, COLS, P("model", None)), (x, w, w2))
+case("column_sums/data_parallel", "column_sums",
+     smap(lambda x, w: lax.psum(layer(x, w).sum(0), "data"), (ROWS, P()), P()), (x, w))
+case("column_sums/both_axes", "column_sums",
+     smap(lambda x, w: lax.psum(layer(x, w).sum(0), "data"), (ROWS, COLS), P("model")), (x, w))
+case("column_sums/reduce_scatter_six", "column_sums",
+     smap(lambda x, w: lax.psum_scatter(layer(x, w).sum(0), ("data", "model"), scatter_dimension=0, tiled=True),
+          (P(("data", "model"), None), P()), ALL), (SIX, w))
+
+# -- softmax, silu ----------------------------------------------------------------------------
+
+case("softmax/rows", "softmax", smap(lambda x, w: jax.nn.softmax(x @ w), (ROWS, P()), ROWS), (x, w))
+case("softmax/jit", "softmax", jit(lambda x, w: jax.nn.softmax(x @ w), ROWS, COLS), (x, w))
+
+
+def vocab_parallel_softmax(x, w):
+    """The columns over 'model': each device exponentiates its block, a psum gives the
+    denominator (no maximum is subtracted: the same reals)."""
+    e = jnp.exp(x @ w)
+    return e / lax.psum(e.sum(-1, keepdims=True), "model")
+
+
+case("softmax/vocab_parallel", "softmax", smap(vocab_parallel_softmax, (ROWS, COLS), BOTH), (x, w))
+
+
+def vocab_parallel_softmax_pmax(x, w):
+    """The same, with the row maximum subtracted first (a pmax), as jax.nn.softmax does."""
+    s = x @ w
+    e = jnp.exp(s - lax.pmax(s.max(-1, keepdims=True), "model"))
+    return e / lax.psum(e.sum(-1, keepdims=True), "model")
+
+
+case("softmax/vocab_parallel_pmax", "softmax", smap(vocab_parallel_softmax_pmax, (ROWS, COLS), BOTH), (x, w))
+case("softmax/vocab_parallel_local_sum", "softmax",
+     smap(lambda x, w: jnp.exp(x @ w) / jnp.exp(x @ w).sum(-1, keepdims=True), (ROWS, COLS), BOTH), (x, w),
+     expect="refused")
+case("silu/blocks", "silu", smap(lambda x, w: jax.nn.silu(x @ w), (ROWS, COLS), BOTH), (x, w))
+
+# -- losses -----------------------------------------------------------------------------------
+
+
+def picked(logits, y):
+    """log softmax(logits)[y] for each row."""
+    return jnp.take_along_axis(jax.nn.log_softmax(logits), y[:, None], axis=1)[:, 0]
+
+
+case("cross_entropy/data_parallel", "cross_entropy",
+     smap(lambda x, w, y: -lax.psum(picked(x @ w, y).sum(), "data") / float(B), (ROWS, P(), P("data")), P()),
+     (x, w, labels), bounds={"arg2": H})
+case("cross_entropy/negated_per_row", "cross_entropy",
+     smap(lambda x, w, y: lax.psum((-picked(x @ w, y)).sum(), "data") / float(B), (ROWS, P(), P("data")), P()),
+     (x, w, labels), bounds={"arg2": H})
+case("cross_entropy/mean_of_local_means_psummed", "cross_entropy",
+     smap(lambda x, w, y: -lax.psum(picked(x @ w, y).mean(), "data"), (ROWS, P(), P("data")), P()), (x, w, labels),
+     expect="refused", bounds={"arg2": H})
+case("sum_loss/data_parallel", "sum_loss",
+     smap(lambda x, w: lax.psum((layer(x, w) ** 2).sum(), "data"), (ROWS, P()), P()), (x, w))
+case("sum_loss/both_axes", "sum_loss",
+     smap(lambda x, w: lax.psum((layer(x, w) ** 2).sum(), ("data", "model")), (ROWS, COLS), P()), (x, w))
+case("mean_loss/pmean", "mean_loss",
+     smap(lambda x, w: lax.pmean((layer(x, w) ** 2).sum(1).mean(), "data"), (ROWS, P()), P()), (x, w))
+case("mean_loss/psum_then_divide", "mean_loss",
+     smap(lambda x, w: lax.psum((layer(x, w) ** 2).sum(1).sum(), "data") / float(B), (ROWS, P()), P()), (x, w))
+
+# -- means over sharded features --------------------------------------------------------------
+
+case("feature_mean/psum_over_model", "feature_mean",
+     smap(lambda x: lax.psum(x.sum(1), "model") / float(D), (BOTH,), P("data")), (x,))
+case("feature_mean/local_mean", "feature_mean",
+     smap(lambda x: lax.pmean(x.mean(1), "model"), (BOTH,), P("data")), (x,))
+
+
+def sharded_variance(x):
+    mean = lax.psum(x.sum(1, keepdims=True), "model") / float(D)
+    c = x - mean
+    return lax.psum((c * c).sum(1), "model") / float(D)
+
+
+case("variance/psum_over_model", "variance", smap(sharded_variance, (BOTH,), P("data")), (x,))
+
+# -- lookups ----------------------------------------------------------------------------------
+
+case("embedding/ids_over_six", "embedding", smap(lambda t, i: t[i], (P(), ALL), P(("data", "model"), None)),
+     (table, ids), bounds={"arg1": V})
+case("embedding/table_columns", "embedding", smap(lambda t, i: t[i], (COLS, P()), COLS), (table, ids),
+     bounds={"arg1": V})
+
+# -- attention --------------------------------------------------------------------------------
+
+
+def attend(q, kt, v):
+    return jax.nn.softmax(q @ kt) @ v
+
+
+case("attention/queries_over_data", "attention", smap(attend, (ROWS, P(), P()), ROWS), (q, kt, v))
+case("attention/keys_gathered", "attention",
+     smap(lambda q, kt, v: attend(q, lax.all_gather(kt, "model", axis=1, tiled=True),
+                                  lax.all_gather(v, "model", axis=0, tiled=True)),
+          (ROWS, COLS, P("model", None)), ROWS, check=False), (q, kt, v))
+
+
+def context_parallel(q, kt, v):
+    """The keys over 'model': each device scores its keys, the denominator and the weighted
+    values are psums (no maximum subtracted)."""
+    e = jnp.exp(q @ kt)
+    return lax.psum(e @ v, "model") / lax.psum(e.sum(-1, keepdims=True), "model")
+
+
+case("attention/context_parallel", "attention", smap(context_parallel, (ROWS, COLS, P("model", None)), ROWS), (q, kt, v))
+
+# -- not read ---------------------------------------------------------------------------------
+
+case("elementwise/ppermute", "elementwise",
+     smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % 3) for j in range(3)]), (BOTH, BOTH), BOTH),
+     (x, y), expect="unread")
+case("layer/some_axes_manual", "layer",
+     shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w), expect="unread")
+case("layer/loop_in_body", "layer",
+     smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // 2, H), jnp.float32)),
+          (ROWS, P()), ROWS, check=False), (x, w), expect="unread")
+
+
+
+def shard_map_in_loop(x, w):
+    step = smap(layer, (ROWS, P()), ROWS)
+    return lax.fori_loop(0, 1, lambda i, a: a + step(x, w), jnp.zeros((B, H), jnp.float32))
+
+
+case("layer/shard_map_in_loop", "layer", shard_map_in_loop, (x, w), expect="unread")
+
+
+def main(path):
+    out = {}
+    for name, c in CASES.items():
+        with jax.default_matmul_precision("highest"):
+            fn = c["fn"] if hasattr(c["fn"], "lower") else jax.jit(c["fn"])
+            if c["explicit"]:
+                with jax.set_mesh(EXPLICIT):
+                    args = [jax.device_put(a, NamedSharding(EXPLICIT, P())) for a in c["args"]]
+                    text, result = fn.lower(*args).as_text(), fn(*args)
+            else:
+                text, result = fn.lower(*c["args"]).as_text(), fn(*c["args"])
+        out[name] = dict(spec=c["spec"], text=text, expect=c["expect"], bounds=c["bounds"],
+                         inputs=[np.asarray(a).tolist() for a in c["args"]],
+                         kinds=[str(np.asarray(a).dtype) for a in c["args"]],
+                         result=np.asarray(result).tolist())
+    with open(path, "w") as f:
+        json.dump(out, f)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

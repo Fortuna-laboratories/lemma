@@ -94,6 +94,9 @@ class _Normalizer:
                 z, pz = self.exps(y, axes)
                 if pz is not None:
                     return z, self.trans(x, y, z, p, pz)
+                z, pz = self.consts(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
             return y, p
         if isinstance(x, core.Reduction):
             return self._reduction(x, axes)
@@ -290,6 +293,43 @@ class _Normalizer:
         y, py = self.norm(after, axes)
         return y, self.trans(x, after, y, p, py)
 
+    def consts(self, x, axes):
+        """`x` is a product in normal form. Two of its factors that are constants (or
+        reciprocals of constants) whose product is a third constant of the programs are
+        that constant (`cm_`, stated by `prove` in exact arithmetic): a mean of means,
+        0.5 * 0.5, is the mean, 0.25. Return the new form and its proof, or (x, None)."""
+        if not hasattr(self, "products"):
+            self.products = {name: c for name, _, _, c in prove.constant_products(self.em)}
+        known = {n for n, _ in self.prover.laws.declarations}
+        factors = _factors(x)
+        atoms = [k for k, f in enumerate(factors) if prove.constant_value(f) is not None]
+        for i, ka in enumerate(atoms):
+            for kb in atoms[i + 1:]:
+                for a, b in ((factors[ka], factors[kb]), (factors[kb], factors[ka])):
+                    name = prove.constant_name(self.em, a, b)
+                    if name in known and name in self.products:
+                        rest = [f for k, f in enumerate(factors) if k not in (ka, kb)]
+                        return self._fold(x, a, b, rest, name, self.products[name], axes)
+        return x, None
+
+    def _fold(self, x, a, b, rest, name, c, axes):
+        pair = core.Mul(a, b)
+        grouped = core.Mul(pair, _product(rest)) if rest else pair
+        p = None
+        if grouped != x:
+            steps = algebra.proof(x, grouped, self.render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(x, grouped, axes, steps)
+        step = name
+        after = core.Mul(c, _product(rest)) if rest else c
+        if rest:
+            step = (f"Equal.cong(R, R, u => mul(u, {self.render(_product(rest))}), {self.render(pair)}, "
+                    f"{self.render(c)}, {name})")
+        p = self.trans(x, grouped, after, p, step)
+        y, py = self.norm(after, axes)
+        return y, self.trans(x, after, y, p, py)
+
     def absorb(self, x, factors, exps, s, axes):
         """`exps` times the sum `s`, among `factors`: the exponentials that do not read the
         sum's variable move inside it."""
@@ -353,12 +393,16 @@ class _Normalizer:
             p = self.trans(s, split, mid, p, self.cong(lambda u: f"add({u}, {self.render(right)})", left, a, pa))
             p = self.trans(s, mid, out, p, self.cong(lambda u: f"add({self.render(a)}, {u})", right, b, pb))
             return out, self.prover.named(s, out, axes, p)
-        factors = _factors(body)
-        outside = [x for x in factors if var not in _free(x)]
-        inside = [x for x in factors if var in _free(x)]
-        if not outside or not inside:
-            return s, None
-        k, g = _product(outside), _product(inside)
+        if isinstance(body, core.Neg) and var in _free(body.a):
+            # a negated term is -1 times it: the sum of the negated terms is minus the sum
+            k, g = core.Neg(core.ONE), body.a
+        else:
+            factors = _factors(body)
+            outside = [x for x in factors if var not in _free(x)]
+            inside = [x for x in factors if var in _free(x)]
+            if not outside or not inside:
+                return s, None
+            k, g = _product(outside), _product(inside)
         regrouped = core.Mul(k, g)
         p = None
         if regrouped != body:
@@ -443,8 +487,11 @@ class _Normalizer:
         swapped, turned = core.Sum(c, a, middle), core.Sum(c, a, merged)
         whole, pw = self.merge2(turned, axes)
         if pw is None:
-            del self.prover.helpers[checkpoint:]
-            return None
+            # The sum over c and the merged one do not merge. Go on with what is left (each
+            # merge leaves one sum fewer, so this ends): a sum split over a mesh of devices,
+            # (d, c, r, s) read at (d * b + r, c * e + s), takes two exchanges. Where nothing
+            # more merges, `turned`, one sum fewer than `outer`, is the result.
+            whole, pw = self.merge(turned, axes)
         na, nn = em.i(IConst(a)), em.i(IConst(n))
         swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
                 f"~(+{d} => +{c} => {self.render(inner.body)}), {nn}, {na})")
