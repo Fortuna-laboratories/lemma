@@ -1012,7 +1012,6 @@ def insert_term(~R: Data, +at: Nat, +x: R, +terms: List<&2,R>) -> List<&2,R>:
         case Nil{}: [x]
         case y <> rest: y <> insert_term(~R, p, x, rest)
 
-# Each rank says where to insert the current term into the reordered tail.
 def rank_terms(~R: Data, +terms: List<&2,R>, +ranks: List<&2,Nat>) -> List<&2,R>:
   match terms:
     case Nil{}: []
@@ -1101,7 +1100,6 @@ def tree_sum(~R: Data, ~add: R -> R -> R, ~zero: R,
     tree_term_sum(~R, ~add, ~zero, ~assoc, ~unit, tree, zero, []),
     zero_add(~R, ~add, ~zero, ~comm, ~unit, value))
 
-# The computed rearrangement must match the target list exactly.
 def sum_permutation(~R: Data, ~add: R -> R -> R, ~zero: R,
                     ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
                     ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
