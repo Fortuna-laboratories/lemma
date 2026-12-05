@@ -96,6 +96,12 @@ class _Normalizer:
             if isinstance(x, core.Select):
                 return y, p
             y, p = self.ring(x, y, p, axes)
+            if isinstance(y, core.Add) and self.unshifted:
+                z, pz = self.rotations(y, axes)
+                if pz is None:
+                    z, pz = self.blocks(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
             if isinstance(y, core.Mul):
                 z, pz = self.exps(y, axes)
                 if pz is not None:
@@ -335,6 +341,284 @@ class _Normalizer:
         p = self.trans(x, grouped, after, p, step)
         y, py = self.norm(after, axes)
         return y, self.trans(x, after, y, p, py)
+
+    def rotations(self, y, axes):
+        """`y` is a sum of n terms that are one term read at a device's neighbours along a ring
+        of n devices: at (v + s) % n for every s below n, v a variable below n, as a ring
+        all-reduce built from ppermute adds them on device v. That is the sum of the term over
+        all n devices (`Lem.sum_rot`, a sum rotated by v is the sum). Return it and the
+        proof, or (y, None)."""
+        em, known, render = self.em, self.prover.known, self.render
+        terms = _summands(y)
+        n = len(terms)
+        if n < 2 or f"lit_{n}" not in known or n not in em.sid or not {f"lo_{n}", f"mm_{n}", f"mp_{n}"} <= known:
+            return y, None
+        for v, (bound, below) in list(self.prover.facts.items()):
+            if bound != IConst(n):
+                continue
+            found = _ring(terms, v, n)
+            if found is None:
+                continue
+            template, holes = found
+            chain = _chain(terms)
+            regroup = None
+            if chain != y:
+                regroup = algebra.proof(y, chain, render)
+                if regroup is None:
+                    return y, None
+                regroup = self.prover.named(y, chain, axes, regroup)
+            out = self._rotated(chain, terms, template, holes, v, n, below, axes)
+            if out is not None:
+                z, pz = out
+                return z, self.trans(y, chain, z, regroup, pz)
+        return y, None
+
+    def _rotated(self, y, terms, template, holes, v, n, below, axes):
+        em, known, render = self.em, self.prover.known, self.render
+        N = em.i(IConst(n))
+        md = lambda x: f"io(1n, {x}, {N})"                  # noqa: E731
+        # each term is the template at its own hole; the hole is md(v + s) for a literal s
+        shifts, steps = [], []
+        for term, hole in zip(terms, holes):
+            found = _shift_of(hole, v, n)
+            if found is None:
+                return None
+            s, nat = self._shift_proof(hole, v, n, found)
+            if nat is None:
+                return None
+            shifts.append(s)
+            steps.append(nat)
+        if sorted(shifts) != list(range(n)):
+            return None
+        mark = "%ring"
+
+        def at(text):
+            """The template with its hole spelled as Bend text."""
+            return render(core.map_index(template, lambda i: _replace(i, IVar(mark), IVar("RINGHOLE")))).replace(
+                "RINGHOLE", text)
+
+        # the terms as the template at md(v + s): an atom each, spelled through a variable
+        atoms = [core.map_index(template, lambda i, s=s: _replace(i, IVar(mark), IVar(md(f"Nat.add({v}, {s}n)"))))
+                 for s in shifts]
+        proof, current = None, y
+        for k, (term, hole, nat) in enumerate(zip(terms, holes, steps)):
+            if nat == "{==}":
+                continue
+            before = list(atoms[:k]) + list(terms[k:])
+            after = list(atoms[:k + 1]) + list(terms[k + 1:])
+            context = [render(t) for t in before]
+            context[k] = "u"
+            step = f"Equal.cong(R, R, u => {_chain_text(context)}, {render(term)}, {at(md(f'Nat.add({v}, {shifts[k]}n)'))}, " \
+                   f"Equal.cong(Nat, R, h => {at('h')}, {em.i(hole)}, {md(f'Nat.add({v}, {shifts[k]}n)')}, {nat}))"
+            new = _chain(after)
+            proof = self.trans(y, _chain(before), new, proof, step)
+        replaced = _chain(atoms)
+        # the n terms in the order of the sum over t, by computation at n (`lit_n`)
+        fun = f"~(+ring => {at(md(f'Nat.add({v}, ring)'))})"
+        unrolled = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {n}n)"
+        ordered = [atoms[shifts.index(t)] for t in range(n)]
+        zeroed = core.ZERO
+        for a in ordered:
+            zeroed = core.Add(zeroed, a)
+        order = algebra.proof(replaced, zeroed, render)
+        if order is None:
+            return None
+        size = f"Equal.cong(Nat, R, m => P.sum(~R, ~add, ~(c(0n)), {fun}, m), {N}, {n}n, lit_{n})"
+        whole = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {N})"
+        to_sum = f"Equal.trans(R, {render(replaced)}, {render(zeroed)}, {whole}, {order}, " \
+                 f"Equal.sym(R, {whole}, {render(zeroed)}, Equal.trans(R, {whole}, {unrolled}, {render(zeroed)}, {size}, {{==}})))"
+        proof = f"Equal.trans(R, {render(y)}, {render(replaced)}, {whole}, {proof or '{==}'}, {to_sum})"
+        # rotated by v, it is the sum over the devices
+        sid = prove._nat(em.sid[n])
+        zero_below = self.prover._below(IConst(0), n)
+        if zero_below is None:
+            return None
+        wrap = (f"Equal.trans(Nat, {md(N)}, {md('0n')}, 0n, mp_{n}(0n), lo_{n}(0n, {zero_below}))")
+        total = core.Sum("ring", n, core.map_index(template, lambda i: _replace(i, IVar(mark), IVar("ring"))))
+        total = _rename(total, self.depth(axes))
+        rot = (f"Lem.sum_rot(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, ~(x => {md('x')}), ~({N}), "
+               f"~(np({sid})), ~(n_succ({sid})), ~(+r => b => lo_{n}(r, b)), ~({wrap}), ~(+a => +b => mm_{n}(a, b)), "
+               f"~(+ring => {at('ring')}), {v}, {below})")
+        proof = f"Equal.trans(R, {render(y)}, {whole}, {render(total)}, {proof}, {rot})"
+        proof = self.prover.named(y, total, axes, proof)
+        z, pz = self.norm(total, axes)
+        return z, self.trans(y, total, z, proof, pz)
+
+    def blocks(self, y, axes):
+        """`y` is a sum of m sums of b terms each, one term read at positions c + r, r < b, for
+        the offsets c = 0, b, ..., (m - 1) b: the sum of that term over m * b positions
+        (`Lem.sum_append`, by the literals' values `lit_`). A sum over devices of each one's
+        block, read on one device, is written so. Return it and the proof, or (y, None)."""
+        em, known, render = self.em, self.prover.known, self.render
+        terms = _summands(y)
+        m = len(terms)
+        if m < 2:
+            return y, None
+        if not all(isinstance(t, core.Sum) and t.init == core.ZERO and isinstance(t.size, int) for t in terms):
+            return y, None
+        b, var = terms[0].size, terms[0].var
+        if any(t.size != b or t.var != var for t in terms) or f"lit_{b}" not in known:
+            return y, None
+        mark = IVar("%block")
+        template, offsets = None, []
+        for t in terms:
+            pairs = []
+            tpl = _block_template(terms[0].body, t.body, mark, pairs, var)
+            if t is terms[0]:
+                continue
+            if tpl is None or len({a for a, _ in pairs}) > 1 or len({c for _, c in pairs}) > 1:
+                return y, None
+            if template is None:
+                template = tpl
+            elif tpl != template:
+                return y, None
+            offsets.append(pairs[0][1] if pairs else None)
+        if template is None:
+            return y, None
+        first = []
+        _block_template(terms[0].body, terms[1].body, mark, first, var)
+        holes = [first[0][0]] + offsets
+        found = [_block_offset(h, var) for h in holes]
+        if None in found or sorted(found) != [k * b for k in range(m)]:
+            return y, None
+        total = m * b
+        if total not in em.sid or f"lit_{total}" not in known:
+            return y, None
+        blk = "blk"
+
+        def f(text):
+            return render(core.map_index(template, lambda i: _replace(i, mark, IVar("BLOCKHOLE")))).replace(
+                "BLOCKHOLE", text)
+
+        fun = f"~(+{blk} => {f(blk)})"
+        nb = em.i(IConst(b))
+        # each block as P.sum over b literal terms at literal offsets
+        literal = {}
+        for t, hole, c in zip(terms, holes, found):
+            lit_sum = (f"P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(f'Nat.add({c}n, {var})' if c else var)}), {b}n)")
+            size = (f"Equal.cong(Nat, R, n_ => P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(em.i(hole))}), n_), "
+                    f"{nb}, {b}n, lit_{b})")
+            proof = size
+            if hole != IVar(var):
+                k = hole.a if hole.b == IVar(var) else hole.b
+                lit = _literal_proof(k, em, known)
+                if lit is None:
+                    return y, None
+                # k + var = c + var, by the literals' values
+                nat = f"Equal.cong(Nat, Nat, u => Nat.add(u, {var}), {em.i(k)}, {c}n, {lit})"
+                if hole.a == IVar(var):
+                    nat = (f"Equal.trans(Nat, Nat.add({var}, {em.i(k)}), Nat.add({em.i(k)}, {var}), Nat.add({c}n, {var}), "
+                           f"Lem.add_comm({var}, {em.i(k)}), {nat})")
+                point = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{var} => {f(em.i(hole))}), "
+                         f"~(+{var} => {f(f'Nat.add({c}n, {var})')}), ~(+{var} => Equal.cong(Nat, R, h => {f('h')}, "
+                         f"{em.i(hole)}, Nat.add({c}n, {var}), {nat})), {b}n)")
+                mid = f"P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(em.i(hole))}), {b}n)"
+                proof = f"Equal.trans(R, {render(t)}, {mid}, {lit_sum}, {size}, {point})"
+            literal[c] = (t, lit_sum, proof)
+        # in the order of the offsets, appended: sum over kb, then the next b
+        ordered = [literal[k * b][0] for k in range(m)]
+        left = ordered[0]
+        for t in ordered[1:]:
+            left = core.Add(left, t)
+        order = algebra.proof(y, left, render)
+        if order is None:
+            return y, None
+        proof = self.prover.named(y, left, axes, order) if order != "{==}" and order else None
+        acc_text, acc_proof = literal[0][1], literal[0][2]
+        current = render(ordered[0])
+        for k in range(1, m):
+            t, lit_sum, p_k = literal[k * b]
+            # (acc + term) with both literal: Lem.sum_append backwards
+            joined = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {(k + 1) * b}n)"
+            app = (f"Equal.sym(R, {joined}, add({acc_text}, {lit_sum}), Lem.sum_append(~R, ~add, ~(c(0n)), "
+                   f"~add_assoc, ~add_zero, {fun}, {k * b}n, {b}n))")
+            before = f"add({current}, {render(t)})"
+            both = (f"Equal.trans(R, {before}, add({acc_text}, {render(t)}), add({acc_text}, {lit_sum}), "
+                    f"Equal.cong(R, R, u => add(u, {render(t)}), {current}, {acc_text}, {acc_proof}), "
+                    f"Equal.cong(R, R, u => add({acc_text}, u), {render(t)}, {lit_sum}, {p_k}))")
+            acc_proof = f"Equal.trans(R, {before}, add({acc_text}, {lit_sum}), {joined}, {both}, {app})"
+            acc_text, current = joined, before
+        result = core.Sum(var, total, core.map_index(template, lambda i: _replace(i, mark, IVar(var))))
+        final = (f"Equal.cong(Nat, R, n_ => P.sum(~R, ~add, ~(c(0n)), {fun}, n_), {total}n, {em.i(IConst(total))}, "
+                 f"Equal.sym(Nat, {em.i(IConst(total))}, {total}n, lit_{total}))")
+        chain = f"Equal.trans(R, {current}, {acc_text}, {render(result)}, {acc_proof}, {final})"
+        proof = self.trans(y, left, result, proof, self.prover.named(left, result, axes, chain))
+        z, pz = self.norm(result, axes)
+        return z, self.trans(y, result, z, proof, pz)
+
+    def _shift_proof(self, hole, v, n, s):
+        """{hole == io(1n, Nat.add(v, sn), n(n)) : Nat}, hole being v, or (v + c1 + c2 ...) % n
+        with the remainders inside taken away first, its constants summing to s modulo n."""
+        em, known = self.em, self.prover.known
+        N = em.i(IConst(n))
+        target = f"io(1n, Nat.add({v}, {s}n), {N})"
+        if hole == IVar(v):
+            # v = v + 0 = (v + 0) % n, below n
+            below = self.prover._below(IVar(v), n)
+            if below is None or s != 0:
+                return s, None
+            plus = f"Equal.sym(Nat, Nat.add({v}, 0n), {v}, Lem.add_zero_r({v}))"
+            lo = f"Equal.sym(Nat, {target}, Nat.add({v}, 0n), lo_{n}(Nat.add({v}, 0n), " \
+                 f"Equal.trans(Bool, Nat.is_lt(Nat.add({v}, 0n), {N}), Nat.is_lt({v}, {N}), True{{}}, " \
+                 f"Equal.cong(Nat, Bool, u => Nat.is_lt(u, {N}), Nat.add({v}, 0n), {v}, Lem.add_zero_r({v})), {below})))"
+            return s, f"Equal.trans(Nat, {v}, Nat.add({v}, 0n), {target}, {plus}, {lo})"
+        # take the remainders inside away (mm_n), then add the literals up
+        flat, p = self._simplified(hole)
+        if flat == IVar(v):
+            # it simplified to v itself
+            _, plain = self._shift_proof(flat, v, n, s)
+            return s, None if plain is None else _nat_trans(em.i(hole), v, target, p, plain)
+        consts = []
+        x = flat.a if isinstance(flat, IBin) and flat.op == "%" else None
+        while isinstance(x, IBin) and x.op == "+" and isinstance(x.b, IConst):
+            consts.append(x.b.value)
+            x = x.a
+        if x != IVar(v) or not consts or any(f"lit_{c}" not in known for c in consts):
+            return s, None
+        consts.reverse()
+        # rewrite each size to its literal, then reassociate: v + c1 + c2 = v + (c1 + c2)
+        proof, acc, built, prev = None, 0, v, v
+        for c in consts:
+            nc = em.i(IConst(c))
+            if acc == 0:
+                # Nat.add(v, n(c)) = Nat.add(v, cn)
+                new = f"Nat.add({v}, {c}n)"
+                step = f"Equal.cong(Nat, Nat, u => Nat.add({v}, u), {nc}, {c}n, lit_{c})"
+                prev = f"Nat.add({v}, {nc})"
+                proof = step
+                built, acc = new, c
+            else:
+                # Nat.add(Nat.add(v, accn), n(c)) = Nat.add(Nat.add(v, accn), cn) = Nat.add(v, (acc + c)n)
+                old = f"Nat.add({built}, {nc})"
+                lit_step = f"Equal.cong(Nat, Nat, u => Nat.add({built}, u), {nc}, {c}n, lit_{c})"
+                assoc = f"Lem.add_assoc_nat({v}, {acc}n, {c}n)"
+                new = f"Nat.add({v}, {acc + c}n)"
+                both = f"Equal.trans(Nat, {old}, Nat.add({built}, {c}n), {new}, {lit_step}, {assoc})"
+                # lift the proof so far into the outer addition
+                lifted = f"Equal.cong(Nat, Nat, u => Nat.add(u, {nc}), {prev}, {built}, {proof})" if proof else None
+                outer_old = f"Nat.add({prev}, {nc})"
+                proof = (f"Equal.trans(Nat, {outer_old}, {old}, {new}, {lifted}, {both})" if lifted else both)
+                prev, built, acc = outer_old, new, acc + c
+        inner_text = prev                                  # the sum as the index spells it
+        # Nat.add(v, total) % n: take n away while total >= n (mp_n)
+        current = f"Nat.add({v}, {acc}n)"
+        steps = f"Equal.cong(Nat, Nat, u => io(1n, u, {N}), {inner_text}, {current}, {proof})"
+        left = f"io(1n, {inner_text}, {N})"
+        while acc >= n:
+            rest = acc - n
+            # v + acc = (v + rest) + n
+            split = (f"Equal.sym(Nat, Nat.add(Nat.add({v}, {rest}n), {n}n), {current}, "
+                     f"Lem.add_assoc_nat({v}, {rest}n, {n}n))")
+            back = f"Equal.cong(Nat, Nat, u => Nat.add(Nat.add({v}, {rest}n), u), {n}n, {N}, Equal.sym(Nat, {N}, {n}n, lit_{n}))"
+            spelled = f"Nat.add(Nat.add({v}, {rest}n), {N})"
+            to_n = f"Equal.trans(Nat, {current}, Nat.add(Nat.add({v}, {rest}n), {n}n), {spelled}, {split}, {back})"
+            wrapped = f"Equal.trans(Nat, io(1n, {current}, {N}), io(1n, {spelled}, {N}), io(1n, Nat.add({v}, {rest}n), {N}), " \
+                      f"Equal.cong(Nat, Nat, u => io(1n, u, {N}), {current}, {spelled}, {to_n}), mp_{n}(Nat.add({v}, {rest}n)))"
+            steps = f"Equal.trans(Nat, {left}, io(1n, {current}, {N}), io(1n, Nat.add({v}, {rest}n), {N}), {steps}, {wrapped})"
+            current, acc = f"Nat.add({v}, {rest}n)", rest
+        if acc != s:
+            return s, None
+        return s, _nat_trans(em.i(hole), em.i(flat), target, p, steps)
 
     def unshift(self, x, axes):
         """`x` is 1 / y, y in normal form. 1 / exp(k) is exp(-k) (`Lem.recip_exp`). And where y
@@ -874,6 +1158,230 @@ class _Normalizer:
 
 
 _HOLE = IVar("%gather")      # where a term reads its consecutive position (`gather`)
+
+
+def _chain(xs: list):
+    """Their sum, associated to the right, as `algebra` leaves a sorted one."""
+    out = xs[-1]
+    for x in reversed(xs[:-1]):
+        out = core.Add(x, out)
+    return out
+
+
+def _chain_text(xs: list) -> str:
+    out = xs[-1]
+    for x in reversed(xs[:-1]):
+        out = f"add({x}, {out})"
+    return out
+
+
+def _ring(terms, v, n):
+    """(the template, each term's hole) where every term is one template read at an index
+    that depends on v alone and differs between them; or None."""
+    mark = IVar("%ring")
+    template, holes = None, []
+    ref = terms[0]
+    for t in terms[1:]:
+        pairs = []
+        tpl = _ring_template(ref, t, mark, pairs, v, n)
+        if tpl is None or not pairs or len({a for a, _ in pairs}) != 1 or len({b for _, b in pairs}) != 1:
+            return None
+        if template is None:
+            template = tpl
+            holes = [pairs[0][0]]
+        elif tpl != template or pairs[0][0] != holes[0]:
+            return None
+        holes.append(pairs[0][1])
+    if any(_shift_of(h, v, n) is None for h in holes):
+        return None
+    return template, holes
+
+
+def _ring_template(a, b, mark, pairs, v, n):
+    """a with the index expressions where it differs from b replaced by `mark`, recording the
+    two expressions; None where they differ otherwise."""
+    if type(a) is not type(b):
+        return None
+    if isinstance(a, core.Const):
+        return a if a == b else None
+    if isinstance(a, core.Read):
+        if a.tensor != b.tensor or len(a.idx) != len(b.idx):
+            return None
+        return core.Read(a.tensor, tuple(_ring_index(x, y, mark, pairs, v, n) for x, y in zip(a.idx, b.idx)))
+    if isinstance(a, (core.Add, core.Mul)):
+        l, r = _ring_template(a.a, b.a, mark, pairs, v, n), _ring_template(a.b, b.b, mark, pairs, v, n)
+        return None if l is None or r is None else type(a)(l, r)
+    if isinstance(a, core.Neg):
+        l = _ring_template(a.a, b.a, mark, pairs, v, n)
+        return None if l is None else core.Neg(l)
+    if isinstance(a, core.Fn):
+        l = _ring_template(a.a, b.a, mark, pairs, v, n)
+        return None if l is None or a.name != b.name else core.Fn(a.name, l)
+    if isinstance(a, core.Reduction):
+        if a.var != b.var or a.size != b.size:
+            return None
+        i, body = _ring_template(a.init, b.init, mark, pairs, v, n), _ring_template(a.body, b.body, mark, pairs, v, n)
+        return None if i is None or body is None else type(a)(a.var, a.size, body, i)
+    return None
+
+
+def _ring_index(x, y, mark, pairs, v, n=None):
+    """The largest parts where x and y differ that are each a device's index along the ring:
+    (v + s) % n, as functions of v alone."""
+    if x == y:
+        return x
+    if _ivars(x) <= {v} and _ivars(y) <= {v} and n is not None and _shift_of(x, v, n) is not None \
+            and _shift_of(y, v, n) is not None:
+        pairs.append((x, y))
+        return mark
+    if isinstance(x, IBin) and isinstance(y, IBin) and x.op == y.op:
+        return IBin(x.op, _ring_index(x.a, y.a, mark, pairs, v, n), _ring_index(x.b, y.b, mark, pairs, v, n))
+    pairs.append((x, y))
+    return mark
+
+
+def _ivars(i) -> set:
+    if isinstance(i, IVar):
+        return {i.name}
+    if isinstance(i, IBin):
+        return _ivars(i.a) | _ivars(i.b)
+    if isinstance(i, core.IRead):
+        return set().union(*(_ivars(x) for x in i.idx)) if i.idx else set()
+    return set()
+
+
+def _block_template(a, b, mark, pairs, var):
+    """a with the index parts where it differs from b, each var or var plus a literal,
+    replaced by `mark`, recording the two; None where they differ otherwise."""
+    if type(a) is not type(b):
+        return None
+    if isinstance(a, core.Const):
+        return a if a == b else None
+    if isinstance(a, core.Read):
+        if a.tensor != b.tensor or len(a.idx) != len(b.idx):
+            return None
+        return core.Read(a.tensor, tuple(_block_index(x, y, mark, pairs, var) for x, y in zip(a.idx, b.idx)))
+    if isinstance(a, (core.Add, core.Mul)):
+        l, r = _block_template(a.a, b.a, mark, pairs, var), _block_template(a.b, b.b, mark, pairs, var)
+        return None if l is None or r is None else type(a)(l, r)
+    if isinstance(a, core.Neg):
+        l = _block_template(a.a, b.a, mark, pairs, var)
+        return None if l is None else core.Neg(l)
+    if isinstance(a, core.Fn):
+        l = _block_template(a.a, b.a, mark, pairs, var)
+        return None if l is None or a.name != b.name else core.Fn(a.name, l)
+    if isinstance(a, core.Reduction):
+        if a.var != b.var or a.size != b.size:
+            return None
+        i, body = _block_template(a.init, b.init, mark, pairs, var), _block_template(a.body, b.body, mark, pairs, var)
+        return None if i is None or body is None else type(a)(a.var, a.size, body, i)
+    return None
+
+
+def _block_index(x, y, mark, pairs, var):
+    if x == y:
+        return x
+    if _block_offset(x, var) is not None and _block_offset(y, var) is not None:
+        pairs.append((x, y))
+        return mark
+    if isinstance(x, IBin) and isinstance(y, IBin) and x.op == y.op:
+        return IBin(x.op, _block_index(x.a, y.a, mark, pairs, var), _block_index(x.b, y.b, mark, pairs, var))
+    pairs.append((x, y))
+    return mark
+
+
+def _block_offset(e, var):
+    """c where e is var + k (or k + var, or var: 0), k an expression of literals of value c;
+    else None."""
+    if e == IVar(var):
+        return 0
+    if isinstance(e, IBin) and e.op == "+":
+        if e.a == IVar(var):
+            return _literal(e.b)
+        if e.b == IVar(var):
+            return _literal(e.a)
+    return None
+
+
+def _literal(k):
+    """The value of an index expression of literals, or None."""
+    if isinstance(k, IConst):
+        return k.value
+    if isinstance(k, IBin) and k.op in ("+", "*", "%"):
+        a, b = _literal(k.a), _literal(k.b)
+        if a is None or b is None or (k.op == "%" and b == 0):
+            return None
+        return a + b if k.op == "+" else a * b if k.op == "*" else a % b
+    return None
+
+
+def _remainder_proof(k, em, known):
+    """{a % n == vn : Nat} for a literal a and a size n: a below n is its own remainder
+    (`lo_n`), and a = (a - n) + n has the remainder of a - n (`mp_n`)."""
+    if not isinstance(k.b, IConst):
+        return None
+    n = k.b.value
+    a = _literal(k.a)
+    inner = _literal_proof(k.a, em, known)
+    if a is None or inner is None or not {f"lo_{n}", f"mp_{n}", f"lit_{n}"} <= known or n not in em.sid:
+        return None
+    N = em.i(IConst(n))
+    # io(1n, a_text, N) = io(1n, an, N)
+    proof = f"Equal.cong(Nat, Nat, u => io(1n, u, {N}), {em.i(k.a)}, {a}n, {inner})"
+    left, current = f"io(1n, {em.i(k.a)}, {N})", a
+    while current >= n:
+        rest = current - n
+        # an = Nat.add(restn, nn) by computation, = Nat.add(restn, N) by lit_n
+        spelled = f"Nat.add({rest}n, {N})"
+        to_n = (f"Equal.cong(Nat, Nat, u => Nat.add({rest}n, u), {n}n, {N}, Equal.sym(Nat, {N}, {n}n, lit_{n}))")
+        step = (f"Equal.trans(Nat, io(1n, {current}n, {N}), io(1n, {spelled}, {N}), io(1n, {rest}n, {N}), "
+                f"Equal.cong(Nat, Nat, u => io(1n, u, {N}), Nat.add({rest}n, {n}n), {spelled}, {to_n}), mp_{n}({rest}n))")
+        proof = f"Equal.trans(Nat, {left}, io(1n, {current}n, {N}), io(1n, {rest}n, {N}), {proof}, {step})"
+        current = rest
+    below = (f"Equal.trans(Bool, Nat.is_lt({current}n, {N}), Nat.is_lt({current}n, {n}n), True{{}}, "
+             f"Equal.cong(Nat, Bool, u => Nat.is_lt({current}n, u), {N}, {n}n, lit_{n}), {{==}})")
+    return f"Equal.trans(Nat, {left}, io(1n, {current}n, {N}), {current}n, {proof}, lo_{n}({current}n, {below}))"
+
+
+def _literal_proof(k, em, known):
+    """{k == vn : Nat}, v its value, by the literals' values (`lit_`) and computation; None
+    where a literal's value is not stated."""
+    if isinstance(k, IConst):
+        if k.value == 0:
+            return "{==}"
+        return f"lit_{k.value}" if f"lit_{k.value}" in known else None
+    if k.op == "%":
+        return _remainder_proof(k, em, known)
+    a, b = _literal_proof(k.a, em, known), _literal_proof(k.b, em, known)
+    if a is None or b is None:
+        return None
+    op = "Nat.add" if k.op == "+" else "Nat.mul"
+    va, vb = _literal(k.a), _literal(k.b)
+    sa, sb = em.i(k.a), em.i(k.b)
+    first = f"Equal.cong(Nat, Nat, u => {op}(u, {sb}), {sa}, {va}n, {a})"
+    second = f"Equal.cong(Nat, Nat, u => {op}({va}n, u), {sb}, {vb}n, {b})"
+    return f"Equal.trans(Nat, {op}({sa}, {sb}), {op}({va}n, {sb}), {op}({va}n, {vb}n), {first}, {second})"
+
+
+def _shift_of(hole, v, n):
+    """s where hole is (v + s) % n for every v below n (hole depending on v alone), or None."""
+    def ev(e, val):
+        if isinstance(e, IVar):
+            if e.name != v:
+                raise KeyError(e.name)
+            return val
+        if isinstance(e, IConst):
+            return e.value
+        if isinstance(e, IBin):
+            a, b = ev(e.a, val), ev(e.b, val)
+            return {"+": a + b, "*": a * b, "//": a // b if b else 0, "%": a % b if b else 0}[e.op]
+        raise KeyError(e)
+    try:
+        values = [ev(hole, val) for val in range(n)]
+    except KeyError:
+        return None
+    s = values[0] % n
+    return s if all(values[val] == (val + s) % n for val in range(n)) else None
 
 
 def _summands(x) -> list:

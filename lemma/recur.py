@@ -169,13 +169,103 @@ def pair(spec: Program, cand: Program) -> dict[str, str]:
     return {mine: theirs for mine, theirs in pairs.items()}
 
 
-def rename(p: Program, names: dict[str, str]) -> Program:
-    """`p` with some of its definitions under other names."""
-    if all(a == b for a, b in names.items()):
+def reshape(spec: Program, cand: Program, pairs: dict[str, str]) -> dict[str, tuple]:
+    """Candidate recurrence -> (the spec recurrence it follows row for row, the spec's index
+    as expressions of the candidate's, over variables w1, w2, ...), for recurrences laid out
+    differently: a scan inside a shard_map carries each device's block, (step, device,
+    column), where the spec's is over (step, column). The map is found by matching the two
+    bases; a wrong one only loses the proof."""
+    free = [d for d in spec.defs if isinstance(d.body, Scan) and closed(d, spec) is None
+            and d.name not in pairs.values()]
+    used = {d.name for d in cand.defs} | {i.name for i in cand.inputs}
+    found: dict[str, tuple] = {}
+    for d in cand.defs:
+        if not isinstance(d.body, Scan) or d.name in pairs or closed(d, cand) is not None:
+            continue
+        dc = core.canon(d)
+        w = [f"w{k}" for k in range(1, len(dc.vars))]
+        mine = core.subst(dc.body.base, {dc.vars[0]: core.IConst(0),
+                                         **{v: IVar(x) for v, x in zip(dc.vars[1:], w)}})
+        for s in free:
+            if s.shape[0] != d.shape[0] or s.name in used or _size(s.shape[1:]) != _size(d.shape[1:]):
+                continue
+            sc = core.canon(s)
+            theirs = core.subst(sc.body.base, {sc.vars[0]: core.IConst(0)})
+            holes, sub = set(sc.vars[1:]), {}
+            if _match(theirs, mine, holes, sub, {}) and set(sub) == holes:
+                found[d.name] = (s.name, tuple(sub[h] for h in sc.vars[1:]), len(w))
+                free.remove(s)
+                break
+    return found
+
+
+def _size(shape) -> int:
+    out = 1
+    for n in shape:
+        out *= n
+    return out
+
+
+def _match(p, x, holes, sub, alpha) -> bool:
+    """x is p with each hole (an index variable of p) read as one index expression of x."""
+    if isinstance(p, core.IExpr) or isinstance(x, core.IExpr):
+        return _match_i(p, x, holes, sub, alpha)
+    if type(p) is not type(x):
+        return False
+    if isinstance(p, core.Const):
+        return p == x
+    if isinstance(p, core.Read):
+        return (p.tensor == x.tensor and len(p.idx) == len(x.idx)
+                and all(_match_i(a, b, holes, sub, alpha) for a, b in zip(p.idx, x.idx)))
+    if isinstance(p, (core.Add, core.Mul)):
+        return _match(p.a, x.a, holes, sub, alpha) and _match(p.b, x.b, holes, sub, alpha)
+    if isinstance(p, (core.Neg, core.Fn)):
+        return getattr(p, "name", None) == getattr(x, "name", None) and _match(p.a, x.a, holes, sub, alpha)
+    if isinstance(p, core.Reduction):
+        if p.size != x.size:
+            return False
+        inner = {**alpha, p.var: x.var}
+        return _match(p.init, x.init, holes, sub, alpha) and _match(p.body, x.body, holes, sub, inner)
+    return False
+
+
+def _match_i(p, x, holes, sub, alpha) -> bool:
+    if isinstance(p, IVar) and p.name in holes:
+        if p.name in sub:
+            return sub[p.name] == x
+        sub[p.name] = x
+        return True
+    if isinstance(p, IVar):
+        return isinstance(x, IVar) and alpha.get(p.name, p.name) == x.name
+    if isinstance(p, core.IConst):
+        return p == x
+    if isinstance(p, core.IBin):
+        return (isinstance(x, core.IBin) and p.op == x.op and _match_i(p.a, x.a, holes, sub, alpha)
+                and _match_i(p.b, x.b, holes, sub, alpha))
+    if isinstance(p, core.IRead):
+        return (isinstance(x, core.IRead) and p.tensor == x.tensor and len(p.idx) == len(x.idx)
+                and all(_match_i(a, b, holes, sub, alpha) for a, b in zip(p.idx, x.idx)))
+    return False
+
+
+def at(f: tuple, idx) -> tuple:
+    """The spec's index for the candidate's index idx (its axes after the row), by the map f
+    of `reshape`."""
+    return tuple(core.subst_i(e, {f"w{k}": i for k, i in enumerate(idx, 1)}) for e in f)
+
+
+def rename(p: Program, names: dict[str, str], maps: dict | None = None) -> Program:
+    """`p` with some of its definitions under other names. With `maps` (new name -> the map
+    of `reshape`), a read of such a definition is read at the spec's index."""
+    if all(a == b for a, b in names.items()) and not maps:
         return p
 
     def read(r):
-        return replace(r, tensor=names.get(r.tensor, r.tensor))
+        new = names.get(r.tensor, r.tensor)
+        if maps and new in maps and r.tensor in names:
+            f, _ = maps[new]
+            return replace(r, tensor=new, idx=(r.idx[0], *at(f, r.idx[1:])))
+        return replace(r, tensor=new)
 
     defs = [Def(names.get(d.name, d.name), d.vars, d.shape, core.map_reads(d.body, read, lambda r: r))
             for d in p.defs]

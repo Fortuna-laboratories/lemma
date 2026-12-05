@@ -199,10 +199,18 @@ Each program runs on six meshes of virtual CPU devices, (data, model) = 2x3, 4x1
 3x2 and 2x4, with sizes that follow the mesh. On each, the reading must give what XLA
 computes on the devices, and the program must be proved equal to its Lemma function exactly
 when XLA's numbers are Lemma's; otherwise it is refused (by the reader, as a missing psum
-is, or by Bend). All 372 checks pass but one case on five meshes: a scan inside a shard_map
-body carries each device's block, a recurrence over (step, device, column), and Bend pairs a
-recurrence only with a spec recurrence of the same shape (step, column). It is read
-correctly and refused, a false negative.
+is, or by Bend). All 405 checks pass, with no false negative left among them. Two of the
+cases took more of the prover:
+
+- a scan inside a shard_map body carries each device's block, a recurrence over (step,
+  device, column), where the spec's is over (step, column). `recur.reshape` pairs the two by
+  matching their bases, and the induction (`glue.in_lockstep`) is over the candidate's own
+  axes, the spec's recurrence read at the mapped index;
+- a psum written as a ring of ppermutes adds, on device v, the sums of devices v, v - 1, ...
+  in that rotated order. `Lem.sum_rot` (a sum over n terms read u places further, cyclically,
+  is the sum, proved in Bend by induction on u from `Lem.sum_cyc`) turns the n terms into the
+  sum over the devices (`normal.rotations`); read on device 0, the blocks of rows at offsets
+  0, b, 2b, ... are one sum (`normal.blocks`, `Lem.sum_append`).
 
 The prover was extended for the cases that first failed (each step a proof Bend checks, or
 a hypothesis that holds in the reals):
@@ -244,8 +252,7 @@ Read: partition_id (axis_index), collective_permute
 as a cyclic shift along one axis (ppermute), all_to_all, a
 shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
 permutations (and devices a permute leaves without a source), parts of a mesh axis, unreduced
-(partial-sum) shardings. Not proved: a reduction built from ppermute (a ring all-reduce),
-whose result is the same on every device only after a rotation of the sum. `xla.compile_text`
+(partial-sum) shardings. `xla.compile_text`
 runs on one device: an annotated module runs there, a shard_map module is refused by XLA, so
 running a proved program on several devices is not done here.
 
