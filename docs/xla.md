@@ -180,22 +180,45 @@ A shard_map result that `out_specs` declares the same on every device along an a
 only if it does not depend on the device along that axis (with `check_vma=False`, JAX no
 longer checks this). A missing psum, or a psum over the wrong axis, is refused there.
 
+### Tested against Lemma
+
+The ground truth is Lemma. tests/test_sharding.py has 15 Lemma functions
+(tests/sharding_specs.py: elementwise, exp/log, matrix product, layer, MLP, column sums,
+softmax, silu, cross-entropy, embedding, two losses, a mean and a variance over features,
+attention) and 50 JAX programs that compute them on a 2 x 3 mesh of virtual CPU devices
+(tests/sharding_cases.py): jit shardings, sharding constraints, explicit sharding, and
+shard_map for blocks, a contraction split with psum or psum_scatter, gathered weights, FSDP
+over both axes, Megatron's MLP, data-parallel losses, vocabulary-parallel softmax, a variance
+over sharded features, sharded ids, attention with sharded queries or gathered keys. For each,
+the reading gives what XLA computes on the six devices, Lemma gives the same numbers (other
+numbers for the wrong ones), and Bend proves it equal to the Lemma function or refuses it.
+
+| | programs |
+|---|---|
+| proved equal to the Lemma function | 32 |
+| refused: other numbers (relu before the psum, a local softmax denominator, keys gathered in the wrong order, a psum of local means) | 4 |
+| not read: a missing psum, a psum over the wrong axis, ppermute, a shard_map over some axes, a loop inside or around a shard_map | 6 |
+| read and true, not proved yet | 8 |
+
+The eight are gaps in the proof search, each checked on a small program. Three are refused on
+one device as well: a softmax that does not subtract the maximum (vocabulary-parallel softmax
+and context-parallel attention written that way) against Lemma's, which does, and a loss
+negated row by row. Five come from splitting over devices: a maximum split into maxima
+(`pmax`), an index in three digits (a psum_scatter over both axes), sums that must be
+exchanged (a psum over both axes between local sums), and means of means (`pmean` of a local
+mean: `0.5 * sum(0.5 * ...)` is not `0.25 * sum(...)` to Bend, whose constants are opaque).
+
 ```bash
 lemma python examples/sharding/one_device.py python examples/sharding/megatron.py
 ```
 
-proves a Megatron-style MLP on a 2 x 3 mesh of virtual CPU devices (batch over `data`, hidden
-layer over `model`, one psum) equal to the one-device MLP. tests/test_sharding.py reads 23
-programs on six devices and checks every reading against what XLA computes on them.
+proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
 
 Not read yet: `ppermute` (collective_permute), `axis_index` (partition_id), `all_to_all`, a
 shard_map over some of the mesh's axes, a loop inside a shard_map body or a shard_map inside a
-loop, parts of a mesh axis, unreduced (partial-sum) shardings. Read but not proved yet (gaps in the proof search): a
-`pmax` against a maximum, a reduce_scatter over two axes, a psum over two axes between local
-sums, and a mean of means (`0.5 * sum(0.5 * ...)` against `0.25 * sum(...)`: Bend's
-constants are opaque). `xla.compile_text` runs on one device: an annotated module runs there,
-a shard_map module is refused by XLA, so running a proved program on several devices is not
-done here.
+loop, parts of a mesh axis, unreduced (partial-sum) shardings. `xla.compile_text` runs on one
+device: an annotated module runs there, a shard_map module is refused by XLA, so running a
+proved program on several devices is not done here.
 
 ## What is trusted
 
@@ -251,7 +274,8 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
   `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
-- Integers turned into numbers or numbers into integers. Integers other than int32 (FP32
+- Integers turned into numbers or numbers into integers, except one integer constant turned
+  into a number (`pmean` divides by the number of devices so). Integers other than int32 (FP32
   only also means `jax_enable_x64` off).
 
 ## Same reals, or refused

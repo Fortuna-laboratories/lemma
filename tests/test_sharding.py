@@ -1,11 +1,17 @@
-"""Multi-device JAX: sharding annotations and shard_map, read from the StableHLO XLA compiles.
+"""Multi-device JAX proved against Lemma: sharding annotations and shard_map.
 
-The cases (tests/sharding_cases.py) are lowered and run in a process of their own, on six
-virtual CPU devices (a 2 x 3 mesh), since the device count is fixed when JAX starts. Here
-each one is read, the reading is run by the reference interpreter and must give what XLA
-gave on the six devices, and then it is proved equal to its single-device reference in Bend,
-or refused.
+The ground truth is a Lemma function (tests/sharding_specs.py). Each JAX program in
+tests/sharding_cases.py computes one of them on a 2 x 3 mesh of virtual CPU devices, with
+some sharding: jit shardings, sharding constraints, explicit sharding, or shard_map with
+psum, all_gather, psum_scatter, pmean. The programs are lowered and run in a process of their
+own, since the device count is fixed when JAX starts. Here:
+
+* the reading of each one, run by the reference interpreter, gives what XLA gave on the six
+  devices (the reader is trusted, so this is checked against XLA itself);
+* Lemma's own value is what XLA gave, for the right programs, and is not, for the wrong ones;
+* Bend proves the right ones equal to the Lemma function, and refuses the wrong ones.
 """
+import inspect
 import json
 import subprocess
 import sys
@@ -16,9 +22,11 @@ import pytest
 
 pytest.importorskip("jax")
 
-from lemma import core, stablehlo, verify, xla  # noqa: E402
+import lemma as lm  # noqa: E402
+from lemma import compiler, core, stablehlo, verify, xla  # noqa: E402
 
 from conftest import HAVE_BEND  # noqa: E402
+from sharding_specs import SPECS  # noqa: E402
 
 needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
 CASES = Path(__file__).with_name("sharding_cases.py")
@@ -31,32 +39,53 @@ def cases(tmp_path_factory):
     return json.loads(out.read_text())
 
 
-NAMES = ["jit_shardings", "with_sharding_constraint", "explicit_reshard", "megatron_mlp", "psum_contraction",
-         "all_gather_weights", "fsdp_two_axes", "reduce_scatter_two_axes", "reduce_scatter_axes_swapped", "pmax",
-         "data_parallel_sum", "loss_over_both_axes", "data_parallel_mean", "psum_where_pmean", "embedding_rows", "psum_of_device_windows", "two_results", "missing_psum", "psum_wrong_axis", "ppermute", "some_axes_manual", "loop_in_body",
-         "shard_map_in_loop"]
+NAMES = [
+    "elementwise/jit_both_axes", "elementwise/shard_map_blocks", "exp_log/rows_over_six", "exp_log/constraint",
+    "matmul/jit_rows_and_columns", "matmul/explicit_reshard", "matmul/explicit_out_sharding", "matmul/output_blocks",
+    "matmul/contraction_psum", "matmul/contraction_reduce_scatter", "matmul/gathered_weights",
+    "matmul/gathered_in_wrong_order", "matmul/fsdp_gather_both_axes", "matmul/missing_psum",
+    "matmul/psum_over_wrong_axis", "layer/jit", "layer/hidden_over_model", "layer/relu_before_psum", "mlp/megatron",
+    "mlp/megatron_reduce_scatter", "mlp/fsdp", "mlp/jit", "column_sums/data_parallel", "column_sums/both_axes",
+    "column_sums/reduce_scatter_six", "softmax/rows", "softmax/jit", "softmax/vocab_parallel", "softmax/vocab_parallel_pmax",
+    "softmax/vocab_parallel_local_sum", "silu/blocks", "cross_entropy/data_parallel", "cross_entropy/negated_per_row",
+    "cross_entropy/mean_of_local_means_psummed", "sum_loss/data_parallel", "sum_loss/both_axes", "mean_loss/pmean",
+    "mean_loss/psum_then_divide", "feature_mean/psum_over_model", "feature_mean/local_mean",
+    "variance/psum_over_model", "embedding/ids_over_six", "embedding/table_columns", "attention/queries_over_data",
+    "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
+    "layer/loop_in_body", "layer/shard_map_in_loop"]
+
+# True, and read correctly (the reading gives XLA's numbers and Lemma's), but not proved yet:
+# gaps in the proof search. Each cause was checked on a small program: the first three are
+# refused on one device as well; the others come from splitting the work over devices.
+SOFTMAX = "a softmax that does not subtract the maximum, against Lemma's, which does (refused on one device too)"
+FALSE_NEGATIVES = {
+    "softmax/vocab_parallel": SOFTMAX,
+    "attention/context_parallel": SOFTMAX,
+    "cross_entropy/negated_per_row": "-(a) summed against -(sum of a) (refused on one device too)",
+    "softmax/vocab_parallel_pmax": "a maximum split into maxima over devices (pmax)",
+    "column_sums/reduce_scatter_six": "an index in three digits, v // 6 * 6 + v // 2 % 3 * 2 + v % 2, joined back to v",
+    "sum_loss/both_axes": "sums over (data, model, row, column) that must be exchanged to give (row, column)",
+    "mean_loss/pmean": "a mean of means: 0.5 * sum(0.5 * ...) is not 0.25 * sum(...), Bend's constants are opaque",
+    "feature_mean/local_mean": "a mean of means: (1/3) * sum(0.5 * ...) is not (1/6) * sum(...)",
+}
+
+
+def spec_and_inputs(c):
+    """The Lemma function traced at the case's inputs, its inputs by name, and the input
+    each JAX argument is."""
+    fn = SPECS[c["spec"]]
+    arrays = [np.asarray(v, dtype=k) for v, k in zip(c["inputs"], c["kinds"])]
+    traced = lm.compile(fn, loops=False, model="test/model", effort="high")
+    traced(*map(lm.tensor, arrays))
+    spec = traced.last.ir
+    params = [compiler._ident(p) for p in inspect.signature(fn).parameters]
+    assert sorted(params) == sorted(i.name for i in spec.inputs)
+    return spec, dict(zip(params, arrays)), params
 
 
 def test_every_case_is_listed(cases):
     assert sorted(cases) == sorted(NAMES)
-
-
-@pytest.mark.parametrize("name", [n for n in NAMES if n not in ("reduce_scatter_axes_swapped", "psum_where_pmean",
-                                                                 "missing_psum", "psum_wrong_axis", "ppermute",
-                                                                 "loop_in_body", "shard_map_in_loop")])
-def test_cases_compute_their_reference(cases, name):
-    """The cases themselves: on six devices XLA gives what the reference gives on one (the
-    wrong ones excepted, which give other numbers)."""
-    c = cases[name]
-    for got, want in zip(c["result"], c["ref_result"], strict=True):
-        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.parametrize("name", ["reduce_scatter_axes_swapped", "psum_where_pmean", "missing_psum",
-                                  "psum_wrong_axis"])
-def test_wrong_cases_are_wrong(cases, name):
-    c = cases[name]
-    assert not np.allclose(c["result"][0], c["ref_result"][0], rtol=1e-3, atol=1e-3)
+    assert {c["spec"] for c in cases.values()} == set(SPECS)
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -68,38 +97,44 @@ def test_reading_gives_what_xla_gives(cases, name):
         return
     program, params = xla.read_reference(c["text"], c["bounds"])
     inputs = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
-    got = core.run(program, inputs)
-    for name, want in zip(program.outputs, c["result"], strict=True):
-        np.testing.assert_allclose(got[name], np.asarray(want, np.float32), rtol=1e-5, atol=1e-5)
+    got = core.run(program, inputs)[program.outputs[0]]
+    np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
 
 
-# Read correctly (the reading gives XLA's numbers) and true, but not proved yet. Bend has no
-# law that splits a maximum into maxima of blocks; it joins an index back from its digits one
-# base at a time, where a reduce_scatter over two axes writes three digits at once
-# (v // 6 * 6 + v // 2 % 3 * 2 + v % 2); a sum over (data, model, row, column) is the sum over
-# (row, column) only after the model and row sums are exchanged; and its constants are
-# opaque, so a mean of means (0.5 * sum(0.5 * ...)) is not the mean (0.25 * sum(...)).
-FALSE_NEGATIVES = {"pmax": "a maximum split over devices", "reduce_scatter_two_axes": "an index in three digits",
-                   "loss_over_both_axes": "sums over devices between local sums",
-                   "data_parallel_mean": "0.5 * 0.5 is not 0.25 to Bend"}
+# The programs that compute other numbers than their Lemma function: the refused ones, and
+# three the reader does not read.
+WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis", "elementwise/ppermute"}
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_lemma_is_the_ground_truth(cases, name):
+    """On six devices XLA gives what the Lemma function gives, for the programs that are
+    right, and other numbers for the wrong ones."""
+    c = cases[name]
+    spec, inputs, _ = spec_and_inputs(c)
+    want = core.run(spec, inputs)[spec.outputs[0]]
+    right = np.allclose(np.asarray(c["result"]), want, rtol=1e-4, atol=1e-5)
+    assert right == (c["expect"] != "refused" and name not in WRONG)
 
 
 @needs_bend
 @pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.xfail(reason=FALSE_NEGATIVES[n], strict=True))
                                   if n in FALSE_NEGATIVES else n for n in NAMES])
-def test_proved_equal_to_one_device(cases, name):
+def test_proved_against_lemma(cases, name):
     c = cases[name]
+    spec, _, params = spec_and_inputs(c)
     if c["expect"] == "proved":
-        xla.prove_texts(c["ref_text"], c["text"], c["bounds"])
+        xla._check_text(spec, c["text"], params, name)
     else:
         with pytest.raises(verify.Rejected):
-            xla.prove_texts(c["ref_text"], c["text"], c["bounds"])
+            xla._check_text(spec, c["text"], params, name)
 
 
 def test_annotations_leave_the_math(cases):
     """With jit shardings, with_sharding_constraint and reshard, the module JAX hands XLA is
     the single-device program plus annotations: no collective, no per-device code."""
-    for name in ("jit_shardings", "with_sharding_constraint", "explicit_reshard"):
+    for name in ("elementwise/jit_both_axes", "exp_log/constraint", "matmul/jit_rows_and_columns",
+                 "matmul/explicit_reshard", "matmul/explicit_out_sharding", "mlp/jit", "softmax/jit"):
         text = cases[name]["text"]
         assert "sdy." in text
         assert "manual_computation" not in text and "all_reduce" not in text
@@ -107,17 +142,17 @@ def test_annotations_leave_the_math(cases):
 
 def test_refusals_say_why(cases):
     with pytest.raises(stablehlo.Reject, match="same on every device along mesh axis 'model'"):
-        xla.read_reference(cases["missing_psum"]["text"])
+        xla.read_reference(cases["matmul/missing_psum"]["text"])
     with pytest.raises(stablehlo.Reject, match="along mesh axis 'model'"):
-        xla.read_reference(cases["psum_wrong_axis"]["text"])
+        xla.read_reference(cases["matmul/psum_over_wrong_axis"]["text"])
     with pytest.raises(stablehlo.Reject, match="collective_permute is not read"):
-        xla.read_reference(cases["ppermute"]["text"])
+        xla.read_reference(cases["elementwise/ppermute"]["text"])
     with pytest.raises(stablehlo.Reject, match="some of the mesh's axes"):
-        xla.read_reference(cases["some_axes_manual"]["text"])
+        xla.read_reference(cases["layer/some_axes_manual"]["text"])
     with pytest.raises(stablehlo.Reject, match="a loop inside a shard_map body"):
-        xla.read_reference(cases["loop_in_body"]["text"])
+        xla.read_reference(cases["layer/loop_in_body"]["text"])
     with pytest.raises(stablehlo.Reject, match="a shard_map inside a loop"):
-        xla.read_reference(cases["shard_map_in_loop"]["text"])
+        xla.read_reference(cases["layer/shard_map_in_loop"]["text"])
 
 
 def test_collective_outside_shard_map_is_refused():

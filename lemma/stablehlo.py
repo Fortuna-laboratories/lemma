@@ -20,7 +20,7 @@ two indices (`one_hot`), which the calculus has (`Select`).
 
     reals      constant (one number repeated), add, subtract, multiply, divide, negate,
                exponential, log, sqrt, rsqrt, logistic, log_plus_one, exponential_minus_one,
-               maximum, select, convert (FP32 to FP32, boolean to FP32)
+               maximum, select, convert (FP32 to FP32, boolean to FP32, an integer constant to FP32)
     indices    constant, iota, add, multiply, maximum, minimum, compare, select, clamp, and, or,
                not, convert (maximum, minimum, compare and clamp only where the intervals decide them)
     layout     broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (read
@@ -862,6 +862,10 @@ class _Reader:
                 return Select(i, j, Const(1.0), Const(0.0)) if same else Select(i, j, Const(0.0), Const(1.0))
 
             return self.define(shape, at)
+        if isinstance(x, _Int) and kind == "real" and x.lo == x.hi and not x.wraps and x.lo < 2**24:
+            # one integer, the same everywhere (pmean divides by the number of devices so): that
+            # number, which FP32 holds exactly
+            return _real_splat(shape, float(x.lo))
         raise Reject(f"convert to {op.results[0].type}: the calculus does not turn indices into numbers "
                      "or numbers into indices")
 
