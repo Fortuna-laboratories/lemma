@@ -1,4 +1,4 @@
-"""Multi-head self-attention in JAX, twice: written plainly, and written for speed.
+"""Multi-head self-attention in JAX, twice: written plainly, and rewritten to do less work.
 
 Neither is a Lemma program. The `lemma equiv` command lowers both with jax.jit, reads both
 StableHLO modules into Lemma's IR, and asks Bend for the claim that they compute the same
@@ -10,7 +10,8 @@ reals:
 The weights are laid out as GPT-2 stores them: one (M, 3M) matrix for queries, keys and
 values, head h owning columns h*D to (h+1)*D of each third.
 
-`fast` differs from `naive` in four ways, each a real saving:
+`fast` differs from `naive` in four ways, each fewer operations or less memory traffic on
+paper (not timed here; XLA fuses both, and may already do some of this for `naive`):
 
 * one matrix product for queries, keys and values together, instead of three;
 * the 1/sqrt(D) scale applied to the T*M queries, not to the H*T*T scores;
@@ -28,8 +29,8 @@ on which side is the reference; the claim itself is symmetric).
 
 The whiteboard form, a Python loop over the heads that adds each head's projection
 (`per_head_loop`), is not proved against `naive` (or anything with the heads as an axis):
-the prover has no rule that unrolls a sum over a small axis into its terms. That is a false
-negative of the proof search; see docs/false-negatives.md.
+the proof search finds no proof that a sum over the head axis is the loop's four terms.
+That is a false negative of the proof search; see docs/false-negatives.md.
 """
 import jax
 import jax.numpy as jnp

@@ -75,9 +75,10 @@ proved, 1 when the candidate is refused, and 2 when the reference cannot be read
 writes both StableHLO texts, both programs as read, and `CLAIM.bend`.
 
 [jax_attention.py](../examples/jax_attention.py) has a multi-head self-attention written
-plainly (`naive`) and written for speed (`fast`). `fast` uses one fused QKV product, puts
-the 1/8 scale on q instead of on the scores, and normalises after `p @ v`, so the T x T
-probabilities are never formed. It is proved equal to `naive` in about a second. Three
+plainly (`naive`) and rewritten to do less work (`fast`). `fast` uses one fused QKV product,
+puts the 1/8 scale on q instead of on the scores, and normalises after `p @ v`, so the T x T
+probabilities are never formed. These are savings on paper: they have not been timed, and
+XLA fuses both versions. `core.cost`, which counts reads too, does not show a saving. It is proved equal to `naive` in about a second. Three
 one-line edits of `fast` are refused. `wrong_layout` reads the fused weights in Megatron's
 (head, q/k/v, D) order. `wrong_axis` sums the softmax over queries. `wrong_scale` scales by
 1/sqrt(M) instead of 1/sqrt(D).
@@ -90,8 +91,10 @@ Two limits of the proof search, both false negatives:
   try it the other way round.
 - **A Python loop over heads.** `per_head_loop` adds each head's share of the output
   projection in an unrolled loop. It is refused against any version with the heads as an
-  axis, because the prover has no rule that unrolls a sum over a small axis into its terms.
-  This is a gap in the proof search, not in the reading. It is refused at head widths 16 and 64.
+  axis: the proof search finds no proof that the sum over the head axis is the loop's terms.
+  It has a rule that unrolls a short sum a kernel writes out by hand (`float4`), but it does
+  not get through this pair, at head widths 16 or 64, in either direction. This is a gap in
+  the proof search, not in the reading.
 
 The verifier does not care where the IR comes from, in this sense: the claim is built from
 the two programs alone, and a Lemma trace, the CUDA reader and the StableHLO reader all

@@ -57,7 +57,8 @@ If you'd rather keep your optimized kernel and teach Lemma how to prove it:
   that contracts over a head axis (`per_head_loop` in
   [examples/jax_attention.py](../examples/jax_attention.py)). The prover would have to unroll
   `sum[h:4](...)` into four terms and substitute each literal head into the index arithmetic.
-  It has no such rule, even when every offset is a small literal.
+  Its rule for short sums written out by hand (`float4`) does not get through this pair, even
+  when every offset is a small literal.
 - **The direction of a proof.** Between two programs that are both read from JAX
   (`lemma equiv`), a proof found with one as the reference may not be found the other way
   round: the proof search is not symmetric.

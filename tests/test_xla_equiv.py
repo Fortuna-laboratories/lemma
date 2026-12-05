@@ -38,21 +38,21 @@ def test_one_line_wrong_variants_are_refused(wrong):
         xla.prove_pair(attn.naive, getattr(attn, wrong), INPUTS)
 
 
-@pytest.mark.xfail(strict=True, reason="the proof search is not symmetric: naive as the candidate "
+@pytest.mark.xfail(strict=True, raises=verify.Rejected, reason="the proof search is not symmetric: naive as the candidate "
                                        "against fast is not found, though the claim is symmetric")
 def test_reverse_direction():
     xla.prove_pair(attn.fast, attn.naive, INPUTS)
 
 
-@pytest.mark.xfail(strict=True, reason="false negative: no rule unrolls a sum over the head axis into "
-                                       "a Python loop's terms (docs/false-negatives.md)")
+@pytest.mark.xfail(strict=True, raises=verify.Rejected, reason="false negative: the sum over the head axis is "
+                   "not proved to be a Python loop's terms (docs/false-negatives.md)")
 def test_per_head_loop():
     xla.prove_pair(attn.naive, attn.per_head_loop, INPUTS)
 
 
 def test_constants_are_reals():
     x = {"x": ((4, 3), "real")}
-    with pytest.raises(verify.Rejected):
+    with pytest.raises(verify.Rejected, match="not proved equal"):
         xla.prove_pair(attn.mean_divide, attn.mean_times_third, x)
     # Dividing by a power of two is multiplying by its exact inverse.
     xla.prove_pair(lambda x: x.sum(axis=-1) / 8.0, lambda x: x.sum(axis=-1) * 0.125, x)

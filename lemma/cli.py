@@ -273,6 +273,8 @@ def _inputs(specs: list[str]) -> dict[str, tuple]:
         if m is None:
             raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
         shape = tuple(int(n) for n in m["shape"].split(",") if n)
+        if m["name"] in out:
+            raise ValueError(f"--input {m['name']} is given twice")
         if m["dtype"] == "f32":
             if m["bound"] is not None:
                 raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
@@ -281,8 +283,6 @@ def _inputs(specs: list[str]) -> dict[str, tuple]:
             if m["bound"] is None:
                 raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
             out[m["name"]] = (shape, "index", int(m["bound"]))
-        if m["name"] in list(out)[:-1]:
-            raise ValueError(f"--input {m['name']} is given twice")
     return out
 
 
