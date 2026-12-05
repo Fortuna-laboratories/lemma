@@ -321,6 +321,21 @@ def ring_sum(x, w):
 
 case("column_sums/ring_all_reduce", "column_sums", smap(ring_sum, (ROWS, P()), P(), check=False), (x, w))
 
+
+def ring_short(x, w):
+    """The ring one pass short: each device misses one other device's sum (wrong where 'data'
+    has more than one device)."""
+    local = layer(x, w).sum(0)
+    total, passing = local, local
+    for _ in range(A - 2):
+        passing = lax.ppermute(passing, "data", [(j, (j + 1) % A) for j in range(A)])
+        total = total + passing
+    return total
+
+
+case("column_sums/ring_one_pass_short", "column_sums", smap(ring_short, (ROWS, P()), P(), check=False), (x, w),
+     expect="refused" if A > 1 else "proved")
+
 # -- loops ------------------------------------------------------------------------------------
 
 state = real(H)

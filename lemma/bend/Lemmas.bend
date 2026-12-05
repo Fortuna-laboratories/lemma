@@ -892,3 +892,91 @@ def recip_exp(R, add, mul, exp, recip, zero, one, add_zero, mul_assoc, mul_comm,
         Equal.trans(R, mul(mul(r, e), m), mul(mul(e, r), m), m, Equal.cong(R, R, u => mul(u, m), mul(r, e), mul(e, r), mul_comm(r, e)),
           Equal.trans(R, mul(mul(e, r), m), mul(one, m), m, Equal.cong(R, R, u => mul(u, m), mul(e, r), one, cancel(k)),
             Equal.trans(R, mul(one, m), mul(m, one), m, mul_comm(one, m), mul_one(m)))))))
+
+# A sum over N terms read one place further, cyclically, is the same sum: md is the remainder
+# by N (a number below N is its own remainder, and N's is 0).
+law sum_cyc:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~md: Nat -> Nat
+  for ~N: Nat
+  for ~m: Nat
+  for ~succ: {N == 1n+m : Nat}
+  for ~lo: @r: Nat -> {Nat.is_lt(r, N) == True{} : Bool} -> {md(r) == r : Nat}
+  for ~wrap: {md(N) == 0n : Nat}
+  for ~g: @+i: Nat -> R
+  {P.sum(~R, ~add, ~zero, ~(+t => g(md(1n+t))), N) == P.sum(~R, ~add, ~zero, ~g, N) : R}
+
+def sum_cyc(R, add, zero, assoc, comm, unit, md, N, m, succ, lo, wrap, g):
+  +front = P.sum(~R, ~add, ~zero, ~(+j => g(1n+j)), m)
+  +g0 = g(0n)
+  # the first m terms: below N, 1 + t is its own remainder
+  +inner = sum_cong_below(~R, ~add, ~zero, ~(+t => g(md(1n+t))), ~(+j => g(1n+j)), m,
+    +t => below => Equal.cong(Nat, R, x => g(x), md(1n+t), 1n+t,
+      lo(1n+t, Equal.trans(Bool, Nat.is_lt(1n+t, N), Nat.is_lt(1n+t, 1n+m), True{},
+        Equal.cong(Nat, Bool, x => Nat.is_lt(1n+t, x), N, 1n+m, succ), below))))
+  # the last term: N's remainder is 0
+  +last = Equal.trans(R, g(md(1n+m)), g(md(N)), g0,
+    Equal.cong(Nat, R, x => g(md(x)), 1n+m, N, Equal.sym(Nat, N, 1n+m, succ)),
+    Equal.cong(Nat, R, x => g(x), md(N), 0n, wrap))
+  +left = Equal.trans(R, add(P.sum(~R, ~add, ~zero, ~(+t => g(md(1n+t))), m), g(md(1n+m))), add(front, g(md(1n+m))), add(front, g0),
+    Equal.cong(R, R, x => add(x, g(md(1n+m))), P.sum(~R, ~add, ~zero, ~(+t => g(md(1n+t))), m), front, inner),
+    Equal.cong(R, R, x => add(front, x), g(md(1n+m)), g0, last))
+  # the right side: the sum from g(0) of the terms after it
+  +start = P.sum(~R, ~add, ~(add(zero, g0)), ~(+j => g(1n+j)), m)
+  +right = Equal.trans(R, add(front, g0), add(front, add(zero, g0)), P.sum(~R, ~add, ~zero, ~g, 1n+m),
+    Equal.cong(R, R, x => add(front, x), g0, add(zero, g0), Equal.sym(R, add(zero, g0), g0, zero_add(~R, ~add, ~zero, ~comm, ~unit, g0))),
+    Equal.trans(R, add(front, add(zero, g0)), start, P.sum(~R, ~add, ~zero, ~g, 1n+m),
+      Equal.sym(R, start, add(front, add(zero, g0)), sum_init(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~(+j => g(1n+j)), m, add(zero, g0))),
+      sum_shift_one(~R, ~add, ~(add(zero, g0)), ~zero, ~g, ~{==}, m)))
+  +whole = Equal.trans(R, add(P.sum(~R, ~add, ~zero, ~(+t => g(md(1n+t))), m), g(md(1n+m))), add(front, g0), P.sum(~R, ~add, ~zero, ~g, 1n+m), left, right)
+  %Equal.sym(Nat, N, 1n+m, succ) : {P.sum(~R, ~add, ~zero, ~(+t => g(md(1n+t))), _) == P.sum(~R, ~add, ~zero, ~g, _) : R}
+  whole
+
+# A sum over N terms read u places further, cyclically, is the same sum, for u below N: on
+# each of N devices, a ring all-reduce adds the same terms in another order.
+law sum_rot:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~zero: R
+  for ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~unit: @x: R -> {add(x, zero) == x : R}
+  for ~md: Nat -> Nat
+  for ~N: Nat
+  for ~m: Nat
+  for ~succ: {N == 1n+m : Nat}
+  for ~lo: @r: Nat -> {Nat.is_lt(r, N) == True{} : Bool} -> {md(r) == r : Nat}
+  for ~wrap: {md(N) == 0n : Nat}
+  for ~mm: @x: Nat -> @y: Nat -> {md(Nat.add(md(x), y)) == md(Nat.add(x, y)) : Nat}
+  for ~f: @+i: Nat -> R
+  for +u: Nat
+  for below: {Nat.is_lt(u, N) == True{} : Bool}
+  {P.sum(~R, ~add, ~zero, ~(+t => f(md(Nat.add(u, t)))), N) == P.sum(~R, ~add, ~zero, ~f, N) : R}
+
+def sum_rot(R, add, zero, assoc, comm, unit, md, N, m, succ, lo, wrap, mm, f, u, below):
+  match u:
+    case 0n:
+      sum_cong_below(~R, ~add, ~zero, ~(+t => f(md(t))), ~f, N,
+        +t => b => Equal.cong(Nat, R, x => f(x), md(t), t, lo(t, b)))
+    case 1n+p:
+      # term t: md((1 + p) + t) = md(p + md(1 + t))
+      +first = sum_cong(~R, ~add, ~zero, ~(+t => f(md(Nat.add(1n+p, t)))), ~(+t => f(md(Nat.add(p, md(1n+t))))),
+        ~(+t => Equal.cong(Nat, R, x => f(x), md(Nat.add(1n+p, t)), md(Nat.add(p, md(1n+t))),
+          Equal.trans(Nat, md(1n+Nat.add(p, t)), md(Nat.add(1n+t, p)), md(Nat.add(p, md(1n+t))),
+            Equal.cong(Nat, Nat, x => md(1n+x), Nat.add(p, t), Nat.add(t, p), add_comm(p, t)),
+            Equal.trans(Nat, md(Nat.add(1n+t, p)), md(Nat.add(md(1n+t), p)), md(Nat.add(p, md(1n+t))),
+              Equal.sym(Nat, md(Nat.add(md(1n+t), p)), md(Nat.add(1n+t, p)), mm(1n+t, p)),
+              Equal.cong(Nat, Nat, x => md(x), Nat.add(md(1n+t), p), Nat.add(p, md(1n+t)), add_comm(md(1n+t), p)))))), N)
+      +turned = sum_cyc(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~md, ~N, ~m, ~succ, ~lo, ~wrap, ~(+s => f(md(Nat.add(p, s)))))
+      +rest = sum_rot(~R, ~add, ~zero, ~assoc, ~comm, ~unit, ~md, ~N, ~m, ~succ, ~lo, ~wrap, ~mm, ~f, p,
+        lt_lt_trans(p, 1n+p, N, lt_self(p), below))
+      Equal.trans(R, P.sum(~R, ~add, ~zero, ~(+t => f(md(Nat.add(1n+p, t)))), N),
+        P.sum(~R, ~add, ~zero, ~(+t => f(md(Nat.add(p, md(1n+t))))), N),
+        P.sum(~R, ~add, ~zero, ~f, N), first,
+        Equal.trans(R, P.sum(~R, ~add, ~zero, ~(+t => f(md(Nat.add(p, md(1n+t))))), N),
+          P.sum(~R, ~add, ~zero, ~(+s => f(md(Nat.add(p, s)))), N), P.sum(~R, ~add, ~zero, ~f, N), turned, rest))

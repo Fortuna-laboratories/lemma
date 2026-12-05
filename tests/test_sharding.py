@@ -72,7 +72,8 @@ NAMES = [
     "matmul/all_to_all_returned", "matmul/all_to_all_two_axes", "elementwise/all_to_all_same_dimension",
     "elementwise/axis_index_rows", "elementwise/ppermute_data_there_and_back", "elementwise/ppermute_data",
     "scan_layer/psum_in_shard_map_in_scan", "scan_layer/psum_in_scan_in_shard_map",
-    "column_sums/ring_all_reduce", "scan_layer/scan_in_shard_map_blocks_reversed"]
+    "column_sums/ring_all_reduce", "scan_layer/scan_in_shard_map_blocks_reversed",
+    "column_sums/ring_one_pass_short"]
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
@@ -97,13 +98,9 @@ def test_every_case_is_listed(cases):
 WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
 # Not read whatever they compute (none at present).
 UNSUPPORTED: set = set()
-# Read correctly and right, not proved yet, on the meshes where the axis has several devices:
-# - a psum written as a ring of ppermutes: each device's total is its value plus the values
-#   from the devices before it, which is the sum over all devices only after a case split on
-#   the device and the blocks merged into one sum.
-FALSE_NEGATIVES = {
-    "column_sums/ring_all_reduce": ("a sum over the devices in a rotated order on each device", 0),
-}
+# Read correctly and right, not proved yet, on the meshes where an axis has several devices
+# (name -> (why, which mesh axis)). None at present.
+FALSE_NEGATIVES: dict = {}
 
 
 def spec_and_inputs(c):
