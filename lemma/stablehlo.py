@@ -631,9 +631,10 @@ class _Reader:
 
     def permute(self, op, v, shape) -> _Real:
         """collective_permute, as ppermute writes a shift along one mesh axis: every device
-        gets the value of the device k places before it along that axis, cyclically. Other
-        permutations, and pairs that leave a device without a source (it would get zeros),
-        are refused."""
+        gets the value of the device k places before it along that axis, cyclically: its
+        coordinate there is (u + n - k) % n. Other permutations, and pairs that leave a device
+        without a source (it would get zeros), are refused. Shifts that undo each other are
+        left to the prover (`normal.simplify_index`)."""
         if self.mesh is None or self.mesh != self.whole:
             raise Reject("collective_permute outside a shard_map body over every axis of its mesh")
         if not isinstance(v, _Real) or v.shape != shape:
@@ -653,17 +654,12 @@ class _Reader:
             for shift in range(sizes[k]):
                 if all(coords[source[t]] == tuple((c - shift) % sizes[k] if j == k else c
                                                   for j, c in enumerate(coords[t])) for t in range(devices)):
-                    # a shift of a shift along the same axis is one shift of the first value
-                    base = v
-                    if isinstance(v, _Shifted) and v.axis == axis:
-                        base, shift = v.base, (v.shift + shift) % sizes[k]
                     if shift == 0:
-                        return base
+                        return v
                     here = _coords(self.mesh)[axis]
                     back = IBin("%", iadd(here, IConst(sizes[k] - shift)), IConst(sizes[k]))
                     mesh = self.mesh
-                    value = self.define(shape, lambda idx: self.on(base, idx, {axis: back}, mesh))
-                    return _Shifted(shape, value.at, base=base, axis=axis, shift=shift)
+                    return self.define(shape, lambda idx: self.on(v, idx, {axis: back}, mesh))
         raise Reject("collective_permute that is not a cyclic shift along one mesh axis")
 
     def assemble(self, v: _Real, dims, mesh, idx) -> Expr:
@@ -1571,15 +1567,6 @@ class _Reader:
                 or update.shape[0] != 1 or update.shape[1:] != stack.shape[1:] or starts[0] != IVar("v0")):
             return None
         return lambda idx: update.at((IConst(0), *idx[1:]))
-
-
-@dataclass(eq=False)
-class _Shifted(_Real):
-    """A value shifted along a mesh axis by collective_permute: on each device, `base` on the
-    device `shift` places before it along `axis`."""
-    base: _Real | None = None
-    axis: str = ""
-    shift: int = 0
 
 
 @dataclass(eq=False)

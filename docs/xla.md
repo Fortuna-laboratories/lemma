@@ -227,14 +227,18 @@ lemma python examples/sharding/one_device.py python examples/sharding/megatron.p
 
 proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
 
-Two readings keep device bookkeeping in the reader instead of leaving index arithmetic to
-Bend: partition_id divided and reduced by the device counts of trailing mesh axes is read as
-this device's coordinates along the leading or trailing axes (not as `(u0 * 3 + u1) % 3`), and
-a ppermute of a ppermute along the same axis is read as one shift (not as nested `%`). Both
-are exact; moving them to the prover would need modular arithmetic on device coordinates.
+One reading keeps device bookkeeping in the reader: partition_id divided and reduced by the
+device counts of trailing mesh axes is read as this device's coordinates along the leading or
+trailing axes, not as `((u0 * 3 + u1) // 3) % 2`. It has to: a result declared the same on
+every device along an axis is accepted where its expression does not mention that axis's
+coordinate, and `((u0 * 3 + u1) // 3) % 2` mentions `u1` though it does not depend on it.
+Moving it to Bend would make that check a proof obligation. Shifts are read literally, one
+`(u + k) % n` per ppermute, and Bend proves that shifts which undo each other do
+(`normal.simplify_index`, with `mm_n`: (x % n + y) % n = (x + y) % n, `mp_n`: (x + n) % n =
+x % n, `ml_n`: x % n < n, `dl_k_a`: below a * k the quotient by k is below a, and `lo_n`).
 
 Read: partition_id (axis_index, as this device's digits along the mesh), collective_permute
-as a cyclic shift along one axis (ppermute; a shift of a shift is one shift), all_to_all, a
+as a cyclic shift along one axis (ppermute), all_to_all, a
 shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
 permutations (and devices a permute leaves without a source), parts of a mesh axis, unreduced
 (partial-sum) shardings. Not proved: a reduction built from ppermute (a ring all-reduce),

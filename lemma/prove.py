@@ -34,7 +34,10 @@ The laws the gate obeys:
       (so r % b is r, at c = 0); only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
       times b plus its remainder; only for programs that take the digit
-      (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); and `cm_`, that the
+      (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); only for programs
+      that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
+      (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b)
+      and `dl_k_a` (below a * k, the quotient by k is below a); and `cm_`, that the
       product of two constants of the programs (a constant, or 1 / a
       constant) is a third, where it is, in exact rational arithmetic
       (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
@@ -530,6 +533,25 @@ def _hypotheses(em, spec):
         if a * b in em.sid:
             sa, sb, sab = (f"n({_nat(em.sid[v])})" for v in (a, b, a * b))
             hyps.append((f"qq_{a}_{b}", f"@k: Nat -> {{io(0n, io(0n, k, {sa}), {sb}) == io(0n, k, {sab}) : Nat}}"))
+    if _nested_ops(spec) or _nested_ops(em.cand):
+        # An index that takes a remainder of a remainder or of a quotient, as a device's
+        # coordinate shifted along a mesh axis is read ((u + k) % n): facts of division by a
+        # positive size, for the sizes the programs divide by.
+        divisors, moduli_here = _divisors(spec) | _divisors(em.cand), _moduli(spec) | _moduli(em.cand)
+        for b in sorted(moduli_here):
+            if b not in em.sid:
+                continue
+            nb = f"n({_nat(em.sid[b])})"
+            hyps.append((f"mm_{b}", f"@x: Nat -> @y: Nat -> {{io(1n, Nat.add(io(1n, x, {nb}), y), {nb}) == "
+                                    f"io(1n, Nat.add(x, y), {nb}) : Nat}}"))
+            hyps.append((f"mp_{b}", f"@x: Nat -> {{io(1n, Nat.add(x, {nb}), {nb}) == io(1n, x, {nb}) : Nat}}"))
+            hyps.append((f"ml_{b}", f"@y: Nat -> {{Nat.is_lt(io(1n, y, {nb}), {nb}) == True{{}} : Bool}}"))
+        for k in sorted(divisors):
+            for a in sorted(em.sid):
+                if k in em.sid and a * k in em.sid and a > 1:
+                    na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
+                    hyps.append((f"dl_{k}_{a}", f"@v: Nat -> {{Nat.is_lt(v, {nak}) == True{{}} : Bool}} -> "
+                                                f"{{Nat.is_lt(io(0n, v, {nk}), {na}) == True{{}} : Bool}}"))
     for b in sorted(_digit_bases(spec) | _digit_bases(em.cand) | {v for pair in nested for v in pair}):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
@@ -597,6 +619,52 @@ def _moduli(p: Program) -> set[int]:
     def gi(i):
         if isinstance(i, IBin):
             if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
+                found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_ops(p: Program) -> bool:
+    """`p` takes a quotient or remainder of an index that holds a quotient or remainder, or a
+    remainder of a sum."""
+    found = []
+
+    def has(i) -> bool:
+        if isinstance(i, IBin):
+            return i.op in ("//", "%") or has(i.a) or has(i.b)
+        return False
+
+    def gi(i):
+        if isinstance(i, IBin):
+            # a quotient or remainder of one, or a remainder of a sum, (u + k) % n, which
+            # definitions read in one another nest
+            if i.op in ("//", "%") and has(i.a) or i.op == "%" and isinstance(i.a, IBin) and i.a.op == "+":
+                found.append(i)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return bool(found)
+
+
+def _divisors(p: Program) -> set[int]:
+    """The constants b > 1 by which `p` takes a quotient of an index."""
+    found: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "//" and isinstance(i.b, IConst) and i.b.value > 1:
                 found.add(i.b.value)
             gi(i.a), gi(i.b)
         elif isinstance(i, IRead):

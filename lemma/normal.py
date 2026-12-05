@@ -721,7 +721,8 @@ class _Normalizer:
         while True:
             hit = None
             for axis, i in enumerate(current.idx):
-                found = join_digits(i, em, self.prover.known) or join_three(i, em, self.prover.known)
+                found = (join_digits(i, em, self.prover.known) or join_three(i, em, self.prover.known)
+                         or self.simplify_index(i))
                 if found is not None:
                     hit = axis, found
                     break
@@ -737,6 +738,81 @@ class _Normalizer:
             after = at(y)
             proof = self.trans(x, current, after, proof, step)
             current = after
+
+    def simplify_index(self, i):
+        """An index with remainders of remainders, as shifts of a device's coordinate along a
+        mesh axis leave it ((u + 1) % n + (n - 1)) % n), brought to fewer: (x % n + y) % n
+        is (x + y) % n (`mm_n`), constants added one after the other are their sum (`lit_`),
+        (x + n) % n is x % n (`mp_n`), and x % n is x where x is below n (`lo_n`, the bound
+        from the facts in scope, `ml_`, `dl_`). Return (i, the new index, the proof of
+        their equality), or None when nothing changes."""
+        new, proof = self._simplified(i)
+        return None if proof is None else (i, new, proof)
+
+    def _simplified(self, i):
+        em, known = self.em, self.prover.known
+        if not isinstance(i, IBin):
+            return i, None
+        a, pa = self._simplified(i.a)
+        b, pb = self._simplified(i.b)
+        op = {"+": "Nat.add", "*": "Nat.mul"}.get(i.op)
+        code = None if op else ("0n" if i.op == "//" else "1n")
+
+        def at(x, y):
+            return f"{op}({x}, {y})" if op else f"io({code}, {x}, {y})"
+
+        current, proof = IBin(i.op, a, b), None
+        if pa is not None:
+            proof = f"Equal.cong(Nat, Nat, u => {at('u', em.i(i.b))}, {em.i(i.a)}, {em.i(a)}, {pa})"
+        if pb is not None:
+            step = f"Equal.cong(Nat, Nat, u => {at(em.i(a), 'u')}, {em.i(i.b)}, {em.i(b)}, {pb})"
+            proof = _nat_trans(em.i(i), em.i(IBin(i.op, a, i.b)), em.i(current), proof, step)
+        while True:
+            found = self._index_rule(current, em, known)
+            if found is None:
+                return current, proof
+            after, step = found
+            proof = _nat_trans(em.i(i), em.i(current), em.i(after), proof, step)
+            current = after
+
+    def _index_rule(self, x, em, known):
+        """One rewrite at the top of the index x: (the new index, its proof), or None."""
+        if not isinstance(x, IBin):
+            return None
+        if x.op == "%" and isinstance(x.b, IConst):
+            n, sx = x.b.value, em.i(x.b)
+            inner = x.a
+            # (y % n + z) % n = (y + z) % n
+            if (isinstance(inner, IBin) and inner.op == "+" and isinstance(inner.a, IBin) and inner.a.op == "%"
+                    and inner.a.b == x.b and f"mm_{n}" in known):
+                y, z = inner.a.a, inner.b
+                return IBin("%", IBin("+", y, z), x.b), f"mm_{n}({em.i(y)}, {em.i(z)})"
+            # (y + n) % n = y % n
+            if isinstance(inner, IBin) and inner.op == "+" and inner.b == x.b and f"mp_{n}" in known:
+                return IBin("%", inner.a, x.b), f"mp_{n}({em.i(inner.a)})"
+            # y % n = y, below n
+            if f"lo_{n}" in known:
+                below = self.prover._below(inner, n)
+                if below is not None:
+                    return inner, f"lo_{n}({em.i(inner)}, {below})"
+            return None
+        # (y + c) + d = y + (c + d), c and d literals whose sum is a size
+        if (x.op == "+" and isinstance(x.b, IConst) and isinstance(x.a, IBin) and x.a.op == "+"
+                and isinstance(x.a.b, IConst)):
+            c, d = x.a.b.value, x.b.value
+            if c + d in em.sid and all(f"lit_{v}" in known for v in (c, d, c + d)) and c > 0 and d > 0:
+                y, sc, sd, se = x.a.a, em.i(x.a.b), em.i(x.b), em.i(IConst(c + d))
+                total = (f"Equal.trans(Nat, Nat.add({sc}, {sd}), {c + d}n, {se}, "
+                         f"Equal.trans(Nat, Nat.add({sc}, {sd}), Nat.add({c}n, {sd}), {c + d}n, "
+                         f"Equal.cong(Nat, Nat, u => Nat.add(u, {sd}), {sc}, {c}n, lit_{c}), "
+                         f"Equal.cong(Nat, Nat, u => Nat.add({c}n, u), {sd}, {d}n, lit_{d})), "
+                         f"Equal.sym(Nat, {se}, {c + d}n, lit_{c + d}))")
+                after = IBin("+", y, IConst(c + d))
+                step = (f"Equal.trans(Nat, {em.i(x)}, Nat.add({em.i(y)}, Nat.add({sc}, {sd})), {em.i(after)}, "
+                        f"Lem.add_assoc_nat({em.i(y)}, {sc}, {sd}), "
+                        f"Equal.cong(Nat, Nat, u => Nat.add({em.i(y)}, u), Nat.add({sc}, {sd}), {se}, {total}))")
+                return after, step
+        return None
 
     def exchange(self, outer, axes):
         """`outer` is sum over r < b of (sum over c < a of e), with e read at r + c * b: each
@@ -900,6 +976,15 @@ def join_digits(i, em, known):
         equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
                  f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
     return old, y, equal
+
+
+def _nat_trans(a: str, b: str, c: str, p, q):
+    """{a == c : Nat} from {a == b} and {b == c}, either of them None for "the same"."""
+    if p is None:
+        return q
+    if q is None:
+        return p
+    return f"Equal.trans(Nat, {a}, {b}, {c}, {p}, {q})"
 
 
 def join_three(i, em, known):
