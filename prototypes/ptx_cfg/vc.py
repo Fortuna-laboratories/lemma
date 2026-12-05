@@ -180,6 +180,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             todo.extend(kernel.blocks[b].succ)
         return out
 
+    lp_loads = {}
     for lp in loops:
         # a register the loop (or anything after it) may write holds only what the invariant says
         regs = {r: v for r, v in pre.items() if r not in written_from(lp.head)}
@@ -238,8 +239,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 raise Unknown("one loop per kernel in this driver")
         # shared memory: in no phase does a thread load an array that a thread stores, the
         # phase the loop wraps around in (its last and its first) counted as one
+        lp_loads[lp.head] = {(ph, buf) for p in body for ph, buf, kind in p.log if kind == "ld"}
         for p in around:
-            last = max([ph for ph, _, _ in p.log] + [0])
             nb = sum(1 for st in p.stores if st[0] == "bar")
             phases = {}
             for ph, buf, kind in p.log:
@@ -283,6 +284,12 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         want = ints.canonical(inv(ints.to_iexpr(e)), R)
         rep.float_vcs.append((f"shared_{buf[-1]}{phase}_{len(rep.float_vcs)}", vars_, shape_, val.e, want))
         groups.setdefault((phase, buf), []).append((buf, e, block_vars, tuple(dict(zip(vars_, shape_))[v] for v in block_vars), ""))
+    for lp in loops:
+        for ph, buf in lp_loads.get(lp.head, ()):
+            ok = (ph - 1, buf) in groups
+            rep.int_checks.append((f"phase {ph}: {buf} is loaded, and the phase before stores it", "", ok))
+            if not ok:
+                raise Unknown(f"{buf} is loaded in phase {ph}, but no store in phase {ph - 1} says what it holds")
     for (phase, buf), mine in groups.items():
         ok, why = _one_writer(mine, int(np.prod(shapes[buf])), R)
         rep.int_checks.append((f"phase {phase}: the block's threads store each element of {buf} once", why, ok))
