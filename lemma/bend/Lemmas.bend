@@ -980,3 +980,146 @@ def sum_rot(R, add, zero, assoc, comm, unit, md, N, m, succ, lo, wrap, mm, f, u,
         P.sum(~R, ~add, ~zero, ~f, N), first,
         Equal.trans(R, P.sum(~R, ~add, ~zero, ~(+t => f(md(Nat.add(p, md(1n+t))))), N),
           P.sum(~R, ~add, ~zero, ~(+s => f(md(Nat.add(p, s)))), N), P.sum(~R, ~add, ~zero, ~f, N), turned, rest))
+
+# Keep the original parentheses for evaluation; flatten only when comparing terms.
+type SumTree<-R: Data> is Data:
+  SumZero{}
+  SumAtom{value: R}
+  SumPlus{left: SumTree<R>, right: SumTree<R>}
+
+def tree_value(~R: Data, ~add: R -> R -> R, ~zero: R, +tree: SumTree<R>) -> R:
+  match tree:
+    case SumZero{}: zero
+    case SumAtom{x}: x
+    case SumPlus{x,y}: add(tree_value(~R, ~add, ~zero, x), tree_value(~R, ~add, ~zero, y))
+
+def tree_terms(~R: Data, +tree: SumTree<R>, +tail: List<&2,R>) -> List<&2,R>:
+  match tree:
+    case SumZero{}: tail
+    case SumAtom{x}: x <> tail
+    case SumPlus{x,y}: tree_terms(~R, x, tree_terms(~R, y, tail))
+
+def term_sum(~R: Data, ~add: R -> R -> R, +terms: List<&2,R>, +acc: R) -> R:
+  match terms:
+    case Nil{}: acc
+    case x <> rest: term_sum(~R, ~add, rest, add(acc, x))
+
+def insert_term(~R: Data, +at: Nat, +x: R, +terms: List<&2,R>) -> List<&2,R>:
+  match at:
+    case 0n: x <> terms
+    case 1n+p:
+      match terms:
+        case Nil{}: [x]
+        case y <> rest: y <> insert_term(~R, p, x, rest)
+
+def rank_terms(~R: Data, +terms: List<&2,R>, +ranks: List<&2,Nat>) -> List<&2,R>:
+  match terms:
+    case Nil{}: []
+    case x <> rest:
+      match ranks:
+        case Nil{}: x <> rest
+        case i <> next: insert_term(~R, i, x, rank_terms(~R, rest, next))
+
+def term_sum_insert(~R: Data, ~add: R -> R -> R,
+                    ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+                    ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+                    +at: Nat, +acc: R, +x: R, +terms: List<&2,R>) ->
+    {term_sum(~R, ~add, insert_term(~R, at, x, terms), acc) ==
+     term_sum(~R, ~add, terms, add(acc, x)) : R}:
+  match at:
+    case 0n: {==}
+    case 1n+p:
+      match terms:
+        case Nil{}: {==}
+        case y <> rest:
+          +moved = add(add(acc, y), x)
+          +original = add(add(acc, x), y)
+          +step = Equal.trans(R, moved, add(acc, add(y, x)), original, assoc(acc, y, x),
+            Equal.trans(R, add(acc, add(y, x)), add(acc, add(x, y)), original,
+              Equal.cong(R, R, v => add(acc, v), add(y, x), add(x, y), comm(y, x)),
+              Equal.sym(R, original, add(acc, add(x, y)), assoc(acc, x, y))))
+          Equal.trans(R,
+            term_sum(~R, ~add, insert_term(~R, p, x, rest), add(acc, y)),
+            term_sum(~R, ~add, rest, moved),
+            term_sum(~R, ~add, rest, original),
+            term_sum_insert(~R, ~add, ~assoc, ~comm, p, add(acc, y), x, rest),
+            Equal.cong(R, R, v => term_sum(~R, ~add, rest, v), moved, original, step))
+
+def term_sum_rank(~R: Data, ~add: R -> R -> R,
+                  ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+                  ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+                  +terms: List<&2,R>, +ranks: List<&2,Nat>, +acc: R) ->
+    {term_sum(~R, ~add, rank_terms(~R, terms, ranks), acc) == term_sum(~R, ~add, terms, acc) : R}:
+  match terms:
+    case Nil{}: {==}
+    case x <> rest:
+      match ranks:
+        case Nil{}: {==}
+        case i <> next:
+          +ranked = rank_terms(~R, rest, next)
+          Equal.trans(R, term_sum(~R, ~add, insert_term(~R, i, x, ranked), acc),
+            term_sum(~R, ~add, ranked, add(acc, x)), term_sum(~R, ~add, rest, add(acc, x)),
+            term_sum_insert(~R, ~add, ~assoc, ~comm, i, acc, x, ranked),
+            term_sum_rank(~R, ~add, ~assoc, ~comm, rest, next, add(acc, x)))
+
+def tree_term_sum(~R: Data, ~add: R -> R -> R, ~zero: R,
+                  ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+                  ~unit: @x: R -> {add(x, zero) == x : R},
+                  +tree: SumTree<R>, +acc: R, +tail: List<&2,R>) ->
+    {term_sum(~R, ~add, tree_terms(~R, tree, tail), acc) ==
+     term_sum(~R, ~add, tail, add(acc, tree_value(~R, ~add, ~zero, tree))) : R}:
+  match tree:
+    case SumZero{}:
+      Equal.cong(R, R, v => term_sum(~R, ~add, tail, v), acc, add(acc, zero),
+        Equal.sym(R, add(acc, zero), acc, unit(acc)))
+    case SumAtom{x}: {==}
+    case SumPlus{x,y}:
+      +left = tree_value(~R, ~add, ~zero, x)
+      +right = tree_value(~R, ~add, ~zero, y)
+      +rest = tree_terms(~R, y, tail)
+      +partial = add(acc, left)
+      +together = add(acc, add(left, right))
+      Equal.trans(R, term_sum(~R, ~add, tree_terms(~R, x, rest), acc),
+        term_sum(~R, ~add, rest, partial),
+        term_sum(~R, ~add, tail, together),
+        tree_term_sum(~R, ~add, ~zero, ~assoc, ~unit, x, acc, rest),
+        Equal.trans(R, term_sum(~R, ~add, rest, partial),
+          term_sum(~R, ~add, tail, add(partial, right)), term_sum(~R, ~add, tail, together),
+          tree_term_sum(~R, ~add, ~zero, ~assoc, ~unit, y, partial, tail),
+          Equal.cong(R, R, v => term_sum(~R, ~add, tail, v), add(partial, right), together,
+            assoc(acc, left, right))))
+
+def tree_sum(~R: Data, ~add: R -> R -> R, ~zero: R,
+             ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+             ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+             ~unit: @x: R -> {add(x, zero) == x : R},
+             +tree: SumTree<R>) ->
+    {term_sum(~R, ~add, tree_terms(~R, tree, []), zero) == tree_value(~R, ~add, ~zero, tree) : R}:
+  +value = tree_value(~R, ~add, ~zero, tree)
+  Equal.trans(R, term_sum(~R, ~add, tree_terms(~R, tree, []), zero), add(zero, value), value,
+    tree_term_sum(~R, ~add, ~zero, ~assoc, ~unit, tree, zero, []),
+    zero_add(~R, ~add, ~zero, ~comm, ~unit, value))
+
+def sum_permutation(~R: Data, ~add: R -> R -> R, ~zero: R,
+                    ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+                    ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+                    ~unit: @x: R -> {add(x, zero) == x : R},
+                    +source: SumTree<R>, +target: SumTree<R>, +ranks: List<&2,Nat>,
+                    same: {rank_terms(~R, tree_terms(~R, source, []), ranks) ==
+                           tree_terms(~R, target, []) : List<&2,R>}) ->
+    {tree_value(~R, ~add, ~zero, source) == tree_value(~R, ~add, ~zero, target) : R}:
+  +xs = tree_terms(~R, source, [])
+  +ys = tree_terms(~R, target, [])
+  +ranked = rank_terms(~R, xs, ranks)
+  +left = tree_value(~R, ~add, ~zero, source)
+  +right = tree_value(~R, ~add, ~zero, target)
+  +xs_sum = term_sum(~R, ~add, xs, zero)
+  +ys_sum = term_sum(~R, ~add, ys, zero)
+  +ranked_sum = term_sum(~R, ~add, ranked, zero)
+  Equal.trans(R, left, xs_sum, right,
+    Equal.sym(R, xs_sum, left, tree_sum(~R, ~add, ~zero, ~assoc, ~comm, ~unit, source)),
+    Equal.trans(R, xs_sum, ranked_sum, right,
+      Equal.sym(R, ranked_sum, xs_sum, term_sum_rank(~R, ~add, ~assoc, ~comm, xs, ranks, zero)),
+      Equal.trans(R, ranked_sum, ys_sum, right,
+        Equal.cong(List<&2,R>, R, ts => term_sum(~R, ~add, ts, zero), ranked, ys, same),
+        tree_sum(~R, ~add, ~zero, ~assoc, ~comm, ~unit, target))))

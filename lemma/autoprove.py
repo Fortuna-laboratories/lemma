@@ -137,7 +137,7 @@ class _Prover:
         self.spend()
         if left == right:
             return "{==}"
-        term = sumproof.proof(left, right, self.emitter)
+        term = sumproof.proof(left, right, self.emitter) or sumproof.unrolled(left, right, axes, self)
         if term is not None:
             return term
         if type(left) is type(right):
