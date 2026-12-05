@@ -127,7 +127,7 @@ def _kind(dtype) -> str:
         return "int"
     if dtype == torch.bool:
         return "bool"
-    raise Reject(f"a tensor of {dtype}: Lemma reads FP32 numbers, int64 or int32 indices, and booleans")
+    raise Reject(f"a tensor of {dtype}: Lemma reads FP32 numbers (no other float width), int64 or int32 indices, and booleans")
 
 
 def _shape(val) -> tuple[int, ...]:
@@ -149,21 +149,65 @@ def _val(node):
     return val
 
 
-def placeholders(program) -> list[tuple[str, str, object]]:
-    """(name, role, node) for each input of the exported program, in order: a parameter or a
-    buffer is named after its path in the module (`fc.weight` as `self_fc_weight`), an input of the
-    function after the placeholder torch.export made for it (the argument's name)."""
-    from torch.export.graph_signature import InputKind, TensorArgument
-    from . import compiler
+def _holders(program):
+    from torch.export.graph_signature import TensorArgument
     nodes = [n for n in program.graph.nodes if n.op == "placeholder"]
     specs = program.graph_signature.input_specs
     if len(nodes) != len(specs):
         raise Reject("the graph and its signature list different inputs")
-    out, used = [], set()
     for node, s in zip(nodes, specs):
         if not isinstance(s.arg, TensorArgument):
             raise Reject(f"input {node.name} is a {type(s.arg).__name__}: only tensors are read")
-        if s.kind in (InputKind.PARAMETER, InputKind.BUFFER, InputKind.CONSTANT_TENSOR):
+    return list(zip(nodes, specs))
+
+
+def state(program, target: str):
+    """The value of a parameter, a buffer or a constant tensor of an exported program."""
+    if target in program.state_dict:
+        return program.state_dict[target]
+    if target in program.constants:
+        return program.constants[target]
+    raise Reject(f"no value for {target}")
+
+
+def constants(program) -> list[tuple[object, object]]:
+    """(node, value) for each tensor the function makes from numbers written in it
+    (`torch.tensor(16.0)`): torch.export lifts them to inputs, but their values are part of the
+    program, and are read as such (`_constant`), never as inputs."""
+    from torch.export.graph_signature import InputKind
+    return [(node, state(program, s.target)) for node, s in _holders(program) if s.kind == InputKind.CONSTANT_TENSOR]
+
+
+def _constant(value):
+    """A constant tensor as a value: one number repeated (refused otherwise, as a table of
+    different constants is refused in StableHLO)."""
+    import numpy as _np
+    kind, shape = _kind(value.dtype), _shape(value)
+    flat = value.detach().cpu().reshape(-1)
+    if not bool((flat == flat[0]).all()):
+        raise Reject("a constant tensor with different elements: only one number repeated is read")
+    v = flat[0].item()
+    if kind == "real":
+        return stablehlo._real_splat(shape, _fp32(v, "a constant tensor"))
+    if kind == "bool":
+        return _bool_splat(shape, bool(v))
+    if not 0 <= v <= INDEX_MAX:
+        raise Reject(f"a constant index {v} that is not a natural number below 2^31")
+    return _Int(shape, lambda idx: IConst(int(v)), int(v), int(v))
+
+
+def placeholders(program) -> list[tuple[str, str, object]]:
+    """(name, role, node) for each input of the exported program, in order, constants left out
+    (`constants`): a parameter or a buffer is named after its path in the module (`fc.weight`
+    as `self_fc_weight`), an input of the function after the placeholder torch.export made for
+    it (the argument's name)."""
+    from torch.export.graph_signature import InputKind
+    from . import compiler
+    out, used = [], set()
+    for node, s in _holders(program):
+        if s.kind == InputKind.CONSTANT_TENSOR:
+            continue
+        if s.kind in (InputKind.PARAMETER, InputKind.BUFFER):
             # as Lemma names a module's tensors: `self.fc.weight` is `self_fc_weight`
             name, role = compiler._ident(f"self.{s.target}"), s.kind.name.lower()
         elif s.kind == InputKind.USER_INPUT:
@@ -175,6 +219,15 @@ def placeholders(program) -> list[tuple[str, str, object]]:
         used.add(name)
         out.append((name, role, node))
     return out
+
+
+def module_state(program) -> dict[str, tuple[str, object]]:
+    """{name: (role, value)} for each parameter and buffer of an exported program, named as
+    `placeholders` names them."""
+    from torch.export.graph_signature import InputKind
+    specs = {node: s for node, s in _holders(program)}
+    return {name: (role, state(program, specs[node].target)) for name, role, node in placeholders(program)
+            if role in ("parameter", "buffer")}
 
 
 def signature(program, bounds: dict[str, int] | None = None):
@@ -282,6 +335,11 @@ class _Reshaped(_Real):
     origin: _Real | None = None
 
 
+def _plain(x):
+    """A reshaped value as an ordinary one, where the StableHLO reader compares kinds by type."""
+    return _Real(x.shape, x.at, x.splat) if isinstance(x, _Reshaped) else x
+
+
 class _Reader(stablehlo._Reader):
     def __init__(self, program, spec: Program, params: list[str] | None):
         self.start(spec, params)
@@ -303,7 +361,7 @@ class _Reader(stablehlo._Reader):
                          f"({', '.join(self.params)})")
         if len(set(self.params)) != len(self.params):
             raise Reject("an input is bound to two arguments")
-        env = {}
+        env = {node: _constant(value) for node, value in constants(self.program)}
         for name, (_, _, node) in zip(self.params, holders):
             spec_input = self.inputs.get(name)
             if spec_input is None:
@@ -423,8 +481,8 @@ class _Reader(stablehlo._Reader):
         torch = _torch()
         if not isinstance(val, torch.Tensor):
             raise Reject(f"{node.target}: a result that is not a tensor")
-        kind = {_Real: "real", _Int: "int", _Bool: "bool"}.get(type(value)) or \
-            ("real" if isinstance(value, _Real) else None)
+        kind = "real" if isinstance(value, _Real) else "int" if isinstance(value, _Int) else \
+            "bool" if isinstance(value, _Bool) else None
         if value is None or kind != _kind(val.dtype) or tuple(value.shape) != _shape(val):
             raise Reject(f"{node.target}: read as {kind} of shape {getattr(value, 'shape', None)}, "
                          f"where torch.export says {val.dtype} of shape {tuple(val.shape)}")
@@ -434,7 +492,7 @@ class _Reader(stablehlo._Reader):
     def tensor(self, x, what: str, kinds=(_Real,)):
         if not isinstance(x, kinds):
             names = {_Real: "numbers", _Int: "indices", _Bool: "conditions"}
-            given = names.get(type(x), "a number written in the program")
+            given = next((v for k, v in names.items() if isinstance(x, k)), "a number written in the program")
             raise Reject(f"{what}: {given} where " + " or ".join(names[k] for k in kinds) + " are read")
         return x
 
@@ -665,6 +723,7 @@ def _where(r, node, condition, self, other):
     cond = r.tensor(condition, "where", (_Bool,))
     a = r.operand(self, "where", index=isinstance(other, _Int))
     b = r.operand(other, "where", index=isinstance(a, _Int))
+    a, b = _plain(a), _plain(b)
     shape = _broadcast_shape(cond.shape, a.shape, b.shape)
     return r.select(r.expand_to(cond, shape), r.expand_to(a, shape), r.expand_to(b, shape), shape)
 
@@ -697,7 +756,7 @@ def _full(r, node, size, fill_value, dtype, layout, device, pin_memory):
 def _full_like(r, node, self, fill_value, dtype, layout, device, pin_memory, memory_format):
     torch = _torch()
     if dtype is None:
-        dtype = {_Real: torch.float32, _Int: torch.int64, _Bool: torch.bool}[type(self)]
+        dtype = torch.float32 if isinstance(self, _Real) else torch.int64 if isinstance(self, _Int) else torch.bool
     return _filled(r, self.shape, fill_value, dtype, "full_like")
 
 
@@ -797,6 +856,7 @@ def _select(r, node, self, dim, index):
 def _cat(r, node, tensors, dim):
     if not tensors:
         raise Reject("cat of nothing")
+    tensors = [_plain(t) for t in tensors]
     d = _dim(dim, len(tensors[0].shape), "cat")
     shape = list(tensors[0].shape)
     shape[d] = sum(t.shape[d] for t in tensors)
@@ -837,23 +897,34 @@ def _amax(r, node, self, dim, keepdim):
     return r.maximum_over(x, r.dims(dim, len(x.shape), "amax"), keepdim, node)
 
 
-@_op("aten.mm.default", reads=("self", "mat2"))
-def _mm(r, node, self, mat2):
-    a, b = r.tensor(self, "mm"), r.tensor(mat2, "mm")
+def _matrix_product(r, node, a, b, bias=None):
+    """a @ b (+ bias): of a matrix that is a view merging the leading axes of a value, over
+    those axes (see `_Reshaped`)."""
     if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
-        raise Reject(f"mm of {a.shape} and {b.shape}")
+        raise Reject(f"a matrix product of {a.shape} and {b.shape}")
     o = a.origin if isinstance(a, _Reshaped) else None
     split = next((p for p in range(1, len(o.shape)) if math.prod(o.shape[:p]) == a.shape[0]), None) \
         if o is not None and len(o.shape) > 2 else None
-    if split is not None:
-        # x of shape (*lead, *inner) viewed as a matrix (prod lead, prod inner): the product over
-        # (*lead, n), summed over the inner axes, the matrix's rows read as (*inner, n)
-        inner = o.shape[split:]
-        rows = r.view(b, inner + (b.shape[1],))
-        product = r.contraction(None, o, rows, [], [], list(range(split, len(o.shape))), list(range(len(inner))),
-                                o.shape[:split] + (b.shape[1],))
-        return r.view(product, (a.shape[0], b.shape[1]))
-    return r.contraction(node, a, b, [], [], [1], [0], (a.shape[0], b.shape[1]))
+    if split is None:
+        product = r.contraction(node if bias is None else None, a, b, [], [], [1], [0], (a.shape[0], b.shape[1]))
+        # the product, then the bias added: Lemma's linear layer
+        return product if bias is None else r.elementwise(node, "addmm", add, product, bias)
+    # x of shape (*lead, *inner) viewed as a matrix (prod lead, prod inner): the product over
+    # (*lead, n), summed over the inner axes, the matrix's rows read as (*inner, n)
+    inner = o.shape[split:]
+    rows = r.view(b, inner + (b.shape[1],))
+    product = r.contraction(None, o, rows, [], [], list(range(split, len(o.shape))), list(range(len(inner))),
+                            o.shape[:split] + (b.shape[1],))
+    if bias is not None:
+        if len(bias.shape) > 1:
+            raise Reject("addmm with a bias of more than one axis, over merged axes")
+        product = r.elementwise(None, "addmm", add, product, bias)
+    return r.view(product, (a.shape[0], b.shape[1]))
+
+
+@_op("aten.mm.default", reads=("self", "mat2"))
+def _mm(r, node, self, mat2):
+    return _matrix_product(r, node, r.tensor(self, "mm"), r.tensor(mat2, "mm"))
 
 
 @_op("aten.bmm.default", reads=("self", "mat2"))
@@ -873,12 +944,7 @@ def _bmm(r, node, self, mat2):
 
 @_op("aten.addmm.default", reads=("self", "mat1", "mat2"))
 def _addmm(r, node, self, mat1, mat2):
-    a, b = r.tensor(mat1, "addmm"), r.tensor(mat2, "addmm")
-    if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
-        raise Reject(f"addmm of {a.shape} and {b.shape}")
-    product = r.contraction(None, a, b, [], [], [1], [0], (a.shape[0], b.shape[1]))
-    # the product, then the bias added: Lemma's linear layer
-    return r.elementwise(node, "addmm", add, product, r.tensor(self, "addmm"))
+    return _matrix_product(r, node, r.tensor(mat1, "addmm"), r.tensor(mat2, "addmm"), r.tensor(self, "addmm"))
 
 
 # -- composites

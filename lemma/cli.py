@@ -466,8 +466,27 @@ def _equiv_torch(a, reference, candidate, inputs, shown) -> int:
     except ImportError:
         print("lemma: PyTorch is not installed: pip install torch", file=sys.stderr)
         return ERROR
+    import inspect
+    # the example tensors in the order of the reference's arguments, by name
+    fn = reference.forward if isinstance(reference, torch.nn.Module) else reference
+    names = [n for n, p in inspect.signature(fn).parameters.items()
+             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    unknown, missing = sorted(set(inputs) - set(names)), [n for n in names if n not in inputs]
+    if unknown or missing:
+        print(f"lemma: the reference takes ({', '.join(names)})"
+              + (f"; no argument {', '.join(unknown)}" if unknown else "")
+              + (f"; no shape for {', '.join(missing)}" if missing else ""), file=sys.stderr)
+        return ERROR
+    if isinstance(reference, torch.nn.Module) and isinstance(candidate, torch.nn.Module):
+        # two modules made with no arguments hold different random weights: the candidate
+        # takes the reference's, and the claim is about the same weights
+        try:
+            candidate.load_state_dict(reference.state_dict())
+        except Exception as e:                              # noqa: BLE001 (the user's modules)
+            print(f"lemma: the candidate module cannot take the reference's weights: {e}", file=sys.stderr)
+            return ERROR
     args = []
-    for shape, kind, *rest in inputs.values():
+    for shape, kind, *rest in (inputs[n] for n in names):
         if kind == "real":
             args.append(torch.randn(shape, dtype=torch.float32))
         else:

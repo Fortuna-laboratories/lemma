@@ -56,6 +56,15 @@ def lift(fn, inputs):
     return aten.read_reference(exported(fn, inputs)[0], bounds(inputs))[0]
 
 
+class Linear3(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 3)
+
+    def forward(self, x):
+        return self.fc(x)
+
+
 class Linear2(nn.Module):
     def __init__(self):
         super().__init__()
@@ -107,6 +116,10 @@ AGREE = {
     "cross entropy": (lambda x, y: TF.cross_entropy(x, y), {"x": R(4, 10), "y": Ix(10, 4)}),
     "where on indices": (lambda a, b, y: torch.where(y == 3, a, b) + (y != 2).float() * a, {"a": R(5), "b": R(5),
                                                                                             "y": Ix(5, 5)}),
+    "where and zeros_like of a view": (lambda a, b, y: torch.where(y == 3, a.view(5), b) + torch.zeros_like(a.view(5)),
+                                       {"a": R(5, 1), "b": R(5), "y": Ix(5, 5)}),
+    "a constant tensor": (lambda a: a / torch.sqrt(torch.tensor(16.0)) + torch.tensor(2.0), {"a": R(3)}),
+    "a linear layer on a batch of sequences": (Linear3(), {"x": R(2, 5, 4)}),
     "constants": (lambda a: a + torch.zeros_like(a) + torch.full((3, 4), 2.0) + torch.ones(4), {"a": R(3, 4)}),
     "attention": (lambda q, k, v: TF.scaled_dot_product_attention(q, k, v), {"q": R(2, 3, 5, 16), "k": R(2, 3, 6, 16),
                                                                             "v": R(2, 3, 6, 8)}),
@@ -121,9 +134,11 @@ def test_the_reading_gives_what_pytorch_gives(name, rng):
     fn, inputs = AGREE[name]
     ep, data = exported(fn, inputs, rng)
     program = aten.read_reference(ep, bounds(inputs))[0]
-    want = fn(*(torch.from_numpy(v) for v in data.values()))
+    with torch.no_grad():
+        want = fn(*(torch.from_numpy(v) for v in data.values()))
     want = want if isinstance(want, (tuple, list)) else (want,)
-    got = core.run(program, data)
+    state = {n: v.detach().numpy() for n, (_, v) in aten.module_state(ep).items()}
+    got = core.run(program, data | state)
     for out, w in zip(program.outputs, want, strict=True):
         np.testing.assert_allclose(np.asarray(got[out]).reshape(tuple(w.shape)), w.numpy(), rtol=1e-4, atol=1e-4)
 
@@ -165,7 +180,8 @@ REFUSED = {
     "an index past the table": (lambda w, y: TF.embedding(y, w), {"w": R(10, 4), "y": Ix(12, 3)}, "bound"),
     "an index past an axis": (lambda w, y: w[y], {"w": R(10, 4), "y": Ix(11, 3)}, "bound"),
     "an index with no bound": (lambda w, y: w[y], {"w": R(10, 4), "y": Ix(None, 3)}, "give the bound"),
-    "FP64": (lambda a: a.double().sum().float(), {"a": R(3)}, "FP32"),
+    "a wider float": (lambda a: a.double().sum().float(), {"a": R(3)}, "FP32"),
+    "a table of constants": (lambda a: a + torch.tensor([1.0, 2.0, 3.0]), {"a": R(3)}, "different elements"),
     "a power of four": (lambda a: a ** 4, {"a": R(3)}, "powers read"),
     "joined numbers": (lambda a, b: torch.cat([a, b]) * 2.0, {"a": R(3), "b": R(2)}, "concatenate is read only"),
     "indices turned into numbers": (lambda a, y: a * y.float(), {"a": R(3), "y": Ix(4, 3)}, "does not turn indices"),
@@ -244,6 +260,20 @@ class MLPByHand(MLP):
         return torch.softmax(h @ self.out.weight.T + self.out.bias, -1)
 
 
+class Linear3ByHand(Linear3):
+    def forward(self, x):
+        return x @ self.fc.weight.T + self.fc.bias
+
+
+class Buffered(nn.Module):
+    def __init__(self, v):
+        super().__init__()
+        self.register_buffer("scale", torch.full((16,), v))
+
+    def forward(self, x):
+        return x * self.scale
+
+
 class MLPWrongLayer(MLP):
     def forward(self, x):
         h = (x @ self.fc.weight.T + self.fc.bias).clamp_min(0)
@@ -263,6 +293,7 @@ PROVED = {
                      lambda x: 0.5 * x * (1 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x ** 3))),
                      (torch.randn(4, 6),)),
     "a module and the same module by hand": (MLP(), MLPByHand(), (torch.randn(4, 16),)),
+    "a linear layer on a batch of sequences, by hand": (Linear3(), Linear3ByHand(), (torch.randn(2, 5, 4),)),
 }
 
 WRONG = {
@@ -271,13 +302,22 @@ WRONG = {
     "layer norm at another eps": (layer_norm, lambda x, w, b: TF.layer_norm(x, (16,), w, b, eps=1e-6), LN),
     "cross entropy summed": (cross_entropy, lambda x, y: -TF.log_softmax(x, -1)[torch.arange(4), y].sum(), CE),
     "a module without a bias": (MLP(), MLPWrongLayer(), (torch.randn(4, 16),)),
+    "another constant": (lambda x: x / torch.sqrt(torch.tensor(16.0)), lambda x: x / torch.sqrt(torch.tensor(64.0)),
+                         (torch.randn(3),)),
 }
+
+
+def same_state(ref, cand):
+    if isinstance(ref, nn.Module):
+        cand.load_state_dict(ref.state_dict())
+    return ref, cand
 
 
 @needs_bend
 @pytest.mark.parametrize("name", PROVED)
 def test_two_pytorch_functions_are_proved_equal(name):
     ref, cand, args = PROVED[name]
+    ref, cand = same_state(ref, cand)
     pair = lt.prove_pair(ref, cand, args, bounds={"y": 10})
     assert pair.result.ok and pair.result.claim
 
@@ -286,6 +326,7 @@ def test_two_pytorch_functions_are_proved_equal(name):
 @pytest.mark.parametrize("name", WRONG)
 def test_a_wrong_pytorch_function_is_refused(name):
     ref, cand, args = WRONG[name]
+    ref, cand = same_state(ref, cand)
     with pytest.raises(verify.Rejected, match="not proved equal"):
         lt.prove_pair(ref, cand, args, bounds={"y": 10})
 
@@ -364,5 +405,34 @@ def test_cli_pytorch_index_inputs(tmp_path, capsys):
                     "    return -torch.log_softmax(x, -1)[torch.arange(4), y].mean()\n")
     flags = ["--input", "x=f32[4,10]", "--input", "y=i64[4]<10"]
     assert cli.main(["equiv", str(ref), str(cand), *flags]) == cli.PROVED, capsys.readouterr()
+    # flags in another order bind by name
+    assert cli.main(["equiv", str(ref), str(cand), *flags[2:], *flags[:2]]) == cli.PROVED, capsys.readouterr()
+    assert cli.main(["equiv", str(ref), str(cand), *flags, "--input", "z=f32[2]"]) == cli.ERROR
+    assert "no argument z" in capsys.readouterr().err
     assert cli.main(["equiv", str(ref), str(cand), "--input", "x=f32[4,10]", "--input", "y=i64[4]<11"]) == cli.ERROR
     assert "bound" in capsys.readouterr().err
+
+
+@needs_bend
+def test_two_modules_must_hold_the_same_tensors():
+    """A module's parameters and buffers are inputs both sides share by name: their values must
+    be the same, or two different modules would be proved equal as functions of them."""
+    with pytest.raises(verify.Rejected, match="different values"):
+        lt.prove_pair(Buffered(1.0), Buffered(2.0), (torch.randn(4, 16),))
+    with pytest.raises(verify.Rejected, match="different values"):
+        lt.prove_pair(MLP(), MLPByHand(), (torch.randn(4, 16),))
+    with pytest.raises(verify.Rejected, match="different tensors"):
+        lt.prove_pair(Buffered(1.0), lambda x: x * 1.0, (torch.randn(4, 16),))
+    assert lt.prove_pair(Buffered(1.0), Buffered(1.0), (torch.randn(4, 16),)).result.ok
+
+
+@needs_bend
+def test_cli_two_module_classes_share_the_reference_weights(tmp_path, capsys):
+    from lemma import cli
+    ref, cand = tmp_path / "ref.py", tmp_path / "cand.py"
+    ref.write_text("import torch\n\nclass Net(torch.nn.Module):\n    def __init__(self):\n        super().__init__()\n"
+                   "        self.fc = torch.nn.Linear(4, 3)\n\n    def forward(self, x):\n        return self.fc(x)\n")
+    cand.write_text("import torch\n\nclass Net(torch.nn.Module):\n    def __init__(self):\n        super().__init__()\n"
+                    "        self.fc = torch.nn.Linear(4, 3)\n\n    def forward(self, x):\n"
+                    "        return x @ self.fc.weight.T + self.fc.bias\n")
+    assert cli.main(["equiv", f"{ref}:Net", f"{cand}:Net", "--input", "x=f32[2,5,4]"]) == cli.PROVED, capsys.readouterr()

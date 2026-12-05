@@ -32,6 +32,12 @@ lemma equiv ref.py cand.py --input x=f32[4,10] --input y=i64[4]<10
 The exit code is 0 when proved, 1 when refused, 2 when the reference could not be read.
 `FILE.py:Name` may name an `nn.Module` class, which is made with no arguments.
 
+Two modules are compared as functions of the same weights. Their parameters and buffers are
+bound by name and must hold equal values; otherwise the proof is refused. The command line
+gives the candidate module the reference's weights. A tensor the function makes from numbers
+(`torch.tensor(16.0)`) is part of the program, read as its value, and refused unless it is one
+number repeated.
+
 `lt.prove(spec, fn, args)` proves a PyTorch function or module equal to a traced Lemma
 program (`compiled.last.ir`). A module's parameters and buffers are named as Lemma names a
 module's tensors, so `self.fc.weight` is `self_fc_weight` on both sides.
@@ -57,7 +63,8 @@ composites are read as the same definitions Lemma's own functions make, for exam
 are compared definition for definition.
 
 PyTorch computes `x @ w` for an `x` of shape `(b, t, m)` as a matrix product of `x` viewed
-as `(b * t, m)`, then views the result back. Batched products of 4-D tensors merge their batch
+as `(b * t, m)`, then views the result back. `nn.Linear` on such an input is the same, with the
+bias added (`addmm`). Batched products of 4-D tensors merge their batch
 axes in the same way. The reader reads such a product over the axes before the merge, with no
 index divided and taken modulo. Without that, the prover does not match the two sides of a
 multi-head attention.
@@ -89,7 +96,7 @@ multi-head attention.
 - GELU without `approximate="tanh"`, because the calculus has no erf.
 - Dropout in training mode. Call `model.eval()` first.
 - A comparison of numbers (`torch.where(x > 0, ...)`).
-- FP16, BF16 and FP64.
+- Any float width other than FP32.
 - A function that changes its inputs or buffers.
 - An index whose bound is larger than the table it reads.
 
@@ -108,8 +115,8 @@ routes were measured on nine small models (2026-12-05):
   3 of 9 models were read. The rest needed new reader rules for int64 targets, `power`, a
   layout attribute on `transpose`, and LayerNorm lowered as `batch_norm_training`.
 - **torch-mlir** works with torch 2.15, but only 2 of 9 models were read. It leaves `arith`
-  constants and int64 and FP64 scalars in the output. Its default decomposition of LayerNorm
-  computes the variance in FP64.
+  constants and scalars of other widths in the output, and its default decomposition of
+  LayerNorm computes the variance at a wider precision than FP32.
 
 In both routes, PyTorch never runs the StableHLO that is read. A large lowering would
 therefore be trusted only as a model of what ATen computes, and the reader still needed new

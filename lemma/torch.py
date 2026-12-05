@@ -61,16 +61,32 @@ def check(spec: Program, program, params: list[str], who: str, against: str = "t
     return read, result
 
 
-def binding(reference: list[str], ref_inputs, cand_holders) -> list[str]:
-    """The reference input each input of the candidate is: by name when both name the same
-    inputs (a module's parameters, say), else by position."""
-    names = [n for n, _, _ in cand_holders]
-    if sorted(names) == sorted(reference):
-        return names
-    if len(names) != len(reference):
-        raise verify.Rejected(f"the candidate takes {len(names)} inputs ({', '.join(names)}), the reference "
-                              f"{len(reference)} ({', '.join(reference)}): inputs are matched by name, or by position")
-    return list(reference)
+def binding(reference, candidate) -> list[str]:
+    """The reference input each input of the candidate is. A module's parameters and buffers are
+    bound by name, and must hold the same values on both sides: otherwise the two programs
+    would be proved equal as functions of tensors they do not share. The function's own
+    arguments are bound by position."""
+    import torch
+    ref_holders, cand_holders = aten.placeholders(reference), aten.placeholders(candidate)
+    ref_state, cand_state = aten.module_state(reference), aten.module_state(candidate)
+    if set(ref_state) != set(cand_state):
+        theirs, ours = sorted(set(cand_state) - set(ref_state)), sorted(set(ref_state) - set(cand_state))
+        raise verify.Rejected("the two modules hold different tensors"
+                              + (f"; only the candidate has {', '.join(theirs)}" if theirs else "")
+                              + (f"; only the reference has {', '.join(ours)}" if ours else ""))
+    for name, (role, value) in ref_state.items():
+        other_role, other = cand_state[name]
+        if other_role != role or other.shape != value.shape or other.dtype != value.dtype \
+                or not torch.equal(other.detach().cpu(), value.detach().cpu()):
+            raise verify.Rejected(f"{name} holds different values in the two modules: load the same state "
+                                  "(candidate.load_state_dict(reference.state_dict()))")
+    ref_args = [n for n, role, _ in ref_holders if role == "input"]
+    cand_args = [n for n, role, _ in cand_holders if role == "input"]
+    if len(ref_args) != len(cand_args):
+        raise verify.Rejected(f"the candidate takes {len(cand_args)} arguments ({', '.join(cand_args)}), the "
+                              f"reference {len(ref_args)} ({', '.join(ref_args)})")
+    by_position = dict(zip(cand_args, ref_args))
+    return [by_position.get(n, n) for n, _, _ in cand_holders]
 
 
 def prove_programs(reference, candidate, bounds: dict[str, int] | None = None,
@@ -83,10 +99,9 @@ def prove_programs(reference, candidate, bounds: dict[str, int] | None = None,
     except aten.Reject as e:
         raise Unread(f"{who[0]} is not read: {e}") from e
     try:
-        holders = aten.placeholders(candidate)
+        params_c = binding(reference, candidate)
     except aten.Reject as e:
         raise verify.Rejected(f"{who[1]} is not read: {e}") from e
-    params_c = binding(params, ref.inputs, holders)
     read, result = check(ref, candidate, params_c, who[1])
     return Pair(ref, read, reference, candidate, result)
 
