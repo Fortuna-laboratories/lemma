@@ -786,12 +786,20 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
     return [Input(i.name, i.shape, i.kind, bound.get(i.name)) for i in inputs]
 
 
-def compile(fn=None, *, model: str, effort: str, token_budget: int | None = None, loops=True):
+def compile(fn=None, *, model: str | None = None, effort: str | None = None,
+            token_budget: int | None = None, loops=True):
     """Compile a function, preserving supported control flow unless loops=False.
-    model and effort select the Pi model and thinking level for new proposals.
+    model and effort select the Pi model and thinking level for new proposals; give both
+    to let Lemma ask pi for CUDA it has not got. Without them pi is never asked (nor looked
+    for): CUDA saved by `lemma verify --save`, which any coding agent can write, is proved
+    and run, and a function with none runs on the reference interpreter.
     token_budget optionally limits output tokens per session, checked between turns.
     """
-    options = llm.Options(model, effort, token_budget)
+    if (model is None) != (effort is None):
+        raise ValueError("pass both model= and effort= to let pi write CUDA, or neither")
+    if model is None and token_budget is not None:
+        raise ValueError("token_budget limits pi sessions: pass it with model= and effort=")
+    options = None if model is None else llm.Options(model, effort, token_budget)
     if fn is None:
         return lambda function: Compiled(function, loops=loops, options=options)
     return Compiled(fn, loops=loops, options=options)

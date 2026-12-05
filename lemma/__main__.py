@@ -6,7 +6,8 @@ without it that stage is skipped and the code still runs, on the reference inter
   cupy + a GPU   compiles the CUDA with NVRTC and runs it
   clang          reads the LLM's CUDA back into equations (libclang, from pip)
   bend           proves those equations equal to the spec
-  pi             asks an LLM to write the CUDA
+  pi             (optional) asks an LLM to write the CUDA, only for functions compiled
+                 with model= and effort=; any coding agent can write it instead (`lemma guide`)
 """
 from __future__ import annotations
 
@@ -68,7 +69,7 @@ def check_bend():
     from . import prove
     path = prove.bend_binary()
     if path is None:
-        return MISSING, "not found; nothing can be proved, so a function without cached CUDA raises"
+        return MISSING, "not found; nothing can be proved, so no CUDA runs"
     version = _run(path, "version")
     return (OK, f"{version} ({path})") if version else (MISSING, f"{path} does not run")
 
@@ -78,7 +79,8 @@ def check_pi():
         return OK, "LEMMA_LLM=0: only CUDA already cached in .lemma/ is used"
     path = shutil.which("pi")
     if path is None:
-        return MISSING, "not found; a function without cached CUDA in .lemma/ raises"
+        return MISSING, ("not found; only needed by lm.compile(model=..., effort=...). Your own coding "
+                         "agent can write the CUDA instead (`lemma guide`)")
     version = _run(path, "--version")
     if not version:
         return MISSING, f"{path} does not run"
@@ -90,6 +92,7 @@ def check_pi():
 
 CHECKS = [("numpy", check_numpy), ("cupy", check_cupy), ("clang", check_clang),
           ("bend", check_bend), ("pi", check_pi)]
+OPTIONAL = {"pi"}
 
 
 def doctor() -> int:
@@ -100,15 +103,20 @@ def doctor() -> int:
             state, detail = check()
         except Exception as e:                              # noqa: BLE001
             state, detail = MISSING, f"check failed: {e}"
-        print(f"  {'✓' if state == OK else '✗'} {name:<6} {detail}")
+        mark = "✓" if state == OK else "-" if name in OPTIONAL else "✗"
+        print(f"  {mark} {name:<6} {detail}")
         if state != OK:
             missing.append(name)
-    if missing:
+    if any(name not in OPTIONAL for name in missing):
         print("\nTo add what is missing:")
         for name in missing:
             print(f"  {name:<6} {HINTS.get(name, '')}")
     else:
-        print("\nEverything is in place: CUDA is written, proved and run on the GPU.")
+        print("\nEverything is in place: CUDA is proved and run on the GPU.")
+        if missing:
+            print("pi is optional, for lm.compile(model=..., effort=...) to write CUDA itself:")
+            for name in missing:
+                print(f"  {name:<6} {HINTS.get(name, '')}")
     return 0
 
 

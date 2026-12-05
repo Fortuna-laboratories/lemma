@@ -15,7 +15,7 @@ shapes you care about. The call is what produces the spec.
 import lemma as lm
 import lemma.nn.functional as F
 
-@lm.compile(model="none", effort="low")      # model/effort only matter when Lemma asks pi
+@lm.compile                 # no model: Lemma never asks pi, your agent writes the CUDA
 def scores(x, w):
     return F.softmax(x @ w, -1)
 
@@ -88,7 +88,7 @@ kernel directory then also holds `candidate.lm` (your CUDA as read back), `LAWS.
 `PROOF.skeleton.bend`.
 
 `--save` copies a proved file to `.lemma/NAME-HASH/candidate.cu`. A normal run of the script
-proves it again and runs it, in place of asking an LLM.
+proves it again and runs it. pi is never asked, and need not be installed.
 
 Arguments after `--` are passed to the script: `lemma verify run.py k.cu -- --layers 2`.
 
