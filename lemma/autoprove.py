@@ -836,6 +836,13 @@ class _Prover:
             turn = (f"Equal.cong(Nat, Bool, u => Nat.is_lt(0n, u), 1n+np({k}), {nb}, "
                     f"Equal.sym(Nat, {nb}, 1n+np({k}), n_succ({k})))")
             return f"Equal.sym(Bool, True{{}}, Nat.is_lt(0n, {nb}), {turn})"
+        if (isinstance(x, core.IBin) and x.op == "%" and x.b == core.IConst(b) and f"ml_{b}" in known):
+            return f"ml_{b}({em.i(x.a)})"           # a remainder by b is below b
+        if (isinstance(x, core.IBin) and x.op == "//" and isinstance(x.b, core.IConst)
+                and f"dl_{x.b.value}_{b}" in known and b * x.b.value in em.sid):
+            # below b * k, the quotient by k is below b
+            inner = self._below(x.a, b * x.b.value, depth + 1)
+            return None if inner is None else f"dl_{x.b.value}_{b}({em.i(x.a)}, {inner})"
         if isinstance(x, core.IVar) and x.name in self.facts:
             bound, premise = self.facts[x.name]
             if bound == core.IConst(b):

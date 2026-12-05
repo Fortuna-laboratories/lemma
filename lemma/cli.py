@@ -3,6 +3,10 @@
     lemma spec   SCRIPT [--kernel NAME] [--all] [-- ARGS]        trace the script, print each kernel's spec
     lemma verify SCRIPT CUDA [--kernel NAME] [--prover DIR] [--save] [-- ARGS]
                                                          prove CUDA equal to one kernel's spec
+    lemma [equiv] [--fn NAME] CMD CMD                    run your command and the optimized one unchanged,
+                                                         prove what the second compiles equal to the first's
+    lemma equiv  REF.py[:FN] CAND.py[:FN] [--input NAME=f32[..] ...]
+                                                         prove two JAX functions compute the same reals
     lemma prover init [DIR] [--overwrite]                copy the editable Tier 1 prover files
     lemma prover diff [DIR]                              the overlay as a patch against Lemma
     lemma rules                                          the CUDA Lemma reads and proves
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import runpy
 import sys
 import traceback
@@ -259,6 +264,239 @@ def cmd_verify(a) -> int:
                 os.environ["LEMMA_PROVER_DIR"] = saved_env
 
 
+_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+
+
+def _inputs(specs: list[str]) -> dict[str, tuple]:
+    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs."""
+    out = {}
+    for text in specs:
+        m = _TYPE.match(text.replace(" ", ""))
+        if m is None:
+            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
+        shape = tuple(int(n) for n in m["shape"].split(",") if n)
+        if m["name"] in out:
+            raise ValueError(f"--input {m['name']} is given twice")
+        if m["dtype"] == "f32":
+            if m["bound"] is not None:
+                raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
+            out[m["name"]] = (shape, "real")
+        else:
+            if m["bound"] is None:
+                raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
+            out[m["name"]] = (shape, "index", int(m["bound"]))
+    return out
+
+
+def _function(ref: str):
+    """`FILE.py:NAME`, or `FILE.py` defining one public function, as (function, module); the
+    module is run as a library (not as __main__)."""
+    import importlib.util
+    import inspect
+    path, name = ref, None
+    if not Path(ref).is_file() and ":" in ref:
+        path, _, name = ref.rpartition(":")
+    file = Path(path).resolve()
+    if not file.is_file():
+        raise ValueError(f"no such file: {path}")
+    sys.path.insert(0, str(file.parent))
+    spec = importlib.util.spec_from_file_location(f"_lemma_equiv_{abs(hash(str(file)))}", file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if name is None:
+        own = [n for n, f in vars(module).items() if inspect.isfunction(f) and not n.startswith("_")
+               and f.__module__ == module.__name__]
+        if len(own) != 1:
+            raise ValueError(f"{path} defines {len(own)} functions ({', '.join(own) or 'none'}): "
+                             f"name one as {path}:FUNCTION")
+        name = own[0]
+    fn = getattr(module, name, None)
+    if not callable(fn):
+        raise ValueError(f"{path} defines no function {name}")
+    return fn, module
+
+
+def _module_inputs(module) -> list[str]:
+    """A module's `INPUTS` as --input flags: {name: shape} for FP32, or {name: "i32[16]<1000"}."""
+    given = getattr(module, "INPUTS", None)
+    if given is None:
+        return []
+    if not isinstance(given, dict):
+        raise ValueError(f"INPUTS in {module.__file__} is not a dict of name: shape")
+    out = []
+    for n, v in given.items():
+        if isinstance(v, str):
+            out.append(f"{n}={v}")
+        else:
+            out.append(f"{n}=f32[{','.join(str(int(d)) for d in v)}]")
+    return out
+
+
+def _refused(e, candidate: str, reference: str, shown: str) -> None:
+    print(f"REFUSED  {candidate}  against  {reference}")
+    if shown:
+        print(f"  inputs {shown}")
+    # The gate's explanation speaks of a spec and CUDA; here both sides are JAX.
+    why = (str(e).replace("equal to the spec", "equal to the reference")
+           .replace("Your CUDA, as read back:", "The candidate, as read:")
+           .replace("The spec:", "The reference:").replace("the spec", "the reference"))
+    lines = [ln for ln in why.rstrip().splitlines() if ln.strip(" ^")]     # no runs of carets
+    print("  " + "\n".join(ln if len(ln) < 2000 else ln[:2000] + " ..." for ln in lines))
+
+
+def _proved(pair, candidate: str, reference: str, shown: str, save: str | None) -> None:
+    from . import core
+    print(f"PROVED  {candidate}  equals  {reference}")
+    print(f"  inputs    {shown}")
+    print("  meaning   the same real numbers at every output index, at these shapes; FP32 results "
+          "may still differ by rounding")
+    print(f"  reference {len(pair.reference.defs)} tensors, cost {core.cost(pair.reference):,} scalar ops")
+    print(f"  candidate {len(pair.candidate.defs)} tensors, cost {core.cost(pair.candidate):,} scalar ops")
+    if save:
+        out = Path(save)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "reference.mlir").write_text(pair.reference_text)
+        (out / "candidate.mlir").write_text(pair.candidate_text)
+        (out / "reference.lm").write_text(pair.reference.text())
+        (out / "candidate.lm").write_text(pair.candidate.text())
+        (out / "CLAIM.bend").write_text(pair.result.claim)
+        print(f"  saved     {_relative(str(out))}: both StableHLO texts, both programs as read, CLAIM.bend")
+
+
+_HINT = ("Not proved is not proved different: the prover may lack a rule for a rewrite that is right "
+         "(a false negative). Swapping the two sides can help, as the proof search is not symmetric.")
+
+
+def _is_file_form(rest: list[str]) -> bool:
+    first = rest[0] if rest else ""
+    return not re.search(r"\s", first) and (first.endswith(".py") or bool(re.search(r"\.py:[A-Za-z_]\w*$", first)))
+
+
+def cmd_equiv(a) -> int:
+    from . import prove
+    if prove.bend_binary() is None:
+        print("lemma: Bend was not found, so nothing can be proved. Install it: "
+              "curl -fsSL https://bend-lang.com/install.sh | sh (or set LEMMA_BEND)", file=sys.stderr)
+        return ERROR
+    try:
+        import jax  # noqa: F401
+    except ImportError:
+        print('lemma: JAX is not installed: pip install "lemma-ml[xla]"', file=sys.stderr)
+        return ERROR
+    if _is_file_form(a.rest):
+        f = argparse.ArgumentParser(prog="lemma equiv")
+        f.add_argument("reference")
+        f.add_argument("candidate")
+        f.add_argument("--input", action="append", default=[])
+        f.add_argument("--save")
+        b = f.parse_args(a.rest)
+        b.input, b.save = a.input + b.input, b.save or a.save
+        return _equiv_files(b)
+    return _equiv_commands(a)
+
+
+def _equiv_files(a) -> int:
+    from . import verify, xla
+    try:
+        (reference, ref_module), (candidate, cand_module) = _function(a.reference), _function(a.candidate)
+        # The shapes: --input flags, else INPUTS in the reference file, else in the candidate's.
+        inputs = _inputs(a.input or _module_inputs(ref_module) or _module_inputs(cand_module))
+        if not inputs:
+            raise ValueError("give the input shapes: --input NAME=f32[...] per argument, or a dict "
+                             "INPUTS = {name: shape} in the reference file")
+    except Exception as e:                                  # noqa: BLE001 (the user's files)
+        print(f"lemma: {e}", file=sys.stderr)
+        return ERROR
+    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else 'i32'}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
+                      for n, v in inputs.items())
+    try:
+        pair = xla.prove_pair(reference, candidate, inputs)
+    except xla.Unread as e:
+        print(f"lemma: the reference {a.reference} is not read, so there is nothing to compare with:\n  {e}",
+              file=sys.stderr)
+        return ERROR
+    except verify.Rejected as e:
+        _refused(e, a.candidate, a.reference, shown)
+        print()
+        print(_HINT)
+        return REFUSED
+    except Exception:                                       # noqa: BLE001 (JAX tracing the user's code)
+        traceback.print_exc()
+        print("\nlemma: lowering a function with jax.jit failed", file=sys.stderr)
+        return ERROR
+    _proved(pair, a.candidate, a.reference, shown, a.save)
+    return PROVED
+
+
+def _equiv_commands(a) -> int:
+    """`lemma equiv CMD CMD`: run both commands unchanged, and prove what the second compiles
+    equal to what the first compiles, function by function."""
+    import shlex
+    import tempfile
+    from . import capture, verify, xla
+    try:
+        first, second = capture.split(a.rest)
+        bounds = {}
+        for text in a.bound:
+            name, _, value = text.partition("=")
+            bounds[name] = int(value)
+    except ValueError as e:
+        print(f"lemma: {e}", file=sys.stderr)
+        return ERROR
+    work = Path(a.save) if a.save else Path(tempfile.mkdtemp(prefix="lemma-equiv-"))
+    runs = []
+    for label, command in (("reference", first), ("candidate", second)):
+        print(f"running {label}: {shlex.join(command)}", flush=True)
+        try:
+            stop = None
+            if a.fn:
+                ref_name, _, cand_name = a.fn.partition(":")
+                stop = ref_name if label == "reference" else (cand_name or ref_name)
+            r = capture.run(command, work / label / "dump", stop, a.timeout)
+        except (OSError, TimeoutError) as e:
+            print(f"lemma: {e}", file=sys.stderr)
+            return ERROR
+        if r.returncode not in (None, 0) and not r.modules:
+            tail = "\n".join(r.log.strip().splitlines()[-15:])
+            print(f"lemma: {shlex.join(command)} exited with {r.returncode} before compiling anything:\n{tail}",
+                  file=sys.stderr)
+            return ERROR
+        runs.append(r)
+    try:
+        todo = capture.pairs(runs[0], runs[1], a.fn)
+    except LookupError as e:
+        print(f"lemma: {e}", file=sys.stderr)
+        return ERROR
+    verdicts = []
+    for name, ref, cand in todo:
+        print()
+        where = work / "pairs" / re.sub(r"\W", "_", name)
+        try:
+            pair = xla.prove_texts(ref.text, cand.text, bounds,
+                                   (f"the reference's {ref.name}", f"the candidate's {cand.name}"))
+        except xla.Unread as e:
+            print(f"SKIPPED  {name}: {e}")
+            verdicts.append(None)
+            continue
+        except verify.Rejected as e:
+            _refused(e, f"candidate {cand.name}", f"reference {ref.name}", "")
+            verdicts.append(False)
+            continue
+        shown = ", ".join(f"{i.name} {'f32' if i.kind == 'real' else 'i32'}{list(i.shape)}"
+                          + (f"<{i.bound}" if i.kind == "index" else "") for i in pair.reference.inputs)
+        _proved(pair, f"candidate {cand.name}", f"reference {ref.name}", shown, str(where) if a.save else None)
+        verdicts.append(True)
+    print()
+    print(f"{verdicts.count(True)} proved, {verdicts.count(False)} refused, {verdicts.count(None)} not read "
+          f"(dumps in {_relative(str(work))})")
+    print("Both runs lowered matrix products at precision HIGHEST (JAX_DEFAULT_MATMUL_PRECISION), the only "
+          "precision Lemma reads.")
+    if False in verdicts:
+        print(_HINT)
+        return REFUSED
+    return PROVED if True in verdicts else ERROR
+
+
 def cmd_prover(a) -> int:
     from . import prover_overlay
     target = Path(a.dir).expanduser().resolve() if a.dir else prover_overlay.default_prover_dir()
@@ -315,6 +553,23 @@ def parser() -> argparse.ArgumentParser:
                    "so that running the script uses it")
     v.set_defaults(run=cmd_verify)
 
+    e = sub.add_parser("equiv", help="prove two JAX programs compute the same reals (exit 0 proved, 1 refused)",
+                       description="lemma equiv [OPTIONS] CMD CMD: run your command and the optimized one "
+                                   "unchanged (quoted or not) and prove each function the second compiles "
+                                   "equal to the first's. Or: lemma equiv REF.py[:FN] CAND.py[:FN] [--input ...]")
+    e.add_argument("--fn", metavar="NAME[:NAME]", help="the jitted function to compare (the candidate's own "
+                   "name after a colon); the runs stop once it is compiled")
+    e.add_argument("--bound", action="append", default=[], metavar="ARG=N",
+                   help="an int32 argument holds indices below N")
+    e.add_argument("--timeout", type=float, help="seconds each command may run")
+    e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
+                   help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...], or "
+                        "NAME=i32[d0,...]<BOUND for indices below BOUND")
+    e.add_argument("--save", metavar="DIR", help="keep the dumps, and for each proved pair both StableHLO "
+                   "texts, both programs as read, and CLAIM.bend, in DIR")
+    e.add_argument("rest", nargs=argparse.REMAINDER, help="the two commands (or the two files)")
+    e.set_defaults(run=cmd_equiv)
+
     pr = sub.add_parser("prover", help="the local Tier 1 prover overlay, for verifier false negatives")
     pr.add_argument("action", choices=("init", "diff"))
     pr.add_argument("dir", nargs="?", help="overlay directory (default .lemma/prover)")
@@ -329,9 +584,17 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    # Everything after the first `--` belongs to the script.
-    script_args = argv[argv.index("--") + 1:] if "--" in argv else []
-    argv = argv[:argv.index("--")] if "--" in argv else argv
+    from .capture import LAUNCHERS
+    head = argv[0].split("=")[0] if argv else ""
+    if argv and (LAUNCHERS.match(argv[0].split()[0] if argv[0].strip() else "")
+                 or head in ("--fn", "--bound", "--timeout", "--save")):
+        argv = ["equiv", *argv]             # `lemma [--fn f] python a.py ... python b.py ...`
+    if argv and argv[0] == "equiv":
+        script_args = []                    # every `--` belongs to the two commands
+    else:
+        # Everything after the first `--` belongs to the script.
+        script_args = argv[argv.index("--") + 1:] if "--" in argv else []
+        argv = argv[:argv.index("--")] if "--" in argv else argv
     a = parser().parse_args(argv)
     a.args = script_args
     if a.command in (None, "doctor"):

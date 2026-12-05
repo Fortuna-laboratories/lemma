@@ -31,10 +31,18 @@ The laws the gate obeys:
       blocks of b terms, or that takes the remainder of a variable by the
       length b of one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
-      (so r % b is r, at c = 0); and, only for programs
+      (so r % b is r, at c = 0); only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
-      times b plus its remainder (`_hypotheses`, `_block_lengths`,
-      `_remainder_lengths`, `_digit_bases`). A gradient
+      times b plus its remainder; only for programs that take the digit
+      (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); only for programs
+      that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
+      (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
+      `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
+      quotient by k is below a); and `cm_`, that the
+      product of two constants of the programs (a constant, or 1 / a
+      constant) is a third, where it is, in exact rational arithmetic
+      (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
+      `_nested_digits`, `constant_products`). A gradient
       claim (`gradproof`) also states `below_c_n`, that literal index c is
       inside an axis of literal size n, for the reads its programs make at a
       constant index (`_claim`).
@@ -76,6 +84,7 @@ three.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -83,6 +92,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
@@ -512,7 +522,42 @@ def _hypotheses(em, spec):
         size = f"n({_nat(em.sid[b])})"
         hyps.append((f"lo_{b}",
                      f"@r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> {{io(1n, r, {size}) == r : Nat}}"))
-    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
+    for name, a, b, product in constant_products(em):
+        # A product of two constants that is a third constant of the programs, in the reals:
+        # 0.5 * 0.5 is 0.25, 0.5 * (1 / 3) is 1 / 6. Constants are otherwise opaque. Stated
+        # only where the programs hold all three, and checked in exact rational arithmetic.
+        hyps.append((name, f"{{mul({em.e(a, '')}, {em.e(b, '')}) == {em.e(product, '')} : R}}"))
+    nested = sorted(_nested_digits(spec) | _nested_digits(em.cand))
+    for a, b in nested:
+        # Dividing by a and then by b is dividing by a * b. Stated only where an index takes
+        # the digit (k / a) % b: a dimension split over two mesh axes, read back as one.
+        if a * b in em.sid:
+            sa, sb, sab = (f"n({_nat(em.sid[v])})" for v in (a, b, a * b))
+            hyps.append((f"qq_{a}_{b}", f"@k: Nat -> {{io(0n, io(0n, k, {sa}), {sb}) == io(0n, k, {sab}) : Nat}}"))
+    if _nested_ops(spec) or _nested_ops(em.cand):
+        # An index that takes a remainder of a remainder or of a quotient, as a device's
+        # coordinate shifted along a mesh axis is read ((u + k) % n): facts of division by a
+        # positive size, for the sizes the programs divide by.
+        divisors, moduli_here = _divisors(spec) | _divisors(em.cand), _moduli(spec) | _moduli(em.cand)
+        for b in sorted(moduli_here):
+            if b not in em.sid:
+                continue
+            nb = f"n({_nat(em.sid[b])})"
+            hyps.append((f"mm_{b}", f"@x: Nat -> @y: Nat -> {{io(1n, Nat.add(io(1n, x, {nb}), y), {nb}) == "
+                                    f"io(1n, Nat.add(x, y), {nb}) : Nat}}"))
+            hyps.append((f"mp_{b}", f"@x: Nat -> {{io(1n, Nat.add(x, {nb}), {nb}) == io(1n, x, {nb}) : Nat}}"))
+            hyps.append((f"ml_{b}", f"@y: Nat -> {{Nat.is_lt(io(1n, y, {nb}), {nb}) == True{{}} : Bool}}"))
+        for k in sorted(divisors):
+            if k in em.sid:
+                nk = f"n({_nat(em.sid[k])})"
+                hyps.append((f"dz_{k}", f"@x: Nat -> {{Nat.is_lt(x, {nk}) == True{{}} : Bool}} -> "
+                                        f"{{io(0n, x, {nk}) == 0n : Nat}}"))
+            for a in sorted(em.sid):
+                if k in em.sid and a * k in em.sid and a > 1:
+                    na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
+                    hyps.append((f"dl_{k}_{a}", f"@v: Nat -> {{Nat.is_lt(v, {nak}) == True{{}} : Bool}} -> "
+                                                f"{{Nat.is_lt(io(0n, v, {nk}), {na}) == True{{}} : Bool}}"))
+    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand) | {v for pair in nested for v in pair}):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
         size = f"n({_nat(em.sid[b])})"
@@ -524,6 +569,54 @@ def _hypotheses(em, spec):
 SMALL = 64      # the largest literal whose value a claim states (`lit_`)
 
 
+def constant_value(x: Expr) -> Fraction | None:
+    """The exact real a constant atom stands for: a constant, or the reciprocal of a nonzero
+    constant. None for anything else."""
+    if isinstance(x, Const) and math.isfinite(x.value):
+        return Fraction(x.value)
+    if (isinstance(x, Fn) and x.name == "recip" and isinstance(x.a, Const) and math.isfinite(x.a.value)
+            and x.a.value != 0):
+        return 1 / Fraction(x.a.value)
+    return None
+
+
+def constant_name(em, a: Expr, b: Expr) -> str:
+    """The hypothesis that a * b is a constant of the programs (`constant_products`)."""
+    def key(x):
+        return f"c{em.cid[x.value]}" if isinstance(x, Const) else f"r{em.cid[x.a.value]}"
+    return f"cm_{key(a)}_{key(b)}"
+
+
+def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
+    """(name, a, b, c) for each two constant atoms a, b of the two programs whose product in
+    the reals is a third one, c (a constant, a reciprocal, or 1)."""
+    atoms: dict = {}
+
+    def visit(x):
+        if constant_value(x) is not None:
+            atoms[x] = constant_value(x)
+        for child in (getattr(x, "a", None), getattr(x, "b", None), getattr(x, "body", None),
+                      getattr(x, "init", None), getattr(x, "base", None), getattr(x, "step", None)):
+            if isinstance(child, Expr):
+                visit(child)
+
+    for d in em.spec.defs + em.cand.defs:
+        visit(d.body)
+    atoms = {x: v for x, v in atoms.items() if v not in (0, 1)}
+    by_value = {}
+    for x, v in sorted(atoms.items(), key=lambda kv: repr(kv[0])):
+        by_value.setdefault(v, x)
+    by_value.setdefault(Fraction(1), Const(1.0))
+    out = []
+    ordered = sorted(atoms, key=repr)
+    for i, a in enumerate(ordered):
+        for b in ordered[i:]:
+            c = by_value.get(atoms[a] * atoms[b])
+            if c is not None and c != a and c != b:
+                out.append((constant_name(em, a, b), a, b, c))
+    return out
+
+
 def _moduli(p: Program) -> set[int]:
     """The constants b > 1 by which `p` takes a remainder of an index."""
     found: set[int] = set()
@@ -532,6 +625,89 @@ def _moduli(p: Program) -> set[int]:
         if isinstance(i, IBin):
             if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
                 found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_ops(p: Program) -> bool:
+    """`p` takes a quotient or remainder of an index that holds a quotient or remainder, or a
+    remainder of a sum."""
+    found = []
+
+    def has(i) -> bool:
+        if isinstance(i, IBin):
+            return i.op in ("//", "%") or has(i.a) or has(i.b)
+        return False
+
+    def gi(i):
+        if isinstance(i, IBin):
+            # a quotient or remainder of one, or a remainder of a sum, (u + k) % n, which
+            # definitions read in one another nest
+            if i.op in ("//", "%") and has(i.a) or i.op == "%" and isinstance(i.a, IBin) and i.a.op == "+":
+                found.append(i)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    if found:
+        return True
+    # or a definition that takes one, read at an index that takes one: they nest once read
+    # in one another (a shard_map's definitions over devices, read at a device's digits)
+    taking = set()
+    for d in p.defs:
+        before = len(found)
+        core.map_index(d.body, lambda i: (found.append(i) if has(i) else None, i)[1])
+        if len(found) > before:
+            taking.add(d.name)
+
+    def reads(e):
+        hit = []
+        core.map_reads(e, lambda r: (hit.append(r) if r.tensor in taking and any(has(x) for x in r.idx) else None, r)[1],
+                       lambda i: i)
+        return hit
+
+    return any(reads(d.body) for d in p.defs)
+
+
+def _divisors(p: Program) -> set[int]:
+    """The constants b > 1 by which `p` takes a quotient of an index."""
+    found: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "//" and isinstance(i.b, IConst) and i.b.value > 1:
+                found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_digits(p: Program) -> set[tuple[int, int]]:
+    """The constants (a, b) such that `p` takes the digit (k / a) % b of an index."""
+    found: set[tuple[int, int]] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if (i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1 and isinstance(i.a, IBin)
+                    and i.a.op == "//" and isinstance(i.a.b, IConst) and i.a.b.value > 1):
+                found.add((i.a.b.value, i.b.value))
             gi(i.a), gi(i.b)
         elif isinstance(i, IRead):
             for x in i.idx:

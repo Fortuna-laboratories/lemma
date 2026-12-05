@@ -105,6 +105,8 @@ AGREE = {
                                    {"x": R(3, 10), "y": Ix(10, 3)}),
     "lookup with two indices": (lambda w, y, z: w[y, z], {"w": R(5, 6), "y": Ix(5, 3), "z": Ix(6, 3)}),
     "lookup at a computed index": (lambda w, y: w[y * 2 + 1], {"w": R(10, 3), "y": Ix(5, 4)}),
+    # lax.div and lax.rem (jnp // and % add sign corrections, which are not read)
+    "lookup at a quotient and a remainder": (lambda w, y: w[lax.div(y, 3), lax.rem(y, 3)], {"w": R(4, 3), "y": Ix(12, 5)}),
     "clip that never moves": (lambda w, y: w[jnp.clip(y, 0, 9)], {"w": R(10, 2), "y": Ix(10, 3)}),
     "dynamic slice": (lambda x, p: lax.dynamic_slice(x, (p[0], 0), (2, 4)), {"x": R(6, 4), "p": Ix(5, 1)}),
     "dynamic row": (lambda x, p: x[p[0]] * 2.0, {"x": R(6, 4), "p": Ix(6, 1)}),
