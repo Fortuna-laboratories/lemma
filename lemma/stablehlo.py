@@ -543,8 +543,6 @@ class _Reader:
         ir, stablehlo, _, _, sdy = _mlir()
         if self.mesh is not None:
             raise Reject("a shard_map inside a shard_map")
-        if self.inline:
-            raise Reject("a shard_map inside a loop")
         ins = list(sdy.TensorShardingPerValueAttr(op.attributes["in_shardings"]).shardings)
         outs = list(sdy.TensorShardingPerValueAttr(op.attributes["out_shardings"]).shardings)
         manual = [str(a) for a in sdy.ManualAxesAttr(op.attributes["manual_axes"])]
@@ -665,7 +663,7 @@ class _Reader:
         other coordinates are left unknown, and the element may not depend on them."""
         sizes, coords, local = dict(mesh), {}, []
         for i, axes, n in zip(idx, dims, v.shape):
-            if not axes:
+            if math.prod(sizes[a] for a in axes) == 1:       # not split (axes of one device)
                 local.append(i)
                 continue
             coords.update(_digits(IBin("//", i, IConst(n)), axes, sizes))
@@ -1434,8 +1432,6 @@ class _Reader:
         variable v0 is t in every definition the loop makes."""
         if self.inline:
             raise Reject("a loop inside a loop")
-        if self.mesh is not None:
-            raise Reject("a loop inside a shard_map body")
         cond, body = op.regions[0].blocks[0], op.regions[1].blocks[0]
         ret = list(body.operations)[-1].operation
         roles = []
@@ -1475,7 +1471,51 @@ class _Reader:
         if n == 0:
             return list(args)
         t = IVar("v0")
+        # In a shard_map body every device runs the loop on its own values: a recurrence has
+        # this device's coordinates as axes after the iteration, as a definition there does
+        # before its own (`define_on_devices`).
+        here = [] if self.mesh is None else [(f"u{k}", n_) for k, (_, n_) in enumerate(self.mesh) if n_ > 1]
         names = {p: self.fresh("s") for p, role in enumerate(roles) if role == "numbers"}
+        if here:
+            # read once with every coordinate, to see which ones the recurrences vary along
+            # (their own rows aside); then again with those
+            steps = self.loop_body(op, args, roles, names, body, env, n, t, tuple(IVar(u) for u, _ in here))[1]
+            used = set()
+            for p, e in steps.items():
+                own = core.map_reads(e, lambda r: Const(0.0) if r.tensor == names[p] else r, lambda i: i)
+                rest = tuple(IVar(f"v{k}") for k in range(1, len(args[p].shape) + 1))
+                used |= {u for u, _ in here if _mentions(own, u) or _mentions(args[p].at(rest), u)}
+            here = [(u, n_) for u, n_ in here if u in used]
+        dev = tuple(IVar(u) for u, _ in here)
+        rows, steps, stacks = self.loop_body(op, args, roles, names, body, env, n, t, dev)
+        stack_names = {names[p] for p in stacks}
+        results = []
+        for p, (a, role) in enumerate(zip(args, roles)):
+            if role == "same":
+                results.append(a)
+            elif role == "counter":
+                results.append(_int_splat((), a.lo + n))
+            elif p in steps:
+                s = names[p]
+                vars_ = tuple(f"v{k}" for k in range(len(a.shape) + 1))
+                rest = tuple(IVar(v) for v in vars_[1:])
+                step = _previous(steps[p], s, {q: names[q] for q in steps}, stack_names)
+                self.defs.append(Def(s, (vars_[0], *(u for u, _ in here), *vars_[1:]),
+                                     (n + 1, *(m for _, m in here), *a.shape), Scan(a.at(rest), step)))
+                results.append(_Real(a.shape, lambda idx, s=s: Read(s, (IConst(n), *dev, *idx))))
+            else:
+                results.append(None)
+        for p in stacks:
+            name = self.outputs.pop(op.results[p], None)
+            results[p] = self.define(args[p].shape, rows[p], name)
+        for p in steps:
+            if op.results[p] in self.outputs:
+                results[p] = self.result_copy(op.results[p], results[p])
+        return results
+
+    def loop_body(self, op, args, roles, names, body, env, n, t, dev):
+        """The loop's body read for iteration t: (the row each stack gets, the step of each
+        recurrence, the stacks)."""
         inner = []
         for p, (a, role) in enumerate(zip(args, roles)):
             if role == "same":
@@ -1484,7 +1524,7 @@ class _Reader:
                 inner.append(_Int((), lambda idx, c=a.lo: iadd(t, IConst(c)), a.lo, a.lo + n - 1))
             else:
                 # row t of the recurrence, the value on entry to this iteration
-                inner.append(_Slot(a.shape, lambda idx, s=names[p]: Read(s, (t, *idx)), slot=(id(op), p)))
+                inner.append(_Slot(a.shape, lambda idx, s=names[p]: Read(s, (t, *dev, *idx)), slot=(id(op), p)))
         self.inline += 1
         try:
             out = self.block(body, inner, env)
@@ -1505,29 +1545,7 @@ class _Reader:
                 stacks -= demoted
         finally:
             self.inline -= 1
-        stack_names = {names[p] for p in stacks}
-        results = []
-        for p, (a, role) in enumerate(zip(args, roles)):
-            if role == "same":
-                results.append(a)
-            elif role == "counter":
-                results.append(_int_splat((), a.lo + n))
-            elif p in steps:
-                s = names[p]
-                vars_ = tuple(f"v{k}" for k in range(len(a.shape) + 1))
-                rest = tuple(IVar(v) for v in vars_[1:])
-                step = _previous(steps[p], s, {q: names[q] for q in steps}, stack_names)
-                self.defs.append(Def(s, vars_, (n + 1,) + a.shape, Scan(a.at(rest), step)))
-                results.append(_Real(a.shape, lambda idx, s=s: Read(s, (IConst(n), *idx))))
-            else:
-                results.append(None)
-        for p in stacks:
-            name = self.outputs.pop(op.results[p], None)
-            results[p] = self.define(args[p].shape, rows[p], name)
-        for p in steps:
-            if op.results[p] in self.outputs:
-                results[p] = self.result_copy(op.results[p], results[p])
-        return results
+        return rows, steps, stacks
 
     def stack_row(self, stack, write, n):
         """What iteration v0 writes into row v0 of a stack, as a function of the stack's index,

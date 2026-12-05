@@ -27,7 +27,7 @@ import lemma as lm  # noqa: E402
 from lemma import compiler, core, stablehlo, verify, xla  # noqa: E402
 
 from conftest import HAVE_BEND  # noqa: E402
-from sharding_specs import SPECS  # noqa: E402
+from sharding_specs import LOOPS, SPECS  # noqa: E402
 
 needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
 CASES = Path(__file__).with_name("sharding_cases.py")
@@ -68,14 +68,14 @@ NAMES = [
     "variance/psum_over_model", "embedding/ids_over_six", "embedding/table_columns", "attention/queries_over_data",
     "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
     "elementwise/axis_index_blocks", "elementwise/ppermute_there_and_back", "matmul/all_to_all",
-    "layer/loop_in_body", "layer/shard_map_in_loop"]
+    "scan_layer/shard_map_in_scan", "scan_layer/scan_in_shard_map"]
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
     each JAX argument is."""
     fn = SPECS[c["spec"]]
     arrays = [np.asarray(v, dtype=k) for v, k in zip(c["inputs"], c["kinds"])]
-    traced = lm.compile(fn, loops=False, model="test/model", effort="high")
+    traced = lm.compile(fn, loops=c["spec"] in LOOPS, model="test/model", effort="high")
     traced(*map(lm.tensor, arrays))
     spec = traced.last.ir
     params = [compiler._ident(p) for p in inspect.signature(fn).parameters]
@@ -91,8 +91,14 @@ def test_every_case_is_listed(cases):
 # The programs that compute other numbers than their Lemma function on the 2 x 3 mesh: the
 # refused ones, and two the reader does not read.
 WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
-# Not read whatever they compute: loops around or inside a shard_map body.
-UNSUPPORTED = {"layer/loop_in_body", "layer/shard_map_in_loop"}
+# Not read whatever they compute (none at present).
+UNSUPPORTED: set = set()
+# Read correctly and right, not proved yet, on a mesh where the axis splits the value: a scan
+# inside a shard_map body carries each device's block, a recurrence over (step, device,
+# column), and Bend pairs a recurrence only with one of the spec's of the same shape (step,
+# column).
+FALSE_NEGATIVES = {"scan_layer/scan_in_shard_map": "a recurrence over (step, device, column), the spec's over "
+                                                   "(step, column)"}
 
 
 @needs_bend
@@ -120,6 +126,10 @@ def test_proved_exactly_when_right(tmp_path_factory, mesh, name):
     data = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
     got = core.run(program, data)[program.outputs[0]]
     np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
+    if right and name in FALSE_NEGATIVES and int(mesh.split(",")[1]) > 1:
+        with pytest.raises(verify.Rejected):
+            xla._check_text(spec, c["text"], params, name)
+        pytest.xfail(FALSE_NEGATIVES[name])
     if right:
         xla._check_text(spec, c["text"], params, name)
     else:
@@ -142,10 +152,6 @@ def test_refusals_say_why(cases):
         xla.read_reference(cases["matmul/missing_psum"]["text"])
     with pytest.raises(stablehlo.Reject, match="along mesh axis 'model'"):
         xla.read_reference(cases["matmul/psum_over_wrong_axis"]["text"])
-    with pytest.raises(stablehlo.Reject, match="a loop inside a shard_map body"):
-        xla.read_reference(cases["layer/loop_in_body"]["text"])
-    with pytest.raises(stablehlo.Reject, match="a shard_map inside a loop"):
-        xla.read_reference(cases["layer/shard_map_in_loop"]["text"])
 
 
 def test_collective_outside_shard_map_is_refused():

@@ -70,4 +70,15 @@ def attention(q, kt, v):
     return F.softmax(q @ kt) @ v
 
 
+def scan_layer(x, w, state):
+    """A layer applied along the rows, carrying a state: Lemma keeps the loop (induction)."""
+    outputs = []
+    for row in x:
+        state = 0.5 * state + (row @ w).relu()
+        outputs.append(state)
+    return tuple(outputs)
+
+
+LOOPS = {"scan_layer"}          # traced keeping their loops
+
 SPECS = {name: fn for name, fn in dict(globals()).items() if callable(fn) and getattr(fn, "__module__", None) == __name__}

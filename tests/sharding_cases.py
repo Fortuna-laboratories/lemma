@@ -268,25 +268,34 @@ def rows_to_columns(x, w):
 
 case("matmul/all_to_all", "matmul", smap(rows_to_columns, (P(None, "model"), P()), P("model", None)), (SIX, w))
 
-# -- not read ---------------------------------------------------------------------------------
-
 case("elementwise/ppermute", "elementwise",
      smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % M) for j in range(M)]), (BOTH, BOTH), BOTH),
      (x, y), expect="refused")
 case("layer/some_axes_manual", "layer",
      shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w))
-case("layer/loop_in_body", "layer",
-     smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // A, H), jnp.float32)),
-          (ROWS, P()), ROWS, check=False), (x, w), expect="unread")
+
+# -- loops ------------------------------------------------------------------------------------
+
+state = real(H)
 
 
+def scan_outside(x, w, state):
+    """lax.scan over the rows, a shard_map in each step: w's columns and the state over 'model'."""
+    step = smap(lambda s, row, w: 0.5 * s + relu(row @ w), (P("model"), P(), COLS), P("model"))
+    return lax.scan(lambda s, row: (step(s, row, w),) * 2, state, x)[1]
 
-def shard_map_in_loop(x, w):
-    step = smap(layer, (ROWS, P()), ROWS)
-    return lax.fori_loop(0, 1, lambda i, a: a + step(x, w), jnp.zeros((B, H), jnp.float32))
+
+case("scan_layer/shard_map_in_scan", "scan_layer", scan_outside, (x, w, state))
 
 
-case("layer/shard_map_in_loop", "layer", shard_map_in_loop, (x, w), expect="unread")
+def scan_inside(x, w, state):
+    """The same scan inside one shard_map body."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(row @ w),) * 2, state, x)[1]
+    return smap(body, (P(), COLS, P("model")), P(None, "model"))(x, w, state)
+
+
+case("scan_layer/scan_in_shard_map", "scan_layer", scan_inside, (x, w, state))
 
 
 def main(path):
