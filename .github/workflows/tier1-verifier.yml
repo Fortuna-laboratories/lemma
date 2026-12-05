@@ -5,6 +5,8 @@ on:
     branches: [main]
   # Run the CPU test suite on any branch by hand (Actions tab, or `gh workflow run`).
   workflow_dispatch:
+  push:
+    branches: [claude/project-thread-dbq0gl]  # TEMP trial
 
 permissions:
   contents: read
