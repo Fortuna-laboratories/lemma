@@ -50,8 +50,9 @@ def smap(f, in_specs, out_specs, check=True):
 CASES = {}
 
 
-def case(name, ref, fn, args, expect="proved", explicit=False):
-    CASES[name] = dict(ref=ref, fn=fn, args=args, expect=expect, explicit=explicit)
+def case(name, ref, fn, args, expect="proved", explicit=False, bounds=None):
+    """`bounds`: the bound of each int32 argument, by position (`arg1`)."""
+    CASES[name] = dict(ref=ref, fn=fn, args=args, expect=expect, explicit=explicit, bounds=bounds or {})
 
 
 # -- sharding annotations: the math is the single-device math --------------------------------
@@ -191,7 +192,60 @@ def embed_sharded(table, ids):
 
 
 case("embedding_rows", embed, smap(embed_sharded, (P(), P(("data", "model"))), P(("data", "model"), None)),
-     (table, ids))
+     (table, ids), bounds={"arg1": V})
+
+
+def window(x, starts):
+    """A window of x at a start each device reads from its block of an index input, summed
+    over the devices: the start differs from device to device."""
+    return x[jnp.arange(6)[:, None], starts[:, None] + jnp.arange(3)].sum(0)
+
+
+def window_sharded(x, starts):
+    piece = lax.dynamic_slice_in_dim(x[0], starts[0], 3)
+    return lax.psum(piece, ("data", "model"))
+
+
+case("psum_of_device_windows", window, smap(window_sharded, (P(("data", "model"), None), P(("data", "model"))), P()),
+     (SIX, np.array([0, 3, 1, 2, 3, 0], np.int32)), bounds={"arg1": 4})
+
+
+def product_and_layer(x, w):
+    return x @ w, layer(x, w)
+
+
+def two_results(x, w):
+    """Two results of one shard_map, both after the same psum."""
+    y = lax.psum(x @ w, "model")
+    return y, jnp.maximum(y, 0.0)
+
+
+case("two_results", product_and_layer, smap(two_results, (P("data", "model"), P("model", None)),
+                                            (P("data", None), P("data", None))), (x, w))
+
+
+def partial(x, w):
+    return layer(x, w)
+
+
+case("some_axes_manual", layer, shard_map(partial, mesh=MESH, in_specs=(P("data", None), P()), out_specs=P("data", None),
+                                          axis_names={"data"}), (x, w), expect="unread")
+
+
+def looped(x, w):
+    return lax.fori_loop(0, 2, lambda i, y: y + layer(x, w), jnp.zeros((B // 2, H), jnp.float32))
+
+
+case("loop_in_body", lambda x, w: 2 * layer(x, w), smap(looped, (P("data", None), P()), P("data", None), check=False), (x, w),
+     expect="unread")
+
+
+def loop_around(x, w):
+    step = smap(lambda x, w: layer(x, w), (P("data", None), P()), P("data", None))
+    return lax.fori_loop(0, 2, lambda i, y: y + step(x, w), jnp.zeros((B, H), jnp.float32))
+
+
+case("shard_map_in_loop", lambda x, w: 2 * layer(x, w), loop_around, (x, w), expect="unread")
 
 
 def forgot_psum(x, w):
@@ -230,10 +284,11 @@ def main(path):
                     text, result = fn.lower(*args).as_text(), fn(*args)
             else:
                 text, result = fn.lower(*c["args"]).as_text(), fn(*c["args"])
-        out[name] = dict(text=text, ref_text=ref_text, expect=c["expect"],
+        out[name] = dict(text=text, ref_text=ref_text, expect=c["expect"], bounds=c["bounds"],
                          inputs=[np.asarray(a).tolist() for a in c["args"]],
                          kinds=[str(np.asarray(a).dtype) for a in c["args"]],
-                         result=np.asarray(result).tolist(), ref_result=np.asarray(ref(*c["args"])).tolist())
+                         result=[np.asarray(r).tolist() for r in jax.tree_util.tree_leaves(result)],
+                         ref_result=[np.asarray(r).tolist() for r in jax.tree_util.tree_leaves(ref(*c["args"]))])
     with open(path, "w") as f:
         json.dump(out, f)
 

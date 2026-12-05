@@ -22,7 +22,6 @@ from conftest import HAVE_BEND  # noqa: E402
 
 needs_bend = pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed")
 CASES = Path(__file__).with_name("sharding_cases.py")
-BOUNDS = {"arg1": 10}       # the token ids of embedding_rows are below 10
 
 
 @pytest.fixture(scope="module")
@@ -34,7 +33,8 @@ def cases(tmp_path_factory):
 
 NAMES = ["jit_shardings", "with_sharding_constraint", "explicit_reshard", "megatron_mlp", "psum_contraction",
          "all_gather_weights", "fsdp_two_axes", "reduce_scatter_two_axes", "reduce_scatter_axes_swapped", "pmax",
-         "data_parallel_sum", "loss_over_both_axes", "data_parallel_mean", "psum_where_pmean", "embedding_rows", "missing_psum", "psum_wrong_axis", "ppermute"]
+         "data_parallel_sum", "loss_over_both_axes", "data_parallel_mean", "psum_where_pmean", "embedding_rows", "psum_of_device_windows", "two_results", "missing_psum", "psum_wrong_axis", "ppermute", "some_axes_manual", "loop_in_body",
+         "shard_map_in_loop"]
 
 
 def test_every_case_is_listed(cases):
@@ -42,19 +42,21 @@ def test_every_case_is_listed(cases):
 
 
 @pytest.mark.parametrize("name", [n for n in NAMES if n not in ("reduce_scatter_axes_swapped", "psum_where_pmean",
-                                                                 "missing_psum", "psum_wrong_axis", "ppermute")])
+                                                                 "missing_psum", "psum_wrong_axis", "ppermute",
+                                                                 "loop_in_body", "shard_map_in_loop")])
 def test_cases_compute_their_reference(cases, name):
     """The cases themselves: on six devices XLA gives what the reference gives on one (the
     wrong ones excepted, which give other numbers)."""
     c = cases[name]
-    np.testing.assert_allclose(c["result"], c["ref_result"], rtol=1e-5, atol=1e-5)
+    for got, want in zip(c["result"], c["ref_result"], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("name", ["reduce_scatter_axes_swapped", "psum_where_pmean", "missing_psum",
                                   "psum_wrong_axis"])
 def test_wrong_cases_are_wrong(cases, name):
     c = cases[name]
-    assert not np.allclose(c["result"], c["ref_result"], rtol=1e-3, atol=1e-3)
+    assert not np.allclose(c["result"][0], c["ref_result"][0], rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -62,12 +64,13 @@ def test_reading_gives_what_xla_gives(cases, name):
     c = cases[name]
     if c["expect"] == "unread":
         with pytest.raises(stablehlo.Reject):
-            xla.read_reference(c["text"], BOUNDS)
+            xla.read_reference(c["text"], c["bounds"])
         return
-    program, params = xla.read_reference(c["text"], BOUNDS)
+    program, params = xla.read_reference(c["text"], c["bounds"])
     inputs = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
-    got = core.run(program, inputs)[program.outputs[0]]
-    np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
+    got = core.run(program, inputs)
+    for name, want in zip(program.outputs, c["result"], strict=True):
+        np.testing.assert_allclose(got[name], np.asarray(want, np.float32), rtol=1e-5, atol=1e-5)
 
 
 # Read correctly (the reading gives XLA's numbers) and true, but not proved yet. Bend has no
@@ -87,10 +90,10 @@ FALSE_NEGATIVES = {"pmax": "a maximum split over devices", "reduce_scatter_two_a
 def test_proved_equal_to_one_device(cases, name):
     c = cases[name]
     if c["expect"] == "proved":
-        xla.prove_texts(c["ref_text"], c["text"], BOUNDS)
+        xla.prove_texts(c["ref_text"], c["text"], c["bounds"])
     else:
         with pytest.raises(verify.Rejected):
-            xla.prove_texts(c["ref_text"], c["text"], BOUNDS)
+            xla.prove_texts(c["ref_text"], c["text"], c["bounds"])
 
 
 def test_annotations_leave_the_math(cases):
@@ -109,6 +112,12 @@ def test_refusals_say_why(cases):
         xla.read_reference(cases["psum_wrong_axis"]["text"])
     with pytest.raises(stablehlo.Reject, match="collective_permute is not read"):
         xla.read_reference(cases["ppermute"]["text"])
+    with pytest.raises(stablehlo.Reject, match="some of the mesh's axes"):
+        xla.read_reference(cases["some_axes_manual"]["text"])
+    with pytest.raises(stablehlo.Reject, match="a loop inside a shard_map body"):
+        xla.read_reference(cases["loop_in_body"]["text"])
+    with pytest.raises(stablehlo.Reject, match="a shard_map inside a loop"):
+        xla.read_reference(cases["shard_map_in_loop"]["text"])
 
 
 def test_collective_outside_shard_map_is_refused():

@@ -31,7 +31,7 @@ two indices (`one_hot`), which the calculus has (`Select`).
     control    func.call (inlined), while (a counted loop: see `_Reader.loop`)
     devices    sdy.mesh, sdy.sharding_constraint (the identity), sdy.manual_computation
                (shard_map: see `_Reader.manual`), all_reduce (add, or maximum), all_gather,
-               reduce_scatter (add, or maximum), over mesh axes, inside shard_map only
+               reduce_scatter (add), over mesh axes, inside shard_map only
 
 Sharding annotations (`sdy.sharding` on arguments and results, `sdy.sharding_constraint`)
 say where XLA's partitioner is to put each block of a value, and nothing about its value:
@@ -276,11 +276,11 @@ class _Reader:
         self.inline = 0          # inside a loop body: values are expressions, not definitions
         self.depth = 0
         self.outputs: dict = {}  # MLIR value -> the output name its definition takes
-        # Inside a shard_map body (sdy.manual_computation): the mesh, ((axis, size), ...), and
-        # the device the body is read on, {axis: coordinate}. Every value there is a function
-        # of the device as well as of its index, and is read at self.device when it is used.
+        # Inside a shard_map body (sdy.manual_computation): the mesh, ((axis, size), ...). The
+        # body is read once, for the device whose coordinate along the k-th mesh axis is the
+        # index variable u<k>; a value there is an expression in those variables, and the
+        # value on another device is that expression with other coordinates put in (`on`).
         self.mesh: tuple | None = None
-        self.device: dict | None = None
 
     # -- names and definitions --------------------------------------------------------------
 
@@ -301,7 +301,7 @@ class _Reader:
         if self.inline:
             return _Real(shape, at)
         vars_ = tuple(f"v{k}" for k in range(len(shape)))
-        if self.device is not None:
+        if self.mesh is not None:
             return self.define_on_devices(shape, at, vars_, name)
         body = at(tuple(IVar(v) for v in vars_))
         name = name or self.fresh()
@@ -312,19 +312,21 @@ class _Reader:
         """A definition inside a shard_map body: its leading axes are the coordinates of the
         device, `name[u0, ..., v0, ...]`, for each mesh axis the value varies along (the
         others are left out: the value is the same on every device along them)."""
-        coords = {a: IVar(f"u{k}") for k, (a, _) in enumerate(self.mesh)}
-        here = self.device
-        self.device = coords
-        try:
-            body = at(tuple(IVar(v) for v in vars_))
-        finally:
-            self.device = here
-        kept = [k for k, (a, _) in enumerate(self.mesh) if _mentions(body, f"u{k}")]
+        body = at(tuple(IVar(v) for v in vars_))
+        kept = tuple(f"u{k}" for k in range(len(self.mesh)) if _mentions(body, f"u{k}"))
         name = name or self.fresh()
-        self.defs.append(Def(name, tuple(f"u{k}" for k in kept) + vars_,
-                             tuple(self.mesh[k][1] for k in kept) + tuple(shape), body))
-        axes = [self.mesh[k][0] for k in kept]
-        return _Real(shape, lambda idx: Read(name, tuple(self.device[a] for a in axes) + tuple(idx)))
+        self.defs.append(Def(name, kept + vars_, tuple(self.mesh[int(u[1:])][1] for u in kept) + tuple(shape), body))
+        return _Real(shape, lambda idx: Read(name, tuple(IVar(u) for u in kept) + tuple(idx)))
+
+    def on(self, v: _Real, idx, coords: dict) -> Expr:
+        """Element idx of v on the device whose coordinates along some mesh axes are `coords`
+        ({axis: index}) and along the others are this device's. The index may itself depend
+        on this device, so v is read at fresh variables first, its coordinates replaced, and
+        then the index put in."""
+        ps = [self.var() for _ in idx]
+        e = v.at(tuple(IVar(p) for p in ps))
+        e = core.subst(e, {_u(self.mesh, a): c for a, c in coords.items()})
+        return core.subst(e, dict(zip(ps, idx)))
 
     # -- the program ------------------------------------------------------------------------
 
@@ -521,14 +523,20 @@ class _Reader:
         the same on every device along that axis (shard_map's check_vma checks it, and can be
         turned off): it is read only where the value does not depend on that axis."""
         ir, stablehlo, _, _, sdy = _mlir()
-        if self.device is not None:
+        if self.mesh is not None:
             raise Reject("a shard_map inside a shard_map")
+        if self.inline:
+            raise Reject("a shard_map inside a loop")
         ins = list(sdy.TensorShardingPerValueAttr(op.attributes["in_shardings"]).shardings)
         outs = list(sdy.TensorShardingPerValueAttr(op.attributes["out_shardings"]).shardings)
         manual = [str(a) for a in sdy.ManualAxesAttr(op.attributes["manual_axes"])]
         body = op.regions[0].blocks[0]
-        if len(ins) != len(args) or len(body.arguments) != len(args) or len(outs) != len(op.results):
+        if len(ins) != len(args) or len(body.arguments) != len(args) or len(outs) != len(op.results) or not outs:
             raise Reject("sdy.manual_computation: a sharding for each argument and each result")
+        ref = sdy.TensorShardingAttr(outs[0]).mesh_or_ref
+        if isinstance(ref, ir.FlatSymbolRefAttr) and ref.value in self.meshes and \
+                sorted(manual) != sorted(a for a, _ in self.meshes[ref.value]):
+            raise Reject("a shard_map over some of the mesh's axes only: every axis is to be manual")
         meshes, inner = set(), []
         for x, s, b in zip(args, ins, body.arguments):
             mesh, dims = _sharding(s, self.meshes, len(x.shape), manual=True)
@@ -538,8 +546,9 @@ class _Reader:
             local = _block_shape(x.shape, dims, dict(mesh))
             if local != _type(b.type)[1]:
                 raise Reject(f"shard_map: a block of {list(local)} where the body takes {b.type}")
-            inner.append(_remap(x, local, lambda idx, dims=dims, local=local, mesh=dict(mesh): tuple(
-                iadd(imul(_linear(axes, self.device, mesh), IConst(n)), i) if axes else i
+            here = _coords(mesh)
+            inner.append(_remap(x, local, lambda idx, dims=dims, local=local, here=here, sizes=dict(mesh): tuple(
+                iadd(imul(_linear(axes, here, sizes), IConst(n)), i) if axes else i
                 for i, axes, n in zip(idx, dims, local))))
         out_dims = []
         for r, s in zip(op.results, outs):
@@ -551,11 +560,11 @@ class _Reader:
         mesh = meshes.pop()
         if sorted(manual) != sorted(a for a, _ in mesh):
             raise Reject("a shard_map over some of the mesh's axes only: every axis is to be manual")
-        self.mesh, self.device = mesh, {a: IVar(f"u{k}") for k, (a, _) in enumerate(mesh)}
+        self.mesh = mesh
         try:
             values = self.block(body, inner, {})
         finally:
-            self.mesh, self.device = None, None
+            self.mesh = None
         sizes = dict(mesh)
         results = []
         for r, v, dims in zip(op.results, values, out_dims):
@@ -565,14 +574,14 @@ class _Reader:
             if _block_shape(shape, dims, sizes) != v.shape:
                 raise Reject(f"shard_map: the body returns {list(v.shape)}, a block of {r.type} is not that")
             name = self.outputs.pop(_key(r), None)
-            results.append(self.define(shape, lambda idx, v=v, dims=dims: self.assemble(v, dims, sizes, idx), name))
+            results.append(self.define(shape, lambda idx, v=v, dims=dims: self.assemble(v, dims, mesh, idx), name))
         return results
 
-    def assemble(self, v: _Real, dims, sizes: dict, idx) -> Expr:
+    def assemble(self, v: _Real, dims, mesh, idx) -> Expr:
         """Element idx of a shard_map result: element idx % block of the block on the
         device idx // block gives, for the device coordinates the result's sharding fixes. The
         other coordinates are left unknown, and the element may not depend on them."""
-        coords, local = {}, []
+        sizes, coords, local = dict(mesh), {}, []
         for i, axes, n in zip(idx, dims, v.shape):
             if not axes:
                 local.append(i)
@@ -581,11 +590,7 @@ class _Reader:
             local.append(IBin("%", i, IConst(n)))
         unknown = {a: self.var() for a in sizes if a not in coords}
         coords.update({a: IVar(u) for a, u in unknown.items()})
-        self.device = coords
-        try:
-            e = v.at(tuple(local))
-        finally:
-            self.device = None
+        e = core.subst(v.at(tuple(local)), {_u(mesh, a): c for a, c in coords.items()})
         for a, u in unknown.items():
             if _mentions(e, u):
                 raise Reject(f"a shard_map result is declared the same on every device along mesh axis "
@@ -603,7 +608,7 @@ class _Reader:
             reduce_scatter  the sum over the group, cut into blocks along a dimension: device k
                             of the group gets block k"""
         ir, stablehlo = _mlir()[:2]
-        if self.device is None:
+        if self.mesh is None:
             raise Reject(f"{name} outside a shard_map body")
         try:
             groups = stablehlo.ReplicaGroupMeshAxesAttr(op.attributes["replica_groups"])
@@ -620,23 +625,20 @@ class _Reader:
         sizes = dict(self.mesh)
         if not axes or len(set(axes)) != len(axes) or any(a not in sizes for a in axes):
             raise Reject(f"{name} over mesh axes {axes}")
-        if any(not isinstance(v, _Real) for v in args):
-            raise Reject(f"{name} of indices or conditions: only FP32 numbers are read")
+        if len(args) != 1 or not isinstance(args[0], _Real):
+            raise Reject(f"{name} of several tensors at once, or of indices or conditions: one tensor of "
+                         "FP32 numbers is read")
         shapes = [_type(r.type)[1] for r in op.results]
         n = math.prod(sizes[a] for a in axes)
         combiner = None if name == "stablehlo.all_gather" else _combiner(op.regions[0])
-        if combiner not in (None, "stablehlo.add", "stablehlo.maximum"):
-            raise Reject(f"{name} with {combiner}: only sums and maxima are read")
+        if combiner not in (None, "stablehlo.add", "stablehlo.maximum") or (
+                name == "stablehlo.reduce_scatter" and combiner != "stablehlo.add"):
+            raise Reject(f"{name} with {combiner}: all_reduce sums or takes maxima, reduce_scatter sums")
 
         def over_group(v, idx):
             """v at idx on every device of this one's group, summed (or the maximum)."""
             rs = {a: self.var() for a in axes}
-            here = self.device
-            self.device = {**here, **{a: IVar(r) for a, r in rs.items()}}
-            try:
-                e = v.at(idx)
-            finally:
-                self.device = here
+            e = self.on(v, idx, {a: IVar(r) for a, r in rs.items()})
             for a in reversed(axes):
                 if combiner == "stablehlo.add":
                     e = Sum(rs[a], sizes[a], e)
@@ -661,19 +663,15 @@ class _Reader:
 
                 def at(idx, v=v):
                     m = v.shape[d]
-                    here = self.device
-                    self.device = {**here, **_digits(IBin("//", idx[d], IConst(m)), axes, sizes)}
-                    try:
-                        return v.at(tuple(IBin("%", i, IConst(m)) if k == d else i for k, i in enumerate(idx)))
-                    finally:
-                        self.device = here
+                    return self.on(v, tuple(IBin("%", i, IConst(m)) if k == d else i for k, i in enumerate(idx)),
+                                   _digits(IBin("//", idx[d], IConst(m)), axes, sizes))
                 out.append(_Real(shape, at))
             else:
                 if v.shape[d] != n * shape[d]:
                     raise Reject("reduce_scatter: result shape")
 
                 def at(idx, v=v, m=shape[d]):
-                    start = imul(_linear(axes, self.device, sizes), IConst(m))
+                    start = imul(_linear(axes, _coords(self.mesh), sizes), IConst(m))
                     return over_group(v, tuple(iadd(start, i) if k == d else i for k, i in enumerate(idx)))
                 out.append(self.define(shape, at))
         return out
@@ -1318,7 +1316,7 @@ class _Reader:
         variable v0 is t in every definition the loop makes."""
         if self.inline:
             raise Reject("a loop inside a loop")
-        if self.device is not None:
+        if self.mesh is not None:
             raise Reject("a loop inside a shard_map body")
         cond, body = op.regions[0].blocks[0], op.regions[1].blocks[0]
         ret = list(body.operations)[-1].operation
@@ -1499,6 +1497,16 @@ def _block_shape(shape, dims, sizes: dict) -> tuple:
             raise Reject(f"a dimension of {n} split over {k} devices")
         out.append(n // k)
     return tuple(out)
+
+
+def _u(mesh, axis) -> str:
+    """The index variable that is a device's coordinate along a mesh axis, in a shard_map body."""
+    return f"u{[a for a, _ in mesh].index(axis)}"
+
+
+def _coords(mesh) -> dict:
+    """This device's coordinates: {axis: its variable}."""
+    return {a: IVar(_u(mesh, a)) for a, _ in mesh}
 
 
 def _linear(axes, device: dict, sizes: dict) -> IExpr:

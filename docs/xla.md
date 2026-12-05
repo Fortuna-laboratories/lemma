@@ -185,12 +185,12 @@ lemma python examples/sharding/one_device.py python examples/sharding/megatron.p
 ```
 
 proves a Megatron-style MLP on a 2 x 3 mesh of virtual CPU devices (batch over `data`, hidden
-layer over `model`, one psum) equal to the one-device MLP. tests/test_sharding.py reads 18
+layer over `model`, one psum) equal to the one-device MLP. tests/test_sharding.py reads 23
 programs on six devices and checks every reading against what XLA computes on them.
 
 Not read yet: `ppermute` (collective_permute), `axis_index` (partition_id), `all_to_all`, a
-shard_map over some of the mesh's axes, loops inside a shard_map body, parts of a mesh axis,
-unreduced (partial-sum) shardings. Read but not proved yet (gaps in the proof search): a
+shard_map over some of the mesh's axes, a loop inside a shard_map body or a shard_map inside a
+loop, parts of a mesh axis, unreduced (partial-sum) shardings. Read but not proved yet (gaps in the proof search): a
 `pmax` against a maximum, a reduce_scatter over two axes, a psum over two axes between local
 sums, and a mean of means (`0.5 * sum(0.5 * ...)` against `0.25 * sum(...)`: Bend's
 constants are opaque). `xla.compile_text` runs on one device: an annotated module runs there,
@@ -199,7 +199,7 @@ done here.
 
 ## What is trusted
 
-- **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any
+- **The reader** (`lemma/stablehlo.py`, about 1,300 lines of code, 230 of them for several devices). It is a whitelist: any
   operation, attribute or element type it does not list is refused, with the reason.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
