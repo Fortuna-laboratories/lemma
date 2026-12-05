@@ -75,7 +75,12 @@ class _Normalizer:
         if isinstance(x, core.Fn):
             a, p = self.norm(x.a, axes)
             code = em.operation(x, "{}")
-            return core.Fn(x.name, a), self.cong(lambda u: code.format(u), x.a, a, p)
+            y, p = core.Fn(x.name, a), self.cong(lambda u: code.format(u), x.a, a, p)
+            if x.name == "recip" and (self.linear or self.expand):
+                z, pz = self.unshift(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
+            return y, p
         if isinstance(x, core.Neg):
             a, p = self.norm(x.a, axes)
             y = core.Neg(a)
@@ -330,6 +335,67 @@ class _Normalizer:
         y, py = self.norm(after, axes)
         return y, self.trans(x, after, y, p, py)
 
+    def unshift(self, x, axes):
+        """`x` is 1 / y, y in normal form. 1 / exp(k) is exp(-k) (`Lem.recip_exp`). And where y
+        is a sum of exponentials whose exponents share terms k that do not depend on the
+        sum's index, as a softmax that subtracts the maximum writes them, exp(k) moves out of
+        the sum (`exp_add`, `Lem.sum_scale`) and out of the reciprocal (`recip_mul`), where
+        it becomes exp(-k) and meets the numerator's: exp(e - m) / sum exp(e_j - m) is
+        exp(e) / sum exp(e_j). Return the new form and its proof, or (x, None)."""
+        em, render, y = self.em, self.render, x.a
+        if _is_exp(y):
+            k = y.a
+            if isinstance(k, core.Neg):
+                # 1 / exp(-m) = exp(m): -m + m = m + -m = 0
+                j = k.a
+                inv = (f"Equal.trans(R, add({render(k)}, {render(j)}), add({render(j)}, {render(k)}), c(0n), "
+                       f"add_comm({render(k)}, {render(j)}), add_neg({render(j)}))")
+            else:
+                j, inv = core.Neg(k), f"add_neg({render(k)})"
+            out = core.Fn("exp", j)
+            p = (f"Lem.recip_exp(~R, ~add, ~mul, ~(u => fn(0n, u)), ~(u => fn(2n, u)), ~(c(0n)), ~(c(1n)), "
+                 f"~add_zero, ~mul_assoc, ~mul_comm, ~mul_one, ~exp_add, "
+                 f"~(u => recip_cancel(fn(0n, u), pos_exp(u))), {render(k)}, {render(j)}, {inv})")
+            z, pz = self.norm(out, axes)
+            return z, self.trans(x, out, z, p, pz)
+        if not (isinstance(y, core.Sum) and y.init == core.ZERO and _is_exp(y.body)):
+            return x, None
+        j, terms = y.var, _summands(y.body.a)
+        moving = [t for t in terms if j not in _free(t)]
+        staying = [t for t in terms if j in _free(t)]
+        if not moving or not staying:
+            return x, None
+        b, k = _sum(staying), _sum(moving)
+        e, inner = y.body.a, core.Add(b, k)
+        p = None
+        if inner != e:
+            steps = algebra.proof(e, inner, render)
+            if steps is None:
+                return x, None
+            p = self.prover.named(e, inner, axes + [j], steps)
+        ek, eb = core.Fn("exp", k), core.Fn("exp", b)
+        split = core.Mul(ek, eb)
+        # exp(e) = exp(b + k) = exp(b) exp(k) = exp(k) exp(b), under the sum
+        point = self.trans(y.body, core.Fn("exp", inner), core.Mul(eb, ek),
+                           self.cong(lambda u: f"fn(0n, {u})", e, inner, p), f"exp_add({render(b)}, {render(k)})")
+        point = self.trans(y.body, core.Mul(eb, ek), split, point, f"mul_comm({render(eb)}, {render(ek)})")
+        size = em.i(core.size_expr(y.size))
+        rows = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{j} => {render(y.body)}), ~(+{j} => {render(split)}), "
+                f"~(+{j} => {self.prover.named(y.body, split, axes + [j], point)}), {size})")
+        rest = core.Sum(j, y.size, eb)
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"~(+{j} => {render(eb)}), {size}, {render(ek)})")
+        out = core.Mul(ek, rest)
+        q = self.trans(y, core.Sum(j, y.size, split), out, rows, scale)
+        q = self.cong(lambda u: f"fn(2n, {u})", y, out, self.prover.named(y, out, axes, q))
+        apart = core.Mul(core.Fn("recip", ek), core.Fn("recip", rest))
+        q = self.trans(x, core.Fn("recip", out), apart, q, f"recip_mul({render(ek)}, {render(rest)})")
+        # exp(k) stood under the sum's binder and now stands beside it: name its own binders
+        # after the depth they have there, as the numerator's are
+        apart = _rename(apart, self.depth(axes))
+        z, pz = self.norm(apart, axes)
+        return z, self.prover.named(x, z, axes, self.trans(x, apart, z, q, pz))
+
     def absorb(self, x, factors, exps, s, axes):
         """`exps` times the sum `s`, among `factors`: the exponentials that do not read the
         sum's variable move inside it."""
@@ -368,8 +434,29 @@ class _Normalizer:
         out, q = self.spread(whole, axes)
         if q is None:
             return whole, p
+        # the sums the spreading leaves may be sums in blocks that did not merge as a whole:
+        # a sum over devices of terms that are negated, or scaled, one by one
+        merged, r = self.remerge(out, axes)
+        out, q = merged, self.trans(whole, out, merged, q, r)
         out, q = self.ring(whole, out, q, axes)
         return out, self.trans(outer, whole, out, p, q)
+
+    def remerge(self, x, axes):
+        """`merge` each sum from zero in the ring arithmetic at the top of x."""
+        if isinstance(x, core.Sum) and x.init == core.ZERO:
+            return self.merge(x, axes)
+        if isinstance(x, core.Neg):
+            a, p = self.remerge(x.a, axes)
+            return core.Neg(a), self.cong(lambda u: f"neg({u})", x.a, a, p)
+        if isinstance(x, (core.Add, core.Mul)):
+            op = "add" if isinstance(x, core.Add) else "mul"
+            a, pa = self.remerge(x.a, axes)
+            b, pb = self.remerge(x.b, axes)
+            mid, y = type(x)(a, x.b), type(x)(a, b)
+            first = self.cong(lambda u: f"{op}({u}, {self.render(x.b)})", x.a, a, pa)
+            second = self.cong(lambda u: f"{op}({self.render(a)}, {u})", x.b, b, pb)
+            return y, self.trans(x, mid, y, first, second)
+        return x, None
 
     def spread(self, s, axes):
         """`s` is a sum from zero. A sum is linear: it splits over an addition of its
@@ -632,7 +719,7 @@ class _Normalizer:
         while True:
             hit = None
             for axis, i in enumerate(current.idx):
-                found = join_digits(i, em, self.prover.known)
+                found = join_digits(i, em, self.prover.known) or join_three(i, em, self.prover.known)
                 if found is not None:
                     hit = axis, found
                     break
@@ -703,6 +790,14 @@ _HOLE = IVar("%gather")      # where a term reads its consecutive position (`gat
 
 def _summands(x) -> list:
     return _summands(x.a) + _summands(x.b) if isinstance(x, core.Add) else [x]
+
+
+def _sum(xs: list):
+    """Their sum, associated to the left."""
+    out = xs[0]
+    for x in xs[1:]:
+        out = core.Add(out, x)
+    return out
 
 
 def _offset(i, base):
@@ -803,6 +898,70 @@ def join_digits(i, em, known):
         equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
                  f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
     return old, y, equal
+
+
+def join_three(i, em, known):
+    """An index in three digits of a number y, by a and by b: (y / (a * b)) * (a * b) +
+    ((y / a) % b) * a + y % a, among the terms of a sum, as a dimension split over two mesh
+    axes is read back. Those terms are y (`qr_a`, `qr_b`, and `qq_a_b`: (y / a) / b is
+    y / (a * b)). Return (the index, the index with them replaced by y, the proof), or None."""
+    from .autoprove import _nat_eq          # autoprove imports this module
+    terms = _nat_terms(i)
+    for t0 in terms:
+        if not (isinstance(t0, IBin) and t0.op == "%" and isinstance(t0.b, IConst)):
+            continue
+        y, a = t0.a, t0.b.value
+        for b in sorted({t.a.b.value for t in _nat_terms(i) if _is_digit(t, y, a)}):
+            t1 = next(t for t in terms if _is_digit(t, y, a) and t.a.b.value == b)
+            ab = a * b
+            t2 = next((t for t in terms if t == IBin("*", IBin("//", y, IConst(ab)), IConst(ab))), None)
+            if t2 is None or not {f"qr_{a}", f"qr_{b}", f"qq_{a}_{b}"} <= known:
+                continue
+            rest = [t for t in terms if t is not t0 and t is not t1 and t is not t2]
+            f = IBin("+", IBin("+", t2, t1), t0)
+            q = IBin("//", y, IConst(a))
+            ya, qm, yab = IBin("%", y, IConst(a)), IBin("%", q, IConst(b)), IBin("//", y, IConst(ab))
+            na, nb, sya, sqm = em.i(IConst(a)), em.i(IConst(b)), em.i(ya), em.i(qm)
+            g0 = IBin("+", IBin("*", q, IConst(a)), ya)                                    # qr_a(y): g0 = y
+            g = IBin("+", IBin("*", IBin("+", IBin("*", IBin("//", q, IConst(b)), IConst(b)), qm), IConst(a)), ya)
+            g1 = IBin("+", IBin("*", IBin("+", IBin("*", yab, IConst(b)), qm), IConst(a)), ya)
+            to_g1 = _nat_eq(em, f, g1, known)
+            if to_g1 is None:
+                continue
+            g1_g = (f"Equal.cong(Nat, Nat, u => Nat.add(Nat.mul(Nat.add(Nat.mul(u, {nb}), {sqm}), {na}), {sya}), "
+                    f"{em.i(yab)}, {em.i(IBin('//', q, IConst(b)))}, "
+                    f"Equal.sym(Nat, {em.i(IBin('//', q, IConst(b)))}, {em.i(yab)}, qq_{a}_{b}({em.i(y)})))")
+            g_g0 = (f"Equal.cong(Nat, Nat, u => Nat.add(Nat.mul(u, {na}), {sya}), "
+                    f"{em.i(g.a.a)}, {em.i(q)}, qr_{b}({em.i(q)}))")
+            proof = f"qr_{a}({em.i(y)})"
+            proof = f"Equal.trans(Nat, {em.i(g)}, {em.i(g0)}, {em.i(y)}, {g_g0}, {proof})"
+            proof = f"Equal.trans(Nat, {em.i(g1)}, {em.i(g)}, {em.i(y)}, {g1_g}, {proof})"
+            proof = f"Equal.trans(Nat, {em.i(f)}, {em.i(g1)}, {em.i(y)}, {to_g1}, {proof})"
+            if not rest:
+                order = _nat_eq(em, i, f, known)
+                if order is None:
+                    continue
+                return i, y, f"Equal.trans(Nat, {em.i(i)}, {em.i(f)}, {em.i(y)}, {order}, {proof})"
+            others = rest[0]
+            for t in rest[1:]:
+                others = IBin("+", others, t)
+            grouped, new = IBin("+", others, f), IBin("+", others, y)
+            order = _nat_eq(em, i, grouped, known)
+            if order is None:
+                continue
+            inner = f"Equal.cong(Nat, Nat, u => Nat.add({em.i(others)}, u), {em.i(f)}, {em.i(y)}, {proof})"
+            return i, new, f"Equal.trans(Nat, {em.i(i)}, {em.i(grouped)}, {em.i(new)}, {order}, {inner})"
+    return None
+
+
+def _nat_terms(i) -> list:
+    return _nat_terms(i.a) + _nat_terms(i.b) if isinstance(i, IBin) and i.op == "+" else [i]
+
+
+def _is_digit(t, y, a) -> bool:
+    """t is ((y / a) % b) * a, for some constant b."""
+    return (isinstance(t, IBin) and t.op == "*" and t.b == IConst(a) and isinstance(t.a, IBin) and t.a.op == "%"
+            and isinstance(t.a.b, IConst) and t.a.a == IBin("//", y, IConst(a)))
 
 
 def _joined_after(i):

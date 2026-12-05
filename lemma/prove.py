@@ -31,10 +31,14 @@ The laws the gate obeys:
       blocks of b terms, or that takes the remainder of a variable by the
       length b of one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
-      (so r % b is r, at c = 0); and, only for programs
+      (so r % b is r, at c = 0); only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
-      times b plus its remainder (`_hypotheses`, `_block_lengths`,
-      `_remainder_lengths`, `_digit_bases`). A gradient
+      times b plus its remainder; only for programs that take the digit
+      (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); and `cm_`, that the
+      product of two constants of the programs (a constant, or 1 / a
+      constant) is a third, where it is, in exact rational arithmetic
+      (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
+      `_nested_digits`, `constant_products`). A gradient
       claim (`gradproof`) also states `below_c_n`, that literal index c is
       inside an axis of literal size n, for the reads its programs make at a
       constant index (`_claim`).
@@ -519,7 +523,14 @@ def _hypotheses(em, spec):
         # 0.5 * 0.5 is 0.25, 0.5 * (1 / 3) is 1 / 6. Constants are otherwise opaque. Stated
         # only where the programs hold all three, and checked in exact rational arithmetic.
         hyps.append((name, f"{{mul({em.e(a, '')}, {em.e(b, '')}) == {em.e(product, '')} : R}}"))
-    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
+    nested = sorted(_nested_digits(spec) | _nested_digits(em.cand))
+    for a, b in nested:
+        # Dividing by a and then by b is dividing by a * b. Stated only where an index takes
+        # the digit (k / a) % b: a dimension split over two mesh axes, read back as one.
+        if a * b in em.sid:
+            sa, sb, sab = (f"n({_nat(em.sid[v])})" for v in (a, b, a * b))
+            hyps.append((f"qq_{a}_{b}", f"@k: Nat -> {{io(0n, io(0n, k, {sa}), {sb}) == io(0n, k, {sab}) : Nat}}"))
+    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand) | {v for pair in nested for v in pair}):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
         size = f"n({_nat(em.sid[b])})"
@@ -587,6 +598,26 @@ def _moduli(p: Program) -> set[int]:
         if isinstance(i, IBin):
             if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
                 found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_digits(p: Program) -> set[tuple[int, int]]:
+    """The constants (a, b) such that `p` takes the digit (k / a) % b of an index."""
+    found: set[tuple[int, int]] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if (i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1 and isinstance(i.a, IBin)
+                    and i.a.op == "//" and isinstance(i.a.b, IConst) and i.a.b.value > 1):
+                found.add((i.a.b.value, i.b.value))
             gi(i.a), gi(i.b)
         elif isinstance(i, IRead):
             for x in i.idx:

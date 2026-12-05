@@ -841,3 +841,54 @@ def mul_assoc_nat(a, b, c):
         Equal.cong(Nat, Nat, x => Nat.add(bc, x), Nat.mul(Nat.mul(p, b), c), Nat.mul(p, bc), mul_assoc_nat(p, b, c)))
 
 
+
+# 1 / exp(k) is exp(j) where k + j = 0 (j = -k, or k = -j): from exp(x + y) = exp(x) exp(y),
+# and exp(x) / exp(x) = 1. A softmax that subtracts the maximum from every exponent is then
+# the softmax that does not.
+law recip_exp:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~exp: R -> R
+  for ~recip: R -> R
+  for ~zero: R
+  for ~one: R
+  for ~add_zero: @x: R -> {add(x, zero) == x : R}
+  for ~mul_assoc: @x: R -> @y: R -> @z: R -> {mul(mul(x, y), z) == mul(x, mul(y, z)) : R}
+  for ~mul_comm: @x: R -> @y: R -> {mul(x, y) == mul(y, x) : R}
+  for ~mul_one: @x: R -> {mul(x, one) == x : R}
+  for ~exp_add: @x: R -> @y: R -> {exp(add(x, y)) == mul(exp(x), exp(y)) : R}
+  for ~cancel: @x: R -> {mul(exp(x), recip(exp(x))) == one : R}
+  for +k: R
+  for +j: R
+  for inv: {add(k, j) == zero : R}
+  {recip(exp(k)) == exp(j) : R}
+
+def recip_exp(R, add, mul, exp, recip, zero, one, add_zero, mul_assoc, mul_comm, mul_one, exp_add, cancel, k, j, inv):
+  +e0 = exp(zero)
+  +r0 = recip(e0)
+  +e = exp(k)
+  +m = exp(j)
+  +r = recip(e)
+  # exp(0) is exp(0) * exp(0)
+  +square = Equal.trans(R, e0, exp(add(zero, zero)), mul(e0, e0),
+    Equal.cong(R, R, u => exp(u), zero, add(zero, zero), Equal.sym(R, add(zero, zero), zero, add_zero(zero))),
+    exp_add(zero, zero))
+  # so 1 = exp(0) / exp(0) = exp(0) exp(0) / exp(0) = exp(0)
+  +unit = Equal.trans(R, one, mul(e0, r0), e0, Equal.sym(R, mul(e0, r0), one, cancel(zero)),
+    Equal.trans(R, mul(e0, r0), mul(mul(e0, e0), r0), e0,
+      Equal.cong(R, R, u => mul(u, r0), e0, mul(e0, e0), square),
+      Equal.trans(R, mul(mul(e0, e0), r0), mul(e0, mul(e0, r0)), e0, mul_assoc(e0, e0, r0),
+        Equal.trans(R, mul(e0, mul(e0, r0)), mul(e0, one), e0,
+          Equal.cong(R, R, u => mul(e0, u), mul(e0, r0), one, cancel(zero)), mul_one(e0)))))
+  # exp(k) exp(j) = exp(k + j) = exp(0) = 1
+  +both = Equal.trans(R, mul(e, m), exp(add(k, j)), one, Equal.sym(R, exp(add(k, j)), mul(e, m), exp_add(k, j)),
+    Equal.trans(R, exp(add(k, j)), e0, one, Equal.cong(R, R, u => exp(u), add(k, j), zero, inv),
+      Equal.sym(R, one, e0, unit)))
+  # 1 / exp(k) = (1 / exp(k)) exp(k) exp(j) = exp(j)
+  Equal.trans(R, r, mul(r, one), m, Equal.sym(R, mul(r, one), r, mul_one(r)),
+    Equal.trans(R, mul(r, one), mul(r, mul(e, m)), m, Equal.cong(R, R, u => mul(r, u), one, mul(e, m), Equal.sym(R, mul(e, m), one, both)),
+      Equal.trans(R, mul(r, mul(e, m)), mul(mul(r, e), m), m, Equal.sym(R, mul(mul(r, e), m), mul(r, mul(e, m)), mul_assoc(r, e, m)),
+        Equal.trans(R, mul(mul(r, e), m), mul(mul(e, r), m), m, Equal.cong(R, R, u => mul(u, m), mul(r, e), mul(e, r), mul_comm(r, e)),
+          Equal.trans(R, mul(mul(e, r), m), mul(one, m), m, Equal.cong(R, R, u => mul(u, m), mul(e, r), one, cancel(k)),
+            Equal.trans(R, mul(one, m), mul(m, one), m, mul_comm(one, m), mul_one(m)))))))

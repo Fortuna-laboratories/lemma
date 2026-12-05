@@ -54,16 +54,11 @@ NAMES = [
     "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
     "layer/loop_in_body", "layer/shard_map_in_loop"]
 
-# True, and read correctly (the reading gives XLA's numbers and Lemma's), but not proved yet:
-# gaps in the proof search, each checked on a small program.
-SOFTMAX = "a softmax that does not subtract the maximum, against Lemma's, which does (refused on one device too)"
-FALSE_NEGATIVES = {
-    "softmax/vocab_parallel": SOFTMAX,
-    "attention/context_parallel": SOFTMAX,
-    "softmax/vocab_parallel_pmax": "a maximum split into maxima over devices (pmax)",
-    "column_sums/reduce_scatter_six": "an index in three digits, v // 6 * 6 + v // 2 % 3 * 2 + v % 2, joined back to v",
-    "cross_entropy/negated_per_row": "each row's term negated inside the sum over devices (proved on one device)",
-}
+# Read correctly and true, but not proved: gaps in the proof search. None at present; the
+# eight there were (a softmax without the maximum subtracted, a pmax, means of means, sums
+# over two mesh axes, an index in three digits, a negation inside a sum over devices) are
+# closed in the prover (normal.py, prove.py, Lemmas.bend).
+FALSE_NEGATIVES: dict[str, str] = {}
 
 
 def spec_and_inputs(c):

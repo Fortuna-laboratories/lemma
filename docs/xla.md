@@ -195,18 +195,28 @@ numbers for the wrong ones), and Bend proves it equal to the Lemma function or r
 
 | | programs |
 |---|---|
-| proved equal to the Lemma function | 32 |
+| proved equal to the Lemma function | 40 |
 | refused: other numbers (relu before the psum, a local softmax denominator, keys gathered in the wrong order, a psum of local means) | 4 |
 | not read: a missing psum, a psum over the wrong axis, ppermute, a shard_map over some axes, a loop inside or around a shard_map | 6 |
-| read and true, not proved yet | 8 |
 
-The eight are gaps in the proof search, each checked on a small program. Three are refused on
-one device as well: a softmax that does not subtract the maximum (vocabulary-parallel softmax
-and context-parallel attention written that way) against Lemma's, which does, and a loss
-negated row by row. Five come from splitting over devices: a maximum split into maxima
-(`pmax`), an index in three digits (a psum_scatter over both axes), sums that must be
-exchanged (a psum over both axes between local sums), and means of means (`pmean` of a local
-mean: `0.5 * sum(0.5 * ...)` is not `0.25 * sum(...)` to Bend, whose constants are opaque).
+Eight of the forty first failed in the proof search, and the prover was extended for them
+(each step a proof Bend checks, or a hypothesis that holds in the reals):
+
+- a softmax that does not subtract the maximum (vocabulary-parallel softmax, context-parallel
+  attention), and one that subtracts a pmax, against Lemma's softmax: `Lem.recip_exp` (1 /
+  exp(k) is exp(j) where k + j = 0) moves the maximum out of the denominator, where it cancels;
+- means of means (`pmean` of a local mean, 0.5 * sum(0.5 * ...) against 0.25 * sum(...)): `cm_`
+  states a product of two constants that is a third, in exact rational arithmetic;
+- a psum over both mesh axes between local sums: sums exchanged twice;
+- a psum_scatter over both axes, whose index is read back in three digits: `qq_a_b`, (k / a) /
+  b is k / (a * b);
+- a loss negated row by row inside a sum over devices: a negation moves out of a sum, and the
+  sums are merged again after.
+
+The constant products also prove the repository's ResNet against its JAX reference (one mean
+over 36 against two over 6), which was refused before. Not done: a maximum split into maxima
+over blocks (a pmax against a plain maximum); Lemma functions have no maximum reduction to
+compare it with.
 
 ```bash
 lemma python examples/sharding/one_device.py python examples/sharding/megatron.py
