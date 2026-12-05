@@ -1,14 +1,10 @@
 """Instantiate checked reduction identities on unfolded, alpha-aligned IR."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import defaultdict, deque
 from dataclasses import replace
 
-from . import algebra, core, normal, prove
-
-
-# Limit the size of the proof that spells out each prefix of the sum.
-MAX_UNROLLED_TERMS = 8
+from . import core, normal, prove
 
 
 def _initialized_sum(s, other, em):
@@ -130,7 +126,7 @@ def unrolled(left, right, axes, prover):
 
 
 def _unrolled_sum(s, other, axes, prover):
-    if not isinstance(s.size, int) or not 2 <= s.size <= MAX_UNROLLED_TERMS:
+    if not isinstance(s.size, int) or not 2 <= s.size <= prove.SMALL:
         return None
     if any(f"lit_{i}" not in prover.known for i in range(1, s.size + 1)):
         return None
@@ -140,12 +136,8 @@ def _unrolled_sum(s, other, axes, prover):
     for term in terms:
         prefixes.append(core.Add(prefixes[-1], term))
     plain = prefixes[-1]
-    expected = Counter(t for t in normal._summands(plain) if t != core.ZERO)
-    actual = Counter(t for t in normal._summands(other) if t != core.ZERO)
-    if expected != actual:
-        return None
     render = prover.render
-    order = algebra.proof(plain, other, render)
+    order = _sum_permutation(plain, other, render)
     if order is None:
         return None
 
@@ -177,3 +169,35 @@ def _unrolled_sum(s, other, axes, prover):
     expanded = f"Equal.trans(R, {render(s)}, {fold(concrete)}, {render(plain)}, {size}, {unfolded})"
     regrouped = prover.named(plain, other, axes, order)
     return f"Equal.trans(R, {render(s)}, {render(plain)}, {render(other)}, {expanded}, {regrouped})"
+
+
+def _sum_permutation(left, right, render):
+    source = [term for term in normal._summands(left) if term != core.ZERO]
+    target = [term for term in normal._summands(right) if term != core.ZERO]
+    if len(source) != len(target):
+        return None
+
+    positions = defaultdict(deque)
+    for index, term in enumerate(target):
+        positions[term].append(index)
+    order = []
+    for term in source:
+        matching = positions.get(term)
+        if not matching:
+            return None
+        order.append(matching.popleft())
+
+    # Count the terms later in the source that come before this one in the
+    # target. Bend rebuilds the target list by inserting from the end.
+    ranks = [sum(later < position for later in order[i + 1:]) for i, position in enumerate(order)]
+    indices = "[" + ", ".join(f"{rank}n" for rank in ranks) + "]"
+
+    def tree(expr):
+        if isinstance(expr, core.Add):
+            return f"Lem.SumPlus{{{tree(expr.a)}, {tree(expr.b)}}}"
+        if expr == core.ZERO:
+            return "Lem.SumZero{}"
+        return f"Lem.SumAtom{{{render(expr)}}}"
+
+    return (f"Lem.sum_permutation(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+            f"{tree(left)}, {tree(right)}, {indices}, {{==}})")
