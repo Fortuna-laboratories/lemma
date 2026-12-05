@@ -479,7 +479,10 @@ def canon(d: Def) -> Def:
         if isinstance(x, Neg):
             return Neg(g(x.a, m))
         if isinstance(x, Fn):
-            return Fn(x.name, g(x.a, m))
+            a = g(x.a, m)
+            if x.name == "recip" and isinstance(a, Const) and exact_reciprocal(a.value) is not None:
+                return Const(exact_reciprocal(a.value))      # 1/8 is 0.125, the same real
+            return Fn(x.name, a)
         if isinstance(x, Select):
             return Select(subst_i(x.i, m), subst_i(x.j, m), g(x.a, m), g(x.b, m))
         if isinstance(x, Rand):
@@ -926,11 +929,23 @@ def normalize(p: Program) -> Program:
     """Unit-axis clean-up, applied to every program before it is compared:
     an index into an axis of size 1 is 0, a variable ranging over one value
     is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
-    Constants are rounded to float32, the precision CUDA literals have.
+    Constants are rounded to float32, the precision CUDA literals have, and the reciprocal of
+    a power of two is the constant it is (`x / 8` is `x * 0.125`; `x / 3` stays a division).
     Index expressions are written as polynomials in one fixed order
     (`ipoly`), by rewrites that hold for every natural number."""
     shapes = {i.name: i.shape for i in p.inputs} | {d.name: d.shape for d in p.defs}
     return Program(list(p.inputs), [normalize_def(d, shapes) for d in p.defs], list(p.outputs))
+
+
+def exact_reciprocal(c: float) -> float | None:
+    """1/c when it is exactly an FP32 number, as it is for a power of two; otherwise None."""
+    if c == 0 or not np.isfinite(c):
+        return None
+    m, _ = np.frexp(abs(c))
+    if m != 0.5:
+        return None
+    r = 1.0 / c
+    return r if np.isfinite(r) and r != 0 and float(np.float32(r)) == r else None
 
 
 def float32_literal(value):
@@ -980,7 +995,10 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
             a = g(x.a, m)
             return Const(-a.value) if isinstance(a, Const) else Neg(a)
         if isinstance(x, Fn):
-            return Fn(x.name, g(x.a, m))
+            a = g(x.a, m)
+            if x.name == "recip" and isinstance(a, Const) and exact_reciprocal(a.value) is not None:
+                return Const(exact_reciprocal(a.value))      # 1/8 is 0.125, the same real
+            return Fn(x.name, a)
         if isinstance(x, Reduction):
             # how many terms it has, once the variables that take one value are 0: `v + 1`
             # terms along an axis of one row is one term

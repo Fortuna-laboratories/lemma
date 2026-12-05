@@ -69,10 +69,10 @@ __global__ void attend(float* t11, const float* t3, const float* t2, const float
 __device__ float norm(const float* row, const float* gain, const float* bias, int d) {
     float mean = 0.0f;
     for (int j = 0; j < 192; j++) mean += row[j];
-    mean = mean * 0.0052083335f;
+    mean = mean * (1.0f / 192.0f);
     float var = 0.0f;
     for (int j = 0; j < 192; j++) var += (row[j] - mean) * (row[j] - mean);
-    return (row[d] - mean) / sqrtf(var * 0.0052083335f + 1e-5f) * gain[d] + bias[d];
+    return (row[d] - mean) / sqrtf(var * (1.0f / 192.0f) + 1e-5f) * gain[d] + bias[d];
 }
 
 // One block per token: the attention output and residual, then its layer norm.

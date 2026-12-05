@@ -112,7 +112,7 @@ __global__ void normalize_attention(float* t24, const float* t13,
         for (int d = 0; d < 192; d++) {
             sum += t13[i * 192 + d];
         }
-        t15[i] = sum * 0.00520833349f;
+        t15[i] = sum * (1.0f / 192.0f);
     }
     __syncthreads();
 
@@ -122,7 +122,7 @@ __global__ void normalize_attention(float* t24, const float* t13,
             float centered = t13[i * 192 + d] - t15[i];
             sum += centered * centered;
         }
-        t21[i] = sqrtf(sum * 0.00520833349f + 9.99999975e-06f);
+        t21[i] = sqrtf(sum * (1.0f / 192.0f) + 9.99999975e-06f);
     }
     __syncthreads();
 
@@ -181,7 +181,7 @@ __global__ void classify(float* ret, const float* partial, const float* t24,
         for (int d = 0; d < 192; d++) {
             sum += t30[i * 192 + d];
         }
-        t32[i] = sum * 0.00520833349f;
+        t32[i] = sum * (1.0f / 192.0f);
     }
     __syncthreads();
 
@@ -191,7 +191,7 @@ __global__ void classify(float* ret, const float* partial, const float* t24,
             float centered = t30[i * 192 + d] - t32[i];
             sum += centered * centered;
         }
-        t38[i] = sqrtf(sum * 0.00520833349f + 9.99999975e-06f);
+        t38[i] = sqrtf(sum * (1.0f / 192.0f) + 9.99999975e-06f);
     }
     __syncthreads();
 

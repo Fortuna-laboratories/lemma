@@ -214,8 +214,8 @@ class Tensor[*Axes]:
         return contract([self, other], [left, right], left[:-1] + right[1:])
 
     def __truediv__(self, o):
-        if isinstance(o, (int, float)):
-            return self._binary(1.0 / o, mul)
+        # A division, by a number too: x / 3 is x times the real 1/3, not times the FP32 number
+        # nearest it (normalize makes x / 8 the product by 0.125, which is exact).
         return self._binary(o, lambda x, y: mul(x, Fn("recip", y)))
     def __rtruediv__(self, o): return self._binary(o, lambda x, y: mul(x, Fn("recip", y)), swap=True)
     def __neg__(self): return self._unary(neg)
@@ -279,7 +279,7 @@ class Tensor[*Axes]:
 
     def mean(self, dim=None, keepdim: bool = False) -> "Tensor":
         n = core._size(self.shape) if dim is None else self.shape[self._dim(dim)]
-        return self.sum(dim, keepdim) * (1.0 / n)
+        return self.sum(dim, keepdim) / n
 
     # -- shape ------------------------------------------------------------
     def __getitem__(self, key):

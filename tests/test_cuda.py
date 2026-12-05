@@ -108,7 +108,7 @@ def test_functions_and_ternaries(data):
             " + expf(logf(sqrtf(b[i] * b[i]))) / 2.0f - -b[i];")
     p = lifted(kernel("o", [B], 128, body), {"o": (128,)})
     assert text(p) == ["def o[v0:128] = step(b[v0]) * relu(b[v0]) + recip(b[v0]) "
-                       "+ exp(log(sqrt(b[v0] * b[v0]))) / 2.0 - -b[v0]"]
+                       "+ exp(log(sqrt(b[v0] * b[v0]))) * 0.5 - -b[v0]"]
     b = data["b"]
     np.testing.assert_allclose(core.run(p, data)["o"], (b > 0) * np.maximum(b, 0) + 1 / b + np.abs(b) / 2 + b, rtol=1e-12)
 

@@ -90,7 +90,7 @@ __global__ void finish(float* ret, const float* t12, const float* b2,
         for (int col = 0; col < 6; col++) {
             row += t15[i * 6 + col];
         }
-        t17[i] = row * 0.166666672f;
+        t17[i] = row * (1.0f / 6.0f);
     }
     __syncthreads();
 
@@ -99,7 +99,7 @@ __global__ void finish(float* ret, const float* t12, const float* b2,
         for (int r = 0; r < 6; r++) {
             plane += t17[i * 6 + r];
         }
-        t19[i] = plane * 0.166666672f;
+        t19[i] = plane * (1.0f / 6.0f);
     }
     __syncthreads();
 

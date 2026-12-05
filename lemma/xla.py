@@ -1,0 +1,351 @@
+"""XLA as a backend: a JAX function proved equal to a Lemma function, and run as XLA compiles it.
+
+    import jax
+    import lemma.nn.functional as F
+    from lemma import xla
+
+    def mlp(x, w, b, v):                                   # the spec, in Lemma
+        return F.softmax((x @ w + b).relu() @ v)
+
+    def mlp_jax(x, w, b, v):                               # the candidate, in JAX
+        return jax.nn.softmax(jax.nn.relu(x @ w + b) @ v)
+
+    fast = xla.compile(mlp, mlp_jax)
+    fast(x, w, b, v)
+
+The first call traces `mlp` at the shapes it is given, lowers `mlp_jax` to StableHLO at the
+same shapes, reads the StableHLO back into Lemma's IR (`stablehlo.lift`, the trusted reader)
+and asks Bend for the claim that both compute the same reals. Only then does it compile that
+same lowered module with XLA; later calls at those shapes run it. A candidate that is not
+proved raises `verify.Rejected`: nothing unproved runs in its place.
+
+The JAX function names its parameters after the spec's inputs: the arguments of the Lemma
+function, and `self.w`-style captured tensors as `self_w`, each as the tracer names it (an
+argument `k1` is the input `k1_`, and either name binds it). Real inputs are FP32 arrays, index
+inputs int32 arrays. It returns what the Lemma function returns, in the same order.
+
+What the proof covers is the StableHLO that JAX emits. XLA's passes run after it, and are
+trusted, as nvcc is for CUDA. Matrix products are lowered at precision HIGHEST, so that XLA
+does not round FP32 inputs to TF32 on NVIDIA GPUs; the reader refuses any other precision.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import inspect
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+from . import compiler, control_frontend, prove as _prove, stablehlo, verify
+from .core import Program
+
+
+@dataclass
+class Proved:
+    """A candidate Bend proved: the text that was read, the program read from it, the result
+    with its claim, and XLA's executable compiled from the very module that was printed."""
+    text: str
+    program: Program
+    result: _prove.Result
+    params: list[str]
+    executable: object
+
+
+def lower(fn, spec: Program, params: list[str] | None = None):
+    """`fn` lowered by JAX at the shapes of the spec's inputs, and the input each argument is."""
+    import jax
+    import jax.numpy as jnp
+
+    params = list(inspect.signature(fn).parameters) if params is None else list(params)
+    inputs = {i.name: i for i in spec.inputs}
+    # A parameter named like the Lemma function's argument is that input, under the name the
+    # tracer gives it (`k1` is `k1_`, as k1 looks like a name Lemma generates).
+    params = [p if p in inputs else compiler._ident(p) for p in params]
+    unknown = [p for p in params if p not in inputs]
+    if unknown:
+        raise verify.Rejected(f"{fn.__name__} takes {', '.join(unknown)}, which the spec has no input for; "
+                              f"its inputs are {', '.join(inputs)}")
+    if jax.config.jax_enable_x64:
+        raise verify.Rejected("jax_enable_x64 is on: Lemma reads FP32 programs only")
+    structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.float32 if inputs[p].kind == "real" else jnp.int32)
+               for p in params]
+    with jax.default_matmul_precision("highest"):
+        # keep_unused: every parameter stays an argument of @main, even one fn does not read
+        return jax.jit(fn, keep_unused=True).lower(*structs), params
+
+
+def _bind(spec: Program, params: list[str], who: str) -> list[str]:
+    inputs = {i.name for i in spec.inputs}
+    # A parameter named like the Lemma function's argument is that input, under the name the
+    # tracer gives it (`k1` is `k1_`, as k1 looks like a name Lemma generates).
+    params = [p if p in inputs else compiler._ident(p) for p in params]
+    unknown = [p for p in params if p not in inputs]
+    if unknown:
+        raise verify.Rejected(f"{who} takes {', '.join(unknown)}, which the spec has no input for; "
+                              f"its inputs are {', '.join(sorted(inputs))}")
+    return params
+
+
+def _check_text(spec: Program, text: str, params: list[str], who: str):
+    """Read StableHLO text and prove it; the program read and Bend's result, or `Rejected`."""
+    try:
+        program = stablehlo.lift(text, spec, params)
+    except stablehlo.Reject as e:
+        raise verify.Rejected(f"the StableHLO of {who} is not read: {e}") from e
+    result = _prove.check(spec, program)
+    if not result.ok:
+        raise verify.Rejected(f"{who} is not proved equal to the spec: {result.reason}"
+                              + (f"\n{verify._explain(spec, program, result) or ''}"))
+    if result.claim is None:
+        raise verify.Rejected(f"{who}: {verify.NO_CLAIM}")
+    return program, result
+
+
+def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
+    """Prove `fn`, a JAX function, equal to the spec; raise `verify.Rejected` with the reason
+    when it is not."""
+    lowered, params = lower(fn, spec, params)
+    text = lowered.as_text()
+    program, result = _check_text(spec, text, params, fn.__name__)
+    return Proved(text, program, result, params, lowered.compile())
+
+
+# The JAX an LLM writes is run in a process of its own, only to lower it: what it does there
+# cannot reach the proof, which reads the text the process prints, and nothing of it runs here
+# but that text, compiled by XLA.
+_LOWER = r"""
+import importlib.util, inspect, json, sys
+spec = json.load(open(sys.argv[2]))
+import jax, jax.numpy as jnp
+jax.config.update("jax_enable_x64", False)
+module_spec = importlib.util.spec_from_file_location("candidate", sys.argv[1])
+module = importlib.util.module_from_spec(module_spec)
+module_spec.loader.exec_module(module)
+fn = getattr(module, "candidate", None)
+if fn is None:
+    raise SystemExit("candidate.py defines no function named candidate")
+params = list(inspect.signature(fn).parameters)
+shapes = {name: (shape, kind) for name, shape, kind in spec}
+names = [p if p in shapes else p + "_" for p in params]
+missing = [p for p, n in zip(params, names) if n not in shapes]
+if missing:
+    raise SystemExit(f"candidate takes {missing}, which the spec has no input for; its inputs are {sorted(shapes)}")
+structs = [jax.ShapeDtypeStruct(shapes[n][0], jnp.float32 if shapes[n][1] == "real" else jnp.int32) for n in names]
+with jax.default_matmul_precision("highest"):
+    text = jax.jit(fn, keep_unused=True).lower(*structs).as_text()
+json.dump({"params": params, "text": text}, open(sys.argv[3], "w"))
+"""
+
+
+def lower_source(source: str, spec: Program, timeout: float = 300) -> tuple[str, list[str]]:
+    """Python source defining `candidate(...)` in JAX, lowered in a separate process at the
+    spec's shapes: the StableHLO text and the spec input each argument is."""
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        (work / "candidate.py").write_text(source)
+        (work / "spec.json").write_text(json.dumps([(i.name, list(i.shape), i.kind) for i in spec.inputs]))
+        env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="")
+        try:
+            run = subprocess.run([sys.executable, "-I", "-c", _LOWER, str(work / "candidate.py"),
+                                  str(work / "spec.json"), str(work / "out.json")],
+                                 cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise verify.Rejected(f"lowering the candidate took more than {timeout:.0f} s") from e
+        if run.returncode != 0 or not (work / "out.json").exists():
+            tail = "\n".join((run.stderr or run.stdout).strip().splitlines()[-15:])
+            raise verify.Rejected(f"the candidate does not lower with jax.jit:\n{tail}")
+        out = json.loads((work / "out.json").read_text())
+    return out["text"], _bind(spec, out["params"], "candidate")
+
+
+def compile_text(text: str):
+    """XLA's executable for StableHLO text, on JAX's default device: a function of the
+    arguments' arrays that returns the results' arrays."""
+    import jax
+    from jax._src import compiler as jax_compiler, xla_bridge
+    from jax._src.interpreters import mlir
+    from jaxlib.mlir import ir
+
+    device = jax.local_devices()[0]
+    with mlir.make_ir_context():
+        module = ir.Module.parse(text)
+        executable = jax_compiler.backend_compile_and_load(
+            xla_bridge.get_backend(), module, jax._src.lib.xla_client.DeviceList((device,)),
+            jax_compiler.get_compile_options(num_replicas=1, num_partitions=1), [])
+
+    def run(*args):
+        arrays = [jax.device_put(a, device) for a in args]
+        results = executable.execute_sharded(arrays).disassemble_into_single_device_arrays()
+        return tuple(np.asarray(r[0]) for r in results)
+
+    return run
+
+
+def prove_source(spec: Program, source: str) -> Proved:
+    """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
+    StableHLO that was proved."""
+    text, params = lower_source(source, spec)
+    program, result = _check_text(spec, text, params, "candidate")
+    return Proved(text, program, result, params, compile_text(text))
+
+
+def install(kernel, candidate) -> Proved:
+    """Prove a candidate (a JAX function, or JAX source defining `candidate`) against a traced
+    kernel and make the kernel run it."""
+    if kernel.ir is None:
+        raise verify.Rejected(f"{kernel.name}: {kernel.unsupported}", kernel)
+    try:
+        proved = prove_source(kernel.ir, candidate) if isinstance(candidate, str) else prove(kernel.ir, candidate)
+    except verify.Rejected as e:
+        kernel.status, kernel.detail = "reference", str(e)
+        raise verify.Rejected(str(e), kernel) from e
+    executable, params, outputs = proved.executable, proved.params, kernel.ir.outputs
+    given = {i.name: i for i in kernel.ir.inputs}
+
+    def argument(name, value):
+        if given[name].kind == "real":
+            return np.asarray(value, dtype=np.float32)
+        # The proof reads index inputs as natural numbers below their bound, where XLA's
+        # clamping of lookups never acts: any other index is refused, as the CUDA path does.
+        a = np.asarray(value)
+        top = given[name].bound if given[name].bound is not None else 2**31
+        if a.size and (a.min() < 0 or a.max() >= top):
+            raise IndexError(f"input {name}: values must be in [0, {top})")
+        return a.astype(np.int32)
+
+    def executor(inputs: dict) -> dict:
+        args = [argument(p, inputs[p]) for p in params]
+        out = executable(*args)
+        out = out if isinstance(out, (tuple, list)) else (out,)
+        return {name: np.asarray(value) for name, value in zip(outputs, out, strict=True)}
+
+    kernel.candidate, kernel.executor = proved.program, executor
+    kernel.status, kernel.detail = "verified", f"StableHLO proved equal ({proved.result.reason}), run by XLA"
+    return proved
+
+
+PROMPT = """Write JAX for this traced specialization of a Lemma function. Lemma lowers your
+function with jax.jit to StableHLO, reads that text back into its IR, and Bend proves it
+computes the same real numbers as spec.lm, the correctness reference. Only proved text runs,
+compiled by XLA. Make it fast on the target, but it must be proved first.
+
+Write a module that defines `def candidate(...)`:
+- its parameters are the spec's inputs, by name: {inputs}. Real inputs arrive as float32 arrays,
+  index inputs as int32 arrays whose values are in [0, bound).
+- it returns the spec's outputs, in order ({outputs}); a tuple when there are several. An
+  output with a row for each tensor a Python function returns is those rows stacked.
+- import jax, jax.numpy as jnp and jax.lax only. No other libraries, files or randomness.
+
+What is read: float32 arithmetic (+, -, *, /, negation), exp, log, sqrt, rsqrt, log1p, expm1,
+jnp.maximum (max(x, 0) is relu), sums and maxima over axes, matmul/einsum/dot_general, broadcasting,
+reshape, transpose, slices with steps, indexing and jnp.take with the index inputs, one_hot,
+jnp.where on an equality of indices, lax.scan and lax.fori_loop with static bounds (each step may
+carry arrays and stack a row per iteration), convolutions with VALID padding, VALID pooling with
+lax.reduce_window from 0 (sum) or -inf (max).
+What is refused: comparisons of floats (jnp.where(x > 0, ...), abs, sign, jax.nn.sigmoid and
+silu on a GPU, which branch on the sign: write 1 / (1 + jnp.exp(-x)) instead), tanh, sin, cos,
+power, concatenating or padding floats, constant arrays with different elements, custom calls,
+loops whose length depends on data, reductions starting from another value than 0 or -inf.
+Equality is over the reals: keep every constant and every division as the spec has them
+(x / n where it divides, x * c where it multiplies by c). Reassociating sums, reordering
+products and fusing operations are all fine.
+
+Python function:
+{source}
+
+spec.lm:
+{spec}
+"""
+
+
+def propose(kernel, fn, options, refused: str | None = None) -> str:
+    """Ask the LLM, through pi, for JAX source that Lemma proves; the source it submitted."""
+    from . import llm
+
+    spec = kernel.ir
+    prompt = PROMPT.format(inputs=", ".join(i.name for i in spec.inputs), outputs=", ".join(spec.outputs),
+                           source=llm._source(fn), spec=spec.text())
+    if refused:
+        prompt += f"\nThe previous candidate was refused:\n{refused}\n"
+    try:
+        import jax
+        prompt += f"Target: {jax.devices()[0].device_kind} ({jax.default_backend()}).\n"
+    except Exception:
+        pass
+    prompt += ("check_kernel and submit_kernel take the complete Python module as text; a check lowers "
+               "and proves it and says why when it is refused.\n")
+
+    def check(source):
+        try:
+            proved = prove_source(spec, source)
+        except verify.Rejected as e:
+            raise ValueError(str(e)) from e
+        return f"PASS: proved equal ({proved.result.reason})."
+
+    directory = verify.kernel_dir(fn, kernel)
+    source, _ = llm.generate(directory, options, prompt, check)
+    return source
+
+
+class Compiled(compiler.Compiled):
+    """`compiler.Compiled` with JAX as the candidate for every shape it is called at: a given
+    function, or what the LLM writes and Lemma proves."""
+
+    def __init__(self, fn, candidate=None, *, loops=True, options=None):
+        super().__init__(fn, loops=loops, options=options)
+        self.candidate = candidate
+
+    def _install(self, k):
+        if self.candidate is not None:
+            install(k, self.candidate)
+            return
+        d = Path(verify.kernel_dir(self.fn, k))
+        saved = d / "candidate.py"
+        if saved.is_file():
+            try:
+                install(k, saved.read_text())             # proved again in this process
+                return
+            except verify.Rejected:
+                pass
+        if self.pi_options is None:
+            raise verify.Rejected(f"{self.fn.__name__}: no JAX candidate, and no model to ask", k)
+        source = propose(k, self.fn, self.pi_options)
+        install(k, source)
+        d.mkdir(parents=True, exist_ok=True)
+        saved.write_text(source)
+        (d / "candidate.mlir").write_text(prove_source(k.ir, source).text)
+
+    def _compile(self, args, kwargs, bound, cells):
+        general = control_frontend.capture(self.fn, bound, cells) if self.loops else None
+        if general is not None:
+            # A function that keeps its loops: its equations, read once for all iterations.
+            from .control_compile import ControlKernel
+            lowered = self._lowered(general, ControlKernel(self.fn, general, None), bound, cells)
+            if lowered is None:
+                raise verify.Rejected(f"{self.fn.__name__}: its loops are not read as equations")
+            k, run_loops = lowered
+            out = run_loops()
+            if out is None:
+                raise verify.Rejected(f"{self.fn.__name__}: its loops are not read as equations")
+            self._install(k)
+            return out, k
+        out, k = self._trace(args, kwargs, bound, cells)
+        self._install(k)
+        return out, k
+
+
+def compile(fn=None, candidate=None, *, model: str | None = None, effort: str = "high",
+            token_budget: int | None = None, loops=True):
+    """`fn` (Lemma) computed by XLA once Bend proves a JAX candidate equal to it at each shape.
+    The candidate is a JAX function, JAX source defining `candidate`, or, with `model`, what
+    that model writes through pi."""
+    if fn is None or (candidate is None and model is None):
+        raise TypeError("xla.compile(spec_function, jax_function) or xla.compile(spec_function, model=...)")
+    from . import llm
+    options = llm.Options(model, effort, token_budget) if model is not None else None
+    return Compiled(fn, candidate, loops=loops, options=options)

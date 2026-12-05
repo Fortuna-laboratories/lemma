@@ -136,7 +136,7 @@ __global__ void t15(float* out, const float* t13) {
     for (int k0 = 0; k0 < 192; k0++) {
         s0 += t13[((i * 192) + k0)];
     }
-    out[i] = (s0 * 0.00520833349f);
+    out[i] = (s0 * (1.0f / 192.0f));
 }
 
 __global__ void t16(float* out, const float* t13, const float* t15) {
@@ -155,7 +155,7 @@ __global__ void t21(float* out, const float* t16) {
         float v = t16[((i * 192) + k0)];
         s0 += (v * v);
     }
-    out[i] = sqrtf((s0 * 0.00520833349f) + 9.99999975e-06f);
+    out[i] = sqrtf((s0 * (1.0f / 192.0f)) + 9.99999975e-06f);
 }
 
 __global__ void t24(float* out, const float* t16, const float* t21, const float* gain1, const float* bias1) {
@@ -197,7 +197,7 @@ __global__ void t32(float* out, const float* t30) {
     for (int k0 = 0; k0 < 192; k0++) {
         s0 += t30[((i * 192) + k0)];
     }
-    out[i] = (s0 * 0.00520833349f);
+    out[i] = (s0 * (1.0f / 192.0f));
 }
 
 __global__ void t33(float* out, const float* t30, const float* t32) {
@@ -216,7 +216,7 @@ __global__ void t38(float* out, const float* t33) {
         float v = t33[((i * 192) + k0)];
         s0 += (v * v);
     }
-    out[i] = sqrtf((s0 * 0.00520833349f) + 9.99999975e-06f);
+    out[i] = sqrtf((s0 * (1.0f / 192.0f)) + 9.99999975e-06f);
 }
 
 __global__ void t43(float* out, const float* t33, const float* t38, const float* gain2, const float* bias2) {

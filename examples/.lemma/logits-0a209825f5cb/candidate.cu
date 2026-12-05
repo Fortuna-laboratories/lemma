@@ -33,6 +33,6 @@ __global__ void unembed(float* ret, const float* t7, const float* head_embedding
     if (c < 1) {
         float total = 0.0f;
         for (int p = 0; p < 32; p++) total += pl[p];
-        ret[o] = total * 0.166666672f;
+        ret[o] = total * (1.0f / 6.0f);
     }
 }

@@ -19,7 +19,7 @@ __global__ void t2(float* out, const float* t1) {
     if (i >= 6) return;
     int a0 = (i / 3);
     int a1 = (i % 3);
-    out[i] = (t1[((a0 * 3) + a1)] * 0.333333343f);
+    out[i] = (t1[((a0 * 3) + a1)] * (1.0f / 3.0f));
 }
 
 __global__ void ret(float* out, const float* t2) {

@@ -112,9 +112,9 @@ __global__ void t19(float* out, const float* t15) {
         for (int k1 = 0; k1 < 6; k1++) {
             s1 += t15[((((i * 6) + k0) * 6) + k1)];
         }
-        s0 += (s1 * 0.166666672f);
+        s0 += (s1 * (1.0f / 6.0f));
     }
-    out[i] = (s0 * 0.166666672f);
+    out[i] = (s0 * (1.0f / 6.0f));
 }
 
 __global__ void ret(float* out, const float* t19, const float* head, const float* bias) {
