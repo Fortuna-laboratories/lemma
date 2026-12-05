@@ -5,9 +5,9 @@ one that keeps two partial sums splits a sum over an addition. The proof writer 
 those through `normal.py`'s linear pass (`sum_scale`, `sum_add` in Lemmas.bend), for sums
 of a fixed length and for sums over the first t + 1 rows.
 
-The cases marked as known false negatives are still refused. Both shift where a maximum
-starts, which is only true because the shift is by exactly one, and a claim states sizes as
-opaque numbers that are at least one. When one of them starts to pass, its mark comes off.
+The last two cases shift where a maximum starts, which holds because the shift is by
+exactly one (`lit_1` and small-literal facts in the claim) and `max(a, a) == a`
+(`autoprove.shifted_one`, `Lemmas.sum_shift_one`, `Lemmas.max_idem`).
 """
 import numpy as np
 import pytest
@@ -36,9 +36,6 @@ def c(i):
 def program(body):
     inputs = [Input("a", (8,), "real"), Input("v", (8,), "real"), Input("c", (8,), "real"), Input("s", (8, 8), "real")]
     return core.normalize(Program(inputs, [Def("ret", ("t",), (8,), body)], ["ret"]))
-
-
-known = pytest.mark.xfail(strict=True, reason="known false negative: a maximum shifted by one, which a claim cannot say")
 
 
 def s(i):
@@ -74,9 +71,9 @@ CASES = {
         (Sum("j", PREFIX, Mul(Mul(weight(j), Fn("recip", TOTAL)), v(j))),
          Mul(Sum("j", PREFIX, Mul(weight(j), v(j))), Fn("recip", TOTAL)), None),
     "a maximum that counts its start again":
-        (Max("j", 7, a(IBin("+", j, IConst(1))), a(IConst(0))), Max("j", 8, a(j), a(IConst(0))), known),
+        (Max("j", 7, a(IBin("+", j, IConst(1))), a(IConst(0))), Max("j", 8, a(j), a(IConst(0))), None),
     "a prefix maximum that counts its start again":
-        (Max("j", t, a(IBin("+", j, IConst(1))), a(IConst(0))), Max("j", PREFIX, a(j), a(IConst(0))), known),
+        (Max("j", t, a(IBin("+", j, IConst(1))), a(IConst(0))), Max("j", PREFIX, a(j), a(IConst(0))), None),
 }
 
 
