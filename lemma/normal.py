@@ -39,6 +39,7 @@ class _Normalizer:
         self.prover, self.em, self.expand, self.linear = prover, prover.emitter, expand, linear
         self.unshifted = unshifted          # the last pass: softmax denominators without their shift
         self.cache: dict = {}
+        self.unchanged_leaves = prover.unchanged_normalization_leaves.setdefault(prover.normalization_scope(), set())
 
     def render(self, x) -> str:
         return self.prover.render(x)
@@ -60,8 +61,14 @@ class _Normalizer:
         """Return the normal form of `x` and a proof that `x` equals it."""
         key = (x, tuple(axes))
         if key not in self.cache:
+            # Reads and constants are visited the same way in every mode.
+            leaf = isinstance(x, (core.Read, core.Const))
+            if leaf and key in self.unchanged_leaves:
+                return x, None
             self.prover.spend()
             y, p = self._norm(x, axes)
+            if leaf and p is None and y == x:
+                self.unchanged_leaves.add(key)
             if p is not None and (len(p) > 512 or "\n" in p):
                 p = self.prover.named(x, y, axes, p)
             self.cache[key] = y, p

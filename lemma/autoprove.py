@@ -86,6 +86,8 @@ class _Prover:
         self.helpers = []
         self.remaining = 0
         self.rendered: dict = {}
+        self.failed_normalizations: set = set()
+        self.unchanged_normalization_leaves: dict = {}
         # What is known about the index variables in scope: var -> (bound, name of the premise
         # that it is below the bound). The law's own variables are inside their axes when the
         # law says so; a reduction's variable is below its length inside `Lem.sum_cong_below`.
@@ -146,9 +148,21 @@ class _Prover:
             if result is not None:
                 return result
             del self.helpers[checkpoint:]
-        return (algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
+        return (algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
                 or self.blocked(left, right, axes) or self.appended(left, right, axes)
                 or self.shifted_one(left, right, axes))
+
+    def _normalize(self, left, right, axes):
+        key = (left, right, tuple(axes), self.normalization_scope())
+        if key in self.failed_normalizations:
+            return None
+        result = normal.proof(left, right, axes, self)
+        if result is None:
+            self.failed_normalizations.add(key)
+        return result
+
+    def normalization_scope(self):
+        return tuple(sorted(self.facts.items())), tuple(self.premises)
 
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):
@@ -990,6 +1004,8 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     definitions = []
     for name in laws.names:
         prover.remaining = SEARCH
+        prover.failed_normalizations.clear()
+        prover.unchanged_normalization_leaves.clear()
         if name in laws.binders:
             try:
                 body = (_closed_form_law if name.startswith("rec") else _lockstep_law)(name, laws, s, c, prover)
