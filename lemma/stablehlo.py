@@ -267,6 +267,10 @@ class _Reader:
         self.spec = spec
         self.funcs = {}
         self.meshes = {}         # sdy.mesh name -> ((axis, size), ...)
+        ir = _mlir()[0]
+        attrs = module.operation.attributes
+        if "mhlo.num_replicas" in attrs and ir.IntegerAttr(attrs["mhlo.num_replicas"]).value != 1:
+            raise Reject("a module for several replicas: Lemma reads one replica, its partitions a mesh")
         for op in module.body.operations:
             name = _mlir()[0].StringAttr(op.attributes["sym_name"]).value
             if op.operation.name == "sdy.mesh":
@@ -374,6 +378,14 @@ class _Reader:
         ret = block.operations[len(block.operations) - 1]
         if ret.operation.name != "func.return":
             raise Reject("@main does not end with a return")
+        # The shardings of @main's arguments and results say where their blocks are, except an
+        # unreduced axis, which says a value is held as partial sums: refused.
+        for key, values in (("arg_attrs", list(block.arguments)), ("res_attrs", list(ret.operands))):
+            if key in main.attributes:
+                for value, attrs in zip(values, ir.ArrayAttr(main.attributes[key]), strict=True):
+                    attrs = ir.DictAttr(attrs)
+                    if "sdy.sharding" in attrs:
+                        _sharding(attrs["sdy.sharding"], self.meshes, len(_type(value.type)[1]))
         if len(ret.operands) != len(self.spec.outputs):
             raise Reject(f"@main returns {len(ret.operands)} values, the spec has {len(self.spec.outputs)} outputs")
         for value, name in zip(ret.operands, self.spec.outputs):
@@ -563,7 +575,8 @@ class _Reader:
             local = _block_shape(x.shape, dims, dict(mesh))
             if local != _type(b.type)[1]:
                 raise Reject(f"shard_map: a block of {list(local)} where the body takes {b.type}")
-            here = _coords(mesh)
+            # this device's coordinates as the body names them: along the manual axes only
+            here = _coords(tuple((a, n) for a, n in mesh if a in manual))
             inner.append(_remap(x, local, lambda idx, dims=dims, local=local, here=here, sizes=dict(mesh): tuple(
                 iadd(imul(_linear(axes, here, sizes), IConst(n)), i) if axes else i
                 for i, axes, n in zip(idx, dims, local))))
@@ -637,6 +650,8 @@ class _Reader:
         left to the prover (`normal.simplify_index`)."""
         if self.mesh is None or self.mesh != self.whole:
             raise Reject("collective_permute outside a shard_map body over every axis of its mesh")
+        if "channel_handle" not in op.attributes:
+            raise Reject("collective_permute without a channel: it permutes replicas, not partitions")
         if not isinstance(v, _Real) or v.shape != shape:
             raise Reject("collective_permute of indices, or to another shape")
         pairs = np.array(_mlir()[0].DenseIntElementsAttr(op.attributes["source_target_pairs"])).reshape(-1, 2)
@@ -682,7 +697,11 @@ class _Reader:
         coords.update({a: IConst(0) for a, n in sizes.items() if n == 1 and a not in coords})
         unknown = {a: self.var() for a in sizes if a not in coords}
         coords.update({a: IVar(u) for a, u in unknown.items()})
-        e = core.subst(v.at(tuple(local)), {_u(mesh, a): c for a, c in coords.items()})
+        # read at fresh variables, put this result's device coordinates in, then the index: an
+        # index may hold coordinates of a shard_map around this one's use (in a loop)
+        ps = [self.var() for _ in local]
+        e = core.subst(v.at(tuple(IVar(p) for p in ps)), {_u(mesh, a): c for a, c in coords.items()})
+        e = core.subst(e, dict(zip(ps, local)))
         varying = [(a, u) for a, u in unknown.items() if _mentions(e, u)]
         if not varying:
             return e
@@ -713,6 +732,11 @@ class _Reader:
         ir, stablehlo = _mlir()[:2]
         if self.mesh is None:
             raise Reject(f"{name} outside a shard_map body")
+        # Across partitions, numbered by the mesh: a channel, and for the ops that take it,
+        # global device ids. Without them a collective may run across replicas instead.
+        if "channel_handle" not in op.attributes or (
+                name != "stablehlo.all_to_all" and "use_global_device_ids" not in op.attributes):
+            raise Reject(f"{name} without a channel or without global device ids: it may run across replicas")
         try:
             groups = stablehlo.ReplicaGroupMeshAxesAttr(op.attributes["replica_groups"])
         except (ValueError, TypeError):
@@ -1444,6 +1468,7 @@ class _Reader:
             if r == arg:
                 roles.append("same")
             elif isinstance(a, _Int) and _is_increment(r, arg):
+                _use(a)
                 if a.shape != () or a.lo != a.hi:
                     raise Reject("a loop counter that does not start at a constant")
                 roles.append("counter")
@@ -1471,6 +1496,7 @@ class _Reader:
         bound = self.constant(_owner(rhs), *_type(rhs.type))
         if not isinstance(bound, _Int) or bound.shape != ():
             raise Reject("a loop bound that is not a constant index")
+        _use(bound)
         n = max(bound.lo - args[which[0]].lo, 0)
         if n == 0:
             return list(args)
@@ -1808,6 +1834,9 @@ def widen(spec: Program, cand: Program) -> Program:
             raise Reject(f"the candidate has an output {name} the spec has not")
         d, base = cand.get(name), name[:-len(ON_DEVICES)]
         k = len(d.shape) - len(spec.shape_of(base))
+        if any(isinstance(x, core.Scan) for x in [spec.get(base).body]) or "Prev(" in repr(spec.get(base).body):
+            # a recurrence's first axis is its step: device axes cannot go in front
+            raise Reject(f"{base} is a recurrence in the spec: its value over devices is not stated")
         if k < 1 or tuple(d.shape[k:]) != tuple(spec.shape_of(base)):
             raise Reject(f"{name} does not have the shape of {base} over devices")
         # the spec's own equation for that output, over device axes it does not depend on (a

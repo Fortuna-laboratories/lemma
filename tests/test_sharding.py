@@ -203,3 +203,89 @@ def test_cli_proves_the_scripts_as_run(capsys, monkeypatch):
     py = sys.executable
     assert cli.main([py, str(here / "one_device.py"), py, str(here / "megatron.py")]) == cli.PROVED
     assert "PROVED  candidate mlp" in capsys.readouterr().out
+
+
+# -- the review's counterexamples (tests/sharding_regressions.py) ----------------------------
+
+REGRESSIONS = Path(__file__).with_name("sharding_regressions.py")
+
+
+@pytest.fixture(scope="module")
+def regressions(tmp_path_factory):
+    out = tmp_path_factory.mktemp("regressions") / "cases.json"
+    subprocess.run([sys.executable, str(REGRESSIONS), str(out)], check=True, timeout=600)
+    return json.loads(out.read_text())
+
+
+@pytest.mark.parametrize("name", ["partial_manual_gather", "two_maps_in_a_loop"])
+def test_review_readings_give_what_xla_gives(regressions, name):
+    """A shard_map over some of the mesh's axes reads its input on the body's own
+    coordinates; two shard_maps in a loop do not take each other's coordinates."""
+    c = regressions[name]
+    program, params = xla.read_reference(c["text"])
+    got = core.run(program, dict(zip(params, [np.asarray(v, np.float32) for v in c["inputs"]])))[program.outputs[0]]
+    np.testing.assert_allclose(got, np.asarray(c["result"], np.float32))
+
+
+@needs_bend
+@pytest.mark.parametrize("name", ["partial_manual_gather", "partial_manual_identity", "two_maps_in_a_loop"])
+def test_review_claims(regressions, name):
+    c = regressions[name]
+    if "right" in c["references"]:
+        xla.prove_texts(c["references"]["right"], c["text"])
+    if "wrong" in c["references"]:
+        with pytest.raises(verify.Rejected):
+            xla.prove_texts(c["references"]["wrong"], c["text"])
+
+
+def test_a_wrapped_loop_counter_is_refused(regressions):
+    with pytest.raises(stablehlo.Reject, match="wraps around"):
+        xla.read_reference(regressions["wrapped_counter"]["text"])
+
+
+_PERMUTE = """
+module @f attributes {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = REPLICAS : i32} {
+  sdy.mesh @m = <["d"=2]>
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    %out = sdy.manual_computation(%arg0) in_shardings=[<@m, [{"d"}]>] out_shardings=[<@m, [{"d"}]>]
+        manual_axes={"d"} (%z: tensor<1xf32>) {
+      %w = "stablehlo.collective_permute"(%z) <{CHANNELsource_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}>
+          : (tensor<1xf32>) -> tensor<1xf32>
+      sdy.return %w : tensor<1xf32>
+    } : (tensor<2xf32>) -> tensor<2xf32>
+    return %out : tensor<2xf32>
+  }
+}"""
+
+
+def test_collectives_across_replicas_are_refused():
+    channel = "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+    xla.read_reference(_PERMUTE.replace("REPLICAS", "1").replace("CHANNEL", channel))
+    with pytest.raises(stablehlo.Reject, match="several replicas"):
+        xla.read_reference(_PERMUTE.replace("REPLICAS", "2").replace("CHANNEL", channel))
+    with pytest.raises(stablehlo.Reject, match="without a channel"):
+        xla.read_reference(_PERMUTE.replace("REPLICAS", "1").replace("CHANNEL", ""))
+
+
+def test_an_unreduced_argument_is_refused():
+    text = """
+module @m {
+  sdy.mesh @mesh = <["d"=2]>
+  func.func public @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], unreduced={"d"}>}) -> tensor<f32> {
+    return %arg0 : tensor<f32>
+  }
+}"""
+    with pytest.raises(stablehlo.Reject, match="unreduced"):
+        xla.read_reference(text)
+
+
+def test_a_recurrence_is_not_widened():
+    from lemma.core import Def, IVar, Input, Prev, Program, Read, Scan, add, Const
+    x = Input("x", (1,))
+    spec = Program([x], [Def("out", ("v0",), (1,), Scan(Read("x", (IVar("v0"),)), add(Prev(()), Const(1.0))))],
+                   ["out"])
+    cand = Program([x], [Def("out", ("v0",), (1,), Read("x", (IVar("v0"),))),
+                         Def("out__on_devices", ("r1", "v0"), (2, 1), Read("x", (IVar("v0"),)))],
+                   ["out", "out__on_devices"])
+    with pytest.raises(stablehlo.Reject, match="recurrence"):
+        stablehlo.widen(spec, cand)
