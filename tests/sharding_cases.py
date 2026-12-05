@@ -237,13 +237,44 @@ def context_parallel(q, kt, v):
 
 case("attention/context_parallel", "attention", smap(context_parallel, (ROWS, COLS, P("model", None)), ROWS), (q, kt, v))
 
+# -- device numbers, shifts, all_to_all ------------------------------------------------------
+
+
+def own_block(x, y):
+    """x and y whole on every device; each takes its own block of columns by its number along
+    'model' (axis_index), as code that slices by device does."""
+    k = lax.axis_index("model") * (D // M)
+    xs, ys = (lax.dynamic_slice_in_dim(a, k, D // M, axis=1) for a in (x, y))
+    return xs * ys + xs
+
+
+case("elementwise/axis_index_blocks", "elementwise", smap(own_block, (ROWS, ROWS), BOTH, check=False), (x, y))
+
+
+def there_and_back(x, y):
+    forward = [(j, (j + 1) % M) for j in range(M)]
+    back = [(t, s) for s, t in forward]
+    return lax.ppermute(lax.ppermute(x * y + x, "model", forward), "model", back)
+
+
+case("elementwise/ppermute_there_and_back", "elementwise", smap(there_and_back, (BOTH, BOTH), BOTH), (x, y))
+
+
+def rows_to_columns(x, w):
+    """x arrives with its columns over 'model'; all_to_all gives each device whole rows
+    instead (as a sequence-parallel layer turns into a head-parallel one)."""
+    return lax.all_to_all(x, "model", 0, 1, tiled=True) @ w
+
+
+case("matmul/all_to_all", "matmul", smap(rows_to_columns, (P(None, "model"), P()), P("model", None)), (SIX, w))
+
 # -- not read ---------------------------------------------------------------------------------
 
 case("elementwise/ppermute", "elementwise",
      smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % M) for j in range(M)]), (BOTH, BOTH), BOTH),
-     (x, y), expect="unread")
+     (x, y), expect="refused")
 case("layer/some_axes_manual", "layer",
-     shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w), expect="unread")
+     shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w))
 case("layer/loop_in_body", "layer",
      smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // A, H), jnp.float32)),
           (ROWS, P()), ROWS, check=False), (x, w), expect="unread")

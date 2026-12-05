@@ -67,6 +67,7 @@ NAMES = [
     "mean_loss/psum_then_divide", "feature_mean/psum_over_model", "feature_mean/local_mean",
     "variance/psum_over_model", "embedding/ids_over_six", "embedding/table_columns", "attention/queries_over_data",
     "attention/keys_gathered", "attention/context_parallel", "elementwise/ppermute", "layer/some_axes_manual",
+    "elementwise/axis_index_blocks", "elementwise/ppermute_there_and_back", "matmul/all_to_all",
     "layer/loop_in_body", "layer/shard_map_in_loop"]
 
 def spec_and_inputs(c):
@@ -88,10 +89,10 @@ def test_every_case_is_listed(cases):
 
 
 # The programs that compute other numbers than their Lemma function on the 2 x 3 mesh: the
-# refused ones, and three the reader does not read.
-WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis", "elementwise/ppermute"}
-# Not read whatever they compute: ppermute, a shard_map over some of the mesh's axes, loops.
-UNSUPPORTED = {"elementwise/ppermute", "layer/some_axes_manual", "layer/loop_in_body", "layer/shard_map_in_loop"}
+# refused ones, and two the reader does not read.
+WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
+# Not read whatever they compute: loops around or inside a shard_map body.
+UNSUPPORTED = {"layer/loop_in_body", "layer/shard_map_in_loop"}
 
 
 @needs_bend
@@ -141,10 +142,6 @@ def test_refusals_say_why(cases):
         xla.read_reference(cases["matmul/missing_psum"]["text"])
     with pytest.raises(stablehlo.Reject, match="along mesh axis 'model'"):
         xla.read_reference(cases["matmul/psum_over_wrong_axis"]["text"])
-    with pytest.raises(stablehlo.Reject, match="collective_permute is not read"):
-        xla.read_reference(cases["elementwise/ppermute"]["text"])
-    with pytest.raises(stablehlo.Reject, match="some of the mesh's axes"):
-        xla.read_reference(cases["layer/some_axes_manual"]["text"])
     with pytest.raises(stablehlo.Reject, match="a loop inside a shard_map body"):
         xla.read_reference(cases["layer/loop_in_body"]["text"])
     with pytest.raises(stablehlo.Reject, match="a shard_map inside a loop"):
