@@ -10,6 +10,8 @@ Reference material behind the top-level [README](../README.md).
 | [flat-compilation.md](flat-compilation.md) | The six-stage flat pipeline (trace → lower → propose → lift → prove → execute), MLP and row-energy workloads |
 | [loops.md](loops.md) | Keeping loops and recursion in the IR, `prove.check`, the transformer replay and the provers that compare two loop programs |
 | [verification-boundaries.md](verification-boundaries.md) | What a proof covers and what remains trusted |
+| [xla.md](xla.md) | JAX candidates: the StableHLO reader, `xla.compile`, `lemma equiv` |
+| [torch.md](torch.md) | PyTorch programs: the Core ATen reader, `lemma.torch.prove_pair`, `lemma equiv` on PyTorch files |
 | [../lemma/AGENT_GUIDE.md](../lemma/AGENT_GUIDE.md) | Using the verifier from any coding agent (Claude Code, Codex): `lemma spec`, `lemma verify`, `lemma prover`, `lemma equiv`; also printed by `lemma guide` |
 | [false-negatives.md](false-negatives.md) | What to do when the verifier rejects a valid kernel (`.lemma/prover/` overlay, `propose_proof()`, and Tier 1 PRs) |
 | [qwen.md](qwen.md) | A pretrained 494M-parameter transformer (Qwen2.5-0.5B): what is compiled, the CUDA and its proof, the check against Hugging Face |

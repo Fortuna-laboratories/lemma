@@ -42,6 +42,7 @@ Lemma spec are compared definition for definition.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import operator
 
@@ -271,6 +272,16 @@ def _broadcast_shape(*shapes) -> tuple[int, ...]:
     return tuple(out)
 
 
+@dataclass(eq=False)
+class _Reshaped(_Real):
+    """A value that is `origin` reshaped (row-major). A reshape of it is a reshape of the
+    origin, and a matrix product of it that only merged leading axes is defined over those
+    axes: PyTorch computes `x @ w` for x of shape (b, t, m) as a product of x viewed as
+    (b * t, m), viewed back as (b, t, n), and that round trip is read as the product over
+    (b, t, n) it is, with no index divided and taken modulo to merge and split the axes."""
+    origin: _Real | None = None
+
+
 class _Reader(stablehlo._Reader):
     def __init__(self, program, spec: Program, params: list[str] | None):
         self.start(spec, params)
@@ -455,9 +466,29 @@ class _Reader(stablehlo._Reader):
         if isinstance(a, _Int) or isinstance(b, _Int):
             if integer is None or not (isinstance(a, _Int) and isinstance(b, _Int)):
                 raise Reject(f"{what} of indices: only add and mul of indices are read")
+            if a.lo < 0 or b.lo < 0:
+                raise Reject(f"{what} of an index and a negative number: indices are natural numbers")
             shape = _broadcast_shape(a.shape, b.shape)
             return self.integer(integer, [self.expand_to(a, shape), self.expand_to(b, shape)], shape)
         return self.elementwise(node, what, f, a, b)
+
+    def view(self, x, shape):
+        """x reshaped (row-major) to `shape`."""
+        if isinstance(x, _Reshaped):
+            x = x.origin                    # a reshape of a reshape is a reshape of the first
+        if tuple(shape) == tuple(x.shape):
+            return x
+        v = self.reshape(x, tuple(shape))
+        return _Reshaped(v.shape, v.at, v.splat, origin=x) if type(v) is _Real else v
+
+    def merged(self, x, rank_after: int, inner: int):
+        """The value x is a view of whose leading axes merge into x's first axis, and whose
+        last `inner` axes are x's last ones; else None."""
+        o = x.origin if isinstance(x, _Reshaped) else None
+        if o is None or len(o.shape) <= rank_after or tuple(o.shape[len(o.shape) - inner:]) != tuple(x.shape[1:]):
+            return None
+        lead = o.shape[:len(o.shape) - inner]
+        return o if math.prod(lead) == x.shape[0] else None
 
     def keep(self, x, dims, value):
         """A reduction's value with the reduced axes kept, as axes of one."""
@@ -704,7 +735,7 @@ def _view(r, node, self, size):
         if rest == 0 or n % rest:
             raise Reject(f"view of {self.shape} as {size}")
         size[size.index(-1)] = n // rest
-    return r.reshape(self, tuple(size))
+    return r.view(self, tuple(size))
 
 
 @_op("aten.permute.default", reads=("self", "dims"))
@@ -729,13 +760,13 @@ def _expand(r, node, self, size):
 @_op("aten.unsqueeze.default", reads=("self", "dim"))
 def _unsqueeze(r, node, self, dim):
     d = _dim(dim, len(self.shape) + 1, "unsqueeze")
-    return r.reshape(self, self.shape[:d] + (1,) + self.shape[d:])
+    return r.view(self, self.shape[:d] + (1,) + self.shape[d:])
 
 
 @_op("aten.squeeze.dims", "aten.squeeze.dim", "aten.squeeze.default", reads=("self", "dim"))
 def _squeeze(r, node, self, dim=None):
     dims = range(len(self.shape)) if dim is None else r.dims(dim, len(self.shape), "squeeze")
-    return r.reshape(self, tuple(n for d, n in enumerate(self.shape) if not (d in dims and n == 1)))
+    return r.view(self, tuple(n for d, n in enumerate(self.shape) if not (d in dims and n == 1)))
 
 
 @_op("aten.slice.Tensor", reads=("self", "dim", "start", "end", "step"))
@@ -811,6 +842,17 @@ def _mm(r, node, self, mat2):
     a, b = r.tensor(self, "mm"), r.tensor(mat2, "mm")
     if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
         raise Reject(f"mm of {a.shape} and {b.shape}")
+    o = a.origin if isinstance(a, _Reshaped) else None
+    split = next((p for p in range(1, len(o.shape)) if math.prod(o.shape[:p]) == a.shape[0]), None) \
+        if o is not None and len(o.shape) > 2 else None
+    if split is not None:
+        # x of shape (*lead, *inner) viewed as a matrix (prod lead, prod inner): the product over
+        # (*lead, n), summed over the inner axes, the matrix's rows read as (*inner, n)
+        inner = o.shape[split:]
+        rows = r.view(b, inner + (b.shape[1],))
+        product = r.contraction(None, o, rows, [], [], list(range(split, len(o.shape))), list(range(len(inner))),
+                                o.shape[:split] + (b.shape[1],))
+        return r.view(product, (a.shape[0], b.shape[1]))
     return r.contraction(node, a, b, [], [], [1], [0], (a.shape[0], b.shape[1]))
 
 
@@ -819,6 +861,13 @@ def _bmm(r, node, self, mat2):
     a, b = r.tensor(self, "bmm"), r.tensor(mat2, "bmm")
     if len(a.shape) != 3 or len(b.shape) != 3 or a.shape[0] != b.shape[0] or a.shape[2] != b.shape[1]:
         raise Reject(f"bmm of {a.shape} and {b.shape}")
+    oa, ob = r.merged(a, 3, 2), r.merged(b, 3, 2)
+    if oa is not None and ob is not None and oa.shape[:-2] == ob.shape[:-2]:
+        # batches of matrices with several batch axes, viewed as one: the product over them all
+        n = len(oa.shape) - 2
+        product = r.contraction(None, oa, ob, list(range(n)), list(range(n)), [n + 1], [n],
+                                oa.shape[:-1] + (b.shape[2],))
+        return r.view(product, (a.shape[0], a.shape[1], b.shape[2]))
     return r.contraction(node, a, b, [0], [0], [2], [1], (a.shape[0], a.shape[1], b.shape[2]))
 
 

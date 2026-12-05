@@ -91,6 +91,10 @@ AGREE = {
     "matrix products": (lambda a, w, x, y: a @ w + torch.bmm(x, y).sum(0)[:, :2], {"a": R(3, 4), "w": R(4, 2),
                                                                                   "x": R(2, 3, 5), "y": R(2, 5, 4)}),
     "linear": (lambda x, w, b: TF.linear(x, w, b), {"x": R(2, 5, 4), "w": R(3, 4), "b": R(3)}),
+    "products over merged axes": (lambda x, w, q, k: (x @ w).sum(-1) + (x.reshape(2, 5, 2, 2).permute(0, 2, 1, 3)
+                                                                    .reshape(2, 5, 4) @ w).sum(-1)
+                                  + (q @ k.transpose(-1, -2)).sum((1, 3))[:, :5],
+                                  {"x": R(2, 5, 4), "w": R(4, 3), "q": R(2, 3, 6, 4), "k": R(2, 3, 6, 4)}),
     "softmax and log_softmax": (lambda a: torch.softmax(a, 0) + TF.log_softmax(a, -1), {"a": R(3, 4)}),
     "layer_norm": (lambda x, w, b: TF.layer_norm(x, (4,), w, b) + TF.layer_norm(x, (3, 4)),
                    {"x": R(2, 3, 4), "w": R(4), "b": R(4)}),
@@ -165,6 +169,8 @@ REFUSED = {
     "a power of four": (lambda a: a ** 4, {"a": R(3)}, "powers read"),
     "joined numbers": (lambda a, b: torch.cat([a, b]) * 2.0, {"a": R(3), "b": R(2)}, "concatenate is read only"),
     "indices turned into numbers": (lambda a, y: a * y.float(), {"a": R(3), "y": Ix(4, 3)}, "does not turn indices"),
+    "an index times a negative number": (lambda w, y: TF.embedding(y * -1, w), {"w": R(10, 4), "y": Ix(10, 3)},
+                                         "negative"),
     "an arange of numbers": (lambda a: a + torch.arange(4.0), {"a": R(4)}, "arange of numbers"),
     "clamp from a number": (lambda a: a.clamp(min=0.5), {"a": R(4)}, "clamp"),
     "a buffer the function changes": (Counter(), {"x": R(3)}, "changes its inputs or buffers"),
@@ -331,3 +337,32 @@ def test_a_pytorch_module_is_proved_against_a_lemma_module(rng):
     compiled(net, lm.tensor(rng.standard_normal((2, 4))))
     proved = lt.prove(compiled.last.ir, Linear2(), [torch.randn(2, 4)])
     assert proved.result.ok and proved.params == ["self_fc_weight", "self_fc_bias", "x"]
+
+
+# -- the command line ----------------------------------------------------------------------------
+
+@needs_bend
+def test_cli_two_pytorch_files(tmp_path, capsys):
+    """`lemma equiv torch_naive.py torch_fast.py:attention`: shapes from INPUTS in the reference."""
+    from pathlib import Path
+    from lemma import cli
+    here = Path(__file__).resolve().parent.parent / "examples" / "equiv"
+    naive, fast = str(here / "torch_naive.py"), str(here / "torch_fast.py")
+    assert cli.main(["equiv", naive, f"{fast}:attention", "--save", str(tmp_path)]) == cli.PROVED
+    out = capsys.readouterr().out
+    assert "PROVED" in out and (tmp_path / "reference.aten").exists() and (tmp_path / "CLAIM.bend").exists()
+    assert cli.main(["equiv", naive, f"{fast}:wrong_heads"]) == cli.REFUSED
+    assert "REFUSED" in capsys.readouterr().out
+
+
+@needs_bend
+def test_cli_pytorch_index_inputs(tmp_path, capsys):
+    from lemma import cli
+    ref, cand = tmp_path / "ref.py", tmp_path / "cand.py"
+    ref.write_text("import torch.nn.functional as F\n\ndef loss(x, y):\n    return F.cross_entropy(x, y)\n")
+    cand.write_text("import torch\n\ndef loss(x, y):\n"
+                    "    return -torch.log_softmax(x, -1)[torch.arange(4), y].mean()\n")
+    flags = ["--input", "x=f32[4,10]", "--input", "y=i64[4]<10"]
+    assert cli.main(["equiv", str(ref), str(cand), *flags]) == cli.PROVED, capsys.readouterr()
+    assert cli.main(["equiv", str(ref), str(cand), "--input", "x=f32[4,10]", "--input", "y=i64[4]<11"]) == cli.ERROR
+    assert "bound" in capsys.readouterr().err

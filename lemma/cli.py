@@ -6,7 +6,8 @@
     lemma [equiv] [--fn NAME] CMD CMD                    run your command and the optimized one unchanged,
                                                          prove what the second compiles equal to the first's
     lemma equiv  REF.py[:FN] CAND.py[:FN] [--input NAME=f32[..] ...]
-                                                         prove two JAX functions compute the same reals
+                                                         prove two JAX (or two PyTorch) functions compute
+                                                         the same reals
     lemma prover init [DIR] [--overwrite]                copy the editable Tier 1 prover files
     lemma prover diff [DIR]                              the overlay as a patch against Lemma
     lemma rules                                          the CUDA Lemma reads and proves
@@ -264,27 +265,28 @@ def cmd_verify(a) -> int:
                 os.environ["LEMMA_PROVER_DIR"] = saved_env
 
 
-_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32|i64)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
 
 
 def _inputs(specs: list[str]) -> dict[str, tuple]:
-    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs."""
+    """`x=f32[8,128]` and `ids=i32[16]<50000` (or i64, for PyTorch) as xla.prove_pair's inputs."""
     out = {}
     for text in specs:
         m = _TYPE.match(text.replace(" ", ""))
         if m is None:
-            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
+            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...], or NAME=i32[d0,...]<BOUND "
+                             "(i64 for PyTorch)")
         shape = tuple(int(n) for n in m["shape"].split(",") if n)
         if m["name"] in out:
             raise ValueError(f"--input {m['name']} is given twice")
         if m["dtype"] == "f32":
             if m["bound"] is not None:
-                raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
+                raise ValueError(f"--input {text!r}: only an index (i32, i64) input takes a bound")
             out[m["name"]] = (shape, "real")
         else:
             if m["bound"] is None:
-                raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
-            out[m["name"]] = (shape, "index", int(m["bound"]))
+                raise ValueError(f"--input {text!r}: an index input needs <BOUND, every value below it")
+            out[m["name"]] = (shape, "index", int(m["bound"]), m["dtype"])
     return out
 
 
@@ -313,7 +315,18 @@ def _function(ref: str):
     fn = getattr(module, name, None)
     if not callable(fn):
         raise ValueError(f"{path} defines no function {name}")
+    torch = sys.modules.get("torch")
+    if inspect.isclass(fn) and torch is not None and issubclass(fn, torch.nn.Module):
+        fn = fn().eval()                    # a PyTorch module, made with no arguments
     return fn, module
+
+
+def _framework(*modules) -> str:
+    """"torch" when the files import PyTorch and not JAX, else "jax"."""
+    import types
+    roots = {v.__name__.partition(".")[0] for m in modules for v in vars(m).values() if isinstance(v, types.ModuleType)}
+    roots |= {getattr(v, "__module__", "").partition(".")[0] for m in modules for v in vars(m).values()}
+    return "torch" if "torch" in roots and "jax" not in roots else "jax"
 
 
 def _module_inputs(module) -> list[str]:
@@ -355,12 +368,14 @@ def _proved(pair, candidate: str, reference: str, shown: str, save: str | None) 
     if save:
         out = Path(save)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "reference.mlir").write_text(pair.reference_text)
-        (out / "candidate.mlir").write_text(pair.candidate_text)
+        torch_pair = hasattr(pair, "reference_program")
+        ext, what = (".aten", "both Core ATen graphs") if torch_pair else (".mlir", "both StableHLO texts")
+        (out / f"reference{ext}").write_text(str(pair.reference_program) if torch_pair else pair.reference_text)
+        (out / f"candidate{ext}").write_text(str(pair.candidate_program) if torch_pair else pair.candidate_text)
         (out / "reference.lm").write_text(pair.reference.text())
         (out / "candidate.lm").write_text(pair.candidate.text())
         (out / "CLAIM.bend").write_text(pair.result.claim)
-        print(f"  saved     {_relative(str(out))}: both StableHLO texts, both programs as read, CLAIM.bend")
+        print(f"  saved     {_relative(str(out))}: {what}, both programs as read, CLAIM.bend")
 
 
 _HINT = ("Not proved is not proved different: the prover may lack a rule for a rewrite that is right "
@@ -378,11 +393,6 @@ def cmd_equiv(a) -> int:
         print("lemma: Bend was not found, so nothing can be proved. Install it: "
               "curl -fsSL https://bend-lang.com/install.sh | sh (or set LEMMA_BEND)", file=sys.stderr)
         return ERROR
-    try:
-        import jax  # noqa: F401
-    except ImportError:
-        print('lemma: JAX is not installed: pip install "lemma-ml[xla]"', file=sys.stderr)
-        return ERROR
     if _is_file_form(a.rest):
         f = argparse.ArgumentParser(prog="lemma equiv")
         f.add_argument("reference")
@@ -392,7 +402,18 @@ def cmd_equiv(a) -> int:
         b = f.parse_args(a.rest)
         b.input, b.save = a.input + b.input, b.save or a.save
         return _equiv_files(b)
+    if not _have_jax():
+        return ERROR
     return _equiv_commands(a)
+
+
+def _have_jax() -> bool:
+    try:
+        import jax  # noqa: F401
+    except ImportError:
+        print('lemma: JAX is not installed: pip install "lemma-ml[xla]"', file=sys.stderr)
+        return False
+    return True
 
 
 def _equiv_files(a) -> int:
@@ -407,8 +428,16 @@ def _equiv_files(a) -> int:
     except Exception as e:                                  # noqa: BLE001 (the user's files)
         print(f"lemma: {e}", file=sys.stderr)
         return ERROR
-    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else 'i32'}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
+    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else v[3]}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
                       for n, v in inputs.items())
+    if _framework(ref_module, cand_module) == "torch":
+        return _equiv_torch(a, reference, candidate, inputs, shown)
+    if not _have_jax():
+        return ERROR
+    if any(len(v) > 3 and v[3] == "i64" for v in inputs.values()):
+        print("lemma: JAX index inputs are i32", file=sys.stderr)
+        return ERROR
+    inputs = {n: v[:3] for n, v in inputs.items()}
     try:
         pair = xla.prove_pair(reference, candidate, inputs)
     except xla.Unread as e:
@@ -423,6 +452,42 @@ def _equiv_files(a) -> int:
     except Exception:                                       # noqa: BLE001 (JAX tracing the user's code)
         traceback.print_exc()
         print("\nlemma: lowering a function with jax.jit failed", file=sys.stderr)
+        return ERROR
+    _proved(pair, a.candidate, a.reference, shown, a.save)
+    return PROVED
+
+
+def _equiv_torch(a, reference, candidate, inputs, shown) -> int:
+    """`lemma equiv REF.py CAND.py` for two PyTorch functions (or modules): each exported at
+    example tensors of the given shapes, read by the Core ATen reader, and proved equal."""
+    from . import torch as lt, verify
+    try:
+        import torch
+    except ImportError:
+        print("lemma: PyTorch is not installed: pip install torch", file=sys.stderr)
+        return ERROR
+    args = []
+    for shape, kind, *rest in inputs.values():
+        if kind == "real":
+            args.append(torch.randn(shape, dtype=torch.float32))
+        else:
+            bound, dtype = rest
+            args.append(torch.randint(0, bound, shape, dtype=torch.int64 if dtype == "i64" else torch.int32))
+    bounds = {n: v[2] for n, v in inputs.items() if v[1] == "index"}
+    try:
+        pair = lt.prove_pair(reference, candidate, args, bounds=bounds)
+    except lt.Unread as e:
+        print(f"lemma: the reference {a.reference} is not read, so there is nothing to compare with:\n  {e}",
+              file=sys.stderr)
+        return ERROR
+    except verify.Rejected as e:
+        _refused(e, a.candidate, a.reference, shown)
+        print()
+        print(_HINT)
+        return REFUSED
+    except Exception:                                       # noqa: BLE001 (torch.export on the user's code)
+        traceback.print_exc()
+        print("\nlemma: exporting a function with torch.export failed", file=sys.stderr)
         return ERROR
     _proved(pair, a.candidate, a.reference, shown, a.save)
     return PROVED
@@ -553,7 +618,7 @@ def parser() -> argparse.ArgumentParser:
                    "so that running the script uses it")
     v.set_defaults(run=cmd_verify)
 
-    e = sub.add_parser("equiv", help="prove two JAX programs compute the same reals (exit 0 proved, 1 refused)",
+    e = sub.add_parser("equiv", help="prove two JAX (or PyTorch) programs compute the same reals (exit 0 proved, 1 refused)",
                        description="lemma equiv [OPTIONS] CMD CMD: run your command and the optimized one "
                                    "unchanged (quoted or not) and prove each function the second compiles "
                                    "equal to the first's. Or: lemma equiv REF.py[:FN] CAND.py[:FN] [--input ...]")
@@ -564,7 +629,7 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--timeout", type=float, help="seconds each command may run")
     e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
                    help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...], or "
-                        "NAME=i32[d0,...]<BOUND for indices below BOUND")
+                        "NAME=i32[d0,...]<BOUND for indices below BOUND (i64 too, for PyTorch)")
     e.add_argument("--save", metavar="DIR", help="keep the dumps, and for each proved pair both StableHLO "
                    "texts, both programs as read, and CLAIM.bend, in DIR")
     e.add_argument("rest", nargs=argparse.REMAINDER, help="the two commands (or the two files)")
