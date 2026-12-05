@@ -951,9 +951,20 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     shaped = recur.reshape(spec, cand, pairs)
     pairs.update({mine: theirs for mine, (theirs, _, _) in shaped.items()})
     maps = {theirs: (f, m) for theirs, f, m in shaped.values()}
+    # Tensors the two programs compute that the structural walk can name the same, even
+    # though their lowerings named them differently (`recur.align`). They are common
+    # tensors like a recurrence pair, so `glue` proves each equality and the claim reads
+    # them as one. Only on the optional cuts route, and only when no tensor already
+    # matches by name: then the existing cut points are the ones that were proved to
+    # work, and a speculative extra one could only make that derivation harder. Bend
+    # rejects a wrong equality in any case.
+    private = {d.name for d in spec.defs} - set(spec.outputs)
+    named = any(d.name in private for d in cand.defs)
+    aligned = (recur.align(spec, cand, taken=set(pairs) | set(pairs.values()))
+               if cuts and not named else {})
     laid_out = recur.flatten(recur.rename(cand, pairs))[0]      # the candidate's own indices
-    cand = recur.rename(cand, pairs, maps)
-    em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
+    cand = recur.rename(cand, {**pairs, **aligned}, maps)
+    em = _Emitter(spec, cand, cuts, also=set(pairs.values()) | set(aligned.values()), bounded=bounded)
     solved = {}
     lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
     (spec, found), (cand, also) = recur.flatten(spec), recur.flatten(cand)
@@ -1424,8 +1435,14 @@ _CUTS_MARK = "# lemma: intermediate proof steps\n"
 
 
 def _symbolic(spec, cand, obligations, cuts, lemmas, timeout):
-    from . import autoprove
+    from . import autoprove, recur
 
+    private = {d.name for d in spec.defs} - set(spec.outputs)
+    if cuts and not any(d.name in private for d in cand.defs):
+        # The obligations were written for the candidate with the tensors `recur.align`
+        # matched under the spec's names; the proof search must read it the same way.
+        taken = set(obligations.renamed) | set(obligations.renamed.values())
+        cand = recur.rename(cand, recur.align(spec, cand, taken=taken))
     try:
         generated = autoprove.synthesize(spec, cand, obligations, cuts=cuts)
     except (Unsupported, RecursionError) as e:
@@ -1574,7 +1591,15 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
     try:
         spec, cand = _proof_programs(spec, cand)
         private = {d.name for d in spec.defs} - set(spec.outputs)
-        has_cuts = any(d.name in private for d in cand.defs)
+        named_cuts = any(d.name in private for d in cand.defs)
+        from . import recur
+        has_alignment = False
+        if not named_cuts:
+            try:
+                has_alignment = bool(recur.align(spec, cand))
+            except RecursionError:       # a deep program: the ordinary route still decides it
+                pass
+        has_cuts = named_cuts or has_alignment
         overlay = prover_overlay.prover_dir()
         if overlay is not None:
             _claim(spec, cand)  # validate trusted claim in parent before invoking overlay

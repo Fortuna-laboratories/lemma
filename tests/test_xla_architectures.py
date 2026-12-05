@@ -5,13 +5,11 @@ classifier (the jax.jit baselines of the benchmarks). Here `xla.compile` traces 
 model, lowers its JAX version to StableHLO at the same shapes, reads it back, and Bend must
 prove the two equal before XLA runs anything.
 
-As written, eight of the nine are proved. The transformer encoder is refused, by the proof
-search rather than for computing other numbers: it writes its attention with
-`jax.nn.dot_product_attention`, whose layout the search does not get through; with the
-attention spelled with einsum, as the Lemma model spells it, it is proved with 100 times the
-default search. (The ResNet, which averages its 6x6 map with one `jnp.mean` over both axes
-where the Lemma model averages one axis and then the other, is proved: 1/6 * 1/6 = 1/36 is a
-product of constants the prover states.)
+All nine are proved at the default search budget. The two programs lower independently and
+name their intermediates differently; `recur.align` matches them by structure, and the
+matched tensors become common cut points for the proof. (The ResNet, which averages its 6x6
+map with one `jnp.mean` over both axes where the Lemma model averages one axis and then the
+other, is proved too: 1/6 * 1/6 = 1/36 is a product of constants the prover states.)
 """
 import numpy as np
 import pytest
@@ -19,7 +17,7 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from lemma import autoprove, verify, xla  # noqa: E402
+from lemma import verify, xla  # noqa: E402
 from examples import historical_architectures, small_architectures  # noqa: E402
 from examples.jax_architectures import MODELS, conv  # noqa: E402
 
@@ -32,9 +30,9 @@ CASES = {c.name: c for c in (*small_architectures.cases(), *historical_architect
 # Proved as written. `streaming_sum_pool` is traced flat: Lemma does not read its Python loop as
 # equations (it runs on the interpreter in the benchmarks), so its rows are compared one by one.
 PROVED = ("linear_readout", "residual_mlp", "attention_pool", "temporal_conv", "streaming_sum_pool",
-          "mnist_mlp", "lenet_mnist", "image_resnet")
+          "mnist_mlp", "lenet_mnist", "image_resnet", "transformer_encoder")
 # Refused as written: false negatives of the proof search.
-REFUSED = ("transformer_encoder",)
+REFUSED = ()
 
 
 def as_tuple(x):
@@ -94,16 +92,37 @@ def transformer_encoder_einsum(x, positions, wq, wk, wv, wo, gain1, bias1, up, u
     return norm(x + ff, gain2, bias2).mean(0) @ classifier + class_bias
 
 
+def transformer_encoder_unscaled(x, positions, wq, wk, wv, wo, gain1, bias1, up, up_bias,
+                                 down, down_bias, gain2, bias2, classifier, class_bias):
+    """The encoder with the attention logits left unscaled: the same shape, other numbers."""
+    def norm(a, gain, bias):
+        centered = a - a.mean(axis=-1, keepdims=True)
+        return centered * jax.lax.rsqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5) * gain + bias
+
+    x = x + positions
+    q, k, v = (jnp.einsum("td,dhk->thk", x, w) for w in (wq, wk, wv))
+    scores = jnp.einsum("thk,shk->hts", q, k)                 # no 1 / sqrt(head width)
+    attention = jnp.einsum("hts,shk->thk", jax.nn.softmax(scores, axis=-1), v)
+    x = norm(x + jnp.einsum("thk,hkd->td", attention, wo), gain1, bias1)
+    ff = jax.nn.relu(x @ up + up_bias) @ down + down_bias
+    return norm(x + ff, gain2, bias2).mean(0) @ classifier + class_bias
+
+
+def test_the_encoder_with_a_wrong_attention_is_refused():
+    # The structural match proposes the attention output anyway; Bend rejects its equality.
+    with pytest.raises(verify.Rejected, match="not proved equal"):
+        compiled("transformer_encoder", transformer_encoder_unscaled)
+
+
 def test_the_resnet_with_two_means_is_proved():
     f, args = compiled("image_resnet", image_resnet_two_means)
     assert f.status == "verified", f.last.detail
     np.testing.assert_allclose(f(*args).numpy(), CASES["image_resnet"].expected(*args), rtol=1e-4, atol=1e-5)
 
 
-def test_the_encoder_with_einsum_attention_is_proved(monkeypatch):
-    # The whole output is one equation (no tensor of the JAX program is named like one of the
-    # Lemma model's), which takes more than the default 2,048 search steps.
-    monkeypatch.setattr(autoprove, "SEARCH", 100 * autoprove.SEARCH)
+def test_the_encoder_with_einsum_attention_is_proved():
+    # The same model with attention spelled out: the two programs still name no tensor
+    # alike, and the structural alignment finds the cut points.
     f, args = compiled("transformer_encoder", transformer_encoder_einsum)
     assert f.status == "verified", f.last.detail
     np.testing.assert_allclose(f(*args).numpy(), CASES["transformer_encoder"].expected(*args), rtol=1e-4, atol=1e-5)
