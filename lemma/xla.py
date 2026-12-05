@@ -433,7 +433,22 @@ def jit_text(text: str):
         buffer = io.BytesIO()
         ours.operation.write_bytecode(buffer)
     exported = dataclasses.replace(shell, mlir_module_serialized=buffer.getvalue())
-    return jax.jit(exported.call)
+    primal = jax.jit(exported.call)
+
+    # The shell's derivative is the zero function's, not this module's: refuse to
+    # differentiate rather than return it. lemma.jax.jit installs the reference's own rule.
+    @jax.custom_jvp
+    def run(*args):
+        return primal(*args)
+
+    @run.defjvp
+    def _no_derivative(primals, tangents):
+        raise TypeError("a module run by xla.jit_text has no derivative here: differentiate the "
+                        "function it was proved equal to")
+
+    runner = jax.jit(run)
+    runner.primal = primal
+    return runner
 
 
 def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
