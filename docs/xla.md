@@ -227,17 +227,20 @@ lemma python examples/sharding/one_device.py python examples/sharding/megatron.p
 
 proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
 
-One reading keeps device bookkeeping in the reader: partition_id divided and reduced by the
-device counts of trailing mesh axes is read as this device's coordinates along the leading or
-trailing axes, not as `((u0 * 3 + u1) // 3) % 2`. It has to: a result declared the same on
-every device along an axis is accepted where its expression does not mention that axis's
-coordinate, and `((u0 * 3 + u1) // 3) % 2` mentions `u1` though it does not depend on it.
-Moving it to Bend would make that check a proof obligation. Shifts are read literally, one
-`(u + k) % n` per ppermute, and Bend proves that shifts which undo each other do
-(`normal.simplify_index`, with `mm_n`: (x % n + y) % n = (x + y) % n, `mp_n`: (x + n) % n =
-x % n, `ml_n`: x % n < n, `dl_k_a`: below a * k the quotient by k is below a, and `lo_n`).
+The reader reads device numbers literally and leaves their arithmetic to Bend. partition_id
+is this device's number over the mesh, u0 * 3 + u1, and axis_index("data") is
+(u0 * 3 + u1) // 3 % 2. A result declared the same on every device along an axis is read on
+device 0 where its expression mentions that axis's coordinate, and is also one more output,
+`<output>__on_devices[u, idx]`: the spec gets the same output, its own equation at every
+device (`stablehlo.widen`), so the claim is that the value on every device is the spec's, and
+Bend proves it does not depend on u. A missing psum is refused that way, by Bend. Shifts are
+read one `(u + k) % n` per ppermute. `normal.simplify_index` brings these indices to fewer
+remainders and quotients, each step a proof: `mm_n` ((x % n + y) % n = (x + y) % n), `mp_n`
+((x + n) % n = x % n), `lo_n` (x % n = x below n), `dz_k` (x // k = 0 below k), and the bounds
+from `ml_n` (x % n < n) and `dl_k_a` (below a * k, the quotient by k is below a). On the
+reference side of a JAX-to-JAX proof nothing is proved, so there such a result is refused.
 
-Read: partition_id (axis_index, as this device's digits along the mesh), collective_permute
+Read: partition_id (axis_index), collective_permute
 as a cyclic shift along one axis (ppermute), all_to_all, a
 shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
 permutations (and devices a permute leaves without a source), parts of a mesh axis, unreduced

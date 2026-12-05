@@ -796,6 +796,16 @@ class _Normalizer:
                 if below is not None:
                     return inner, f"lo_{n}({em.i(inner)}, {below})"
             return None
+        # y // k = 0, below k
+        if x.op == "//" and isinstance(x.b, IConst) and f"dz_{x.b.value}" in known:
+            below = self.prover._below(x.a, x.b.value)
+            if below is not None:
+                return IConst(0), f"dz_{x.b.value}({em.i(x.a)}, {below})"
+        # y + 0 = y, 0 + y = y
+        if x.op == "+" and x.b == IConst(0):
+            return x.a, f"Lem.add_zero_r({em.i(x.a)})"
+        if x.op == "+" and x.a == IConst(0):
+            return x.b, "{==}"
         # (y + c) + d = y + (c + d), c and d literals whose sum is a size
         if (x.op == "+" and isinstance(x.b, IConst) and isinstance(x.a, IBin) and x.a.op == "+"
                 and isinstance(x.a.b, IConst)):

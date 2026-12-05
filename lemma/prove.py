@@ -36,8 +36,9 @@ The laws the gate obeys:
       times b plus its remainder; only for programs that take the digit
       (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); only for programs
       that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
-      (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b)
-      and `dl_k_a` (below a * k, the quotient by k is below a); and `cm_`, that the
+      (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
+      `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
+      quotient by k is below a); and `cm_`, that the
       product of two constants of the programs (a constant, or 1 / a
       constant) is a third, where it is, in exact rational arithmetic
       (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
@@ -547,6 +548,10 @@ def _hypotheses(em, spec):
             hyps.append((f"mp_{b}", f"@x: Nat -> {{io(1n, Nat.add(x, {nb}), {nb}) == io(1n, x, {nb}) : Nat}}"))
             hyps.append((f"ml_{b}", f"@y: Nat -> {{Nat.is_lt(io(1n, y, {nb}), {nb}) == True{{}} : Bool}}"))
         for k in sorted(divisors):
+            if k in em.sid:
+                nk = f"n({_nat(em.sid[k])})"
+                hyps.append((f"dz_{k}", f"@x: Nat -> {{Nat.is_lt(x, {nk}) == True{{}} : Bool}} -> "
+                                        f"{{io(0n, x, {nk}) == 0n : Nat}}"))
             for a in sorted(em.sid):
                 if k in em.sid and a * k in em.sid and a > 1:
                     na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
@@ -655,7 +660,24 @@ def _nested_ops(p: Program) -> bool:
 
     for d in p.defs:
         core.map_index(d.body, gi)
-    return bool(found)
+    if found:
+        return True
+    # or a definition that takes one, read at an index that takes one: they nest once read
+    # in one another (a shard_map's definitions over devices, read at a device's digits)
+    taking = set()
+    for d in p.defs:
+        before = len(found)
+        core.map_index(d.body, lambda i: (found.append(i) if has(i) else None, i)[1])
+        if len(found) > before:
+            taking.add(d.name)
+
+    def reads(e):
+        hit = []
+        core.map_reads(e, lambda r: (hit.append(r) if r.tensor in taking and any(has(x) for x in r.idx) else None, r)[1],
+                       lambda i: i)
+        return hit
+
+    return any(reads(d.body) for d in p.defs)
 
 
 def _divisors(p: Program) -> set[int]:

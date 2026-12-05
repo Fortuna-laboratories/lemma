@@ -92,7 +92,7 @@ def test_every_case_is_listed(cases):
 
 
 # The programs that compute other numbers than their Lemma function on the 2 x 3 mesh: the
-# refused ones, and two the reader does not read.
+# refused ones, and two whose result is declared the same on every device and is not.
 WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
 # Not read whatever they compute (none at present).
 UNSUPPORTED: set = set()
@@ -150,10 +150,16 @@ def test_annotations_leave_the_math(cases):
 
 
 def test_refusals_say_why(cases):
-    with pytest.raises(stablehlo.Reject, match="same on every device along mesh axis 'model'"):
-        xla.read_reference(cases["matmul/missing_psum"]["text"])
-    with pytest.raises(stablehlo.Reject, match="along mesh axis 'model'"):
-        xla.read_reference(cases["matmul/psum_over_wrong_axis"]["text"])
+    """A result declared the same on every device that mentions the device: on the reference
+    side it is refused when read; as a candidate it is one more output, which Bend refuses."""
+    for name in ("matmul/missing_psum", "matmul/psum_over_wrong_axis"):
+        with pytest.raises(stablehlo.Reject, match="mentions the device"):
+            xla.read_reference(cases[name]["text"])
+        c = cases[name]
+        spec, _, params = spec_and_inputs(c)
+        assert stablehlo.lift(c["text"], spec, params).outputs == ["ret", "ret__on_devices"]
+        with pytest.raises(verify.Rejected, match="not proved equal"):
+            xla._check_text(spec, c["text"], params, name)
 
 
 def test_collective_outside_shard_map_is_refused():
