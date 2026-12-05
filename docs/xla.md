@@ -157,6 +157,46 @@ both sides, and no Lemma tracer is involved. A reading mistake common to both si
 make two different JAX programs read as equal. Which side is which matters only to whether
 a proof is found, never to whether an accepted claim is true.
 
+## Several devices
+
+JAX hands XLA one of two kinds of multi-device program, and the reader reads both.
+
+- **Sharding annotations** (`jax.jit(..., in_shardings=...)`, `NamedSharding`,
+  `with_sharding_constraint`, `jax.sharding.reshard`, explicit sharding): the StableHLO is
+  the single-device program plus `sdy.mesh`, `sdy.sharding` attributes and
+  `sdy.sharding_constraint` operations, with no collective in it. These say where the blocks
+  go and nothing about the values, so the reader passes over them and only the math remains.
+  XLA's partitioner (Shardy) adds the collectives afterwards and is trusted, like XLA's other
+  passes.
+- **shard_map**: an `sdy.manual_computation` whose body is the code each device runs, with
+  `all_reduce` (psum, pmax), `all_gather` and `reduce_scatter` (psum_scatter) written out
+  over mesh axes. Here the scheduling does not disappear on its own: the reader reads the
+  body for a device that stands for all of them, its mesh coordinates the leading axes of
+  every definition, a psum the sum over those coordinates and a gather an index taken apart
+  into a device and an offset. Bend then has to show that a sum split over devices is the
+  sum, the same work it does for a tiled kernel.
+
+A shard_map result that `out_specs` declares the same on every device along an axis is read
+only if it does not depend on the device along that axis (with `check_vma=False`, JAX no
+longer checks this). A missing psum, or a psum over the wrong axis, is refused there.
+
+```bash
+lemma python examples/sharding/one_device.py python examples/sharding/megatron.py
+```
+
+proves a Megatron-style MLP on a 2 x 3 mesh of virtual CPU devices (batch over `data`, hidden
+layer over `model`, one psum) equal to the one-device MLP. tests/test_sharding.py reads 18
+programs on six devices and checks every reading against what XLA computes on them.
+
+Not read yet: `ppermute` (collective_permute), `axis_index` (partition_id), `all_to_all`, a
+shard_map over some of the mesh's axes, loops inside a shard_map body, parts of a mesh axis,
+unreduced (partial-sum) shardings. Read but not proved yet (gaps in the proof search): a
+`pmax` against a maximum, a reduce_scatter over two axes, a psum over two axes between local
+sums, and a mean of means (`0.5 * sum(0.5 * ...)` against `0.25 * sum(...)`: Bend's
+constants are opaque). `xla.compile_text` runs on one device: an annotated module runs there,
+a shard_map module is refused by XLA, so running a proved program on several devices is not
+done here.
+
 ## What is trusted
 
 - **The reader** (`lemma/stablehlo.py`, about 1,100 lines of code). It is a whitelist: any
@@ -164,6 +204,8 @@ a proof is found, never to whether an accepted claim is true.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
   passes run after it, the way nvcc runs after the CUDA reader.
+- On several devices, XLA's partitioner (it adds the collectives that sharding annotations
+  imply) and its collectives (an all_reduce sums what each device holds).
 
 `xla.lower` lowers matrix products at precision HIGHEST. Without it, XLA may round FP32
 inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other precision.
