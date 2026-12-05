@@ -63,3 +63,23 @@ def test_unread_functions_stay_jax(tmp_path, monkeypatch):
     with pytest.warns(UserWarning, match="not read"):
         f(np.ones(3, np.float32))
     assert "not read" in f.status()[0]
+
+
+def test_the_seed_is_the_users_function_and_passes(tmp_path, monkeypatch):
+    """pi starts from the user's own module, candidate() calling the function over the
+    flattened arguments, already proved."""
+    import importlib.util
+    from lemma import xla
+    module = tmp_path / "user_step.py"
+    module.write_text("import jax.numpy as jnp\nimport lemma.jax\n\n\n@lemma.jax.jit\n"
+                      "def step(params, x):\n    return {'y': jnp.exp(x @ params['w'] + params['b']).sum(-1)}\n")
+    spec = importlib.util.spec_from_file_location("user_step", module)
+    user = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(user)
+    monkeypatch.setenv("LEMMA_CACHE", str(tmp_path))
+    user.step(*ARGS)
+    (s,) = user.step.specs.values()
+    seed = lemma.jax._seed(user.step.fn, s, s.reference)
+    assert "def candidate(params_b, params_w, x):" in seed and "lemma" not in seed.split("# Added by Lemma")[0]
+    text, params = xla.lower_source(seed, s.reference)
+    assert xla._check_text(s.reference, text, params, "seed")[1].claim is not None

@@ -289,23 +289,38 @@ missing = [p for p, n in zip(params, names) if n not in shapes]
 if missing:
     raise SystemExit(f"candidate takes {missing}, which the spec has no input for; its inputs are {sorted(shapes)}")
 structs = [jax.ShapeDtypeStruct(shapes[n][0], jnp.float32 if shapes[n][1] == "real" else jnp.int32) for n in names]
+platform = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
 with jax.default_matmul_precision("highest"):
-    text = jax.jit(fn, keep_unused=True).lower(*structs).as_text()
+    traced = jax.jit(fn, keep_unused=True).trace(*structs)
+    # for the target platform, on the CPU: lowering needs no device, so a busy GPU cannot fail it
+    text = (traced.lower(lowering_platforms=(platform,)) if platform else traced.lower()).as_text()
 json.dump({"params": params, "text": text}, open(sys.argv[3], "w"))
 """
 
 
-def lower_source(source: str, spec: Program, timeout: float = 300) -> tuple[str, list[str]]:
+def target_platform() -> str:
+    """The platform JAX lowers for on its default device: cuda, rocm, cpu, tpu."""
+    import jax
+    device = jax.devices()[0]
+    if device.platform == "gpu":
+        return "rocm" if "rocm" in device.client.platform_version.lower() else "cuda"
+    return device.platform
+
+
+def lower_source(source: str, spec: Program, timeout: float = 300,
+                 platform: str | None = None) -> tuple[str, list[str]]:
     """Python source defining `candidate(...)` in JAX, lowered in a separate process at the
-    spec's shapes: the StableHLO text and the spec input each argument is."""
+    spec's shapes: the StableHLO text and the spec input each argument is. The process uses
+    the CPU only and lowers for `platform` (by default the platform JAX runs on here)."""
+    platform = platform or target_platform()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         (work / "candidate.py").write_text(source)
         (work / "spec.json").write_text(json.dumps([(i.name, list(i.shape), i.kind) for i in spec.inputs]))
-        env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="")
+        env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="", JAX_PLATFORMS="cpu")
         try:
             run = subprocess.run([sys.executable, "-I", "-c", _LOWER, str(work / "candidate.py"),
-                                  str(work / "spec.json"), str(work / "out.json")],
+                                  str(work / "spec.json"), str(work / "out.json"), platform],
                                  cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             raise verify.Rejected(f"lowering the candidate took more than {timeout:.0f} s") from e
@@ -340,12 +355,97 @@ def compile_text(text: str, numpy: bool = True):
     return run
 
 
+_ISOLATED = r"""
+import pickle, resource, sys
+limit = int(sys.argv[3])
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+spec, text, params, who = pickle.load(open(sys.argv[1], "rb"))
+from lemma import verify, xla
+try:
+    _, result = xla._check_text(spec, text, params, who)
+    out = ("ok", result.reason)
+except verify.Rejected as e:
+    out = ("refused", str(e))
+except MemoryError:
+    out = ("refused", f"{who}: the proof search ran out of memory ({limit >> 30} GB); try a form closer to the reference")
+pickle.dump(out, open(sys.argv[2], "wb"))
+"""
+
+
+def check_isolated(spec: Program, text: str, params: list[str], who: str = "candidate",
+                   memory_gb: float = 6, timeout: float = 600) -> str:
+    """`_check_text` in a process of its own, with a memory limit and a time limit: a proof
+    search that runs away is a refusal, not the end of the caller. Returns the proof's
+    reason, or raises `verify.Rejected`. Lemma's checks are CPU work, so the child never
+    touches the GPU."""
+    import pickle
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        (work / "in.pkl").write_bytes(pickle.dumps((spec, text, params, who)))
+        env = dict(os.environ, JAX_PLATFORMS="cpu")
+        try:
+            run = subprocess.run([sys.executable, "-c", _ISOLATED, str(work / "in.pkl"), str(work / "out.pkl"),
+                                  str(int(memory_gb * 2**30))], env=env, capture_output=True, text=True,
+                                 timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise verify.Rejected(f"{who}: the proof took more than {timeout:.0f} s; try a form closer to "
+                                  "the reference") from e
+        if not (work / "out.pkl").exists():
+            tail = "\n".join((run.stderr or run.stdout).strip().splitlines()[-5:])
+            if "MemoryError" in tail or "bad_alloc" in tail or run.returncode < 0:
+                raise verify.Rejected(f"{who}: the proof search ran out of memory ({memory_gb:g} GB); try a "
+                                      "form closer to the reference")
+            raise verify.Rejected(f"{who}: the check failed:\n{tail}")
+        status, message = pickle.loads((work / "out.pkl").read_bytes())
+    if status != "ok":
+        raise verify.Rejected(message)
+    return message
+
+
+def jit_text(text: str):
+    """StableHLO text as a jitted JAX function of the arguments' arrays, returning a tuple of
+    the results: the module goes through `jax.export`, so calls take jax.jit's C++ dispatch
+    (about 0.1 ms less per call than `compile_text` with many arguments). The jitted
+    program is a call of the module's @main: the text that was read, unchanged."""
+    import dataclasses
+    import io
+    import jax
+    import jax.numpy as jnp
+    from jax import export
+    from jax._src.interpreters import mlir
+    from jaxlib.mlir import ir
+
+    module, context = stablehlo.parse(text)
+    with context:
+        main = next(op for op in module.body.operations
+                    if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main")
+        block = main.regions[0].blocks[0]
+        ret = block.operations[len(block.operations) - 1]
+
+        def aval(t):
+            kind, shape = stablehlo._type(t)
+            return jax.ShapeDtypeStruct(shape, {"real": jnp.float32, "int": jnp.int32, "bool": jnp.bool_}[kind])
+
+        ins = [aval(a.type) for a in block.arguments]
+        outs = [aval(v.type) for v in ret.operands]
+    # An exported function of the same signature, whose module is then replaced by ours.
+    shell = export.export(jax.jit(lambda *a: tuple(jnp.zeros(o.shape, o.dtype) for o in outs),
+                                  keep_unused=True))(*ins)
+    with mlir.make_ir_context():
+        ours = ir.Module.parse(text)
+        buffer = io.BytesIO()
+        ours.operation.write_bytecode(buffer)
+    exported = dataclasses.replace(shell, mlir_module_serialized=buffer.getvalue())
+    return jax.jit(exported.call)
+
+
 def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
-    StableHLO that was proved."""
+    StableHLO that was proved (with `numpy=False`, as a jitted function that leaves the
+    results on the device)."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
-    return Proved(text, program, result, params, compile_text(text, numpy))
+    return Proved(text, program, result, params, compile_text(text) if numpy else jit_text(text))
 
 
 def install(kernel, candidate) -> Proved:
