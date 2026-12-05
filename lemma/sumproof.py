@@ -81,12 +81,32 @@ def _selected_sum(s, other, em):
             f"~(flag => {value_when}), ~({miss}), {size}, {em.i(label)}, {bound})")
 
 
+def _scaled_sum(s, other, em):
+    if s.init != core.ZERO or not isinstance(other, core.Mul):
+        return None
+    factor, unscaled = other.a, other.b
+    if not isinstance(unscaled, core.Sum):
+        return None
+    if s != replace(unscaled, body=core.Mul(factor, unscaled.body)):
+        return None
+    if core.subst(factor, {s.var: core.IConst(0)}) != factor:
+        return None
+
+    size = em.i(core.size_expr(s.size))
+    body = em.e(unscaled.body, "S")
+    scale = em.e(factor, "S")
+    return (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), "
+            f"~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+            f"~(+{s.var} => {body}), {size}, {scale})")
+
+
 def proof(left: core.Expr, right: core.Expr, emitter: prove._Emitter) -> str | None:
-    """Prove moving an initial accumulator or collapsing a bounded one-hot sum."""
+    """Apply a checked identity to a sum."""
     for s, other, reverse in ((left, right, False), (right, left, True)):
         if not isinstance(s, core.Sum):
             continue
-        term = _initialized_sum(s, other, emitter) or _selected_sum(s, other, emitter)
+        term = (_initialized_sum(s, other, emitter) or _selected_sum(s, other, emitter)
+                or _scaled_sum(s, other, emitter))
         if term is not None:
             if reverse:
                 return f"Equal.sym(R, {emitter.e(s, 'S')}, {emitter.e(other, 'S')}, {term})"
