@@ -120,6 +120,13 @@ def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
 # but that text, compiled by XLA.
 _LOWER = r"""
 import importlib.util, inspect, json, sys
+class NoLemma:
+    # Lemma may be installed in this Python (pip install lemma-ml): the candidate still
+    # cannot import it. The proof is made in the parent process in any case.
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] == "lemma":
+            raise ModuleNotFoundError("No module named 'lemma'", name=name)
+sys.meta_path.insert(0, NoLemma())
 spec = json.load(open(sys.argv[2]))
 import jax, jax.numpy as jnp
 jax.config.update("jax_enable_x64", False)

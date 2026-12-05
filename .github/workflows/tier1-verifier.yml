@@ -123,11 +123,7 @@ jobs:
       - name: Install Lemma with JAX and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ".[dev,xla]"
-          # Keep the dependencies but not Lemma itself: the tests import it from the checkout
-          # (PYTHONPATH), as on a developer machine, and test_stablehlo checks that the LLM's
-          # JAX, lowered in a separate process, cannot import an installed Lemma.
-          pip uninstall -y lemma-ml
+          pip install -e ".[dev,xla]"
 
       - name: Install Bend 2
         run: |
