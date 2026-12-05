@@ -12,21 +12,61 @@ import lemma as lm
 from lemma import core, nn, optim
 import lemma.nn.functional as F
 
-from conftest import T, close
+from conftest import HAVE_BEND, T, close
 from proposal import square_cu
 
 
-@pytest.mark.parametrize("kwargs, missing", [
-    ({}, "model.*effort"),
-    ({"model": "test/model"}, "effort"),
-    ({"effort": "high"}, "model"),
-])
-def test_compile_requires_model_and_effort(kwargs, missing, monkeypatch):
-    monkeypatch.setenv("LEMMA_LLM_MODEL", "environment-model")
-    with pytest.raises(TypeError, match=missing):
+@pytest.mark.parametrize("kwargs", [{"model": "test/model"}, {"effort": "high"}, {"token_budget": 1000}])
+def test_compile_takes_model_and_effort_together_or_not_at_all(kwargs):
+    with pytest.raises(ValueError, match="model= and effort="):
         lm.compile(**kwargs)
-    with pytest.raises(TypeError, match=missing):
+    with pytest.raises(ValueError, match="model= and effort="):
         lm.compile(lambda x: x, **kwargs)
+
+
+def _no_pi(monkeypatch):
+    """pi must be neither asked nor looked for."""
+    from lemma import agent_workspace, llm, verify
+    monkeypatch.delenv("LEMMA_LLM")
+    monkeypatch.setattr(verify, "llm_ready", lambda: pytest.fail("pi was looked for"))
+    monkeypatch.setattr(verify, "llm_missing", lambda: pytest.fail("pi was looked for"))
+    monkeypatch.setattr(agent_workspace, "propose", lambda *a, **k: pytest.fail("pi was asked"))
+    monkeypatch.setattr(llm, "_run_pi", lambda *a, **k: pytest.fail("pi was asked"))
+
+
+def test_without_a_model_pi_is_not_needed(monkeypatch):
+    """A function compiled without model= runs on the reference interpreter when it has no
+    proved CUDA, and says how to get some, without asking for pi."""
+    _no_pi(monkeypatch)
+    compiled = lm.compile(lambda x: x * x)
+    close(compiled(T([3.])), [9.])
+    assert compiled.status == "reference" and "lemma verify" in compiled.last.detail
+
+
+def test_without_a_model_the_gpu_still_needs_proved_cuda(monkeypatch):
+    from lemma import verify
+    _no_pi(monkeypatch)
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    with pytest.raises(verify.Rejected, match="no model.*lemma verify"):
+        lm.compile(lambda x: x * x)(T([3.]))
+
+
+@pytest.mark.skipif(not HAVE_BEND, reason="bend not installed")
+def test_without_a_model_saved_cuda_is_proved_and_run(monkeypatch):
+    """CUDA any agent saved (here written into the cache by hand) is proved and run as it is
+    for a function compiled with a model, and pi is not asked."""
+    from pathlib import Path
+
+    def square(x):
+        return x * x
+
+    first = lm.compile(square)
+    first(T([1.]))
+    Path(first.last.dir, "candidate.cu").write_text(square_cu())
+    _no_pi(monkeypatch)
+    compiled = lm.compile(square)
+    close(compiled(T([2.])), [4.])
+    assert compiled.status == "verified"
 
 
 @pytest.mark.parametrize("model, effort, field", [

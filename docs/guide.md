@@ -313,6 +313,8 @@ Poke at it:
 | `step.status` / `step.last.detail` | `"verified"`, `"reference"` (no candidate) or `"rejected"`, and why |
 | `.lemma/step-<hash>/` | next to your file: `spec.lm`, `candidate.cu`, `PROOF.auto.bend`, `report.txt` |
 
+`model=` and `effort=` are only for Pi. Leave them out and write the CUDA with your own coding agent instead (`lemma guide`, then `lemma verify SCRIPT CUDA --save`): Pi is then never asked, and need not be installed.
+
 `lm.compile` is a plain decorator, so `fast = lm.compile(fn, model="ai-lab/model", effort="high")` works too. Calling one compiled function from another just inlines it.
 
 ### What you can write inside a compiled function

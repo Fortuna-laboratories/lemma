@@ -129,10 +129,15 @@ INSTALL = {
 }
 
 
+NO_CUDA_HINT = ("Write it with your own coding agent (`lemma guide`; `lemma verify SCRIPT CUDA --save` "
+                "caches it), or pass model= and effort= to lm.compile to have pi write it")
+
+
 def llm_missing() -> str | None:
     """What keeps the LLM from being asked, and how to install it: the pi CLI, or Bend,
-    without which nothing it writes could be proved. Then only cached CUDA can run;
-    without it the call raises `Rejected` with this text."""
+    without which nothing it writes could be proved. Looked at only when lm.compile was
+    given a model and has no proved CUDA to run: then the call raises `Rejected` with this
+    text. A function compiled without a model never needs pi."""
     bend = prove.bend_binary()
     missing = [name for name, absent in (("Bend", bend is None or shutil.which(bend) is None),
                                          ("pi", shutil.which("pi") is None)) if absent]
@@ -141,7 +146,8 @@ def llm_missing() -> str | None:
     verb = "is" if len(missing) == 1 else "are"
     lines = "".join(f"\n  {INSTALL[name]}" for name in missing)
     return (f"{' and '.join(missing)} {verb} not installed. Install {'it' if len(missing) == 1 else 'them'} with:"
-            f"{lines}\nor set LEMMA_LLM=0 to run on the reference interpreter instead.")
+            f"{lines}\nor drop model= and effort= from lm.compile to write the CUDA with your own agent "
+            f"(`lemma guide`), or set LEMMA_LLM=0 to run on the reference interpreter instead.")
 
 
 def llm_ready() -> bool:
@@ -251,7 +257,7 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
             except OSError:
                 pass
 
-    online = ask and os.environ.get("LEMMA_LLM", "1") != "0"
+    online = ask and options is not None and os.environ.get("LEMMA_LLM", "1") != "0"
     if kernel.status != "verified" and online and d is not None:
         if not llm_ready():
             failure = f"no CUDA was written: {llm_missing()}"
@@ -294,8 +300,11 @@ def attach(kernel, fn, *, candidate_path=None, options, ask=True) -> None:
             # Only CUDA an LLM wrote runs on the GPU. With none cached and the LLM switched
             # off there is nothing to run there, and the call does not move to the CPU quietly.
             kernel.status = "rejected"
-            kernel.detail = ("LEMMA_DEVICE=gpu, but no proved CUDA is cached for this function and LEMMA_LLM=0 "
-                             "keeps the LLM from writing it")
+            why = ("LEMMA_LLM=0 keeps the LLM from writing it" if options is not None
+                   else f"lm.compile was given no model, so pi is not asked to write it. {NO_CUDA_HINT}")
+            kernel.detail = f"LEMMA_DEVICE=gpu, but no proved CUDA is cached for this function and {why}"
+        elif ask and options is None and d is not None:
+            kernel.detail = f"no proved CUDA is cached for this shape. {NO_CUDA_HINT}"
     lines.append(f"status: {kernel.status} ({kernel.detail})")
     kernel.first = None
     if d:
