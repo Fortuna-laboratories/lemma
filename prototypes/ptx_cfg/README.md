@@ -102,3 +102,54 @@ holds the conditions and the call to the flat gate. `run_rowsum.py` runs the row
 `run_mm.py` the tiled product. `run_mm_wrong.sh` runs the two wrong tiled products, and
 `refused.py` shows what today's reader does with the 8 running sums. Run them from this
 directory with `PYTHONPATH=<repo>:.` and the repo's `.venv`.
+
+## Follow-up: the integer arithmetic in Bend
+
+The open risk above was nvcc's bit arithmetic: 32- and 64-bit operations, over Bend's
+unary naturals. This round shows it can be checked in Bend, in the same trust model Lemma
+already uses.
+
+**How.** Each bit instruction is one more code of Lemma's opaque index operator
+`io(code, a, b)`; `//` and `%` are already codes 0 and 1, so `Kernel.bend` would not change.
+What the instructions do is stated as facts that are true of all naturals, one line each, as
+`qr_b` and `dm_b` are today. Examples: shift left is multiply by 2^k, a mask of low bits is a
+remainder, an `or` of a multiple of 2^k with something below 2^k is an addition, and a 32-bit
+result below 2^32 - 1 is not wrapped. Constants above 2^14 are opaque names, because Bend
+counts in unary (a product near 2^16 overflows its stack). Whatever is true of their values
+is a fact Python checks on the numbers, as the `sz_` facts are. Everything else is proved.
+
+**What Bend checked.**
+
+* Every integer that an instruction of the tiled product computes: 23 terms (shifts, masks,
+  `or`s, 32-bit wraps, signed widening, shared addresses), plus 4 for the running sum. Each is
+  proved equal to plain `+ * // %` arithmetic, including the bound showing that no 32-bit
+  result wraps. The proofs are generated (`bitproof.py`, `literal.py`, `run_bits.py`); Bend
+  checks each law alone in about 0.15 s, 3.7 s for the tiled product. A tampered law and a
+  lane bound of 2^20 (the shift may then wrap) are refused.
+* Magic-number division: the Granlund–Montgomery theorem, proved once (`bend/Magic.bend`):
+  if M d = S + e and e A <= S, then floor(a M / S) = floor(a / d) for every a < A. It
+  uses about 40 lemmas on naturals (`NatLt`, `NatLe`, `NatRing`), all proved.
+* nvcc's real `a / 196` from `image_resnet.cu` (`mul.hi.s32` with 1402438301, two shifts, an
+  add) is proved equal to `a / 196` for 0 <= a < 2^31, in 0.1 s (`bend/MagicUse.bend`). The
+  per-constant premises are M·196 = 2^38 + 52 and 52·2^31 <= 2^38, checked in Python. A wrong
+  divisor is refused.
+
+**Trusted after this round.** About 15 one-line fact schemas about the instructions, the
+Python check of constant facts, and the literal instruction-to-term translation
+(`literal.py`, about 60 lines). That replaces the reasoning in `ints.py` and in
+`symbolic.Terms` about bits, ranges and wraps. The schemas could themselves be proved from
+Bend definitions with a bit-vector and division library. That library does not exist in
+Base (it has `Word` with add, and, or and shl, and one lemma), so it was not attempted.
+
+**Still open.**
+
+* Negative values. Run-time-`n` loops count a negated counter up to 0 (`neg.s32`), which the
+  natural-number model cannot hold; it needs two's-complement facts.
+* Joining the steps. The arithmetic that comes out of the bit stage (for example
+  `((tx * 16 // 256) % 64) * 256`) still has to be proved equal to the spec's index. That is
+  index arithmetic of the kind Lemma's proof writer does, with its known gaps. The prototype's
+  conditions still go through the Python polynomials, and the claim does not yet carry the
+  literal terms.
+* Python still decides loop exits (by enumerating m), coverage and shared-memory phases.
+* Bend checks a file with all 23 laws in it only by overflowing its stack; each law checks on
+  its own.

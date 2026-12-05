@@ -21,6 +21,7 @@ import sem
 class I:            # an integer register: its exact value
     p: Poly
     w: int
+    t: object = field(default=None, compare=False)   # what the instructions did (literal.py)
 
 
 @dataclass(frozen=True)
