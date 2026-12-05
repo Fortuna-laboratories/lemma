@@ -930,13 +930,17 @@ def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prove
     tensor = name[3:-len(part) - 1]
     sides = []
     prover.facts, prover.premises = {}, []
-    for expander, d in zip((s, c), laws.lockstep[tensor]):
-        d = core.canon(d)
+    mapped = laws.maps.get(tensor)
+    pair = prove.lockstep_pair(*laws.lockstep[tensor], mapped)
+    for side, expander, d in zip("SC", (s, c), pair):
         row = d.vars[0]
+        # the row before, at the spec's index: the candidate's mapped, where laid out otherwise
+        f = mapped[0] if side == "C" and mapped is not None else None
         if part == "base":
             body = core.subst(d.body.base, {row: core.IConst(0)})
         else:
-            body = recur.over_row(d.body.step, lambda idx, row=row: core.Read(tensor, (core.IVar(row), *idx)))
+            body = recur.over_row(d.body.step, lambda idx, row=row, f=f: core.Read(
+                tensor, (core.IVar(row), *(recur.at(f, idx) if f is not None else idx))))
         sides.append(expander.expand(core.Def(tensor, d.vars, d.shape, body)))
         axes = list(d.vars)
     left, right = sides

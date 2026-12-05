@@ -345,6 +345,17 @@ def scan_inside(x, w, state):
 case("scan_layer/scan_in_shard_map", "scan_layer", scan_inside, (x, w, state))
 
 
+def scan_inside_reversed(x, w, state):
+    """The same, each device's block of the state reversed before the scan: wrong."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(row @ w),) * 2, state[::-1], x)[1]
+    return smap(body, (P(), COLS, P("model")), P(None, "model"))(x, w, state)
+
+
+case("scan_layer/scan_in_shard_map_blocks_reversed", "scan_layer", scan_inside_reversed, (x, w, state),
+     expect="refused")
+
+
 def psum_in_shard_map_in_scan(x, w, state):
     """A contraction split over 'model' with a psum, in a shard_map in each step of a scan."""
     step = smap(lambda s, row, w: 0.5 * s + relu(lax.psum(row @ w, "model")), (P(), P("model"), P("model", None)),

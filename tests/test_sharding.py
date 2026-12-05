@@ -72,7 +72,7 @@ NAMES = [
     "matmul/all_to_all_returned", "matmul/all_to_all_two_axes", "elementwise/all_to_all_same_dimension",
     "elementwise/axis_index_rows", "elementwise/ppermute_data_there_and_back", "elementwise/ppermute_data",
     "scan_layer/psum_in_shard_map_in_scan", "scan_layer/psum_in_scan_in_shard_map",
-    "column_sums/ring_all_reduce"]
+    "column_sums/ring_all_reduce", "scan_layer/scan_in_shard_map_blocks_reversed"]
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
@@ -98,14 +98,10 @@ WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
 # Not read whatever they compute (none at present).
 UNSUPPORTED: set = set()
 # Read correctly and right, not proved yet, on the meshes where the axis has several devices:
-# - a scan inside a shard_map body carries each device's block, a recurrence over (step,
-#   device, column), and Bend pairs a recurrence only with one of the spec's of the same shape
-#   (step, column);
 # - a psum written as a ring of ppermutes: each device's total is its value plus the values
 #   from the devices before it, which is the sum over all devices only after a case split on
 #   the device and the blocks merged into one sum.
 FALSE_NEGATIVES = {
-    "scan_layer/scan_in_shard_map": ("a recurrence over (step, device, column), the spec's over (step, column)", 1),
     "column_sums/ring_all_reduce": ("a sum over the devices in a rotated order on each device", 0),
 }
 

@@ -74,7 +74,12 @@ class _Glue:
             self.em = em = _Sides(spec, recur.rename(cand, {old: new for new, old in laws.renamed.items()}), cuts,
                                   also=set(laws.lockstep))
             spec, cand = laws.flat
+            if laws.maps:
+                # a recurrence in lockstep laid out otherwise: the candidate reads it at its own
+                # indices, as the claim does (the obligations read it at the spec's)
+                cand = laws.laid_out
         self.spec, self.cand, self.laws, self.claim = spec, cand, laws, claim
+        self.maps = laws.maps
         self.sdefs = {d.name: core.canon(d) for d in spec.defs}
         self.cdefs = {d.name: core.canon(d) for d in cand.defs}
         self.claimed = set(em.claimed)
@@ -134,10 +139,20 @@ class _Glue:
     def t(self, name, idx):
         return f"t({self.em.tid[name]}n, {_listed(idx)})"
 
+    def mapped(self, name, idx):
+        """The spec's index of a read of the candidate's recurrence `name` at idx (strings, the
+        row first), where it is laid out otherwise (`recur.reshape`); else idx."""
+        import re
+        if name not in self.maps:
+            return list(idx)
+        f, _ = self.maps[name]
+        rest = idx[1:]
+        return [idx[0]] + [re.sub(r"\bw(\d+)\b", lambda m: rest[int(m.group(1)) - 1], self.em.i(e)) for e in f]
+
     def inlined(self, side, name, idx):
         """A read as the obligations' S_/C_ functions see it."""
         if name in self.claimed:
-            return self.d("S", name, idx)
+            return self.d("S", name, self.mapped(name, idx) if side == "C" else idx)
         if name not in (self.sdefs if side == "S" else self.cdefs):
             return self.t(name, idx)
         return f"L.{side}_{name}({', '.join([self.def_args] + list(idx))})"
@@ -214,8 +229,8 @@ class _Glue:
                 if side == "S":
                     return None
                 idx = self.indices(read)
-                return (f"Equal.sym(R, {self.d('S', read.tensor, idx)}, {self.d('C', read.tensor, idx)}, "
-                        f"{self.call(self.done['agree', read.tensor], idx)})")
+                return (f"Equal.sym(R, {self.d('S', read.tensor, self.mapped(read.tensor, idx))}, "
+                        f"{self.d('C', read.tensor, idx)}, {self.call(self.done['agree', read.tensor], idx)})")
             if read.tensor in defs:
                 return self.call(self.done[side, read.tensor], self.indices(read))
             return None
@@ -277,9 +292,10 @@ class _Glue:
         is its step over its own row p (`K.Row`). The laws say the bases are equal, and the
         steps are equal when both read the spec's row p. So row 0 agrees; and at row p + 1
         the candidate's step reads its own row p, which is the spec's by this lemma at p."""
-        mine, theirs = (core.canon(d) for d in self.lockstep[name])
-        row, rest = mine.vars[0], list(mine.vars[1:])
+        mine, theirs = prove.lockstep_pair(*self.lockstep[name], self.maps.get(name))
+        row, rest = theirs.vars[0], list(theirs.vars[1:])
         em, me, before = self.em, self.upcoming(), "pr"
+        spec_rest = self.mapped(name, ["_"] + rest)[1:]       # the spec's index, of the candidate's
 
         def part(first, law, pick, row_of):
             """d of the spec at row `first` == its equation over d == the same in the laws'
@@ -287,16 +303,20 @@ class _Glue:
             sides = []
             for side, d in (("S", mine), ("C", theirs)):
                 body = pick(d)
+                at = spec_rest if side == "S" else rest
+                # the row before: the spec's at its index; the candidate's at its own, which the
+                # laws read at the spec's (mapped)
                 em.rows = {side: lambda idx, side=side: self.d(side, name, [before] + idx),
-                           "L" + side: lambda idx: self.d("S", name, [before] + idx)}
+                           "L" + side: (lambda idx: self.d("S", name, [before] + idx)) if side == "S"
+                           else (lambda idx: self.d("S", name, self.mapped(name, [before] + idx)))}
                 try:
                     over, law_reading = em.e(body, side), em.e(body, "L" + side)
                     p = self.cong(body, side, "L" + side,
                                   self.reads(side, (lambda read: None) if side == "S" else row_of))
                 finally:
                     em.rows = {}
-                eq = f"eqs({self.place(side, name)}n)({first}, {_listed(rest)})"
-                sides.append((self.d(side, name, [first] + rest), over, law_reading, p, eq))
+                eq = f"eqs({self.place(side, name)}n)({first}, {_listed(at)})"
+                sides.append((self.d(side, name, [first] + at), over, law_reading, p, eq))
             (ls, so, sl, sp, se), (lc, co, cl, cp, ce) = sides
             # from the candidate's reading in the laws back to the candidate's tensor
             back = f"Equal.sym(R, {lc}, {co}, {ce})"
@@ -310,15 +330,16 @@ class _Glue:
         def previous(read):
             # the candidate reads its own row before: the spec's, by this lemma one row down
             idx = self.indices(read)
-            return (f"Equal.sym(R, {self.d('S', name, [before] + idx)}, {self.d('C', name, [before] + idx)}, "
-                    f"{self.call(me, [before] + idx)})")
+            return (f"Equal.sym(R, {self.d('S', name, self.mapped(name, [before] + idx))}, "
+                    f"{self.d('C', name, [before] + idx)}, {self.call(me, [before] + idx)})")
 
         base = part("0n", f"L.eq_{name}_base({', '.join([self.law_args] + rest)})",
                     lambda d: core.subst(d.body.base, {d.vars[0]: core.IConst(0)}), None)
         step = part(f"1n+{before}", f"L.eq_{name}_step({', '.join([self.law_args, before] + rest)})",
                     lambda d: core.subst(d.body.step, {d.vars[0]: core.IVar(before)}), previous)
         body = f"match {row}:\n    case 0n:\n      {base}\n    case 1n+{before}:\n      {step}"
-        self.lemma(("agree", name), mine.vars, self.d("S", name, mine.vars), self.d("C", name, mine.vars), body)
+        self.lemma(("agree", name), theirs.vars, self.d("S", name, [row] + spec_rest), self.d("C", name, theirs.vars),
+                   body)
         self.inside[name] = []
 
     def inlined_call(self, side, name, vars):

@@ -176,6 +176,11 @@ class Laws:
     # candidate's has been given the spec's name. `renamed` is that renaming, new -> old.
     lockstep: dict = field(default_factory=dict)
     renamed: dict[str, str] = field(default_factory=dict)
+    # Recurrences in lockstep laid out otherwise in the candidate: tensor -> (the spec's index
+    # as expressions of the candidate's, over w1, w2, ...; how many), and the candidate with
+    # those reads at its own indices, as the claim has them (`recur.reshape`).
+    maps: dict = field(default_factory=dict)
+    laid_out: object = None
 
 
 def _nat(k: int) -> str:
@@ -910,6 +915,23 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
     return False
 
 
+def lockstep_pair(mine: Def, theirs: Def, mapped=None) -> tuple[Def, Def]:
+    """The spec's and the candidate's recurrence of a lockstep pair over the same variables:
+    canonical; where the candidate's is laid out otherwise, over its own row and axes
+    (w1, w2, ...), the spec's read at the mapped index."""
+    mine, theirs = core.canon(mine), core.canon(theirs)
+    if mapped is None:
+        return mine, theirs
+    f, m = mapped
+    w = [f"w{k}" for k in range(1, m + 1)]
+    row = "pr0"
+    theirs = Def(theirs.name, (row, *w), theirs.shape,
+                 core.subst(theirs.body, {theirs.vars[0]: IVar(row), **{v: IVar(x) for v, x in zip(theirs.vars[1:], w)}}))
+    mine = Def(mine.name, (row, *w), theirs.shape,
+               core.subst(mine.body, {mine.vars[0]: IVar(row), **dict(zip(mine.vars[1:], f))}))
+    return mine, theirs
+
+
 def _laws(spec, cand, *, cuts=False, bounded=True):
     """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
     from . import recur
@@ -920,7 +942,13 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     # A candidate recurrence without a closed form is taken to follow one of the spec's, row
     # for row, under that one's name: a tensor both programs then have (`recur.pair`).
     pairs = recur.pair(spec, cand)
-    cand = recur.rename(cand, pairs)
+    # a recurrence laid out otherwise (a device's block of it) follows the spec's at a mapped
+    # index: its reads elsewhere are read at the spec's index (`recur.reshape`)
+    shaped = recur.reshape(spec, cand, pairs)
+    pairs.update({mine: theirs for mine, (theirs, _, _) in shaped.items()})
+    maps = {theirs: (f, m) for theirs, f, m in shaped.values()}
+    laid_out = recur.flatten(recur.rename(cand, pairs))[0]      # the candidate's own indices
+    cand = recur.rename(cand, pairs, maps)
     em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
     solved = {}
     lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
@@ -935,7 +963,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
     for name in em.claimed:
-        if cdefs[name].shape != sdefs[name].shape:
+        if name not in maps and cdefs[name].shape != sdefs[name].shape:
             raise Unsupported(f"{name} has shape {cdefs[name].shape}, the spec says {sdefs[name].shape}")
 
     # A same-spelled private read alone says nothing about its producer.
@@ -1010,13 +1038,17 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     # Two recurrences in lockstep: their bases are equal, and their steps are equal when
     # both read the same row before, which is the tensor's own row as both programs have it.
     for name, (mine, theirs) in lockstep.items():
-        mine, theirs = core.canon(mine), core.canon(theirs)
-        row, rest = mine.vars[0], list(mine.vars[1:])
+        mine, theirs = lockstep_pair(mine, theirs, maps.get(name))
+        row, rest = theirs.vars[0], list(theirs.vars[1:])
+        f = maps[name][0] if name in maps else None
         for part, variables in (("base", rest), ("step", [row] + rest)):
             law = f"eq_{name}_{part}"
             sides = []
             for side, d in (("S", mine), ("C", theirs)):
                 body = core.subst(d.body.base, {row: IConst(0)}) if part == "base" else d.body.step
+                if side == "C" and f is not None:
+                    # the row before, at the spec's index: the candidate's, mapped
+                    body = recur.over_row(body, lambda idx, f=f: core.Prev(recur.at(f, idx)))
                 em.prev = lambda idx, side_, name=name, row=row: em.read(name, [row] + idx, side_)
                 try:
                     sides.append(em.e(body, side))
@@ -1052,7 +1084,8 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
                 proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
                 flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
-                renamed={new: old for old, new in pairs.items()})
+                renamed={new: old for old, new in pairs.items()}, maps=maps,
+                laid_out=recur.flatten(laid_out)[0] if maps else None)
 
 
 # --------------------------------------------------------------------------
