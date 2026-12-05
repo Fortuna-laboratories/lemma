@@ -306,6 +306,21 @@ case("elementwise/ppermute", "elementwise",
 case("layer/some_axes_manual", "layer",
      shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w))
 
+
+
+def ring_sum(x, w):
+    """A psum over 'data' written as a ring: each device passes its partial sum on, A - 1 times,
+    and adds what it gets."""
+    local = layer(x, w).sum(0)
+    total, passing = local, local
+    for _ in range(A - 1):
+        passing = lax.ppermute(passing, "data", [(j, (j + 1) % A) for j in range(A)])
+        total = total + passing
+    return total
+
+
+case("column_sums/ring_all_reduce", "column_sums", smap(ring_sum, (ROWS, P()), P(), check=False), (x, w))
+
 # -- loops ------------------------------------------------------------------------------------
 
 state = real(H)

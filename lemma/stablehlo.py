@@ -650,7 +650,7 @@ class _Reader:
         left to the prover (`normal.simplify_index`)."""
         if self.mesh is None or self.mesh != self.whole:
             raise Reject("collective_permute outside a shard_map body over every axis of its mesh")
-        if "channel_handle" not in op.attributes:
+        if not _channel(op):
             raise Reject("collective_permute without a channel: it permutes replicas, not partitions")
         if not isinstance(v, _Real) or v.shape != shape:
             raise Reject("collective_permute of indices, or to another shape")
@@ -734,8 +734,7 @@ class _Reader:
             raise Reject(f"{name} outside a shard_map body")
         # Across partitions, numbered by the mesh: a channel, and for the ops that take it,
         # global device ids. Without them a collective may run across replicas instead.
-        if "channel_handle" not in op.attributes or (
-                name != "stablehlo.all_to_all" and "use_global_device_ids" not in op.attributes):
+        if not _channel(op) or (name != "stablehlo.all_to_all" and "use_global_device_ids" not in op.attributes):
             raise Reject(f"{name} without a channel or without global device ids: it may run across replicas")
         try:
             groups = stablehlo.ReplicaGroupMeshAxesAttr(op.attributes["replica_groups"])
@@ -1671,6 +1670,13 @@ def _block_shape(shape, dims, sizes: dict) -> tuple:
             raise Reject(f"a dimension of {n} split over {k} devices")
         out.append(n // k)
     return tuple(out)
+
+
+def _channel(op) -> bool:
+    """The op has a channel, a positive handle (0 is no channel: across replicas)."""
+    if "channel_handle" not in op.attributes:
+        return False
+    return _mlir()[1].ChannelHandle(op.attributes["channel_handle"]).handle > 0
 
 
 def _u(mesh, axis) -> str:

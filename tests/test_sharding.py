@@ -71,7 +71,44 @@ NAMES = [
     "scan_layer/shard_map_in_scan", "scan_layer/scan_in_shard_map", "matmul/all_gather_returned",
     "matmul/all_to_all_returned", "matmul/all_to_all_two_axes", "elementwise/all_to_all_same_dimension",
     "elementwise/axis_index_rows", "elementwise/ppermute_data_there_and_back", "elementwise/ppermute_data",
-    "scan_layer/psum_in_shard_map_in_scan", "scan_layer/psum_in_scan_in_shard_map"]
+    "scan_layer/psum_in_shard_map_in_scan", "scan_layer/psum_in_scan_in_shard_map",
+    "column_sums/ring_all_reduce"]
+
+def spec_and_inputs(c):
+    """The Lemma function traced at the case's inputs, its inputs by name, and the input
+    each JAX argument is."""
+    fn = SPECS[c["spec"]]
+    arrays = [np.asarray(v, dtype=k) for v, k in zip(c["inputs"], c["kinds"])]
+    traced = lm.compile(fn, loops=c["spec"] in LOOPS, model="test/model", effort="high")
+    traced(*map(lm.tensor, arrays))
+    spec = traced.last.ir
+    params = [compiler._ident(p) for p in inspect.signature(fn).parameters]
+    assert sorted(params) == sorted(i.name for i in spec.inputs)
+    return spec, dict(zip(params, arrays)), params
+
+
+def test_every_case_is_listed(cases):
+    assert sorted(cases) == sorted(NAMES)
+    assert {c["spec"] for c in cases.values()} == set(SPECS)
+
+
+# The programs that compute other numbers than their Lemma function on the 2 x 3 mesh: the
+# refused ones, and two whose result is declared the same on every device and is not.
+WRONG = {"matmul/missing_psum", "matmul/psum_over_wrong_axis"}
+# Not read whatever they compute (none at present).
+UNSUPPORTED: set = set()
+# Read correctly and right, not proved yet, on the meshes where the axis has several devices:
+# - a scan inside a shard_map body carries each device's block, a recurrence over (step,
+#   device, column), and Bend pairs a recurrence only with one of the spec's of the same shape
+#   (step, column);
+# - a psum written as a ring of ppermutes: each device's total is its value plus the values
+#   from the devices before it, which is the sum over all devices only after a case split on
+#   the device and the blocks merged into one sum.
+FALSE_NEGATIVES = {
+    "scan_layer/scan_in_shard_map": ("a recurrence over (step, device, column), the spec's over (step, column)", 1),
+    "column_sums/ring_all_reduce": ("a sum over the devices in a rotated order on each device", 0),
+}
+
 
 def spec_and_inputs(c):
     """The Lemma function traced at the case's inputs, its inputs by name, and the input
@@ -128,10 +165,10 @@ def test_proved_exactly_when_right(tmp_path_factory, mesh, name):
     data = {p: np.asarray(v, dtype=k) for p, v, k in zip(params, c["inputs"], c["kinds"])}
     got = core.run(program, data)[program.outputs[0]]
     np.testing.assert_allclose(got, np.asarray(c["result"], np.float32), rtol=1e-5, atol=1e-5)
-    if right and name in FALSE_NEGATIVES and int(mesh.split(",")[1]) > 1:
+    if right and name in FALSE_NEGATIVES and int(mesh.split(",")[FALSE_NEGATIVES[name][1]]) > 1:
         with pytest.raises(verify.Rejected):
             xla._check_text(spec, c["text"], params, name)
-        pytest.xfail(FALSE_NEGATIVES[name])
+        pytest.xfail(FALSE_NEGATIVES[name][0])
     if right:
         xla._check_text(spec, c["text"], params, name)
     else:
@@ -265,6 +302,8 @@ def test_collectives_across_replicas_are_refused():
         xla.read_reference(_PERMUTE.replace("REPLICAS", "2").replace("CHANNEL", channel))
     with pytest.raises(stablehlo.Reject, match="without a channel"):
         xla.read_reference(_PERMUTE.replace("REPLICAS", "1").replace("CHANNEL", ""))
+    with pytest.raises(stablehlo.Reject, match="without a channel"):
+        xla.read_reference(_PERMUTE.replace("REPLICAS", "1").replace("CHANNEL", channel.replace("handle = 1", "handle = 0")))
 
 
 def test_an_unreduced_argument_is_refused():
