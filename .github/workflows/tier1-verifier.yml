@@ -38,6 +38,12 @@ jobs:
           curl -fsSL https://bend-lang.com/install.sh | sh
           echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
 
+      # Bend's BendTT kernel (loop and fold proofs) is built with Lean on first use.
+      - name: Install Lean 4.34.0
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
       - name: Verify Bend is available
         run: bend version
 
@@ -123,6 +129,12 @@ jobs:
         run: |
           curl -fsSL https://bend-lang.com/install.sh | sh
           echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
+
+      # Bend's BendTT kernel (loop and fold proofs) is built with Lean on first use.
+      - name: Install Lean 4.34.0
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Run the CPU test suite
         env:
