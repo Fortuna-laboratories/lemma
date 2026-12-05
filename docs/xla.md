@@ -55,6 +55,29 @@ and the transformer encoder included, between 9 s and 4 minutes each; XLA's outp
 match the NumPy references to 5e-7. What it submitted is in
 [examples/proposals/jax](../examples/proposals/jax).
 
+## lemma.jax.jit: JAX as the front end
+
+`lemma.jax.jit` is `jax.jit` with Lemma looking for a faster version. The reference is what
+XLA compiles for the function itself, read into Lemma's IR. No Lemma code is written.
+
+```python
+import lemma.jax
+
+@lemma.jax.jit(model="openai-codex/gpt-6.2-sol")
+def step(params, x):
+    ...
+```
+
+Calls run `jax.jit(step)` as before. On the first call at a signature, the function is
+lowered (matrix products at HIGHEST) and its StableHLO is read. With a model, pi writes a
+JAX `candidate(...)` in a background thread. Its arguments are the flattened arguments,
+named by pytree path (`params['w']` is `params_w`). Bend must prove it equal to the
+reference. From then on, calls at that signature run the proved StableHLO, compiled by XLA,
+with results put back in the original pytree. `step.wait()` waits for pi, and
+`step.status()` says what runs and why. Proved candidates are saved under `.lemma/jax/` and
+proved again in a later process before they run. Without a model, only saved candidates
+are used. A function whose StableHLO is not read stays `jax.jit`'s, with a warning.
+
 ## Two JAX functions, no Lemma function
 
 `lemma equiv` proves two JAX programs equal to each other. Neither side is a Lemma program.
