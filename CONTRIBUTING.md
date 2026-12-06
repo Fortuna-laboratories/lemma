@@ -49,6 +49,29 @@ Bugs in Tier 2 can introduce **false positives** (soundness bugs), so Tier 2 PRs
 
 ---
 
+## Checking that verification did not get slower
+
+The architecture tests double as a benchmark of the verifier. Record a baseline
+on `main`, then the same tests on your branch, and compare:
+
+```bash
+pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=base.json
+pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=new.json
+python scripts/verify_times.py base.json new.json
+```
+
+Each test records its wall time, the time spent in Bend, and the number of Bend
+checks. The script flags a test whose time grew by more than 1.3x and 0.5 s, or
+whose number of Bend checks changed, and exits 1. Run both on the same idle
+machine, one test process at a time.
+
+CI does the same on every PR that touches the verifier (the Tier 1 prover files,
+`lemma/bend/`, `prove.py`, `loop_claim.py`, `verify.py`, `prover_overlay.py`): the
+*Verifier speed* workflow times the base branch, the PR, and the base branch again on
+one runner, writes the comparison to the job summary, and fails on a regression. A
+shared runner is noisier than a quiet machine, so it flags only slowdowns above 1.5x and
+2 s, or a changed number of Bend checks.
+
 ## How to submit a false-negative fix
 
 1. Reproduce the false negative as a minimal `(spec, candidate)` or lifted-CUDA test in `tests/false_negatives/test_<name>.py` (or un-`xfail` an existing case in `tests/false_negatives/`, such as `test_astra_cumsum.py`, `test_carried_prefix.py`, or `test_sums_and_maxima.py`).
