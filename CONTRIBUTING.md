@@ -49,6 +49,22 @@ Bugs in Tier 2 can introduce **false positives** (soundness bugs), so Tier 2 PRs
 
 ---
 
+## Checking that verification did not get slower
+
+The architecture tests double as a benchmark of the verifier. Record a baseline
+on `main`, then the same tests on your branch, and compare:
+
+```bash
+pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=base.json
+pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=new.json
+python scripts/verify_times.py base.json new.json
+```
+
+Each test records its wall time, the time spent in Bend, and the number of Bend
+checks. The script flags a test whose time grew by more than 1.3x and 0.5 s, or
+whose number of Bend checks changed, and exits 1. Run both on the same idle
+machine, one test process at a time.
+
 ## How to submit a false-negative fix
 
 1. Reproduce the false negative as a minimal `(spec, candidate)` or lifted-CUDA test in `tests/false_negatives/test_<name>.py` (or un-`xfail` an existing case in `tests/false_negatives/`, such as `test_astra_cumsum.py`, `test_carried_prefix.py`, or `test_sums_and_maxima.py`).

@@ -5,6 +5,9 @@ import pytest
 
 import lemma as lm
 from lemma import prove, verify
+from verify_timing import (  # noqa: F401  (pytest --verify-times=FILE.json)
+    pytest_addoption, pytest_configure, pytest_unconfigure, pytest_runtest_call,
+    pytest_runtest_makereport, pytest_sessionfinish)
 
 # the binary lemma itself would use: $LEMMA_BEND, `bend` on PATH, or ~/.bend/bin/bend
 HAVE_BEND = prove.bend_binary() is not None
