@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from . import control, core, prove
@@ -562,11 +561,14 @@ def claim(program: control.Program, bound: dict, cells: dict, candidate: Lowerin
     for value in sorted(consts - {0.0, 1.0}):
         cid[value] = len(cid)
     sid = {v: i for i, v in enumerate(sorted(sizes - {0}))}
-    em = SimpleNamespace(tid=tid, xid={}, cid=cid, sid=sid, cand=p, bounded=True)
+    # The prover's emitter, over this claim's own tables: its laws state facts about
+    # the one program p, which stands as both programs of _hypotheses.
+    em = object.__new__(prove._Emitter)
+    vars(em).update(tid=tid, xid={}, cid=cid, sid=sid, spec=p, cand=p, bounded=True)
     reifier = prove._Reifier(em, p, 0)
     bodies = reifier.defs()
     ret_place = len(bodies) - 1 - reifier.at[p.outputs[0]]
-    hyps = prove._hypotheses(em, p)
+    hyps = prove._hypotheses(em, p, block_widths=prove._candidate_block_widths(em))
     if not isinstance(src, SourceProgram):
         # Exact arithmetic of this specialization's shape table. Keep large
         # dimensions abstract, even when a fixed slice takes their difference.
