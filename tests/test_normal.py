@@ -171,10 +171,14 @@ def rows(digits_right: bool = True):
     return spec, Program(inputs, [part, Def("ret", (), (), Sum("c", 3, Read("part", (c,))))], ["ret"])
 
 
-def test_a_block_and_its_offset_are_the_digits_of_the_position(monkeypatch):
+@pytest.mark.parametrize("reverse", [False, True], ids=["blocked-candidate", "blocked-reference"])
+def test_a_block_and_its_offset_are_the_digits_of_the_position(reverse, monkeypatch):
     """A kernel that sums a flattened image row by row reads a[row, column], where the
     spec reads a[k / 4, k % 4]. Below 4, the two are the same element."""
-    result = check(*rows(), monkeypatch)
+    spec, cand = rows()
+    if reverse:
+        spec, cand = cand, spec
+    result = check(spec, cand, monkeypatch)
     assert result.ok and result.claim, result.reason
     assert "dm_4" in result.claim and "sum_cong_bounded" in result.certificate
 

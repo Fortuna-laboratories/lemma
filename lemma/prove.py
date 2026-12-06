@@ -27,9 +27,9 @@ The laws the gate obeys:
       is the product of two others); only for programs that take a remainder
       by b, `lo_b` (a number below b is its own remainder by b); for those
       and for programs with a recurrence, `lit_v` (the literal v is v, for v
-      up to SMALL); only for a candidate that sums in
-      blocks of b terms, or that takes the remainder of a variable by the
-      length b of one of its sums without also taking its quotient, `dm_b`:
+      up to SMALL); for either program that sums in blocks of b terms, or a
+      candidate that takes the remainder of a variable by the length b of
+      one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
       (so r % b is r, at c = 0); only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
@@ -181,6 +181,7 @@ class Laws:
     # those reads at its own indices, as the claim has them (`recur.reshape`).
     maps: dict = field(default_factory=dict)
     laid_out: object = None
+    reference_blocks_added: bool = False  # these law parameters may be absent in old proofs
 
 
 def _nat(k: int) -> str:
@@ -482,7 +483,7 @@ def _proof_programs(spec, cand):
     return tuple(Program(p.inputs, core.live(p).defs, p.outputs) for p in (spec, cand))
 
 
-def _hypotheses(em, spec):
+def _hypotheses(em, spec, *, block_widths):
     """What a law may assume about the model: the axioms, and the facts about
     this program's own sizes and index inputs that hold on every valid input."""
     hyps = list(AXIOMS)
@@ -502,11 +503,10 @@ def _hypotheses(em, spec):
                 if 1 < b and 1 < c2 and a == b * c2:     # in both orders
                     hyps.append((f"sz_{a}_{b}_{c2}",
                                  f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
-    for b in sorted(_block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)):
+    for b in sorted(block_widths):
         # Position c * b + r of a sum taken b terms at a time: its quotient by b is the
-        # block c and its remainder is r. Stated only for a candidate that sums that way,
-        # or that takes a variable's remainder by the length of one of its sums on its
-        # own, as a padded tile does (at c = 0 it says that r % b is r for r < b).
+        # block c and its remainder is r. A padded candidate tile also uses it at
+        # c = 0: r % b is r for r < b.
         size = f"n({_nat(em.sid[b])})"
         at = f"Nat.add(Nat.mul(c, {size}), r)"
         hyps.append((f"dm_{b}",
@@ -816,6 +816,10 @@ def _remainder_lengths(p: Program, sizes) -> set[int]:
     return {b for b in sums & taken if b in sizes}
 
 
+def _candidate_block_widths(em):
+    return _block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)
+
+
 @dataclass(frozen=True, slots=True)
 class Folded(Read):
     """In a candidate definition, a copy of the definition of a tensor the candidate
@@ -932,8 +936,8 @@ def lockstep_pair(mine: Def, theirs: Def, mapped=None) -> tuple[Def, Def]:
     return mine, theirs
 
 
-def _laws(spec, cand, *, cuts=False, bounded=True):
-    """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
+def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
+    """State the intermediate laws, with options to reproduce older certificate interfaces."""
     from . import recur
 
     # The tables (which number names which tensor, constant and size) are the claim's own,
@@ -1002,7 +1006,9 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
         if d.name in em.temps or d.name in todo:
             out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
 
-    hyps = _hypotheses(em, em.spec)
+    candidate_blocks = _candidate_block_widths(em)
+    reference_only = _block_lengths(em.spec) - candidate_blocks if reference_blocks else set()
+    hyps = _hypotheses(em, em.spec, block_widths=candidate_blocks | reference_only)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
 
     # A closed form satisfies its recurrence: its row 0 is the base, and its row t + 1 is
@@ -1085,7 +1091,8 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
                 proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
                 flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
                 renamed={new: old for old, new in pairs.items()}, maps=maps,
-                laid_out=recur.flatten(laid_out)[0] if maps else None)
+                laid_out=recur.flatten(laid_out)[0] if maps else None,
+                reference_blocks_added=bool(reference_only))
 
 
 # --------------------------------------------------------------------------
@@ -1270,7 +1277,7 @@ def _claim(spec, cand, below=()):
     total = len(bodies)
     place = {"S": {d.name: total - 1 - k for k, d in enumerate(spec.defs)},
              "C": {d.name: total - 1 - len(spec.defs) - k for k, d in enumerate(cand.defs)}}
-    hyps = _hypotheses(em, spec)
+    hyps = _hypotheses(em, spec, block_widths=_candidate_block_widths(em) | _block_lengths(spec))
     for small, size in sorted(set(below)):
         if type(small) is not int or type(size) is not int or not 0 < small < size or size not in em.sid:
             raise Unsupported(f"cannot state that {small!r} is below {size!r}")
@@ -1448,14 +1455,17 @@ def _overlay_laws_obj(data: dict) -> Laws | None:
         proof_header=str(data.get("proof_header") or ""),
         bounds=bounds,
         binders={k: list(v) for k, v in (data.get("binders") or {}).items()},
+        reference_blocks_added=bool(data.get("reference_blocks_added")),
     )
 
 
-def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *, proof=None, bounded=True) -> Result:
+def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *,
+                      proof=None, bounded=True, reference_blocks=True) -> Result:
     """Run Tier 1 overlay Python in an isolated child process and check the returned
     Bend files against the parent's own trusted CLAIM.bend."""
     data = prover_overlay.run_flat_prover(
-        overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded
+        overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded,
+        reference_blocks=reference_blocks,
     )
     l = _overlay_laws_obj(data)
     if not data.get("ok") or l is None:
@@ -1511,24 +1521,36 @@ def strict(result: Result) -> Result:
     return result
 
 
-def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts):
+def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts, *, overlay=None):
     """Check a saved proof against its obligations. Every route derives the current claim."""
     cuts_modes = (False, True) if has_cuts else (False,)
     if proof.startswith(_CUTS_MARK):
         cuts_modes = (True,)
     deadline = time.monotonic() + timeout
     first = None
-    for bounded in (True, False):
-        for cuts in cuts_modes:
-            laws = public if bounded and not cuts else _laws(spec, cand, cuts=cuts, bounded=bounded)
+    current_modes = [(bounded, cuts) for bounded in (True, False) for cuts in cuts_modes]
+    legacy_modes = []
+    for reference_blocks, modes in ((True, current_modes), (False, legacy_modes)):
+        for bounded, cuts in modes:
             remaining = max(0.0, deadline - time.monotonic())
-            verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
+            if overlay is not None:
+                verdict = _symbolic_overlay(overlay, spec, cand, cuts, lemmas, remaining, proof=proof,
+                                            bounded=bounded, reference_blocks=reference_blocks)
+            else:
+                laws = (public if reference_blocks and bounded and not cuts else
+                        _laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks))
+                verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
             if verdict.ok or verdict.reason == "bend timed out":
                 return verdict
+            rejected = verdict.reason == "bend rejected the proof" or verdict.reason.startswith(
+                "bend rejected the proof of ")
             if first is None:
                 first = verdict
-                if first.reason != "bend rejected the proof":
+                if not rejected:
                     return first
+            laws = verdict.obligations
+            if reference_blocks and rejected and laws is not None and laws.reference_blocks_added:
+                legacy_modes.append((bounded, cuts))
     return first
 
 
@@ -1564,20 +1586,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
             if proof is not None:
                 if proof.startswith(pointwise.MARK):
                     return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-                cuts_modes = (True,) if proof.startswith(_CUTS_MARK) else ((False, True) if has_cuts else (False,))
-                first = None
-                for bounded in (True, False):
-                    for cuts in cuts_modes:
-                        verdict = _symbolic_overlay(
-                            overlay, spec, cand, cuts, lemmas, remaining(), proof=proof, bounded=bounded
-                        )
-                        if verdict.ok or verdict.reason == "bend timed out":
-                            return verdict
-                        if first is None:
-                            first = verdict
-                            if first.reason != "bend rejected the proof":
-                                return first
-                return first
+                return _replay_flat(spec, cand, proof, lemmas, timeout, None, has_cuts, overlay=overlay)
             result = _symbolic_overlay(overlay, spec, cand, False, lemmas, remaining())
             if result.ok or result.reason in ("bend is not installed", "bend timed out"):
                 return result

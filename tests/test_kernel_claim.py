@@ -85,6 +85,33 @@ def test_an_accept_is_a_derivation_of_the_claim():
 
 
 @needs_bend
+@pytest.mark.parametrize("reference_blocks", [False, True], ids=["old-proof", "new-proof"])
+@pytest.mark.parametrize("overlay", [False, True], ids=["stock", "overlay"])
+def test_replay_of_a_flattened_block_sum(reference_blocks, overlay, tmp_path, monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    inputs = [Input("x", (4,))]
+    block, lane, k = IVar("block"), IVar("lane"), IVar("k")
+    position = IBin("+", IBin("*", block, IConst(2)), lane)
+    blocked = Sum("block", 2, Sum("lane", 2, Read("x", (position,))))
+    value = Read("x", (k,))
+    spec = program(Def("y", (), (), blocked), inputs=inputs)
+    cand = program(Def("y", (), (), Sum("k", 4, value)), inputs=inputs)
+    wrong = program(Def("y", (), (), Sum("k", 4, Mul(value, value))), inputs=inputs)
+
+    laws = prove._laws(spec, cand, reference_blocks=reference_blocks)
+    assert ("dm_2" in laws.params) == reference_blocks
+    original = prove._symbolic(spec, cand, laws, False, None, 60)
+    assert original.ok and original.certificate, original.reason
+    if overlay:
+        monkeypatch.setenv("LEMMA_PROVER_DIR", str(tmp_path))
+
+    replay = prove.check(spec, cand, proof=original.certificate)
+    assert replay.ok and replay.claim == prove.claim(spec, cand).text, replay.reason
+    assert "dm_2" in replay.claim
+    assert not prove.check(spec, wrong, proof=original.certificate).ok
+
+
+@needs_bend
 def test_a_wrong_candidate_is_refused_whatever_the_derivation_says(monkeypatch):
     assert not prove.check(SPEC, WRONG).ok
     # A proof of the right obligations, for the wrong program.
