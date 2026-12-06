@@ -303,7 +303,7 @@ What the compiler does for you:
 - **Captured tensors become inputs, re-assigned handles become outputs.** `model` and `opt` aren't arguments of `step`, but their tensors are read, so they're inputs. `opt.step()` re-assigns them, so they're outputs. The result is a pure function of (arguments + captured state), which is why `opt.step()` can look like PyTorch.
 - **It specializes.** One kernel per set of argument shapes and per Python-number value. `step(x, y)` with a batch of 8 compiles again; a call with the same shapes reuses the kernel.
 - **Pi can check and submit repeatedly.** The checker returns proof diagnostics. When Pi stops, Lemma installs the latest explicit submission. If Pi never submitted a passing kernel, the call raises `lemma.verify.Rejected`.
-- **Offline, it still works.** With `LEMMA_LLM=0` and no cached candidate, the function runs exactly as written on the reference interpreter, on the CPU. Lemma has no CUDA of its own: the only CUDA that reaches a GPU is the LLM's, so with `LEMMA_DEVICE=gpu` the same call raises `lemma.verify.Rejected` instead.
+- **Offline execution.** With `LEMMA_LLM=0` and no cached CUDA, a function that compiled to tensor IR can run on the CPU reference interpreter. With `LEMMA_DEVICE=gpu`, the same call requires proved CUDA.
 
 Poke at it:
 
@@ -332,7 +332,7 @@ def bad(x):
     return -x
 ```
 
-Use arithmetic (`relu`, masks) for data-dependent behavior. Reading `.numpy()` or `.item()` inside the function raises `NotImplementedError`, with one exception: a `while` guard can read a scalar with `.item()` (see [loops](#loops)).
+Use arithmetic (`relu`, masks) for data-dependent behavior. Reading `.numpy()` or `.item()` during a flat trace raises `NotImplementedError`. A captured loop with a tensor-dependent `while` guard fails to lower to tensor IR.
 
 Two more rules:
 
@@ -348,7 +348,7 @@ Loops and recursion stay loops in the spec: they do not unroll into one giant gr
 
 **A loop that carries a tensor from one iteration to the next**, like the filter below, is read as a recurrence: a tensor with a row for every iteration and one more, whose row t is what the name held on entry to iteration t. In the equations it reads `recur(row 0: state[v1]; row v0 + 1: 0.5 * prev[v1] + x[v0, v1])`. An LLM may carry such a value in a float through a loop of its kernel, and Bend checks by induction on the row that the kernel's float and the function's tensor agree at every row. This takes a name that held a real tensor before the outermost loop and is assigned in its body, where the update of one such name does not read another.
 
-Other loops that carry state stay loops: a list that is read while it is appended to, a `while`, a loop inside a loop. Such a function runs as written on the CPU interpreter and the LLM is not asked for anything. To run it on the GPU today, compile with `loops=False`: it is unrolled at the called shape and the LLM writes CUDA for that trace.
+A captured function must compile to tensor IR. If the lowering is unsupported or fails validation, the call raises `lemma.verify.Rejected`. The exception's `kernel.detail` identifies the construct or check that failed. For a loop that Python can unroll using the input shapes, `@lm.compile(loops=False)` requests a flat trace.
 
 ```python
 import lemma as lm
@@ -367,26 +367,32 @@ print(smooth.spec.text())
 ```
 
 ```
-def smooth(x, state)
-  outputs = list(pack())
-  fold row in x
-    state = add(mul(0.5, state), row)
-    outputs = append(outputs, state)
-  return tuple(outputs)
+input x: real[4,3]
+input state: real[3]
+def t0[v0:4, v1:3] = x[v0, v1]
+def t1[v0:5, v1:3] = recur(row 0: state[v1]; row v0 + 1: 0.5 * prev[v1] + x[v0, v1])
+def t2[v0:4, v1:3] = 0.5 * t1[v0, v1]
+def t3[v0:4, v1:3] = t2[v0, v1] + t0[v0, v1]
+def ret[v0:4, v1:3] = t3[v0, v1]
+output ret
 ```
 
-Supported: `for` over `range(n)` or over a tensor, nested loops, `while` (its guard may read a scalar tensor with `.item()`), single-clause comprehensions, `if`/`break`/`continue`, pure helper functions and module methods, and recursion. A `while` example:
+The structured frontend can capture a `while` loop and its guard. Calling the compiled function reports that the tensor lowering does not support this construct.
 
 ```python
 import lemma as lm
+from lemma import verify
 
-@lm.compile(model="ai-lab/model", effort="high")
+@lm.compile
 def halve_until_small(x):
     while x.sum().item() > 1.0:
         x = x * 0.5
     return x
 
-print(halve_until_small(lm.ones(4)))   # tensor([0.25 0.25 0.25 0.25])
+try:
+    halve_until_small(lm.ones(4))
+except verify.Rejected as err:
+    print(err.kernel.detail)           # includes "unsupported loop construct: a while statement"
 ```
 
 ### One CUDA text for every length

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, nn, optim
+from lemma import core, nn, optim, verify
 import lemma.nn.functional as F
 
 from conftest import HAVE_BEND, T, close
@@ -441,15 +441,18 @@ def test_bad_return_type():
 
 
 def test_scalar_and_loop(rng):
-    @lm.compile(model="test/model", effort="high")
     def f(x):
         for _ in range(3):
             x = x * x + 1.0
         return x.sum()
 
+    with pytest.raises(verify.Rejected, match="a loop must append one value") as err:
+        lm.compile(f)(T(rng.normal(size=4)))
+    assert err.value.kernel.status == "rejected"
+    unrolled = lm.compile(f, loops=False, model="test/model", effort="high")
     for _ in range(3):
         x = rng.normal(size=(4,))
-        close(f(T(x)), ((((x ** 2 + 1) ** 2 + 1) ** 2) + 1).sum(), rtol=1e-11)
+        close(unrolled(T(x)), ((((x ** 2 + 1) ** 2 + 1) ** 2) + 1).sum(), rtol=1e-11)
 
 
 def test_rand_inside_compile_is_refused():

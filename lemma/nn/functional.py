@@ -3,7 +3,7 @@
 import numpy as np
 
 from .. import core
-from ..tensor import Tensor, build, fresh
+from ..tensor import Tensor, _bidx, _broadcast, build, fresh
 from ..types import checked, einsum
 
 
@@ -116,9 +116,13 @@ def cross_entropy(logits: Tensor, target: Tensor) -> Tensor:
 
 def _maximum(a, b):
     # A one-element max reduction with a as its initial value is max(a, b).
+    a._real("maximum")
+    b._real("maximum")
     left, right = a._v, b._v
-    return Tensor(build(a.shape, lambda *i: core.Max("k", 1, core.Read(right.name, i), core.Read(left.name, i)),
-                        [left, right], stop_gradient=True))
+    shape = _broadcast(left.shape, right.shape)
+    def element(*i):
+        return core.Max("k", 1, core.Read(right.name, _bidx(i, right.shape)), core.Read(left.name, _bidx(i, left.shape)))
+    return Tensor(build(shape, element, [left, right], stop_gradient=True))
 
 
 def _row(position: Tensor, x: Tensor, what: str):

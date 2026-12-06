@@ -72,8 +72,9 @@ def test_a_function_that_keeps_its_loops_does_not_reach_the_gpu(monkeypatch):
 
     monkeypatch.setenv("LEMMA_DEVICE", "gpu")
     monkeypatch.setattr(gpu, "available", lambda: True)
-    with pytest.raises(verify.Rejected, match="loops"):
+    with pytest.raises(verify.Rejected, match="the update of one carried value reads another") as err:
         lm.compile(crossed, model="test/model", effort="high")(lm.ones(3, 2))
+    assert err.value.kernel.status == "rejected"
 
 
 def test_loops_read_once_for_all_iterations_need_proved_cuda_like_any_function(monkeypatch):

@@ -219,6 +219,9 @@ class Tensor[*Axes]:
         return self._binary(o, lambda x, y: mul(x, Fn("recip", y)))
     def __rtruediv__(self, o): return self._binary(o, lambda x, y: mul(x, Fn("recip", y)), swap=True)
     def __neg__(self): return self._unary(neg)
+    def __pos__(self):
+        self._real("arithmetic")
+        return self
 
     def exp(self): return self._unary(lambda x: Fn("exp", x))
     def log(self): return self._unary(lambda x: Fn("log", x))

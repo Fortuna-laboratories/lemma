@@ -10,8 +10,7 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import core, loops
-from lemma.control_compile import ControlKernel
+from lemma import core, loops, lower_claim, verify
 from examples import transformer
 
 
@@ -25,13 +24,14 @@ def lowered(fn, *args):
     return kernel.ir, kernel.inputs(dict(zip(compiled.positional, args))), want
 
 
-def refused(fn, *args):
-    """Lower the loops of a function the compiler left to the interpreter."""
+def refused(fn, reason, *args):
     compiled = lm.compile(fn, model="test/model", effort="high")
-    compiled(*args)
-    kernel = compiled.last
-    assert compiled.status == "reference" and isinstance(kernel, ControlKernel)
-    loops.lower(kernel.spec, args, kernel.cells)
+    with pytest.raises(verify.Rejected, match=reason) as err:
+        compiled(*args)
+    kernel = err.value.kernel
+    assert kernel.status == "rejected" and "tensor IR" in kernel.detail
+    assert str(err.value) == f"{fn.__name__}: {kernel.detail}"
+    assert compiled.last is None and not compiled.kernels
 
 
 def shape_of_text(program):
@@ -128,10 +128,8 @@ def test_a_slice_or_a_position_has_to_fit_at_every_iteration(rng):
     """Python cuts a slice short where its sequence ends; the equations give it the length
     that is written. So a slice that is not shown to fit is refused, not read."""
     x = lm.tensor(rng.normal(size=(4, 3)))
-    with pytest.raises(loops.Unsupported, match="not shown to fit its sequence"):
-        refused(clipped, x)
-    with pytest.raises(loops.Unsupported, match="not shown to fit its tensor"):
-        refused(past_the_end, x)
+    refused(clipped, "not shown to fit its sequence", x)
+    refused(past_the_end, "not shown to fit its tensor", x)
     # shown to fit: every iteration has at least three rows
     program, data, want = lowered(first_two_of_three, x)
     for got, expected in zip(core.run(program, data)[program.outputs[0]], want, strict=True):
@@ -139,13 +137,14 @@ def test_a_slice_or_a_position_has_to_fit_at_every_iteration(rng):
 
 
 def test_a_position_outside_its_sequence_is_an_error_as_in_python(rng):
+    x = lm.tensor(rng.normal(size=(4, 3)))
+    refused(last_two, "position counted from the end of a sequence that may be shorter", x)
     with pytest.raises(IndexError):
-        lm.compile(last_two, model="test/model", effort="high")(lm.tensor(rng.normal(size=(4, 3))))
+        last_two(x)
 
 
-def test_equations_that_do_not_give_what_the_loops_give_are_not_used(rng, monkeypatch, capsys):
-    """A second line of defence for the trusted reading: on each call it is run against the
-    loops it was read from."""
+def test_equations_that_do_not_give_what_the_loops_give_are_not_used(rng, monkeypatch):
+    """The legacy lowering checks the actual values even without a Bend claim."""
     real = loops.Lowered.definition
 
     def wrong(self, v, name):
@@ -153,14 +152,9 @@ def test_equations_that_do_not_give_what_the_loops_give_are_not_used(rng, monkey
         return core.Def(d.name, d.vars, d.shape, core.Add(d.body, core.Const(1.0))) if v is self.result else d
 
     monkeypatch.setattr(loops.Lowered, "definition", wrong)
-    monkeypatch.delenv("LEMMA_QUIET", raising=False)
-    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
+    monkeypatch.setattr(lower_claim, "supports_checked_lowering", lambda *a: False)
     x, layer = lm.tensor(rng.normal(size=(2, 3, 16))), transformer.TransformerLayer(16, 8, 32)
-    rows = compiled(x, layer)
-    assert isinstance(compiled.last, ControlKernel) and "do not give what the loops give" in compiled.last.detail
-    assert "Please report" in capsys.readouterr().err
-    for end, row in enumerate(rows, 1):
-        np.testing.assert_allclose(row.numpy(), layer(x[:, :end])[-1].numpy(), rtol=1e-5, atol=1e-6)
+    refused(transformer.replay, "numerical cross-check failed.*different results", x, layer)
 
 
 def listed(x):
@@ -174,17 +168,14 @@ def test_rows_returned_in_a_list_are_not_turned_into_a_tuple(rng):
     """A compiled function returns a tensor or a tuple of tensors, and a kernel hands its rows
     back as a tuple. The loop reading takes only `tuple(...)`, read from the function's text
     and not from a run of it, so a list is the error it is everywhere else."""
-    with pytest.raises(TypeError, match="a tuple of tensors"):
-        lm.compile(listed, model="test/model", effort="high")(lm.tensor(rng.normal(size=(3, 2))))
+    refused(listed, r"returns its rows in a list, not as tuple\(", lm.tensor(rng.normal(size=(3, 2))))
 
 
 def test_what_is_not_read_faithfully_is_refused(rng):
     x = lm.tensor(rng.normal(size=(2, 4, 16)))
     # a mean along the prefix would average rows the prefix does not have
-    with pytest.raises(loops.Unsupported, match="along a prefix"):
-        refused(centered_replay, x, SequenceCentered(16, 8, 32))
-    with pytest.raises(loops.Unsupported):
-        refused(windows, x)
+    refused(centered_replay, "along a prefix", x, SequenceCentered(16, 8, 32))
+    refused(windows, "a slice of a tensor", x)
 
 
 # -- a value carried from one iteration to the next ------------------------------------------------
@@ -284,8 +275,7 @@ def reshaped(x, state):
 ])
 def test_a_carried_value_that_is_not_read_faithfully_is_refused(fn, why, rng):
     args = [lm.tensor(rng.normal(size=(4, 3))), lm.zeros(3)] + ([lm.zeros(3)] if fn is crossed else [])
-    with pytest.raises(loops.Unsupported, match=why):
-        refused(fn, *args)
+    refused(fn, why, *args)
 
 
 def test_a_function_read_this_way_still_returns_what_python_computes(rng):
@@ -354,8 +344,7 @@ def test_the_list_being_built_is_not_read_inside_its_loop():
     iteration; it was read as empty, so `x[len(out)]` was x[0] throughout."""
     x, state = lm.tensor(np.array([1.0, 3.0, 7.0], dtype=np.float32)), lm.tensor(np.float32(0))
     assert [float(r.numpy()) for r in _reads_its_own_list(x, state)] == [1.0, 4.0, 11.0]
-    with pytest.raises(loops.Unsupported):
-        refused(_reads_its_own_list, x, state)
+    refused(_reads_its_own_list, "out is carried from one iteration", x, state)
 
 
 def test_a_prefix_of_fixed_length_is_not_read_out_of_a_loop_as_the_whole_tensor():
@@ -363,5 +352,4 @@ def test_a_prefix_of_fixed_length_is_not_read_out_of_a_loop_as_the_whole_tensor(
     dropped, and `state[-1]` read the last row the tensor behind it holds."""
     x, state = lm.tensor(np.array([1.0, 3.0, 7.0], dtype=np.float32)), lm.tensor(np.zeros(1, dtype=np.float32))
     assert [float(r.numpy()) for r in _short_prefix_out_of_one_iteration(x, state)] == [3.0, 5.0, 9.0]
-    with pytest.raises(loops.Unsupported):
-        refused(_short_prefix_out_of_one_iteration, x, state)
+    refused(_short_prefix_out_of_one_iteration, "a prefix of fixed length read out of a loop", x, state)
