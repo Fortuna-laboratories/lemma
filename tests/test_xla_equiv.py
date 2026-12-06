@@ -38,10 +38,9 @@ def test_one_line_wrong_variants_are_refused(wrong):
         xla.prove_pair(attn.naive, getattr(attn, wrong), INPUTS)
 
 
-@pytest.mark.xfail(strict=True, raises=verify.Rejected, reason="the proof search is not symmetric: naive as the candidate "
-                                       "against fast is not found, though the claim is symmetric")
 def test_reverse_direction():
-    xla.prove_pair(attn.fast, attn.naive, INPUTS)
+    pair = xla.prove_pair(attn.fast, attn.naive, INPUTS)
+    assert pair.result.ok and pair.result.claim
 
 
 @pytest.mark.xfail(strict=True, raises=verify.Rejected, reason="false negative: the sum over the head axis is "

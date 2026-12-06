@@ -8,14 +8,18 @@ Each case names the Lemma function in sharding_specs.py that is its ground truth
 the same arguments in the same order). For each case this writes the StableHLO JAX hands XLA,
 the inputs, and what XLA computes on the six devices; it does not import Lemma.
 
-Sizes all differ (batch 4, features 6, hidden 12, vocabulary 10) so that a device number read
-as an offset, or two mesh axes read in the wrong order, gives other numbers.
+The mesh is 2 x 3 (data, model), or what LEMMA_MESH says ("4,1", "2,4", ...). The sizes
+follow from it, and differ from each other at 2 x 3 (batch 4, features 6, hidden 12,
+vocabulary 10) so that a device number read as an offset, or two mesh axes read in the wrong
+order, gives other numbers.
 """
 import json
 import os
 import sys
 
-os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
+A, M = (int(v) for v in os.environ.get("LEMMA_MESH", "2,3").split(","))
+N = A * M                                           # devices
+os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + f" --xla_force_host_platform_device_count={N}"
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import numpy as np  # noqa: E402
@@ -24,9 +28,9 @@ import jax.numpy as jnp  # noqa: E402
 from jax import lax, shard_map  # noqa: E402
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P  # noqa: E402
 
-B, D, H, V = 4, 6, 12, 10
-MESH = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Auto,) * 2)
-EXPLICIT = jax.make_mesh((2, 3), ("data", "model"), axis_types=(AxisType.Explicit,) * 2)
+B, D, H, V = 2 * A, N, 2 * N, 10
+MESH = jax.make_mesh((A, M), ("data", "model"), axis_types=(AxisType.Auto,) * 2)
+EXPLICIT = jax.make_mesh((A, M), ("data", "model"), axis_types=(AxisType.Explicit,) * 2)
 rng = np.random.default_rng(0)
 
 
@@ -36,11 +40,11 @@ def real(*shape):
 
 x, y = real(B, D), real(B, D)
 w, w2 = real(D, H), real(H, D)
-SIX = real(6, D)                                    # 6 rows, one for each device
+SIX = real(N, D)                                    # one row for each device
 table = real(V, D)
-ids = np.array([0, 9, 3, 9, 1, 7], np.int32)
-labels = np.array([0, 11, 5, 7], np.int32)
-q, kt, v = real(4, 2), real(2, 6), real(6, 3)
+ids = np.array(([0, 9, 3, 9, 1, 7] * N)[:N], np.int32)
+labels = np.array(([0, H - 1, 5 % H, 7 % H] * B)[:B], np.int32)
+q, kt, v = real(2 * A, 2), real(2, 2 * M), real(2 * M, 3)
 
 CASES = {}
 
@@ -233,25 +237,158 @@ def context_parallel(q, kt, v):
 
 case("attention/context_parallel", "attention", smap(context_parallel, (ROWS, COLS, P("model", None)), ROWS), (q, kt, v))
 
-# -- not read ---------------------------------------------------------------------------------
+# -- device numbers, shifts, all_to_all ------------------------------------------------------
 
+
+def own_block(x, y):
+    """x and y whole on every device; each takes its own block of columns by its number along
+    'model' (axis_index), as code that slices by device does."""
+    k = lax.axis_index("model") * (D // M)
+    xs, ys = (lax.dynamic_slice_in_dim(a, k, D // M, axis=1) for a in (x, y))
+    return xs * ys + xs
+
+
+case("elementwise/axis_index_blocks", "elementwise", smap(own_block, (ROWS, ROWS), BOTH, check=False), (x, y))
+
+
+def there_and_back(x, y):
+    forward = [(j, (j + 1) % M) for j in range(M)]
+    back = [(t, s) for s, t in forward]
+    return lax.ppermute(lax.ppermute(x * y + x, "model", forward), "model", back)
+
+
+case("elementwise/ppermute_there_and_back", "elementwise", smap(there_and_back, (BOTH, BOTH), BOTH), (x, y))
+
+
+def rows_to_columns(x, w):
+    """x arrives with its columns over 'model'; all_to_all gives each device whole rows
+    instead (as a sequence-parallel layer turns into a head-parallel one)."""
+    return lax.all_to_all(x, "model", 0, 1, tiled=True) @ w
+
+
+case("matmul/all_to_all", "matmul", smap(rows_to_columns, (P(None, "model"), P()), P("model", None)), (SIX, w))
+
+case("matmul/all_gather_returned", "matmul",
+     smap(lambda x, w: lax.all_gather(x @ w, "model", axis=1, tiled=True), (ROWS, COLS), ROWS, check=False), (x, w))
+case("matmul/all_to_all_returned", "matmul",
+     smap(lambda x, w: lax.all_to_all(x @ w, "model", 0, 1, tiled=True), (P(), COLS), P("model", None)), (SIX, w))
+case("matmul/all_to_all_two_axes", "matmul",
+     smap(lambda x, w: lax.all_to_all(x, ("data", "model"), 0, 1, tiled=True) @ w, (P(None, ("data", "model")), P()),
+          P(("data", "model"), None)), (SIX, w))
+case("elementwise/all_to_all_same_dimension", "elementwise",
+     smap(lambda x, y: lax.all_to_all(x * y + x, "model", 1, 1, tiled=True), (BOTH, BOTH), BOTH),
+     (real(B, M * M), real(B, M * M)),
+     expect="refused" if M > 1 else "proved")
+
+
+def own_rows(x, y):
+    """Each device takes its own block of rows by its number along 'data'."""
+    k = lax.axis_index("data") * (B // A)
+    xs, ys = (lax.dynamic_slice_in_dim(a, k, B // A, axis=0) for a in (x, y))
+    return xs * ys + xs
+
+
+case("elementwise/axis_index_rows", "elementwise", smap(own_rows, (P(), P()), ROWS, check=False), (x, y))
+
+
+def data_there_and_back(x, y):
+    forward = [(j, (j + 1) % A) for j in range(A)]
+    return lax.ppermute(lax.ppermute(x * y + x, "data", forward), "data", [(t, s) for s, t in forward])
+
+
+case("elementwise/ppermute_data_there_and_back", "elementwise", smap(data_there_and_back, (BOTH, BOTH), BOTH), (x, y))
+case("elementwise/ppermute_data", "elementwise",
+     smap(lambda x, y: lax.ppermute(x * y + x, "data", [(j, (j + 1) % A) for j in range(A)]), (BOTH, BOTH), BOTH),
+     (x, y), expect="refused" if A > 1 else "proved")
 case("elementwise/ppermute", "elementwise",
-     smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % 3) for j in range(3)]), (BOTH, BOTH), BOTH),
-     (x, y), expect="unread")
+     smap(lambda x, y: lax.ppermute(x * y + x, "model", [(j, (j + 1) % M) for j in range(M)]), (BOTH, BOTH), BOTH),
+     (x, y), expect="refused" if M > 1 else "proved")
 case("layer/some_axes_manual", "layer",
-     shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w), expect="unread")
-case("layer/loop_in_body", "layer",
-     smap(lambda x, w: lax.fori_loop(0, 1, lambda i, a: a + layer(x, w), jnp.zeros((B // 2, H), jnp.float32)),
-          (ROWS, P()), ROWS, check=False), (x, w), expect="unread")
+     shard_map(layer, mesh=MESH, in_specs=(ROWS, P()), out_specs=ROWS, axis_names={"data"}), (x, w))
 
 
 
-def shard_map_in_loop(x, w):
-    step = smap(layer, (ROWS, P()), ROWS)
-    return lax.fori_loop(0, 1, lambda i, a: a + step(x, w), jnp.zeros((B, H), jnp.float32))
+def ring_sum(x, w):
+    """A psum over 'data' written as a ring: each device passes its partial sum on, A - 1 times,
+    and adds what it gets."""
+    local = layer(x, w).sum(0)
+    total, passing = local, local
+    for _ in range(A - 1):
+        passing = lax.ppermute(passing, "data", [(j, (j + 1) % A) for j in range(A)])
+        total = total + passing
+    return total
 
 
-case("layer/shard_map_in_loop", "layer", shard_map_in_loop, (x, w), expect="unread")
+case("column_sums/ring_all_reduce", "column_sums", smap(ring_sum, (ROWS, P()), P(), check=False), (x, w))
+
+
+def ring_short(x, w):
+    """The ring one pass short: each device misses one other device's sum (wrong where 'data'
+    has more than one device)."""
+    local = layer(x, w).sum(0)
+    total, passing = local, local
+    for _ in range(A - 2):
+        passing = lax.ppermute(passing, "data", [(j, (j + 1) % A) for j in range(A)])
+        total = total + passing
+    return total
+
+
+case("column_sums/ring_one_pass_short", "column_sums", smap(ring_short, (ROWS, P()), P(), check=False), (x, w),
+     expect="refused" if A > 1 else "proved")
+
+# -- loops ------------------------------------------------------------------------------------
+
+state = real(H)
+
+
+def scan_outside(x, w, state):
+    """lax.scan over the rows, a shard_map in each step: w's columns and the state over 'model'."""
+    step = smap(lambda s, row, w: 0.5 * s + relu(row @ w), (P("model"), P(), COLS), P("model"))
+    return lax.scan(lambda s, row: (step(s, row, w),) * 2, state, x)[1]
+
+
+case("scan_layer/shard_map_in_scan", "scan_layer", scan_outside, (x, w, state))
+
+
+def scan_inside(x, w, state):
+    """The same scan inside one shard_map body."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(row @ w),) * 2, state, x)[1]
+    return smap(body, (P(), COLS, P("model")), P(None, "model"))(x, w, state)
+
+
+case("scan_layer/scan_in_shard_map", "scan_layer", scan_inside, (x, w, state))
+
+
+def scan_inside_reversed(x, w, state):
+    """The same, each device's block of the state reversed before the scan: wrong."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(row @ w),) * 2, state[::-1], x)[1]
+    return smap(body, (P(), COLS, P("model")), P(None, "model"))(x, w, state)
+
+
+case("scan_layer/scan_in_shard_map_blocks_reversed", "scan_layer", scan_inside_reversed, (x, w, state),
+     expect="refused")
+
+
+def psum_in_shard_map_in_scan(x, w, state):
+    """A contraction split over 'model' with a psum, in a shard_map in each step of a scan."""
+    step = smap(lambda s, row, w: 0.5 * s + relu(lax.psum(row @ w, "model")), (P(), P("model"), P("model", None)),
+                P())
+    return lax.scan(lambda s, row: (step(s, row, w),) * 2, state, x)[1]
+
+
+case("scan_layer/psum_in_shard_map_in_scan", "scan_layer", psum_in_shard_map_in_scan, (x, w, state))
+
+
+def psum_in_scan_in_shard_map(x, w, state):
+    """The same, the scan inside one shard_map body: its state the same on every device."""
+    def body(x, w, state):
+        return lax.scan(lambda s, row: (0.5 * s + relu(lax.psum(row @ w, "model")),) * 2, state, x)[1]
+    return smap(body, (P(None, "model"), P("model", None), P()), P())(x, w, state)
+
+
+case("scan_layer/psum_in_scan_in_shard_map", "scan_layer", psum_in_scan_in_shard_map, (x, w, state))
 
 
 def main(path):

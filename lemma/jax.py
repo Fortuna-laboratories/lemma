@@ -53,6 +53,8 @@ class Specialization:
     order: list[str] = field(default_factory=list)        # the candidate's argument order
     thread: threading.Thread | None = None
     lowered: object = None                                # JAX's Lowered, for XLA's optimized HLO
+    perm: list[int] = field(default_factory=list)
+    indices: list = field(default_factory=list)
     in_tree: object = None
 
 
@@ -83,29 +85,39 @@ class Jitted:
         if kwargs:
             return self.jitted(*args, **kwargs)
         leaves, tree = jax.tree.flatten(args)
-        key = (tree, tuple((np.shape(x), np.result_type(x).str) for x in leaves))
-        with self.lock:
-            s = self.specs.get(key)
-            if s is None:
-                s = self.specs[key] = self._specialize(args)
+        # Everything a lowering depends on: the pytree, each leaf's shape, dtype and sharding,
+        # the mesh in context (abstract and concrete) and the configuration JAX traces with. A
+        # program proved in one context is never reused in another.
+        key = (tree, tuple((x.shape, x.dtype, _placement(x)) if hasattr(x, "dtype")
+                           else (np.shape(x), type(x)) for x in leaves),
+               jax.sharding.get_abstract_mesh(), _mesh(), _config())
+        s = self.specs.get(key)
+        if s is None:
+            with self.lock:
+                s = self.specs.get(key)
+                if s is None:
+                    s = self.specs[key] = self._specialize(args)
         run = s.run
         if run is None:
             return self.jitted(*args)
-        by_name = dict(zip(s.params, leaves))
-        out = run(*[self._argument(s, name, by_name[name]) for name in s.order])
-        return jax.tree.unflatten(s.out_tree, out)
-
-    def _argument(self, s: Specialization, name: str, value):
-        given = s.reference.input(name)
-        if given.kind == "index":
+        if s.indices and any(isinstance(x, jax.core.Tracer) for x in leaves):
+            # inside a trace the index bounds cannot be checked: the user's function runs
+            return self.jitted(*args)
+        for k, name, bound in s.indices:
             # The proof reads indices below their bound, where XLA's clamping never acts.
-            a = np.asarray(value)
-            if a.size and (a.min() < 0 or a.max() >= given.bound):
-                raise IndexError(f"argument {name}: values must be in [0, {given.bound})")
-        return value
+            a = np.asarray(leaves[k])
+            if a.size and (a.min() < 0 or a.max() >= bound):
+                raise IndexError(f"argument {name}: values must be in [0, {bound})")
+        return jax.tree.unflatten(s.out_tree, run(*leaves))
 
     def _specialize(self, args) -> Specialization:
         import jax
+        if not jax.sharding.get_abstract_mesh().empty or _mesh() is not None or any(
+                _placement(x) is not None for x in jax.tree.leaves(args)):
+            # proved candidates are lowered and run on one device; a mesh changes what the
+            # function means, so it is not reused there
+            return Specialization("", None, note="stays jax.jit's: a mesh or a multi-device argument "
+                                               "(lemma.jax.jit installs candidates on one device only)")
         with jax.default_matmul_precision("highest"):
             lowered = jax.jit(self.fn, keep_unused=True).lower(*args)
         # with locations: each argument's is its pytree path, which names it
@@ -117,7 +129,9 @@ class Jitted:
             s.note = f"stays jax.jit's: its StableHLO is not read ({e})"
             warnings.warn(f"lemma.jax.jit({self.fn.__name__}): {s.note}", stacklevel=3)
             return s
-        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # named by the program read, not the text: the text carries source locations, which
+        # change with every caller
+        digest = hashlib.sha256((s.reference.text() + repr(s.params)).encode()).hexdigest()[:16]
         s.directory = verify._cache_base(self.fn) / "jax" / f"{self.fn.__name__}-{digest}"
         saved = s.directory / "candidate.py"
         if saved.is_file():
@@ -137,8 +151,33 @@ class Jitted:
 
     def _install(self, s: Specialization, proved: xla.Proved) -> None:
         s.order = proved.params
+        s.perm = [s.params.index(name) for name in proved.params]       # candidate argument -> leaf
+        s.indices = [(k, i.name, i.bound) for k, i in enumerate(s.reference.input(n) for n in s.params)
+                     if i.kind == "index"]
         s.note = f"runs a candidate Bend proved equal ({proved.result.reason})"
-        s.run = proved.executable                         # the last step: calls switch here
+        s.run = self._differentiable(s, proved.executable)   # the last step: calls switch here
+
+    def _differentiable(self, s: Specialization, executable):
+        """The proved executable over the flattened arguments, with the user's own function as
+        its derivative. The proof is about values only; jax.grad, jax.jvp and jax.vjp of the
+        installed function use the reference's rule, never the executable's (which has none)."""
+        import jax
+        fn, in_tree, perm = self.fn, s.in_tree, s.perm
+
+        def reference(*leaves):
+            return tuple(jax.tree.leaves(fn(*jax.tree.unflatten(in_tree, list(leaves)))))
+
+        @jax.custom_jvp
+        def run(*leaves):
+            return tuple(executable.primal(*[leaves[k] for k in perm]))
+
+        @run.defjvp
+        def _jvp(primals, tangents):
+            with jax.default_matmul_precision("highest"):
+                _, out_tangents = jax.jvp(reference, primals, tangents)
+            return run(*primals), out_tangents
+
+        return jax.jit(run)
 
     def _propose(self, s: Specialization) -> None:
         import json
@@ -240,6 +279,34 @@ class Jitted:
         return [s.note for s in self.specs.values()]
 
 
+def _placement(x):
+    """A leaf's sharding when it spans several devices, else None: an array on one device, a
+    NumPy array and a tracer of either specialize alike."""
+    try:
+        sharding = x.sharding
+        return sharding if len(sharding.device_set) > 1 else None
+    except Exception:                                     # noqa: BLE001 (tracers, NumPy)
+        return None
+
+
+def _mesh():
+    """The concrete mesh in context, None for none; inside a trace only the abstract mesh is
+    defined, and the key has it."""
+    import jax
+    from jax._src import core
+    if not core.trace_state_clean():
+        return None
+    mesh = jax.sharding.get_mesh()
+    return None if mesh.empty else mesh
+
+
+def _config():
+    """The JAX settings a trace reads that change the lowered program."""
+    import jax
+    return (jax.config.jax_enable_x64, jax.config.jax_default_matmul_precision,
+            jax.config.jax_numpy_rank_promotion, jax.config.jax_default_prng_impl)
+
+
 def jit(fn=None, *, model: str | None = None, effort: str = "high", token_budget: int | None = None,
         bounds: dict[str, int] | None = None, workspace: bool | None = None):
     """`jax.jit(fn)`, until a JAX candidate is proved equal to what XLA compiles for `fn`;
@@ -278,7 +345,7 @@ else:
     structs = [jax.ShapeDtypeStruct(args[o].shape, args[o].dtype) for o in order]
     with jax.default_matmul_precision("highest"):
         text = jax.jit(module.candidate, keep_unused=True).lower(*structs).as_text()
-run = xla.compile_text(text, numpy=False)
+run = xla.jit_text(text)
 for _ in range(n):
     jax.block_until_ready(run(*[args[o] for o in order]))
 print(f"ran {which} {n} times")

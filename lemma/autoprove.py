@@ -86,6 +86,8 @@ class _Prover:
         self.helpers = []
         self.remaining = 0
         self.rendered: dict = {}
+        self.failed_normalizations: set = set()
+        self.unchanged_normalization_leaves: dict = {}
         # What is known about the index variables in scope: var -> (bound, name of the premise
         # that it is below the bound). The law's own variables are inside their axes when the
         # law says so; a reduction's variable is below its length inside `Lem.sum_cong_below`.
@@ -135,7 +137,7 @@ class _Prover:
         self.spend()
         if left == right:
             return "{==}"
-        term = sumproof.proof(left, right, self.emitter)
+        term = sumproof.proof(left, right, self.emitter) or sumproof.unrolled(left, right, axes, self)
         if term is not None:
             return term
         if type(left) is type(right):
@@ -146,9 +148,21 @@ class _Prover:
             if result is not None:
                 return result
             del self.helpers[checkpoint:]
-        return (algebra.proof(left, right, self.render) or normal.proof(left, right, axes, self)
+        return (algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
                 or self.blocked(left, right, axes) or self.appended(left, right, axes)
                 or self.shifted_one(left, right, axes))
+
+    def _normalize(self, left, right, axes):
+        key = (left, right, tuple(axes), self.normalization_scope())
+        if key in self.failed_normalizations:
+            return None
+        result = normal.proof(left, right, axes, self)
+        if result is None:
+            self.failed_normalizations.add(key)
+        return result
+
+    def normalization_scope(self):
+        return tuple(sorted(self.facts.items())), tuple(self.premises)
 
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):
@@ -826,6 +840,13 @@ class _Prover:
             turn = (f"Equal.cong(Nat, Bool, u => Nat.is_lt(0n, u), 1n+np({k}), {nb}, "
                     f"Equal.sym(Nat, {nb}, 1n+np({k}), n_succ({k})))")
             return f"Equal.sym(Bool, True{{}}, Nat.is_lt(0n, {nb}), {turn})"
+        if (isinstance(x, core.IBin) and x.op == "%" and x.b == core.IConst(b) and f"ml_{b}" in known):
+            return f"ml_{b}({em.i(x.a)})"           # a remainder by b is below b
+        if (isinstance(x, core.IBin) and x.op == "//" and isinstance(x.b, core.IConst)
+                and f"dl_{x.b.value}_{b}" in known and b * x.b.value in em.sid):
+            # below b * k, the quotient by k is below b
+            inner = self._below(x.a, b * x.b.value, depth + 1)
+            return None if inner is None else f"dl_{x.b.value}_{b}({em.i(x.a)}, {inner})"
         if isinstance(x, core.IVar) and x.name in self.facts:
             bound, premise = self.facts[x.name]
             if bound == core.IConst(b):
@@ -923,13 +944,17 @@ def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prove
     tensor = name[3:-len(part) - 1]
     sides = []
     prover.facts, prover.premises = {}, []
-    for expander, d in zip((s, c), laws.lockstep[tensor]):
-        d = core.canon(d)
+    mapped = laws.maps.get(tensor)
+    pair = prove.lockstep_pair(*laws.lockstep[tensor], mapped)
+    for side, expander, d in zip("SC", (s, c), pair):
         row = d.vars[0]
+        # the row before, at the spec's index: the candidate's mapped, where laid out otherwise
+        f = mapped[0] if side == "C" and mapped is not None else None
         if part == "base":
             body = core.subst(d.body.base, {row: core.IConst(0)})
         else:
-            body = recur.over_row(d.body.step, lambda idx, row=row: core.Read(tensor, (core.IVar(row), *idx)))
+            body = recur.over_row(d.body.step, lambda idx, row=row, f=f: core.Read(
+                tensor, (core.IVar(row), *(recur.at(f, idx) if f is not None else idx))))
         sides.append(expander.expand(core.Def(tensor, d.vars, d.shape, body)))
         axes = list(d.vars)
     left, right = sides
@@ -979,6 +1004,8 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
     definitions = []
     for name in laws.names:
         prover.remaining = SEARCH
+        prover.failed_normalizations.clear()
+        prover.unchanged_normalization_leaves.clear()
         if name in laws.binders:
             try:
                 body = (_closed_form_law if name.startswith("rec") else _lockstep_law)(name, laws, s, c, prover)

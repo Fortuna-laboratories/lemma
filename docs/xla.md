@@ -182,31 +182,52 @@ longer checks this). A missing psum, or a psum over the wrong axis, is refused t
 
 ### Tested against Lemma
 
-The ground truth is Lemma. tests/test_sharding.py has 15 Lemma functions
+The ground truth is Lemma. tests/test_sharding.py has 16 Lemma functions
 (tests/sharding_specs.py: elementwise, exp/log, matrix product, layer, MLP, column sums,
 softmax, silu, cross-entropy, embedding, two losses, a mean and a variance over features,
-attention) and 50 JAX programs that compute them on a 2 x 3 mesh of virtual CPU devices
-(tests/sharding_cases.py): jit shardings, sharding constraints, explicit sharding, and
-shard_map for blocks, a contraction split with psum or psum_scatter, gathered weights, FSDP
-over both axes, Megatron's MLP, data-parallel losses, vocabulary-parallel softmax, a variance
-over sharded features, sharded ids, attention with sharded queries or gathered keys. For each,
-the reading gives what XLA computes on the six devices, Lemma gives the same numbers (other
-numbers for the wrong ones), and Bend proves it equal to the Lemma function or refuses it.
+attention, and a layer scanned along rows, which Lemma keeps as a loop) and 62 JAX programs
+that compute them (tests/sharding_cases.py): jit shardings, sharding constraints, explicit
+sharding, and shard_map for blocks, a contraction split with psum or psum_scatter, gathered
+weights, FSDP over both axes, Megatron's MLP, data-parallel losses, vocabulary-parallel
+softmax (with and without a pmax), a variance over sharded features, sharded ids, attention
+with sharded queries, gathered keys or context parallel, blocks taken by axis_index, ppermute
+shifts along either axis, all_to_all (over one axis or two, or returned as it is), a shard_map
+over one of the mesh's axes, a shard_map inside a scan and a scan inside a shard_map, each with
+and without a psum inside.
 
-| | programs |
-|---|---|
-| proved equal to the Lemma function | 32 |
-| refused: other numbers (relu before the psum, a local softmax denominator, keys gathered in the wrong order, a psum of local means) | 4 |
-| not read: a missing psum, a psum over the wrong axis, ppermute, a shard_map over some axes, a loop inside or around a shard_map | 6 |
-| read and true, not proved yet | 8 |
+Each program runs on six meshes of virtual CPU devices, (data, model) = 2x3, 4x1, 1x4, 2x2,
+3x2 and 2x4, with sizes that follow the mesh. On each, the reading must give what XLA
+computes on the devices, and the program must be proved equal to its Lemma function exactly
+when XLA's numbers are Lemma's; otherwise it is refused (by the reader, as a missing psum
+is, or by Bend). All 405 checks pass, with no false negative left among them. Two of the
+cases took more of the prover:
 
-The eight are gaps in the proof search, each checked on a small program. Three are refused on
-one device as well: a softmax that does not subtract the maximum (vocabulary-parallel softmax
-and context-parallel attention written that way) against Lemma's, which does, and a loss
-negated row by row. Five come from splitting over devices: a maximum split into maxima
-(`pmax`), an index in three digits (a psum_scatter over both axes), sums that must be
-exchanged (a psum over both axes between local sums), and means of means (`pmean` of a local
-mean: `0.5 * sum(0.5 * ...)` is not `0.25 * sum(...)` to Bend, whose constants are opaque).
+- a scan inside a shard_map body carries each device's block, a recurrence over (step,
+  device, column), where the spec's is over (step, column). `recur.reshape` pairs the two by
+  matching their bases, and the induction (`glue.in_lockstep`) is over the candidate's own
+  axes, the spec's recurrence read at the mapped index;
+- a psum written as a ring of ppermutes adds, on device v, the sums of devices v, v - 1, ...
+  in that rotated order. `Lem.sum_rot` (a sum over n terms read u places further, cyclically,
+  is the sum, proved in Bend by induction on u from `Lem.sum_cyc`) turns the n terms into the
+  sum over the devices (`normal.rotations`); read on device 0, the blocks of rows at offsets
+  0, b, 2b, ... are one sum (`normal.blocks`, `Lem.sum_append`).
+
+The prover was extended for the cases that first failed (each step a proof Bend checks, or
+a hypothesis that holds in the reals):
+
+- a softmax that does not subtract the maximum (vocabulary-parallel softmax, context-parallel
+  attention), and one that subtracts a pmax, against Lemma's softmax: `Lem.recip_exp` (1 /
+  exp(k) is exp(j) where k + j = 0) moves the maximum out of the denominator, where it cancels;
+- means of means (`pmean` of a local mean, 0.5 * sum(0.5 * ...) against 0.25 * sum(...)): `cm_`
+  states a product of two constants that is a third, in exact rational arithmetic;
+- psums over both mesh axes between local sums: sums exchanged twice, named for their depth;
+- a psum_scatter over both axes, whose index is read back in three digits: `qq_a_b`, (k / a) /
+  b is k / (a * b);
+- a loss negated row by row inside a sum over devices: a negation moves out of a sum, and the
+  sums are merged again after.
+
+The constant products also prove the repository's ResNet against its JAX reference (one mean
+over 36 against two over 6), which was refused before.
 
 ```bash
 lemma python examples/sharding/one_device.py python examples/sharding/megatron.py
@@ -214,15 +235,30 @@ lemma python examples/sharding/one_device.py python examples/sharding/megatron.p
 
 proves the Megatron-style MLP script equal to the one-device script, both run unchanged.
 
-Not read yet: `ppermute` (collective_permute), `axis_index` (partition_id), `all_to_all`, a
-shard_map over some of the mesh's axes, a loop inside a shard_map body or a shard_map inside a
-loop, parts of a mesh axis, unreduced (partial-sum) shardings. `xla.compile_text` runs on one
-device: an annotated module runs there, a shard_map module is refused by XLA, so running a
-proved program on several devices is not done here.
+The reader reads device numbers literally and leaves their arithmetic to Bend. partition_id
+is this device's number over the mesh, u0 * 3 + u1, and axis_index("data") is
+(u0 * 3 + u1) // 3 % 2. A result declared the same on every device along an axis is read on
+device 0 where its expression mentions that axis's coordinate, and is also one more output,
+`<output>__on_devices[u, idx]`: the spec gets the same output, its own equation at every
+device (`stablehlo.widen`), so the claim is that the value on every device is the spec's, and
+Bend proves it does not depend on u. A missing psum is refused that way, by Bend. Shifts are
+read one `(u + k) % n` per ppermute. `normal.simplify_index` brings these indices to fewer
+remainders and quotients, each step a proof: `mm_n` ((x % n + y) % n = (x + y) % n), `mp_n`
+((x + n) % n = x % n), `lo_n` (x % n = x below n), `dz_k` (x // k = 0 below k), and the bounds
+from `ml_n` (x % n < n) and `dl_k_a` (below a * k, the quotient by k is below a). On the
+reference side of a JAX-to-JAX proof nothing is proved, so there such a result is refused.
+
+Read: partition_id (axis_index), collective_permute
+as a cyclic shift along one axis (ppermute), all_to_all, a
+shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
+permutations (and devices a permute leaves without a source), parts of a mesh axis, unreduced
+(partial-sum) shardings. `xla.compile_text`
+runs on one device: an annotated module runs there, a shard_map module is refused by XLA, so
+running a proved program on several devices is not done here.
 
 ## What is trusted
 
-- **The reader** (`lemma/stablehlo.py`, about 1,300 lines of code, 230 of them for several devices). It is a whitelist: any
+- **The reader** (`lemma/stablehlo.py`, about 1,420 lines of code, 350 of them for several devices). It is a whitelist: any
   operation, attribute or element type it does not list is refused, with the reason.
 - **MLIR's parser** from jaxlib, which turns the text into operations.
 - **XLA** itself. The proof covers the StableHLO that JAX emits. XLA's fusion and algebraic
@@ -238,7 +274,7 @@ inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other pre
 | Kind | Operations |
 |---|---|
 | Numbers | constants (one number repeated), add, subtract, multiply, divide, negate, exp, log, sqrt, rsqrt, logistic, log1p, expm1, maximum (`max(x, 0)` is `relu`), select, convert |
-| Indices | iota, add, multiply, compare, select, clamp, maximum, minimum, and, or, not |
+| Indices | iota, add, multiply, divide and remainder by a constant, compare, select, clamp, maximum, minimum, and, or, not |
 | Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
 | Reductions | reduce with add or maximum, dot_general, convolution (VALID, one group, any layout, stride and kernel dilation), reduce_window with add or maximum (pooling, VALID) |
 | Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |

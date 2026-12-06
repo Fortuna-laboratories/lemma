@@ -27,14 +27,22 @@ The laws the gate obeys:
       is the product of two others); only for programs that take a remainder
       by b, `lo_b` (a number below b is its own remainder by b); for those
       and for programs with a recurrence, `lit_v` (the literal v is v, for v
-      up to SMALL); only for a candidate that sums in
-      blocks of b terms, or that takes the remainder of a variable by the
-      length b of one of its sums without also taking its quotient, `dm_b`:
+      up to SMALL); for either program that sums in blocks of b terms, or a
+      candidate that takes the remainder of a variable by the length b of
+      one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
-      (so r % b is r, at c = 0); and, only for programs
+      (so r % b is r, at c = 0); only for programs
       that take an index apart by b, `qr_b`: a number is its quotient by b
-      times b plus its remainder (`_hypotheses`, `_block_lengths`,
-      `_remainder_lengths`, `_digit_bases`). A gradient
+      times b plus its remainder; only for programs that take the digit
+      (k / a) % b, `qq_a_b`: (k / a) / b is k / (a * b); only for programs
+      that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
+      (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
+      `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
+      quotient by k is below a); and `cm_`, that the
+      product of two constants of the programs (a constant, or 1 / a
+      constant) is a third, where it is, in exact rational arithmetic
+      (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
+      `_nested_digits`, `constant_products`). A gradient
       claim (`gradproof`) also states `below_c_n`, that literal index c is
       inside an axis of literal size n, for the reads its programs make at a
       constant index (`_claim`).
@@ -76,6 +84,7 @@ three.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -83,6 +92,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
@@ -166,6 +176,12 @@ class Laws:
     # candidate's has been given the spec's name. `renamed` is that renaming, new -> old.
     lockstep: dict = field(default_factory=dict)
     renamed: dict[str, str] = field(default_factory=dict)
+    # Recurrences in lockstep laid out otherwise in the candidate: tensor -> (the spec's index
+    # as expressions of the candidate's, over w1, w2, ...; how many), and the candidate with
+    # those reads at its own indices, as the claim has them (`recur.reshape`).
+    maps: dict = field(default_factory=dict)
+    laid_out: object = None
+    reference_blocks_added: bool = False  # these law parameters may be absent in old proofs
 
 
 def _nat(k: int) -> str:
@@ -467,7 +483,7 @@ def _proof_programs(spec, cand):
     return tuple(Program(p.inputs, core.live(p).defs, p.outputs) for p in (spec, cand))
 
 
-def _hypotheses(em, spec):
+def _hypotheses(em, spec, *, block_widths):
     """What a law may assume about the model: the axioms, and the facts about
     this program's own sizes and index inputs that hold on every valid input."""
     hyps = list(AXIOMS)
@@ -487,11 +503,10 @@ def _hypotheses(em, spec):
                 if 1 < b and 1 < c2 and a == b * c2:     # in both orders
                     hyps.append((f"sz_{a}_{b}_{c2}",
                                  f"{{n({_nat(em.sid[a])}) == Nat.mul(n({_nat(em.sid[b])}), n({_nat(em.sid[c2])})) : Nat}}"))
-    for b in sorted(_block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)):
+    for b in sorted(block_widths):
         # Position c * b + r of a sum taken b terms at a time: its quotient by b is the
-        # block c and its remainder is r. Stated only for a candidate that sums that way,
-        # or that takes a variable's remainder by the length of one of its sums on its
-        # own, as a padded tile does (at c = 0 it says that r % b is r for r < b).
+        # block c and its remainder is r. A padded candidate tile also uses it at
+        # c = 0: r % b is r for r < b.
         size = f"n({_nat(em.sid[b])})"
         at = f"Nat.add(Nat.mul(c, {size}), r)"
         hyps.append((f"dm_{b}",
@@ -512,7 +527,42 @@ def _hypotheses(em, spec):
         size = f"n({_nat(em.sid[b])})"
         hyps.append((f"lo_{b}",
                      f"@r: Nat -> {{Nat.is_lt(r, {size}) == True{{}} : Bool}} -> {{io(1n, r, {size}) == r : Nat}}"))
-    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand)):
+    for name, a, b, product in constant_products(em):
+        # A product of two constants that is a third constant of the programs, in the reals:
+        # 0.5 * 0.5 is 0.25, 0.5 * (1 / 3) is 1 / 6. Constants are otherwise opaque. Stated
+        # only where the programs hold all three, and checked in exact rational arithmetic.
+        hyps.append((name, f"{{mul({em.e(a, '')}, {em.e(b, '')}) == {em.e(product, '')} : R}}"))
+    nested = sorted(_nested_digits(spec) | _nested_digits(em.cand))
+    for a, b in nested:
+        # Dividing by a and then by b is dividing by a * b. Stated only where an index takes
+        # the digit (k / a) % b: a dimension split over two mesh axes, read back as one.
+        if a * b in em.sid:
+            sa, sb, sab = (f"n({_nat(em.sid[v])})" for v in (a, b, a * b))
+            hyps.append((f"qq_{a}_{b}", f"@k: Nat -> {{io(0n, io(0n, k, {sa}), {sb}) == io(0n, k, {sab}) : Nat}}"))
+    if _nested_ops(spec) or _nested_ops(em.cand):
+        # An index that takes a remainder of a remainder or of a quotient, as a device's
+        # coordinate shifted along a mesh axis is read ((u + k) % n): facts of division by a
+        # positive size, for the sizes the programs divide by.
+        divisors, moduli_here = _divisors(spec) | _divisors(em.cand), _moduli(spec) | _moduli(em.cand)
+        for b in sorted(moduli_here):
+            if b not in em.sid:
+                continue
+            nb = f"n({_nat(em.sid[b])})"
+            hyps.append((f"mm_{b}", f"@x: Nat -> @y: Nat -> {{io(1n, Nat.add(io(1n, x, {nb}), y), {nb}) == "
+                                    f"io(1n, Nat.add(x, y), {nb}) : Nat}}"))
+            hyps.append((f"mp_{b}", f"@x: Nat -> {{io(1n, Nat.add(x, {nb}), {nb}) == io(1n, x, {nb}) : Nat}}"))
+            hyps.append((f"ml_{b}", f"@y: Nat -> {{Nat.is_lt(io(1n, y, {nb}), {nb}) == True{{}} : Bool}}"))
+        for k in sorted(divisors):
+            if k in em.sid:
+                nk = f"n({_nat(em.sid[k])})"
+                hyps.append((f"dz_{k}", f"@x: Nat -> {{Nat.is_lt(x, {nk}) == True{{}} : Bool}} -> "
+                                        f"{{io(0n, x, {nk}) == 0n : Nat}}"))
+            for a in sorted(em.sid):
+                if k in em.sid and a * k in em.sid and a > 1:
+                    na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
+                    hyps.append((f"dl_{k}_{a}", f"@v: Nat -> {{Nat.is_lt(v, {nak}) == True{{}} : Bool}} -> "
+                                                f"{{Nat.is_lt(io(0n, v, {nk}), {na}) == True{{}} : Bool}}"))
+    for b in sorted(_digit_bases(spec) | _digit_bases(em.cand) | {v for pair in nested for v in pair}):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
         size = f"n({_nat(em.sid[b])})"
@@ -524,6 +574,54 @@ def _hypotheses(em, spec):
 SMALL = 64      # the largest literal whose value a claim states (`lit_`)
 
 
+def constant_value(x: Expr) -> Fraction | None:
+    """The exact real a constant atom stands for: a constant, or the reciprocal of a nonzero
+    constant. None for anything else."""
+    if isinstance(x, Const) and math.isfinite(x.value):
+        return Fraction(x.value)
+    if (isinstance(x, Fn) and x.name == "recip" and isinstance(x.a, Const) and math.isfinite(x.a.value)
+            and x.a.value != 0):
+        return 1 / Fraction(x.a.value)
+    return None
+
+
+def constant_name(em, a: Expr, b: Expr) -> str:
+    """The hypothesis that a * b is a constant of the programs (`constant_products`)."""
+    def key(x):
+        return f"c{em.cid[x.value]}" if isinstance(x, Const) else f"r{em.cid[x.a.value]}"
+    return f"cm_{key(a)}_{key(b)}"
+
+
+def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
+    """(name, a, b, c) for each two constant atoms a, b of the two programs whose product in
+    the reals is a third one, c (a constant, a reciprocal, or 1)."""
+    atoms: dict = {}
+
+    def visit(x):
+        if constant_value(x) is not None:
+            atoms[x] = constant_value(x)
+        for child in (getattr(x, "a", None), getattr(x, "b", None), getattr(x, "body", None),
+                      getattr(x, "init", None), getattr(x, "base", None), getattr(x, "step", None)):
+            if isinstance(child, Expr):
+                visit(child)
+
+    for d in em.spec.defs + em.cand.defs:
+        visit(d.body)
+    atoms = {x: v for x, v in atoms.items() if v not in (0, 1)}
+    by_value = {}
+    for x, v in sorted(atoms.items(), key=lambda kv: repr(kv[0])):
+        by_value.setdefault(v, x)
+    by_value.setdefault(Fraction(1), Const(1.0))
+    out = []
+    ordered = sorted(atoms, key=repr)
+    for i, a in enumerate(ordered):
+        for b in ordered[i:]:
+            c = by_value.get(atoms[a] * atoms[b])
+            if c is not None and c != a and c != b:
+                out.append((constant_name(em, a, b), a, b, c))
+    return out
+
+
 def _moduli(p: Program) -> set[int]:
     """The constants b > 1 by which `p` takes a remainder of an index."""
     found: set[int] = set()
@@ -532,6 +630,89 @@ def _moduli(p: Program) -> set[int]:
         if isinstance(i, IBin):
             if i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
                 found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_ops(p: Program) -> bool:
+    """`p` takes a quotient or remainder of an index that holds a quotient or remainder, or a
+    remainder of a sum."""
+    found = []
+
+    def has(i) -> bool:
+        if isinstance(i, IBin):
+            return i.op in ("//", "%") or has(i.a) or has(i.b)
+        return False
+
+    def gi(i):
+        if isinstance(i, IBin):
+            # a quotient or remainder of one, or a remainder of a sum, (u + k) % n, which
+            # definitions read in one another nest
+            if i.op in ("//", "%") and has(i.a) or i.op == "%" and isinstance(i.a, IBin) and i.a.op == "+":
+                found.append(i)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    if found:
+        return True
+    # or a definition that takes one, read at an index that takes one: they nest once read
+    # in one another (a shard_map's definitions over devices, read at a device's digits)
+    taking = set()
+    for d in p.defs:
+        before = len(found)
+        core.map_index(d.body, lambda i: (found.append(i) if has(i) else None, i)[1])
+        if len(found) > before:
+            taking.add(d.name)
+
+    def reads(e):
+        hit = []
+        core.map_reads(e, lambda r: (hit.append(r) if r.tensor in taking and any(has(x) for x in r.idx) else None, r)[1],
+                       lambda i: i)
+        return hit
+
+    return any(reads(d.body) for d in p.defs)
+
+
+def _divisors(p: Program) -> set[int]:
+    """The constants b > 1 by which `p` takes a quotient of an index."""
+    found: set[int] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if i.op == "//" and isinstance(i.b, IConst) and i.b.value > 1:
+                found.add(i.b.value)
+            gi(i.a), gi(i.b)
+        elif isinstance(i, IRead):
+            for x in i.idx:
+                gi(x)
+        return i
+
+    for d in p.defs:
+        core.map_index(d.body, gi)
+    return found
+
+
+def _nested_digits(p: Program) -> set[tuple[int, int]]:
+    """The constants (a, b) such that `p` takes the digit (k / a) % b of an index."""
+    found: set[tuple[int, int]] = set()
+
+    def gi(i):
+        if isinstance(i, IBin):
+            if (i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1 and isinstance(i.a, IBin)
+                    and i.a.op == "//" and isinstance(i.a.b, IConst) and i.a.b.value > 1):
+                found.add((i.a.b.value, i.b.value))
             gi(i.a), gi(i.b)
         elif isinstance(i, IRead):
             for x in i.idx:
@@ -635,6 +816,10 @@ def _remainder_lengths(p: Program, sizes) -> set[int]:
     return {b for b in sums & taken if b in sizes}
 
 
+def _candidate_block_widths(em):
+    return _block_lengths(em.cand) | _remainder_lengths(em.cand, em.sid)
+
+
 @dataclass(frozen=True, slots=True)
 class Folded(Read):
     """In a candidate definition, a copy of the definition of a tensor the candidate
@@ -734,8 +919,25 @@ def _match_i(p: IExpr, x: IExpr, holes: set, sub: dict, alpha: dict, ranges: dic
     return False
 
 
-def _laws(spec, cand, *, cuts=False, bounded=True):
-    """Unbounded obligations reproduce the interface of certificates saved before output bounds."""
+def lockstep_pair(mine: Def, theirs: Def, mapped=None) -> tuple[Def, Def]:
+    """The spec's and the candidate's recurrence of a lockstep pair over the same variables:
+    canonical; where the candidate's is laid out otherwise, over its own row and axes
+    (w1, w2, ...), the spec's read at the mapped index."""
+    mine, theirs = core.canon(mine), core.canon(theirs)
+    if mapped is None:
+        return mine, theirs
+    f, m = mapped
+    w = [f"w{k}" for k in range(1, m + 1)]
+    row = "pr0"
+    theirs = Def(theirs.name, (row, *w), theirs.shape,
+                 core.subst(theirs.body, {theirs.vars[0]: IVar(row), **{v: IVar(x) for v, x in zip(theirs.vars[1:], w)}}))
+    mine = Def(mine.name, (row, *w), theirs.shape,
+               core.subst(mine.body, {mine.vars[0]: IVar(row), **dict(zip(mine.vars[1:], f))}))
+    return mine, theirs
+
+
+def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
+    """State the intermediate laws, with options to reproduce older certificate interfaces."""
     from . import recur
 
     # The tables (which number names which tensor, constant and size) are the claim's own,
@@ -744,7 +946,13 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     # A candidate recurrence without a closed form is taken to follow one of the spec's, row
     # for row, under that one's name: a tensor both programs then have (`recur.pair`).
     pairs = recur.pair(spec, cand)
-    cand = recur.rename(cand, pairs)
+    # a recurrence laid out otherwise (a device's block of it) follows the spec's at a mapped
+    # index: its reads elsewhere are read at the spec's index (`recur.reshape`)
+    shaped = recur.reshape(spec, cand, pairs)
+    pairs.update({mine: theirs for mine, (theirs, _, _) in shaped.items()})
+    maps = {theirs: (f, m) for theirs, f, m in shaped.values()}
+    laid_out = recur.flatten(recur.rename(cand, pairs))[0]      # the candidate's own indices
+    cand = recur.rename(cand, pairs, maps)
     em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
     solved = {}
     lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
@@ -759,7 +967,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     sdefs = {d.name: d for d in spec.defs}
     cdefs = {d.name: d for d in cand.defs}
     for name in em.claimed:
-        if cdefs[name].shape != sdefs[name].shape:
+        if name not in maps and cdefs[name].shape != sdefs[name].shape:
             raise Unsupported(f"{name} has shape {cdefs[name].shape}, the spec says {sdefs[name].shape}")
 
     # A same-spelled private read alone says nothing about its producer.
@@ -798,7 +1006,9 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
         if d.name in em.temps or d.name in todo:
             out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
 
-    hyps = _hypotheses(em, em.spec)
+    candidate_blocks = _candidate_block_widths(em)
+    reference_only = _block_lengths(em.spec) - candidate_blocks if reference_blocks else set()
+    hyps = _hypotheses(em, em.spec, block_widths=candidate_blocks | reference_only)
     params = [a for a, _ in PRE] + [a for a, _ in hyps]
 
     # A closed form satisfies its recurrence: its row 0 is the base, and its row t + 1 is
@@ -834,13 +1044,17 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     # Two recurrences in lockstep: their bases are equal, and their steps are equal when
     # both read the same row before, which is the tensor's own row as both programs have it.
     for name, (mine, theirs) in lockstep.items():
-        mine, theirs = core.canon(mine), core.canon(theirs)
-        row, rest = mine.vars[0], list(mine.vars[1:])
+        mine, theirs = lockstep_pair(mine, theirs, maps.get(name))
+        row, rest = theirs.vars[0], list(theirs.vars[1:])
+        f = maps[name][0] if name in maps else None
         for part, variables in (("base", rest), ("step", [row] + rest)):
             law = f"eq_{name}_{part}"
             sides = []
             for side, d in (("S", mine), ("C", theirs)):
                 body = core.subst(d.body.base, {row: IConst(0)}) if part == "base" else d.body.step
+                if side == "C" and f is not None:
+                    # the row before, at the spec's index: the candidate's, mapped
+                    body = recur.over_row(body, lambda idx, f=f: core.Prev(recur.at(f, idx)))
                 em.prev = lambda idx, side_, name=name, row=row: em.read(name, [row] + idx, side_)
                 try:
                     sides.append(em.e(body, side))
@@ -876,7 +1090,9 @@ def _laws(spec, cand, *, cuts=False, bounded=True):
     return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
                 proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
                 flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
-                renamed={new: old for old, new in pairs.items()})
+                renamed={new: old for old, new in pairs.items()}, maps=maps,
+                laid_out=recur.flatten(laid_out)[0] if maps else None,
+                reference_blocks_added=bool(reference_only))
 
 
 # --------------------------------------------------------------------------
@@ -1061,7 +1277,7 @@ def _claim(spec, cand, below=()):
     total = len(bodies)
     place = {"S": {d.name: total - 1 - k for k, d in enumerate(spec.defs)},
              "C": {d.name: total - 1 - len(spec.defs) - k for k, d in enumerate(cand.defs)}}
-    hyps = _hypotheses(em, spec)
+    hyps = _hypotheses(em, spec, block_widths=_candidate_block_widths(em) | _block_lengths(spec))
     for small, size in sorted(set(below)):
         if type(small) is not int or type(size) is not int or not 0 < small < size or size not in em.sid:
             raise Unsupported(f"cannot state that {small!r} is below {size!r}")
@@ -1239,14 +1455,17 @@ def _overlay_laws_obj(data: dict) -> Laws | None:
         proof_header=str(data.get("proof_header") or ""),
         bounds=bounds,
         binders={k: list(v) for k, v in (data.get("binders") or {}).items()},
+        reference_blocks_added=bool(data.get("reference_blocks_added")),
     )
 
 
-def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *, proof=None, bounded=True) -> Result:
+def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *,
+                      proof=None, bounded=True, reference_blocks=True) -> Result:
     """Run Tier 1 overlay Python in an isolated child process and check the returned
     Bend files against the parent's own trusted CLAIM.bend."""
     data = prover_overlay.run_flat_prover(
-        overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded
+        overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded,
+        reference_blocks=reference_blocks,
     )
     l = _overlay_laws_obj(data)
     if not data.get("ok") or l is None:
@@ -1302,24 +1521,36 @@ def strict(result: Result) -> Result:
     return result
 
 
-def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts):
+def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts, *, overlay=None):
     """Check a saved proof against its obligations. Every route derives the current claim."""
     cuts_modes = (False, True) if has_cuts else (False,)
     if proof.startswith(_CUTS_MARK):
         cuts_modes = (True,)
     deadline = time.monotonic() + timeout
     first = None
-    for bounded in (True, False):
-        for cuts in cuts_modes:
-            laws = public if bounded and not cuts else _laws(spec, cand, cuts=cuts, bounded=bounded)
+    current_modes = [(bounded, cuts) for bounded in (True, False) for cuts in cuts_modes]
+    legacy_modes = []
+    for reference_blocks, modes in ((True, current_modes), (False, legacy_modes)):
+        for bounded, cuts in modes:
             remaining = max(0.0, deadline - time.monotonic())
-            verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
+            if overlay is not None:
+                verdict = _symbolic_overlay(overlay, spec, cand, cuts, lemmas, remaining, proof=proof,
+                                            bounded=bounded, reference_blocks=reference_blocks)
+            else:
+                laws = (public if reference_blocks and bounded and not cuts else
+                        _laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks))
+                verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
             if verdict.ok or verdict.reason == "bend timed out":
                 return verdict
+            rejected = verdict.reason == "bend rejected the proof" or verdict.reason.startswith(
+                "bend rejected the proof of ")
             if first is None:
                 first = verdict
-                if first.reason != "bend rejected the proof":
+                if not rejected:
                     return first
+            laws = verdict.obligations
+            if reference_blocks and rejected and laws is not None and laws.reference_blocks_added:
+                legacy_modes.append((bounded, cuts))
     return first
 
 
@@ -1355,20 +1586,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
             if proof is not None:
                 if proof.startswith(pointwise.MARK):
                     return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-                cuts_modes = (True,) if proof.startswith(_CUTS_MARK) else ((False, True) if has_cuts else (False,))
-                first = None
-                for bounded in (True, False):
-                    for cuts in cuts_modes:
-                        verdict = _symbolic_overlay(
-                            overlay, spec, cand, cuts, lemmas, remaining(), proof=proof, bounded=bounded
-                        )
-                        if verdict.ok or verdict.reason == "bend timed out":
-                            return verdict
-                        if first is None:
-                            first = verdict
-                            if first.reason != "bend rejected the proof":
-                                return first
-                return first
+                return _replay_flat(spec, cand, proof, lemmas, timeout, None, has_cuts, overlay=overlay)
             result = _symbolic_overlay(overlay, spec, cand, False, lemmas, remaining())
             if result.ok or result.reason in ("bend is not installed", "bend timed out"):
                 return result
