@@ -65,6 +65,13 @@ checks. The script flags a test whose time grew by more than 1.3x and 0.5 s, or
 whose number of Bend checks changed, and exits 1. Run both on the same idle
 machine, one test process at a time.
 
+CI does the same on every PR that touches the verifier (the Tier 1 prover files,
+`lemma/bend/`, `prove.py`, `loop_claim.py`, `verify.py`, `prover_overlay.py`): the
+*Verifier speed* workflow times the base branch, the PR, and the base branch again on
+one runner, writes the comparison to the job summary, and fails on a regression. A
+shared runner is noisier than a quiet machine, so it flags only slowdowns above 1.5x and
+2 s, or a changed number of Bend checks.
+
 ## How to submit a false-negative fix
 
 1. Reproduce the false negative as a minimal `(spec, candidate)` or lifted-CUDA test in `tests/false_negatives/test_<name>.py` (or un-`xfail` an existing case in `tests/false_negatives/`, such as `test_astra_cumsum.py`, `test_carried_prefix.py`, or `test_sums_and_maxima.py`).

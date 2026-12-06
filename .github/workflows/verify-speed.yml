@@ -1,0 +1,126 @@
+name: Verifier speed
+
+# When a PR changes the verifier, time the architecture tests on the base branch and on the
+# PR (the merge of the PR into the base), on the same runner, and flag tests that got slower
+# or now make a different number of Bend checks. See "Checking that verification did not
+# get slower" in CONTRIBUTING.md; `scripts/verify_times.py` does the comparison.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      # Tier 1: proof search, certificate generation, proved Bend lemmas
+      - lemma/algebra.py
+      - lemma/autoprove.py
+      - lemma/glue.py
+      - lemma/loop_glue.py
+      - lemma/normal.py
+      - lemma/recur.py
+      - lemma/sumproof.py
+      - lemma/bend/**
+      # The claim, the admission gate and the overlay prover that call them
+      - lemma/prove.py
+      - lemma/loop_claim.py
+      - lemma/verify.py
+      - lemma/prover_overlay.py
+      # The benchmark itself
+      - tests/verify_timing.py
+      - scripts/verify_times.py
+      - .github/workflows/verify-speed.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PYTHONPATH: .
+      LEMMA_DEVICE: cpu
+      LEMMA_LLM: "0"
+      JAX_PLATFORMS: cpu
+      TESTS: tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install Lemma with JAX and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,xla]"
+
+      - name: Install Bend 2
+        run: |
+          curl -fsSL https://bend-lang.com/install.sh | sh
+          echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
+
+      # Bend's BendTT kernel (loop and fold proofs) is built with Lean on first use.
+      - name: Install Lean 4.34.0
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # The base tree gets this PR's timing plugin, so both sides are measured the same way
+      # (and a base from before the plugin existed can still be timed).
+      - name: Check out the base branch next to the PR
+        run: |
+          BASE="origin/${{ github.base_ref || 'main' }}"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          cp tests/verify_timing.py "$RUNNER_TEMP/base/tests/verify_timing.py"
+          if ! grep -q verify_timing "$RUNNER_TEMP/base/tests/conftest.py"; then
+            printf '\nfrom verify_timing import (  # noqa: F401,E402\n    pytest_addoption, pytest_configure, pytest_unconfigure, pytest_runtest_call,\n    pytest_runtest_makereport, pytest_sessionfinish)\n' >> "$RUNNER_TEMP/base/tests/conftest.py"
+          fi
+
+      # Base, PR, base: the first run also builds Bend's Lean kernel and warms the disk
+      # caches, so the PR is compared with the second base run, and the two base runs show
+      # how noisy this runner is. A failing test is reported as not comparable, not here.
+      - name: Time the base branch (warm-up)
+        working-directory: ${{ runner.temp }}/base
+        env:
+          PYTHONPATH: ${{ runner.temp }}/base
+        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base1.json" || true
+
+      - name: Time the PR
+        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/pr.json" || true
+
+      - name: Time the base branch again
+        working-directory: ${{ runner.temp }}/base
+        env:
+          PYTHONPATH: ${{ runner.temp }}/base
+        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base2.json" || true
+
+      - name: Compare
+        run: |
+          {
+            echo "## Verifier speed: base vs this PR"
+            echo
+            echo '```'
+            python scripts/verify_times.py "$RUNNER_TEMP/base2.json" "$RUNNER_TEMP/pr.json" --ratio 1.5 --floor 2 | tee "$RUNNER_TEMP/verdict.txt"
+            echo '```'
+            echo
+            echo "### Noise: the two base runs"
+            echo '```'
+            python scripts/verify_times.py "$RUNNER_TEMP/base1.json" "$RUNNER_TEMP/base2.json" --ratio 1.5 --floor 2 || true
+            echo '```'
+            echo
+            echo "### Slowest tests on this PR"
+            echo '```'
+            python scripts/verify_times.py "$RUNNER_TEMP/pr.json" --top 15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^SLOWER' "$RUNNER_TEMP/verdict.txt"
+
+      - name: Upload timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-times
+          path: ${{ runner.temp }}/*.json
+          retention-days: 30
