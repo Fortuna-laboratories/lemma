@@ -1,0 +1,91 @@
+# Division by a constant through a magic multiplier (Granlund and Montgomery), proved once.
+#
+# nvcc writes x / d, for a constant d, as (x * M) >> (32 + s). That is floor(x M / S) with
+# S = 2^(32+s). If M d = S + e and e A <= S, then floor(a M / S) = floor(a / d) for every
+# a < A. Nothing here computes with S or M: the two premises about the constants are
+# checked by Python on the numbers, as Lemma's sz_ facts are.
+import Base
+import ../../../lemma/bend/Lemmas.bend as Lem
+import ./NatLt.bend as Lt
+import ./NatLe.bend as Le
+import ./NatRing.bend as Ring
+
+law ae_lt:
+  for +a: Nat
+  for +e: Nat
+  for +A: Nat
+  for +S: Nat
+  for ha: {Nat.is_lt(a, A) == True{} : Bool}
+  for hp2: {Nat.is_le(Nat.mul(A, e), S) == True{} : Bool}
+  for hp3: {Nat.is_lt(0n, S) == True{} : Bool}
+  {Nat.is_lt(Nat.mul(a, e), S) == True{} : Bool}
+
+def ae_lt(a, e, A, S, ha, hp2, hp3):
+  match e:
+    case 0n:
+      Le.eq_lt(Nat.mul(a, 0n), 0n, S, Ring.mul_zero_r(a), hp3)
+    case 1n+ep:
+      Le.lt_le_trans(Nat.mul(a, 1n+ep), Nat.mul(A, 1n+ep), S, Lt.lt_mul(a, A, ep, ha), hp2)
+
+law magic:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~f_floor: @x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> {Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}
+  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}
+  for ~f_modlt: @k: Nat -> @b: Nat -> {Nat.is_lt(io(1n, k, 1n+b), 1n+b) == True{} : Bool}
+  for +M: Nat
+  for +dp: Nat
+  for +S: Nat
+  for +e: Nat
+  for +A: Nat
+  for +hp1: {Nat.mul(M, 1n+dp) == Nat.add(S, e) : Nat}
+  for +hp2: {Nat.is_le(Nat.mul(A, e), S) == True{} : Bool}
+  for +hp3: {Nat.is_lt(0n, S) == True{} : Bool}
+  for +a: Nat
+  for +ha: {Nat.is_lt(a, A) == True{} : Bool}
+  {io(0n, Nat.mul(a, M), S) == io(0n, a, 1n+dp) : Nat}
+
+def magic(io, f_floor, f_qr, f_modlt, M, dp, S, e, A, hp1, hp2, hp3, a, ha):
+  +Q = io(0n, a, 1n+dp)
+  +R = io(1n, a, 1n+dp)
+  +Qd = Nat.mul(Q, 1n+dp)
+  +aM = Nat.mul(a, M)
+  +aS = Nat.mul(a, S)
+  +ae = Nat.mul(a, e)
+  # (a M) 1n+dp == a S + a e
+  +key = Equal.trans(Nat, Nat.mul(aM, 1n+dp), Nat.mul(a, Nat.mul(M, 1n+dp)), Nat.add(aS, ae),
+           Ring.mul_assoc(a, M, 1n+dp),
+           Equal.trans(Nat, Nat.mul(a, Nat.mul(M, 1n+dp)), Nat.mul(a, Nat.add(S, e)), Nat.add(aS, ae),
+             Equal.cong(Nat, Nat, v => Nat.mul(a, v), Nat.mul(M, 1n+dp), Nat.add(S, e), hp1),
+             Ring.mul_add(a, S, e)))
+  +qr = f_qr(a, dp)
+  # lower: (Q S) 1n+dp == (Q 1n+dp) S <= a S <= a S + a e == (a M) 1n+dp
+  +swapA = Equal.trans(Nat, Nat.mul(Nat.mul(Q, S), 1n+dp), Nat.mul(Q, Nat.mul(S, 1n+dp)), Nat.mul(Qd, S),
+             Ring.mul_assoc(Q, S, 1n+dp),
+             Equal.trans(Nat, Nat.mul(Q, Nat.mul(S, 1n+dp)), Nat.mul(Q, Nat.mul(1n+dp, S)), Nat.mul(Qd, S),
+               Equal.cong(Nat, Nat, v => Nat.mul(Q, v), Nat.mul(S, 1n+dp), Nat.mul(1n+dp, S), Ring.mul_comm(S, 1n+dp)),
+               Equal.sym(Nat, Nat.mul(Qd, S), Nat.mul(Q, Nat.mul(1n+dp, S)), Ring.mul_assoc(Q, 1n+dp, S))))
+  +qd_le = Le.le_eq(Qd, Nat.add(Qd, R), a, Le.le_add_r(Qd, R), qr)
+  +lower_d = Le.eq_le(Nat.mul(Nat.mul(Q, S), 1n+dp), Nat.mul(Qd, S), Nat.mul(aM, 1n+dp), swapA,
+               Le.le_trans(Nat.mul(Qd, S), aS, Nat.mul(aM, 1n+dp), Le.le_mul(Qd, a, S, qd_le),
+                 Le.le_eq(aS, Nat.add(aS, ae), Nat.mul(aM, 1n+dp), Le.le_add_r(aS, ae),
+                   Equal.sym(Nat, Nat.mul(aM, 1n+dp), Nat.add(aS, ae), key))))
+  +lower = Le.le_cancel(Nat.mul(Q, S), aM, dp, lower_d)
+  # upper: (a M) 1n+dp == a S + a e < a S + S == (1 + a) S <= ((1 + Q) 1n+dp) S == ((1 + Q) S) 1n+dp
+  +X = Nat.mul(Nat.mul(1n+Q, S), 1n+dp)
+  +swapB = Equal.trans(Nat, Nat.mul(Nat.mul(1n+Q, 1n+dp), S), Nat.mul(1n+Q, Nat.mul(1n+dp, S)), X,
+             Ring.mul_assoc(1n+Q, 1n+dp, S),
+             Equal.trans(Nat, Nat.mul(1n+Q, Nat.mul(1n+dp, S)), Nat.mul(1n+Q, Nat.mul(S, 1n+dp)), X,
+               Equal.cong(Nat, Nat, v => Nat.mul(1n+Q, v), Nat.mul(1n+dp, S), Nat.mul(S, 1n+dp), Ring.mul_comm(1n+dp, S)),
+               Equal.sym(Nat, X, Nat.mul(1n+Q, Nat.mul(S, 1n+dp)), Ring.mul_assoc(1n+Q, S, 1n+dp))))
+  # 1 + a == 1 + (Q 1n+dp + R) <= 1 + (dp + Q 1n+dp) == (1 + Q) 1n+dp
+  +r_le = Le.lt_succ_le(R, dp, f_modlt(a, dp))
+  +inner = Le.le_eq(Nat.add(Qd, R), Nat.add(Qd, dp), Nat.add(dp, Qd), Le.le_add_both(Qd, R, dp, r_le), Lem.add_comm(Qd, dp))
+  +succ_le = Le.eq_le(1n+a, 1n+Nat.add(Qd, R), Nat.mul(1n+Q, 1n+dp),
+               Equal.cong(Nat, Nat, v => 1n+v, a, Nat.add(Qd, R), Equal.sym(Nat, Nat.add(Qd, R), a, qr)), inner)
+  +step = Lt.lt_eq(Nat.add(aS, ae), Nat.add(aS, S), Nat.mul(1n+a, S), Lt.lt_add_both(aS, ae, S, ae_lt(a, e, A, S, ha, hp2, hp3)),
+            Lem.add_comm(aS, S))
+  +upper_d = Le.eq_lt(Nat.mul(aM, 1n+dp), Nat.add(aS, ae), X, key,
+               Le.lt_le_trans(Nat.add(aS, ae), Nat.mul(1n+a, S), X, step,
+                 Le.le_eq(Nat.mul(1n+a, S), Nat.mul(Nat.mul(1n+Q, 1n+dp), S), X, Le.le_mul(1n+a, Nat.mul(1n+Q, 1n+dp), S, succ_le), swapB)))
+  +upper = Le.lt_cancel(aM, Nat.mul(1n+Q, S), dp, upper_d)
+  f_floor(aM, S, Q, lower, upper)
