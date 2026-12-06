@@ -52,9 +52,8 @@ def _cache_base(fn):
     return Path(os.environ.get("LEMMA_CACHE") or Path(fn.__code__.co_filename).resolve().parent / ".lemma")
 
 
-def has_flat_candidate(fn, tensors):
-    """The full flat spec hash decides compatibility. Input headers let a
-    structured specialization skip tracing when no flat candidate can apply."""
+def flat_candidates(fn, tensors):
+    """Candidate paths whose cached input headers fit this specialization."""
     shapes = {}
     for name, arg in tensors:
         shape = f"{arg.kind}[{','.join(map(str, arg.shape))}]"
@@ -74,17 +73,17 @@ def has_flat_candidate(fn, tensors):
     for src in _cache_base(fn).glob(f"{fn.__name__}-*/candidate.cu"):
         try:
             with (src.parent / "spec.lm").open() as f:
-                for line in f:
-                    if not line.startswith("input "):
-                        return True
-                    if not compatible(line):
-                        break
-                else:
-                    return True
+                headers = itertools.takewhile(lambda line: line.startswith("input "), f)
+                fits = all(compatible(line) for line in headers)
         except OSError:
-            if not (src.parent / "control.lm").is_file():
-                return True
-    return False
+            fits = not (src.parent / "control.lm").is_file()
+        if fits:
+            yield str(src)
+
+
+def has_flat_candidate(fn, tensors):
+    """Whether an old flat hash might match, before tracing to find the exact hash."""
+    return next(flat_candidates(fn, tensors), None) is not None
 
 
 def kernel_dir(fn, kernel) -> str:

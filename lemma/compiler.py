@@ -21,12 +21,12 @@ import hashlib
 import inspect
 import os
 import re
-import sys
+from contextlib import contextmanager
 from types import CodeType
 
 import numpy as np
 
-from . import control, control_frontend, core, llm, types
+from . import control, control_frontend, core, llm, lower_claim, types
 from .control_compile import ControlKernel
 from .core import Def, IRead, Input, Program, Read
 from .tensor import Tensor, Trace, Value
@@ -234,6 +234,9 @@ class Kernel:
     def __init__(self, name: str, spec: Program, sources: list, sinks: list, ret, rows: int | None = None):
         self.name = name
         self.rows = rows            # the one output holds this many returned tensors, one per row
+        self.lowering: str | None = None     # checked or legacy for a lowered loop
+        self.lowering_claim: str | None = None
+        self.lowering_certificate: str | None = None
         self.interpreter = None     # a function that keeps its loops: how it runs with no CUDA
         self.spec = spec
         try:
@@ -285,6 +288,9 @@ class Kernel:
         if self.rows is not None:
             # the rows of the one output are the tensors the function returns
             data = env[self.spec.outputs[0]]
+            if self.lowering == "checked" and data.ndim == 1:
+                # ascontiguousarray promotes a scalar to shape (1,). Keep the proved row shape ().
+                return tuple(Tensor(Value((), "real", np.asarray(v))) for v in data)
             return tuple(Tensor(Value(data.shape[1:], "real", np.ascontiguousarray(data[k]))) for k in range(self.rows))
         rets = {}
         for name, (how, what) in zip(self.spec.outputs, self.sinks):
@@ -364,7 +370,8 @@ class Compiled:
                     f"{self.fn.__name__}: a parameter enters with a gradient; gradients are local to a "
                     "compiled call, so clear them first (opt.zero_grad())")
         k = self.kernels.get(key) if opaque is None else None
-        if isinstance(k, ControlKernel) and not k.valid(bound):
+        guarded = k.interpreter if isinstance(k, Kernel) and k.lowering == "checked" else k
+        if isinstance(guarded, ControlKernel) and not guarded.valid(bound):
             k = None
         if k is None:
             before = {t: (t._v, t.grad) for _, t in tensors + cells}
@@ -405,68 +412,92 @@ class Compiled:
         return found
 
     def _compile(self, args, kwargs, bound, cells):
-        from . import control_compile, verify
+        from . import verify
         general = control_frontend.capture(self.fn, bound, cells) if self.loops else None
         if general is not None:
-            previous = self.last
-            kernel = (previous if isinstance(previous, ControlKernel) and previous.matches(general, bound)
-                      else ControlKernel(self.fn, general, self.pi_options))
-            # Previously supplied CUDA still goes through the flat CUDA lifter
-            # and proof gate, including candidates stored under the old hash.
+            kernel = ControlKernel(self.fn, general, self.pi_options)
             supplied = os.path.join(verify.kernel_dir(self.fn, kernel), "candidate.cu")
             explicit = os.path.isfile(supplied)
-            inputs = [(n, v) for n, v in bound.items() if isinstance(v, Tensor)] + cells
-            if explicit or verify.has_flat_candidate(self.fn, [(_ident(n), v) for n, v in inputs]):
+            inputs = [(_ident(n), v) for n, v in bound.items() if isinstance(v, Tensor)]
+            inputs.extend((_ident(n), v) for n, v in cells)
+            with self._lowering_errors(kernel):
+                checked_case = lower_claim.supports_checked_lowering(general.program, bound, kernel.cells)
+
+            def cached_flat_trace():
                 try:
                     traced = self._trace(args, kwargs, bound, cells)
-                except (NotImplementedError, RecursionError):
-                    if explicit:
-                        if kernel is previous:
-                            kernel = ControlKernel(self.fn, general, self.pi_options)
-                        kernel.detail += " (supplied CUDA requires a flat trace)"
-                        return kernel.run(bound), kernel
-                else:
-                    old = os.path.join(verify.kernel_dir(self.fn, traced[1]), "candidate.cu")
-                    if explicit or os.path.isfile(old):
-                        verify.attach(traced[1], self.fn, candidate_path=supplied if explicit else old,
-                                      options=self.pi_options)
-                        return traced
-            lowered = self._lowered(general, kernel, bound, cells)
-            if lowered is not None:
-                # Its loops were read once for all iterations: equations whose number does not
-                # depend on the length, for an LLM to write CUDA against, as for a flat trace.
-                k, run_loops = lowered
-                if verify.has_saved_text(self.fn, k):
-                    # Saved CUDA that is proved at this shape computes the call: the loops,
-                    # which at a longer input take far longer than the proof, are not run.
-                    verify.attach(k, self.fn, options=self.pi_options, ask=False)
+                except Exception:
+                    # A failed speculative trace cannot match a flat cache entry.
+                    # The structured lowering still gets to check this function.
+                    return None
+                if traced[1].ir is None:
+                    return None
+                path = supplied if explicit else os.path.join(verify.kernel_dir(self.fn, traced[1]), "candidate.cu")
+                return (traced, path) if os.path.isfile(path) else None
+
+            if not checked_case and (explicit or verify.has_flat_candidate(self.fn, inputs)):
+                cached = cached_flat_trace()
+                if cached is not None:
+                    traced, path = cached
+                    verify.attach(traced[1], self.fn, candidate_path=path, options=self.pi_options)
+                    return traced
+            with self._lowering_errors(kernel):
+                k, run_loops = self._lowered(general, kernel, bound, cells, checked_case=checked_case)
+            if explicit:
+                verify.attach(k, self.fn, candidate_path=supplied, options=self.pi_options)
+                return k.run(bound), k
+            if verify.has_saved_text(self.fn, k):
+                # Saved CUDA that is proved at this shape computes the call: the loops,
+                # which at a longer input take far longer than the proof, are not run.
+                verify.attach(k, self.fn, options=self.pi_options, ask=False)
+                if k.status == "verified":
+                    return k.run(bound), k
+            elif checked_case:
+                # A file under a flat hash may implement the checked equations or the
+                # unrolled trace. Only the exact flat hash can supply CUDA for the latter.
+                paths = list(verify.flat_candidates(self.fn, inputs))
+                cached = None
+                if len(paths) > 1:
+                    cached = cached_flat_trace()
+                    paths = [cached[1]] if cached else []
+                if paths:
+                    verify.attach(k, self.fn, candidate_path=paths[0], options=self.pi_options, ask=False)
                     if k.status == "verified":
                         return k.run(bound), k
+                    cached = cached or cached_flat_trace()
+                    if cached is not None:
+                        traced, path = cached
+                        verify.attach(traced[1], self.fn, candidate_path=path, options=self.pi_options)
+                        return traced
+            with self._lowering_errors(kernel):
                 out = run_loops()
-                if out is not None:
-                    verify.attach(k, self.fn, options=self.pi_options)
-                    return out, k
-            if kernel is previous:
-                return kernel.run(bound), kernel
-            return control_compile.install(self.fn, bound, kernel)
+                if out is None:
+                    raise ValueError("the loop cross-check returned no result. Expected a tuple of tensor rows.")
+            verify.attach(k, self.fn, options=self.pi_options)
+            return out, k
         out, k = self._trace(args, kwargs, bound, cells)
         verify.attach(k, self.fn, options=self.pi_options)
         return out, k
 
-    def _lowered(self, general, interpreter, bound, cells):
-        """A function that keeps its loops, as equations read once for all iterations
-        (`loops.lower`): the kernel for those equations and a function that runs the loops
-        for this call, or None where that reading does not apply.
-
-        Running the loops gives what the call returns and checks the reading against it: it
-        returns None where the two disagree, and the equations are then not used. A call that
-        finds proved CUDA for the equations does not run the loops, so that check covers the
-        shapes at which the loops ran, among them every shape an LLM wrote CUDA at."""
-        from . import loops
+    @contextmanager
+    def _lowering_errors(self, kernel):
+        """Report failures from lowering and its cross-check on the captured specialization."""
+        from . import loops, verify
         try:
-            low = loops.lower(general.program, tuple(bound[p] for p in interpreter.params), interpreter.cells)
-        except loops.Unsupported:
-            return None
+            yield
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+            if isinstance(exc, loops.Unsupported):
+                reason = (f"unsupported loop construct: {reason}. Rewrite the loop, or try "
+                          "@lm.compile(loops=False) if it can be unrolled at this input shape.")
+            kernel.status = "rejected"
+            kernel.detail = f"could not lower the structured function to tensor IR: {reason}"
+            raise verify.Rejected(f"{self.fn.__name__}: {kernel.detail}", kernel) from exc
+
+    def _propose_lowering(self, general, interpreter, bound, cells, *, normalize=False) -> lower_claim.LoweringCandidate | None:
+        """Propose tensor equations and their bindings for this specialization."""
+        from . import loops
+        low = loops.lower(general.program, tuple(bound[p] for p in interpreter.params), interpreter.cells)
         arg_of = {v._v.name: n for n, v in bound.items() if isinstance(v, Tensor)}
         cell_of = {}
         for path, c in cells:
@@ -489,7 +520,7 @@ class Compiled:
             elif v.name in low.literals:
                 names[v.name], source = unique(f"const{len(sources)}"), ("const", v.data)
             else:
-                return None             # a tensor from somewhere the call does not name: not frozen in
+                raise ValueError(f"a tensor of shape {v.shape} has no input binding. Pass it as a function argument.")
             inputs.append(Input(names[v.name], v.shape, v.kind))
             sources.append(source)
         count = 0
@@ -499,32 +530,71 @@ class Compiled:
                 count += v is not low.result
         defs = [core.canon(low.definition(v, names.__getitem__)) for v in low.values if v.name not in low.leaves]
         if any(_has_rand(d.body) for d in defs):
-            return None
+            raise ValueError("lm.rand inside a loop is unsupported. Generate the random tensor before the call "
+                             "and pass it as an argument.")
         program = Program(_bounds(inputs, defs), defs, ["ret"])
-        k = Kernel(self.fn.__name__, program, sources, [("ret", 0)], "one", rows=low.rows)
+        if normalize:
+            program = core.normalize(core.live(program))
+            by_name = {i.name: source for i, source in zip(inputs, sources, strict=True)}
+            sources = [by_name[i.name] for i in program.inputs]
+        return lower_claim.LoweringCandidate(program, sources, [("ret", 0)], "one", low.rows)
+
+    def _lowered(self, general, interpreter, bound, cells, *, checked_case=None):
+        from . import lower_verify
+
+        if checked_case is None:
+            checked_case = lower_claim.supports_checked_lowering(general.program, bound, interpreter.cells)
+        candidate = self._propose_lowering(general, interpreter, bound, cells, normalize=checked_case)
+        if candidate is None:
+            raise ValueError("no lowering candidate was produced. Rewrite the loop or use @lm.compile(loops=False).")
+        if checked_case:
+            verdict = lower_verify.check(general.program, bound, interpreter.cells, candidate,
+                                         proof=getattr(candidate, "certificate", None))
+            if not verdict.ok:
+                raise ValueError(f"loop-lowering validation failed: {verdict.reason}")
+            if verdict.claim is None:
+                raise ValueError(f"loop-lowering validation returned no proof of the C.preserves claim ({verdict.reason})")
+        sources = candidate.sources
+        if checked_case:
+            # The claim identifies inputs by value at this specialization. Keep
+            # a real captured handle for subsequent calls, even if a producer
+            # supplied a temporary handle for the same value.
+            captured = {id(t._v): t for t in interpreter.cells.values()}
+            sources = [(how, captured[id(what._v)] if how == "cell" else what) for how, what in sources]
+        k = Kernel(self.fn.__name__, candidate.program, sources, candidate.sinks, candidate.ret,
+                   rows=candidate.rows)
+        if k.ir is None:
+            raise ValueError(k.unsupported)
+        if checked_case:
+            if k.ir != candidate.program:
+                raise ValueError("the installed equations differ from the validated candidate. "
+                                 "Please report this lowering with the function and input shapes.")
+            k.lowering, k.lowering_claim, k.lowering_certificate = "checked", verdict.claim, verdict.certificate
+        else:
+            k.lowering = "legacy"
         k.interpreter = interpreter
 
         def run_loops():
             out = interpreter.run(bound)            # the rows as Python computes them
-            row = program.shape_of("ret")[1:]
-            if (type(out) is not tuple or len(out) != low.rows
-                    or any(not isinstance(r, Tensor) or r.kind != "real" or r.shape != row for r in out)):
-                return None
-            data = {i.name: (bound[w]._v.data if how == "arg" else w._v.data if how == "cell" else w)
-                    for i, (how, w) in zip(inputs, sources)}
+            name, = k.spec.outputs
+            row = k.spec.shape_of(name)[1:]
+            if type(out) is not tuple:
+                raise ValueError(f"the loop must return a tuple of tensor rows, but returned {type(out).__name__}")
+            if len(out) != k.rows:
+                raise ValueError(f"the tensor IR expects {k.rows} rows, but the loop returned {len(out)}")
+            for i, r in enumerate(out):
+                if not isinstance(r, Tensor) or r.kind != "real" or r.shape != row:
+                    actual = f"{r.kind} tensor of shape {r.shape}" if isinstance(r, Tensor) else type(r).__name__
+                    raise ValueError(f"loop output row {i} has type {actual}, but the tensor IR expects "
+                                     f"a real tensor of shape {row}")
+            data = k.inputs(bound)
             rows = np.stack([r._v.data for r in out])
-            if core.cost(program) <= _CROSS_CHECK:
-                # The equations are the trusted reading of the loops, and the loops have just run.
-                # Where the two disagree on this call the reading is wrong, and the loops stay
-                # loops. This catches a mistake in `loops.py`; it is never what admits a kernel.
-                got = core.run(program, data)["ret"]
+            if core.cost(k.spec) <= _CROSS_CHECK:
+                got = core.run(k.spec, data)[name]
                 if got.shape != rows.shape or not np.allclose(got, rows, rtol=1e-4, atol=1e-5, equal_nan=True):
-                    interpreter.detail += " (the equations read from its loops do not give what the loops give)"
-                    if not os.environ.get("LEMMA_QUIET"):
-                        print(f"lemma: {self.fn.__name__}: the equations read from its loops do not give what the "
-                              "loops give on this call, so they are not used. Please report this.", file=sys.stderr)
-                    return None
-            k.first = data, {"ret": rows}
+                    raise ValueError("numerical cross-check failed: the tensor IR and the loop returned different "
+                                     "results on this input. Please report this lowering with the function and input shapes.")
+            k.first = data, {name: rows}
             return out
 
         return k, run_loops
@@ -788,11 +858,12 @@ def _bounds(inputs: list[Input], defs: list[Def]) -> list[Input]:
 
 def compile(fn=None, *, model: str | None = None, effort: str | None = None,
             token_budget: int | None = None, loops=True):
-    """Compile a function, preserving supported control flow unless loops=False.
+    """Compile a function to tensor IR. Unsupported structured lowerings raise verify.Rejected.
+    Pass loops=False to trace the function with loops unrolled at the input shape.
     model and effort select the Pi model and thinking level for new proposals; give both
     to let Lemma ask pi for CUDA it has not got. Without them pi is never asked (nor looked
     for): CUDA saved by `lemma verify --save`, which any coding agent can write, is proved
-    and run, and a function with none runs on the reference interpreter.
+    and run. A successfully lowered function can run on the reference interpreter without CUDA.
     token_budget optionally limits output tokens per session, checked between turns.
     """
     if (model is None) != (effort is None):

@@ -17,6 +17,7 @@ _BINARY = {ast.Add: 'add', ast.Sub: 'sub', ast.Mult: 'mul', ast.Div: 'div', ast.
            ast.Mod: 'mod', ast.Pow: 'pow', ast.MatMult: 'matmul', ast.Eq: 'eq', ast.NotEq: 'ne',
            ast.Lt: 'lt', ast.LtE: 'le', ast.Gt: 'gt', ast.GtE: 'ge'}
 _BUILTINS = {range: 'range', len: 'len', tuple: 'tuple', sum: 'builtin_sum', zip: 'zip',
+             nn.functional._linear: 'linear', nn.functional._affine: 'affine',
              nn.functional._maximum: 'maximum', zeros: 'zeros', ones: 'ones', tensor: 'tensor'}
 _LINEAR_CALL = nn.Linear.__call__
 _SCALARS = (type(None), bool, int, float)
@@ -293,6 +294,16 @@ class _Function:
             return ir.Expr('call', args + hidden, i)
         if not module_args and callee is MISSING and isinstance(n.func, ast.Attribute) and n.func.attr in ir.METHODS:
             return ir.Expr(n.func.attr, (self.expr(n.func.value), *args, *kw.values()), tuple(kw))
+        if callee is ir._PRIMITIVES['functional_linear'] and not module_args:
+            if len(args) == 2 and tuple(kw) == ('bias',):
+                args, kw = (*args, kw['bias']), {}
+            if not kw and len(args) in (2, 3):
+                for op in ('linear', 'affine'):
+                    impl = getattr(nn.functional, '_' + op)
+                    if impl is not ir._PRIMITIVES[op]:
+                        raise Unsupported('custom linear implementation')
+                    self.reader.guards.member(nn.functional, '_' + op, impl)
+                return ir.Expr('functional_linear', args)
         for obj, op in _BUILTINS.items():
             if not module_args and callee is obj and not kw:
                 return ir.Expr(op, args)

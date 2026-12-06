@@ -1,4 +1,4 @@
-"""Submit structured proposals through lm.compile; all optimizer replies are local fixtures."""
+"""Check structured proposals with the loop provers and run the accepted control graph."""
 from collections import Counter
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from proposal import supply_rewrite
+from proposal import StructuredRunner, supply_rewrite
 import lemma as lm
 from examples import transformer
 from lemma import control, structured_proposal, verify
@@ -35,7 +35,7 @@ def compare_rows(actual, expected):
 def test_transformer_proposal_executes_cached_graph_at_every_length(monkeypatch, rng):
     calls = supply(monkeypatch, PROPOSAL.read_text())
     model = transformer.TransformerLayer(4, 3, 6)
-    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    replay = StructuredRunner(transformer.replay)
     kernels = []
     for n in (0, 3, 8):
         x = lm.tensor(rng.normal(size=(2, n, 4)))
@@ -70,7 +70,7 @@ def test_repeated_first_key_fails_on_an_all_zero_example(monkeypatch, rng):
     raw = json.dumps(payload)
     supply(monkeypatch, raw)
     model = transformer.TransformerLayer(4, 3, 6)
-    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    replay = StructuredRunner(transformer.replay)
     zero = lm.zeros(2, 4, 4)
     with pytest.raises(verify.Rejected, match="without submitting") as error:
         replay(zero, model)
@@ -94,7 +94,7 @@ def test_incorrect_invariant_on_uncorrupted_candidate_is_rejected(monkeypatch):
     supply(monkeypatch, json.dumps(payload))
     layer = transformer.TransformerLayer(4, 3, 6)
     x = lm.zeros(1, 3, 4)
-    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    replay = StructuredRunner(transformer.replay)
     with pytest.raises(verify.Rejected, match="without submitting"):
         replay(x, layer)
     assert replay.last is None
@@ -120,7 +120,7 @@ def test_same_invariant_language_proves_an_independent_row_map(monkeypatch, rng)
         "invariant": {"result": {"map": "double_rows(row)"}},
     }
     calls = supply(monkeypatch, json.dumps(proposal))
-    compiled = lm.compile(replay_doubles, model="test/model", effort="high")
+    compiled = StructuredRunner(replay_doubles)
     x = lm.tensor(rng.normal(size=(2, 5, 3)))
     compare_rows(compiled(x), replay_doubles(x))
     assert len(calls) == 1 and compiled.last.relational_candidate is not None, compiled.last.detail

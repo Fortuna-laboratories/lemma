@@ -9,8 +9,9 @@ import numpy as np
 import pytest
 
 import lemma as lm
-from lemma import (control, control_compile, control_proof, core, llm, loops, prove, relational, relational_proof,
+from lemma import (control, control_compile, control_frontend, control_proof, core, llm, prove, relational, relational_proof,
                    structured_proposal, verify)
+from lemma.compiler import Compiled
 from lemma.source import Unsupported
 import saved_cuda
 
@@ -71,13 +72,24 @@ def refused_proposal(reference, streaming, args, monkeypatch):
 # ---------------------------------------------------------------------------------------------
 # The loop provers, driven from tests.
 #
-# `lm.compile` accepts only CUDA: a function that keeps its loops runs as written on the CPU
-# interpreter, and nothing an LLM writes in Python is checked against the spec. The provers
-# that compare two Lemma loop programs (`relational`, `loop_claim`, `product_alignment`,
-# `control_proof`, the sequence certificates) are a library, and these helpers give their
-# tests what the compiler used to: a rewrite decoded from JSON, proved equal to the spec for
-# every length, and run by the interpreter, or a regrouped graph proved to take the same steps.
+# The loop provers compare structured programs directly. Their tests run a
+# ControlKernel with the same argument binding and guards as a compiled call.
 # ---------------------------------------------------------------------------------------------
+
+class StructuredRunner(Compiled):
+    install = staticmethod(control_compile.install)
+
+    def __init__(self, fn):
+        super().__init__(fn, options=llm.Options("test/model", "high"))
+
+    def _compile(self, args, kwargs, bound, cells):
+        capture = control_frontend.capture(self.fn, bound, cells)
+        assert capture is not None
+        if self.last is not None and self.last.matches(capture, bound):
+            return self.last.run(bound), self.last
+        kernel = control_compile.ControlKernel(self.fn, capture, self.pi_options)
+        return self.install(self.fn, bound, kernel)
+
 
 def _check_outputs(expected, actual):
     if type(actual) is not tuple or type(expected) is not tuple or len(actual) != len(expected):
@@ -144,9 +156,7 @@ def _try_rewrite(bound, kernel, directory):
 
 
 def _install_proved(fn, bound, kernel):
-    """What `control_compile.install` is replaced by in these tests: accept a rewrite the
-    provers derive, or else the kernel's own graph if `control_proof` shows it takes the
-    spec's steps."""
+    """Install a proved rewrite, or prove that the control graph takes the spec's steps."""
     kernel.relational_candidate = None
     kernel.dir = verify.kernel_dir(fn, kernel)
     directory = Path(kernel.dir)
@@ -176,21 +186,11 @@ def _install_proved(fn, bound, kernel):
     return kernel.run(bound), kernel
 
 
-def keep_loops(monkeypatch):
-    """Send a function that keeps its loops to the loop provers below: the compiler otherwise
-    reads its loops once for all iterations (`loops.lower`) and asks for CUDA, as for any
-    other function."""
-    def refuse(*_):
-        raise loops.Unsupported("this test drives the loop provers")
-    monkeypatch.setattr(loops, "lower", refuse)
-
-
 def supply_rewrite(monkeypatch, propose):
     """Hand the loop provers a Python rewrite of a loop: `propose` gets the spec's text and
     returns the rewrite as JSON. The compiler itself never asks for one."""
-    keep_loops(monkeypatch)
     supply_agent(monkeypatch, propose)
-    monkeypatch.setattr(control_compile, "install", _install_proved)
+    monkeypatch.setattr(StructuredRunner, "install", staticmethod(_install_proved))
 
 
 def group_iterations(monkeypatch, factor):
@@ -199,5 +199,4 @@ def group_iterations(monkeypatch, factor):
         kernel.executor = control.lower(kernel.spec, unroll=factor)
         return _install_proved(fn, bound, kernel)
 
-    keep_loops(monkeypatch)
-    monkeypatch.setattr(control_compile, "install", install_grouped)
+    monkeypatch.setattr(StructuredRunner, "install", staticmethod(install_grouped))

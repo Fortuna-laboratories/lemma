@@ -538,13 +538,10 @@ class Compiled(compiler.Compiled):
         if general is not None:
             # A function that keeps its loops: its equations, read once for all iterations.
             from .control_compile import ControlKernel
-            lowered = self._lowered(general, ControlKernel(self.fn, general, None), bound, cells)
-            if lowered is None:
-                raise verify.Rejected(f"{self.fn.__name__}: its loops are not read as equations")
-            k, run_loops = lowered
-            out = run_loops()
-            if out is None:
-                raise verify.Rejected(f"{self.fn.__name__}: its loops are not read as equations")
+            interpreter = ControlKernel(self.fn, general, None)
+            with self._lowering_errors(interpreter):
+                k, run_loops = self._lowered(general, interpreter, bound, cells)
+                out = run_loops()
             self._install(k)
             return out, k
         out, k = self._trace(args, kwargs, bound, cells)

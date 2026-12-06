@@ -117,6 +117,11 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
     see tests/false_negatives/test_replay_padded_rows.py). Here it is read and proved
     again at each length, with the LLM off, and run."""
     from examples import transformer
+    from lemma.compiler import Compiled
+    from lemma.control_compile import ControlKernel
+
+    monkeypatch.setattr(Compiled, "_trace", lambda *a: pytest.fail("unrolled replay with saved CUDA"))
+    monkeypatch.setattr(ControlKernel, "run", lambda *a: pytest.fail("ran replay's Python loops with saved CUDA"))
 
     monkeypatch.setenv("LEMMA_DEVICE", device)
     monkeypatch.setenv("LEMMA_STRICT", "1")
@@ -133,6 +138,8 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
         kernel = replay.last
         assert os.path.isfile(os.path.join(kernel.dir, "candidate.cu")), "the spec's hash changed: no candidate for it"
         assert replay.status == "verified", kernel.detail
+        assert kernel.lowering == "checked" and kernel.ir == kernel.spec
+        assert kernel.lowering_claim and kernel.lowering_certificate
         assert Path(kernel.dir, "candidate.cu").read_bytes() == shipped       # the same text at every length
         if tokens > 1:
             assert "sum[v3:v0 + 1]" in kernel.candidate.text()                  # over the rows seen so far

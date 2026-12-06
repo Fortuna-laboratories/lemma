@@ -8,14 +8,12 @@ becomes tensors with a leading axis `end`, whatever n is, and a sum over the row
 so far becomes a sum of `end` terms (`core.Reduction` with a size that is an index
 expression). The number of equations no longer depends on the length.
 
-This is the trusted lowering of loops, so it is kept naive. The tensor operations
-are the library's own, applied to the tensors of one iteration; nothing is hoisted
-out of a loop, shared between iterations or simplified, even where the result does
-not depend on the counter. What is added to each tensor is only the index of the
-iteration it belongs to.
+This module proposes equations using the library's tensor operations on one
+iteration. For the checked fragment, the compiler requires a Bend proof that
+the equations give the same history as the structured source. Other supported
+loops use the legacy lowering.
 
-What it reads (anything else raises `Unsupported`, and the caller keeps the loop on
-the interpreter):
+The following constructs can be lowered. Other constructs raise `Unsupported`.
 
 * a loop or comprehension over `range(...)` or over a sequence of rows, whose body
   computes tensors and appends one value to a list that was empty before the loop;
@@ -53,7 +51,7 @@ from .tensor import Tensor, Trace, Value, _equations_only, build, fresh
 
 
 class Unsupported(Exception):
-    """This function is outside what is lowered here. Its loops stay loops on the interpreter."""
+    """The structured function cannot be lowered to tensor equations."""
 
 
 # -- numbers that depend on loop counters ----------------------------------------------------
@@ -321,22 +319,25 @@ class _Lower:
                 env[acc] = self.reduce("max" if e.op == "maximum" else "sum", rows, env[acc])
                 env[s.target] = _GONE
                 return
-        # one `seq = append(seq, value)` after temporaries: a sequence with a row for each iteration
+        # The value at the append supplies the row, including when a carried update follows it.
         assigned = [b.target for b in body if isinstance(b, control.Bind)]
         if len(assigned) != len(body) or not all(isinstance(t, str) for t in assigned):
             raise Unsupported("a loop body that is not a list of plain assignments")
-        last = body[-1]
-        e = last.value
-        if not (e.op == "append" and len(e.args) == 2 and e.args[0].op == "local" and e.args[0].arg == last.target
-                and assigned.count(last.target) == 1 and env.get(last.target) is _EMPTY):
-            raise Unsupported("a loop that does not end by appending one value to a list that was empty before it")
+        pushes = [b for b in body if b.value.op == "append"]
+        if len(pushes) != 1:
+            raise Unsupported("a loop must append one value to a list that was empty before it")
+        push, = pushes
+        e = push.value
+        if not (len(e.args) == 2 and e.args[0].op == "local" and e.args[0].arg == push.target
+                and assigned.count(push.target) == 1 and env.get(push.target) is _EMPTY):
+            raise Unsupported("a loop must append under the list's own fresh name")
         if s.target in assigned:
             raise Unsupported("a loop that assigns its own item")
         scope = self.open(rows.length)
         inner = dict(env)
         carried: dict[str, Tensor] = {}
         once = []           # in a loop of one iteration: the names that only pass through it
-        for name in dict.fromkeys(assigned[:-1]):
+        for name in dict.fromkeys(b.target for b in body if b is not push):
             before = env.get(name)
             if isinstance(before, Ten) and not before.lengths and before.tensor.kind == "real":
                 if rows.length == 1:
@@ -354,10 +355,12 @@ class _Lower:
         inner[s.target] = rows.at(Sym(0, ((scope.var, 1),)))
         # The list being built grows by a row an iteration. It is read here once, so inside
         # the body it has no one length or content: reading it there is not read.
-        inner[last.target] = _GONE
-        for b in body[:-1]:
-            self.bind(b.target, self.expr(b.value, inner), inner)
-        value = self.expr(e.args[1], inner)
+        inner[push.target] = _GONE
+        for b in body:
+            if b is push:
+                value = self.expr(e.args[1], inner)    # capture the value at the append
+            else:
+                self.bind(b.target, self.expr(b.value, inner), inner)
         for name, tensor in carried.items():
             self.settle(name, tensor, inner[name], scope, {t._v.name for t in carried.values()})
         self.close()
@@ -367,7 +370,7 @@ class _Lower:
             env[name] = self.row(Ten(tensor), scope, rows.length)      # after the loop: its last row
         for name in once:
             env[name] = self.row(inner[name], scope, 0)
-        env[last.target] = self.built(rows.length, scope, value)
+        env[push.target] = self.built(rows.length, scope, value)
 
     def carry(self, before: Ten, scope: Scope, length) -> Tensor:
         """The tensor for a value carried through the loop being read: a recurrence with the
@@ -507,11 +510,19 @@ class _Lower:
             if not 1 <= len(args) <= 2 or not all(isinstance(a, (int, Sym)) for a in args):
                 raise Unsupported("a range that is not range(n) or range(a, n)")
             start, stop = (0, args[0]) if len(args) == 1 else args
-            if not isinstance(start, int) or start < 0:
-                raise Unsupported("a range that starts at a number set by a loop")
-            if not self.fits(start, stop):
+            if not self.fits(0, start) or not self.fits(start, stop):
                 raise Unsupported("a range that is not shown to start before it stops")
-            return Seq(_number(stop + (-start)), lambda position: _number(position + start))
+            if isinstance(start, Sym):
+                end = stop if isinstance(stop, Sym) else Sym(stop)
+                terms = dict(end.terms)
+                for var, coeff in start.terms:
+                    terms[var] = terms.get(var, 0) - coeff
+                if end.const < start.const or any(c < 0 for c in terms.values()):
+                    raise Unsupported("a range length with a negative affine coefficient")
+                length = _number(Sym(end.const-start.const, terms.items()))
+            else:
+                length = _number(stop + (-start))
+            return Seq(length, lambda position: _number(position + start))
         if op == "shape" and len(args) == 1 and isinstance(args[0], Ten):
             return args[0].shape
         if op == "len" and len(args) == 1 and isinstance(args[0], (Seq, tuple)):
@@ -584,7 +595,7 @@ class _Lower:
             raise Unsupported(f"{op} with a prefix as an operand")
         if op in ("neg", "sqrt", "exp", "log", "relu", "step"):
             return dict(x.lengths)
-        if op in ("linear", "affine"):
+        if op in ("linear", "affine", "functional_linear"):
             if x.tensor.ndim - 1 in x.lengths:
                 raise Unsupported(f"{op} along a prefix")
             return dict(x.lengths)
@@ -743,6 +754,11 @@ def lower(program: control.Program, args: tuple, captures: dict) -> Lowered:
     try:
         with low.trace:
             row = result.at(Sym(0, ((scope.var, 1),)))
+            if isinstance(row, Ten) and low.home.get(row.tensor._v.name) is not scope:
+                # An invariant row (e.g. the seed of a one-step exclusive
+                # scan) is still returned once per iteration.
+                v = row.tensor._v
+                row = Ten(low.new(v.shape, lambda *i: Read(v.name, i), [v]), row.lengths)
     finally:
         _equations_only.reset(token)
         low.close()

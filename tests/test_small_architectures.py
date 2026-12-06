@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 import lemma as lm
-from lemma import control, core
+from lemma import core, verify
 from examples.benchmark_small_architectures import check_outputs, prepare
 from examples.historical_architectures import cases as historical_cases
 from examples.small_architectures import cases as small_cases
@@ -18,7 +18,11 @@ CASES = (*small_cases(), *HISTORICAL)
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 def test_architecture_trace_and_replay(case):
-    compiled = lm.compile(case.model, model="test/model", effort="high")
+    if case.keeps_loops:
+        with pytest.raises(verify.Rejected, match="unsupported loop construct: a slice of a tensor") as err:
+            lm.compile(case.model)(*case.inputs(12))
+        assert err.value.kernel.status == "rejected"
+    compiled = lm.compile(case.model, loops=not case.keeps_loops, model="test/model", effort="high")
     for seed in (12, 73):
         args = case.inputs(seed)
         expected = case.expected(*args)
@@ -26,9 +30,7 @@ def test_architecture_trace_and_replay(case):
         check_outputs(compiled(*args), expected, rtol=1e-10, atol=1e-12)
         if seed == 12:
             kernel = compiled.last
-            assert isinstance(compiled.spec, control.Program if case.keeps_loops else core.Program)
-            if case.keeps_loops:              # no candidate exists for it: it runs as written
-                assert compiled.status == "reference"
+            assert isinstance(compiled.spec, core.Program)
         else:
             assert compiled.last is kernel
         assert len(compiled.kernels) == 1

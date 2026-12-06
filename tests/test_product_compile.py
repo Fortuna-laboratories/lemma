@@ -1,11 +1,11 @@
-"""Public compiler checks an asymmetric loop alignment independently of the optimizer."""
+"""The loop provers check an asymmetric loop alignment independently of the optimizer."""
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from proposal import supply_rewrite
+from proposal import StructuredRunner, supply_rewrite
 import lemma as lm
 from lemma import verify, loop_claim, prove, structured_proposal
 from conftest import HAVE_BEND, close
@@ -60,7 +60,7 @@ def test_one_product_certificate_for_empty_singleton_and_long_inputs(monkeypatch
         return json.dumps(hint)
     supply_rewrite(monkeypatch, proposal)
     monkeypatch.setenv('LEMMA_LLM', '1')
-    compiled = lm.compile(all_rows, model="test/model", effort="high")
+    compiled = StructuredRunner(all_rows)
     for n in (0, 1, 2, 17):
         x = lm.tensor(rng.normal(size=(2, n, 3)))
         observed = compiled(x)
@@ -85,7 +85,7 @@ def test_bad_proposal_cannot_pass_on_matching_sample(monkeypatch, defect):
     supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
     # At length one with zero input, all four candidates return exactly the reference output.
-    kernel = lm.compile(all_rows, model="test/model", effort="high")
+    kernel = StructuredRunner(all_rows)
     with pytest.raises(verify.Rejected, match="without submitting"):
         kernel(lm.zeros(1, 1, 2))
     assert kernel.last is None
@@ -99,7 +99,7 @@ def test_a_false_peel_hint_cannot_change_what_is_proved(monkeypatch):
     supply_rewrite(monkeypatch, lambda _: json.dumps(wrong))
     monkeypatch.setenv('LEMMA_LLM', '1')
     monkeypatch.setenv('LEMMA_STRICT', '1')
-    kernel = lm.compile(all_rows, model="test/model", effort="high")
+    kernel = StructuredRunner(all_rows)
     assert len(kernel(lm.zeros(1, 1, 2))) == 1
     assert kernel.last.relational_candidate is not None and kernel.status == 'verified', kernel.last.detail
     candidate, _ = structured_proposal.decode(kernel.spec, json.dumps(right))
@@ -121,7 +121,7 @@ def test_peeled_window_proves_state_at_shifted_cutpoint(monkeypatch, rng):
     hint['invariant']['total'] = {'value': 'x[:, i+1:i+4].sum(1)'}
     supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    compiled = lm.compile(rolling_sum.replay, model="test/model", effort="high")
+    compiled = StructuredRunner(rolling_sum.replay)
     for n in (1, 3, 4, 5, 12):
         x = lm.tensor(rng.normal(size=(1, n, 3)))
         observed = compiled(x)
@@ -154,7 +154,7 @@ def test_reference_accumulator_is_also_proved(monkeypatch, rng, bad_reference_cl
         hint['reference_invariant']['total']['value'] = 'x[:, i:i+2].sum(1)'
     supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    f = lm.compile(incremental, model="test/model", effort="high")
+    f = StructuredRunner(incremental)
     x = lm.tensor(rng.normal(size=(1, 7, 2)))
     if bad_reference_claim:
         with pytest.raises(verify.Rejected, match="without submitting"):
@@ -187,7 +187,7 @@ def test_full_windows_include_the_last_input_row(monkeypatch, rng):
     }
     supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    f = lm.compile(full_windows, model="test/model", effort="high")
+    f = StructuredRunner(full_windows)
     for n in (0, 1, 2, 3, 10):
         x = lm.tensor(rng.normal(size=(1, n, 2)))
         observed = f(x)
@@ -206,7 +206,7 @@ def test_kv_histories_remain_aligned_after_first_token(monkeypatch, rng):
                      for side, name in zip(('reference', 'candidate'), hint['align'], strict=True)}
     supply_rewrite(monkeypatch, lambda _: json.dumps(hint))
     monkeypatch.setenv('LEMMA_LLM', '1')
-    replay = lm.compile(transformer.replay, model="test/model", effort="high")
+    replay = StructuredRunner(transformer.replay)
     layer = transformer.TransformerLayer(4, 3, 6)
     for n in (0, 1, 5):
         x = lm.tensor(rng.normal(size=(1, n, 4)))

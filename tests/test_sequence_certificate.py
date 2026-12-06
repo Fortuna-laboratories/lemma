@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from proposal import supply_rewrite
+from proposal import StructuredRunner, supply_rewrite
 import lemma as lm
 from examples import transformer
 
@@ -114,7 +114,7 @@ def test_installed_normalization_certificates_replay(tmp_path, monkeypatch):
     monkeypatch.setenv('LEMMA_LLM', '1')
     monkeypatch.setenv('LEMMA_CACHE', str(tmp_path))
     supply_rewrite(monkeypatch, lambda ir: saved.read_text())
-    compiled = lm.compile(transformer.replay, model="test/model", effort="high")
+    compiled = StructuredRunner(transformer.replay)
     compiled(lm.zeros(1, 3, 4), transformer.TransformerLayer(4, 3, 6))
     assert compiled.status == 'verified', compiled.last.detail
     directory = Path(compiled.last.dir)

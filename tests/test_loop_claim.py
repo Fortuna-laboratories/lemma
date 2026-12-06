@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from proposal import supply_rewrite
+from proposal import StructuredRunner, supply_rewrite
 import lemma as lm
 from examples import rolling_sum
 from lemma import control, control_frontend, loop_claim, nn, prove, relational, structured_proposal
@@ -412,7 +412,7 @@ def test_rolling_sum_compiles_under_strict(monkeypatch, rng):
     monkeypatch.setenv("LEMMA_DEVICE", "cpu")
     monkeypatch.setenv("LEMMA_LLM", "1")
     monkeypatch.setenv("LEMMA_STRICT", "1")
-    compiled = lm.compile(rolling_sum.replay, model="test/model", effort="high")
+    compiled = StructuredRunner(rolling_sum.replay)
     for n in (0, 1, 2, 3, 4, 11):
         x = lm.tensor(rng.normal(size=(2, n, 3)))
         got = compiled(x)

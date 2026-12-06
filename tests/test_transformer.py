@@ -10,7 +10,7 @@ from lemma import control, core, cuda, prove, verify
 from lemma.compiler import Compiled
 from examples import transformer as block
 from conftest import HAVE_BEND, close
-from proposal import compile_proposal, group_iterations, keep_loops, refused_proposal
+from proposal import StructuredRunner, compile_proposal, group_iterations, refused_proposal
 
 
 def _inputs(n, rng, batch=1):
@@ -86,7 +86,11 @@ def test_prefill_then_decode_one_token_at_a_time(split, rng):
     columns = x.numpy().swapaxes(0, 1)
     prefix = block.parallel(lm.tensor(columns[:split].swapaxes(0, 1)), layer) if split else ()
     outputs, keys, values = (list(prefix[i * split:(i + 1) * split]) for i in range(3))
-    step = lm.compile(block.decode, model="test/model", effort="high")
+    if split < n:
+        with pytest.raises(verify.Rejected, match="unsupported loop construct: concat of a sequence") as err:
+            lm.compile(block.decode)(lm.tensor(columns[split]), tuple(keys), tuple(values), layer)
+        assert err.value.kernel.status == "rejected"
+    step = lm.compile(block.decode, loops=False, model="test/model", effort="high")
     for token in columns[split:]:
         output, key, value = step(lm.tensor(token), tuple(keys), tuple(values), layer)
         outputs.append(output)
@@ -161,8 +165,7 @@ def test_transformer_loops_are_independent_of_sequence_length(fn, rng, monkeypat
     def fail_trace(*args):
         pytest.fail("transformer fell back to the flat tracer")
     monkeypatch.setattr(Compiled, "_trace", fail_trace)
-    keep_loops(monkeypatch)             # the interpreter's own reading: one program for every length
-    compiled = lm.compile(fn, model="test/model", effort="high")
+    compiled = StructuredRunner(fn)
     _, layer = _inputs(1, rng)
     kernels = []
     for length in (0, 3, 8):
@@ -186,7 +189,7 @@ def test_transformer_loops_are_independent_of_sequence_length(fn, rng, monkeypat
 @pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
 def test_transformer_partial_unroll_has_one_certificate_across_lengths(rng, monkeypatch):
     group_iterations(monkeypatch, 2)
-    replay = lm.compile(block.replay, model="test/model", effort="high")
+    replay = StructuredRunner(block.replay)
     _, layer = _inputs(1, rng)
     kernels = []
     for length in (3, 8):
