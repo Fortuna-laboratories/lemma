@@ -131,3 +131,6 @@ cannot follow the rewrite. There are three ways forward.
   compute the same reals at those shapes, with no Lemma function: both are lowered with
   jax.jit and read by the StableHLO reader (docs/xla.md). Exit 0 proved, 1 refused, 2 when
   the reference cannot be read. Index arguments are `ids=i32[16]<BOUND`.
+  Files that import PyTorch (and not JAX) are proved the same way: each function, or an
+  `nn.Module` class named as `FILE.py:Class`, is exported with torch.export and read in Core
+  ATen (docs/torch.md). Index arguments may be `ids=i64[16]<BOUND`.
