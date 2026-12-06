@@ -40,8 +40,7 @@ def test_reflected_dispatch_and_operator_replacement(monkeypatch):
 def test_rejects_mismatched_runtime_shapes_and_kinds():
     for bias, matrix in [(lm.ones(3), lm.ones(3, 2)),
                          (lm.ones(2), lm.ones(0, 2)),
-                         (lm.tensor([1, 2]), lm.ones(3, 2)),
-                         (lm.ones(2), lm.ones(2))]:
+                         (lm.tensor([1, 2]), lm.ones(3, 2))]:
         with pytest.raises(Unsupported):
             capture(expression, dict(bias=bias, matrix=matrix))
 
@@ -87,7 +86,7 @@ def test_all_executed_statements_must_be_accounted_for():
         return matrix
 
     def call(matrix):
-        return matrix.relu()
+        return matrix.sqrt()
 
     for fn in (extra_statement, identity, call):
         with pytest.raises(Unsupported):
@@ -107,7 +106,7 @@ def test_rebinding_uses_old_rhs_and_distinct_lexical_slots():
     assert program.expr == Binary("+", Local(0), Local(1))
 
 
-def test_alias_and_dead_input_do_not_create_a_matrix_result():
+def test_alias_rejection_and_independent_vector_result():
     def alias(matrix):
         x = matrix
         y = x
@@ -119,8 +118,8 @@ def test_alias_and_dead_input_do_not_create_a_matrix_result():
 
     with pytest.raises(Unsupported, match="computed tensor"):
         capture(alias, {"matrix": lm.ones(2, 3)})
-    with pytest.raises(Unsupported, match="result must be a matrix"):
-        capture(drops_matrix, {"matrix": lm.ones(2, 3), "bias": lm.ones(3)})
+    result = capture(drops_matrix, {"matrix": lm.ones(2, 3), "bias": lm.ones(3)})
+    assert result.shape == (3,)
 
 
 def test_unused_arguments_keep_their_declared_slots():
@@ -152,3 +151,96 @@ def test_repeated_squaring_refuses_exponential_ir_size(tmp_path):
     program = capture(namespace["squared"], {"x": lm.ones(2, 2)})
     with pytest.raises(Unsupported, match="expanded IR"):
         program.materialize()
+
+
+def test_dense_reuses_one_projection_after_rebinding():
+    def shared(x, w):
+        y = x @ w
+        z = y
+        y = y.relu()
+        return z + y
+
+    from lemma.python_frontend import DenseRef
+
+    program = capture(shared, dict(x=lm.ones(3, 5), w=lm.ones(5, 2)))
+    assert [step.op for step in program.steps] == ["@", "relu", "+"]
+    assert program.steps[-1].operands == (DenseRef(0, True), DenseRef(1, True))
+    definitions = program.materialize().defs
+    assert [d.shape for d in definitions] == [(3, 2)] * 3
+    assert (definitions[-1].body.a.tensor, definitions[-1].body.b.tensor) == (definitions[0].name, definitions[1].name)
+
+
+def test_dense_rechecks_relu_before_using_a_cached_kernel(monkeypatch):
+    def activation(x):
+        return x.relu()
+
+    compiled = lm.compile(activation, model="test/model", effort="high", verified_source=True)
+    x = lm.ones(2, 3)
+    source = capture(activation, {"x": x})
+    from lemma import core
+    compiled.kernels[source, core.real_dtype()] = object()
+    monkeypatch.setattr(lm.Tensor, "relu", lm.Tensor.sqrt)
+
+    with pytest.raises(Unsupported, match="operators"):
+        compiled(x)
+
+
+def test_sum_reifies_literal_dimension_and_result_shape():
+    def columns(x):
+        return x.sum(dim=-2)
+
+    def rows(x):
+        return x.sum(-1)
+
+    from lemma import core
+    for fn, op, result, indices in (
+        (columns, "sum0", (3,), ("k", "v0")), (rows, "sum1", (2,), ("v0", "k")),
+    ):
+        src = capture(fn, {"x": lm.ones(2, 3)})
+        assert src.steps[-1].op == op
+        assert src.shape == result
+        body = src.materialize().defs[-1].body
+        assert isinstance(body, core.Sum)
+        assert tuple(i.name for i in body.body.idx) == indices
+
+
+def test_flatten_preserves_batch_and_decodes_row_major_tail():
+    import numpy as np
+    from lemma import core
+
+    def flatten(x):
+        return x.flatten(start_dim=1)
+
+    for shape in ((2, 3), (2, 3, 5), (1, 1, 2, 1, 3), (2, 1, 1)):
+        data = np.arange(np.prod(shape), dtype=float).reshape(shape)
+        src = capture(flatten, {"x": lm.tensor(data)})
+        assert src.shape == data.reshape(shape[0], -1).shape
+        actual = core.run(src.materialize(), {"arg0": data})["ret"]
+        np.testing.assert_array_equal(actual, data.reshape(src.shape))
+
+
+def test_unsupported_dimensions_and_high_rank_arithmetic_are_rejected():
+    def bad_dim(x):
+        return x.sum(2)
+
+    def bad_type(x):
+        return x.sum(True)
+
+    def bad_keepdim(x):
+        return x.sum(-1, keepdim=True)
+
+    def bad_start(x):
+        return x.flatten(0)
+
+    def high_rank_sum(x):
+        return x.sum(1)
+
+    def high_rank_neg(x):
+        return (-x).flatten(1)
+
+    for fn in (bad_dim, bad_type, bad_keepdim, bad_start):
+        with pytest.raises(Unsupported):
+            capture(fn, {"x": lm.ones(2, 3)})
+    for fn in (high_rank_sum, high_rank_neg):
+        with pytest.raises(Unsupported):
+            capture(fn, {"x": lm.ones(2, 3, 4)})

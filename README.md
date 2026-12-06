@@ -87,31 +87,24 @@ So:
 
 > Over time the hope is to slowly bring the rate of false negative as close as possible to zero. This part of the development process can likely be fully automated and crowd-sourced thanks to formal verification.
 
-Being able to verify instead of having to "trust" is quite awesome, but some other parts of the code need to be trusted
-
 ### What is trusted
-Right now we have to trust that both the compilation to the IR are correct
+
+On the default compilation path shown below, Lemma trusts the tracer to translate Python tensor operations into specification IR. With `verified_source=True`, Bend also checks the source lowering for supported straight-line tensor functions. The Python reader that maps the loaded function to the syntax Bend sees remains trusted. [Supported source and proof replay](docs/flat-compilation.md#proving-the-python-lowering)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/trust-dark.png">
-    <img src="docs/trust-light.png" alt="A chain of six boxes. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
+    <img src="docs/trust-light.png" alt="Default compilation path. Your Lemma code is assumed correct. The tracer and lowering are trusted. The Bend proof is the only proved step. The clang and lifter reading of the CUDA is trusted. The CUDA kernel is written by the LLM and only checked. NVRTC, the driver and the GPU are trusted." width="890">
   </picture>
 </p>
 
-Bend never sees the CUDA itself. It sees the equations the lifter read from it, so:
-
-- **If the CUDA -> IR compiler makes a mistake**, for this to happen there must be a mistake in the clang compiler or in the ~1800 lines of python code lifter
-- **If the Lemma -> IR compiler makes a mistake**, however this step is kept deliberately naive: each Lemma operation is written straight down as its own equation, with no optimisation and no clever rewriting, so it is short and easy to check by hand.
+Both paths trust clang and Lemma's CUDA reader to translate the candidate kernel into the equations Bend checks.
 
 | Proved by Bend | Trusted: code and tools | Not covered |
 |---|---|---|
 | CUDA equations match the spec, allowing reordered sums and fused steps. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
 
 
-
-
-For straight-line matrix and vector arithmetic, `@lm.compile(model="ai-lab/model", effort="high", verified_source=True)` also checks the Python-to-IR lowering. Bend proves that every element of the compiled output agrees with the source program and that each generated input read is in bounds. [Example and proof replay](docs/flat-compilation.md#proving-the-python-lowering)
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
