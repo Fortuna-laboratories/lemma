@@ -1,0 +1,1046 @@
+{
+  "repeats": 5,
+  "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+  "machine": "x86_64",
+  "numpy": "2.5.5",
+  "compiler_16_tokens": {
+    "parallel": {
+      "status": "refused",
+      "reason": "parallel: could not lower the structured function to tensor IR: unsupported loop construct: concat of a sequence. Rewrite the loop, or try @lm.compile(loops=False) if it can be unrolled at this input shape.",
+      "seconds": 0.00875163899945619
+    },
+    "cached": {
+      "status": "refused",
+      "reason": "cached: could not lower the structured function to tensor IR: unsupported loop construct: a loop body that is not a list of plain assignments. Rewrite the loop, or try @lm.compile(loops=False) if it can be unrolled at this input shape.",
+      "seconds": 0.00141427400012617
+    }
+  },
+  "cases": {
+    "row_copy_control": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)",
+            "seconds": 0.3384415309992619,
+            "bend_calls": 2
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)",
+            "seconds": 0.33277420599915786,
+            "bend_calls": 2
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)",
+            "seconds": 0.33447359000092547,
+            "bend_calls": 2
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)",
+            "seconds": 0.3323361200000363,
+            "bend_calls": 2
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)",
+            "seconds": 0.3323977449999802,
+            "bend_calls": 2
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "admitted",
+            "reason": "row-loop induction",
+            "seconds": 0.07978611500038824,
+            "bend_calls": 1
+          },
+          {
+            "status": "admitted",
+            "reason": "row-loop induction",
+            "seconds": 0.08048024799973064,
+            "bend_calls": 1
+          },
+          {
+            "status": "admitted",
+            "reason": "row-loop induction",
+            "seconds": 0.07782944099926681,
+            "bend_calls": 1
+          },
+          {
+            "status": "admitted",
+            "reason": "row-loop induction",
+            "seconds": 0.07942295899920282,
+            "bend_calls": 1
+          },
+          {
+            "status": "admitted",
+            "reason": "row-loop induction",
+            "seconds": 0.0845277160005935,
+            "bend_calls": 1
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8181321869997191,
+            "bend_calls": 8
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.803043546000481,
+            "bend_calls": 8
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8062346080005227,
+            "bend_calls": 8
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8228427400008513,
+            "bend_calls": 8
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.801895227001296,
+            "bend_calls": 8
+          }
+        ]
+      }
+    },
+    "exact_parallel_cached": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005408170000009704,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005274220002320362,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.00039073800144251436,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.000513114999193931,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005189660005271435,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 7.336700036830734e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.715799877885729e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.7021999155986123e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 9.658999988459982e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.76889999845298e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8423130219998711,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8545767029991111,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.835398624998561,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8383451720001176,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8363012249992607,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "renamed_locals": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005125450006744359,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005319700012478279,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.00039330300023721065,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005144980004843092,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005728470005124109,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.348799979605246e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.9682999815559015e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.7702999684843235e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.45199997961754e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 5.1646000429173e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8279621149995364,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8480433940003422,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8467589820011199,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8445375350001996,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8404932129997178,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "historical_replay": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 3/3: literal 1 vs apply ('pack', 0, None)",
+            "seconds": 0.0005372200012061512,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 3/3: literal 1 vs apply ('pack', 0, None)",
+            "seconds": 0.0005199879997235257,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 3/3: literal 1 vs apply ('pack', 0, None)",
+            "seconds": 0.0005203290002100402,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 3/3: literal 1 vs apply ('pack', 0, None)",
+            "seconds": 0.0005303779998939717,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 3/3: literal 1 vs apply ('pack', 0, None)",
+            "seconds": 0.0005287449985189596,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (relational loop induction)",
+            "seconds": 1.4348222839998925,
+            "bend_calls": 11
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (relational loop induction)",
+            "seconds": 1.4208328000004258,
+            "bend_calls": 11
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (relational loop induction)",
+            "seconds": 1.4326769290000811,
+            "bend_calls": 11
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (relational loop induction)",
+            "seconds": 1.4628431609999097,
+            "bend_calls": 11
+          },
+          {
+            "status": "refused",
+            "reason": "LEMMA_STRICT: accepted only through a translated claim (relational loop induction)",
+            "seconds": 1.4828339619998587,
+            "bend_calls": 11
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 1.203826602000845,
+            "bend_calls": 9
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 1.2124671940000553,
+            "bend_calls": 9
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 1.248571104999428,
+            "bend_calls": 9
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 1.2293908440005907,
+            "bend_calls": 9
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 1.2227206819989078,
+            "bend_calls": 9
+          }
+        ]
+      }
+    },
+    "saved_body_all_returns": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.000510541000039666,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005170530002942542,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0003970400011894526,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005251680013316218,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005695510008081328,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.67750009597512e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.6847000703564845e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.7061998732970096e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.593300167878624e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 5.114499981573317e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8618792529996426,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8512990470007935,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8537875929996517,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.86471600600089,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8472241879990179,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "stale_key": {
+      "correct": false,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": false,
+        "n3_b2": false,
+        "n8_b1": false,
+        "n8_b2": false,
+        "n16_b1": false,
+        "n16_b2": false,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005505659992195433,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005529800000658724,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0004102439997950569,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005481309999595396,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005545229996641865,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.527100049424917e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.8078998588607647e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.825400067900773e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 7.526999979745597e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.804900163435377e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8562344999991183,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8631722099999024,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8618858450008702,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8602665189991967,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8725194179987739,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "stale_value": {
+      "correct": false,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": false,
+        "n3_b2": false,
+        "n8_b1": false,
+        "n8_b2": false,
+        "n16_b1": false,
+        "n16_b2": false,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005448749998322455,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005379120011639316,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0004245809996064054,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005486019999807468,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005518280013347976,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.519099952129181e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.762899880006444e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.9697001334861852e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.603300062124617e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.7818999519222416e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8604901150010846,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.851459736999459,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8697010800005955,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8649170899989258,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8748600689996238,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "swapped_return_caches": {
+      "correct": false,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": false,
+        "n1_b2": false,
+        "n3_b1": false,
+        "n3_b2": false,
+        "n8_b1": false,
+        "n8_b2": false,
+        "n16_b1": false,
+        "n16_b2": false,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005124540002725553,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005277130003378261,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0003942339990317123,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005215009987296071,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005157909999979893,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.515200038847979e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.7048000851646066e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.737300044624135e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.779599971196149e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.7559000449837185e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8297015549997013,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8313298559987743,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.842035345000113,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8308264690003853,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8228887759996724,
+            "bend_calls": 7
+          }
+        ]
+      }
+    },
+    "wrong_output": {
+      "correct": false,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": false,
+        "n1_b2": false,
+        "n3_b1": false,
+        "n3_b2": false,
+        "n8_b1": false,
+        "n8_b2": false,
+        "n16_b1": false,
+        "n16_b2": false,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005182559998502256,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005256989988993155,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.00039482499960286077,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005259690005914308,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005340549996617483,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.775600013497751e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.686699867306743e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.7141999705927446e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 6.34379994153278e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.6797000322840177e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8395662859984441,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8248795029994653,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8293933499990089,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8371414899993397,
+            "bend_calls": 7
+          },
+          {
+            "status": "proof failed",
+            "reason": "SOME PROOFS FAIL",
+            "seconds": 0.8312718289998884,
+            "bend_calls": 7
+          }
+        ]
+      }
+    }
+  }
+}

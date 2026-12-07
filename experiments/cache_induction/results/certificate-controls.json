@@ -1,0 +1,7 @@
+{
+  "claim_sha256": "b132c40fdd4637828110d3a8cb9a1d352a98a8814ff0784d7db0496bd19d44d5",
+  "proof_sha256": "01b7775a7ff8e2bf20f056be827982b45044a0d812452a68195532da6e20e735",
+  "swapped_guess": "same claim, different proof, Bend rejected",
+  "different_length_batch_and_weights": "byte-identical claim and proof, Bend checked",
+  "swapped_candidate_returns": "different claim, Bend rejected the original proof"
+}
