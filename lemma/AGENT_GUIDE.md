@@ -111,7 +111,7 @@ cannot follow the rewrite. There are three ways forward.
 3. Teach the prover:
 
    ```bash
-   lemma prover init                       # copies the 9 editable Tier 1 files to .lemma/prover/
+   lemma prover init                       # copies the 9 editable prover files to .lemma/prover/
    # edit .lemma/prover/*.py or .lemma/prover/bend/{Lemmas,LoopLemmas}.bend
    lemma verify scores.py scores.cu --prover .lemma/prover
    lemma prover diff                       # the change as a patch against Lemma

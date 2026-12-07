@@ -29,6 +29,8 @@ TIER1_PY_FILES = frozenset({
     "lemma/autoprove.py",
     "lemma/glue.py",
     "lemma/loop_glue.py",
+    "lemma/lower_fusion.py",
+    "lemma/lower_glue.py",
     "lemma/normal.py",
     "lemma/recur.py",
     "lemma/sumproof.py",
@@ -37,6 +39,7 @@ TIER1_PY_FILES = frozenset({
 TIER1_BEND_FILES = frozenset({
     "lemma/bend/Lemmas.bend",
     "lemma/bend/LoopLemmas.bend",
+    "lemma/bend/LowerLemmas.bend",
 })
 
 TIER1_TEST_PREFIX = "tests/false_negatives/"
@@ -75,6 +78,10 @@ ALLOWED_LEMMA_MODULES = frozenset({
     "kernels",
     "loop_claim",
     "loop_glue",
+    "lower_claim",
+    "lower_fusion",
+    "lower_glue",
+    "lower_structured",
     "normal",
     "prove",
     "recur",

@@ -17,18 +17,20 @@ A PR is classified as **Tier 1** if it touches **only** these paths:
   - `lemma/autoprove.py`
   - `lemma/glue.py`
   - `lemma/loop_glue.py`
+  - `lemma/lower_fusion.py`, `lemma/lower_glue.py` (loop-lowering derivations, checked against `lower_claim.claim`)
   - `lemma/normal.py`
   - `lemma/recur.py`
   - `lemma/sumproof.py`
 - Proved Bend lemma libraries (checked with `bend --check-only`, no axioms or holes):
   - `lemma/bend/Lemmas.bend`
   - `lemma/bend/LoopLemmas.bend`
+  - `lemma/bend/LowerLemmas.bend`
 - False-negative regression tests and CUDA fixtures:
   - `tests/false_negatives/**/*.py`
   - `tests/false_negatives/**/*.cu`
 
 **Why Tier 1 PRs are fast-tracked:**
-1. The claim (`prove.claim` / `loop_claim.claim`) and Bend's checker (`bend --check-only`) live in Tier 2 and cannot be modified by a Tier 1 PR.
+1. The claim (`prove.claim` / `loop_claim.claim` / `lower_claim.claim`) and Bend's checker (`bend --check-only`) live in Tier 2 and cannot be modified by a Tier 1 PR.
 2. CI runs `scripts/check_tier1_pr.py` from the unmodified `main` branch to verify the file allowlist, check Bend lemma files for holes/axioms, and statically audit Tier 1 Python files against unsafe I/O, dynamic execution, or TCB monkey-patching.
 3. CI runs the strict Bend soundness & prover suite (`LEMMA_STRICT=1`), followed by `tests/false_negatives` in an isolated process.
 4. Any Tier 1 prover/lemma PR must include at least one regression test (`.py`) in `tests/false_negatives/` asserting `result.ok` and `result.claim`.
@@ -88,7 +90,8 @@ CI uses display thresholds of 1.5x and 2 s. Performance changes are informationa
      tests/test_autoprove.py tests/test_normal.py tests/test_prove.py \
      tests/test_fold_soundness.py tests/test_recurrence.py \
      tests/test_kernel_recurrence.py tests/test_tiled_prefix.py \
-     tests/test_varying_sums.py tests/test_carried_loop.py -q
+     tests/test_varying_sums.py tests/test_carried_loop.py \
+     tests/test_lower_validation.py -q
    LEMMA_STRICT=1 PYTHONPATH=. pytest tests/false_negatives -q
    ```
 4. Open a PR against `main` on [Fortuna-laboratories/lemma](https://github.com/Fortuna-laboratories/lemma).

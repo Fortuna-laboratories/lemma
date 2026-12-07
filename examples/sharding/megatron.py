@@ -2,8 +2,9 @@
 hidden layer over "model" (columns of w1, rows of w2), one psum, as in Megatron-LM."""
 import os
 
-os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
-os.environ.setdefault("JAX_PLATFORMS", "cpu")             # the virtual devices are CPU devices
+if __name__ == "__main__":
+    os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=6"
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")         # the virtual devices are CPU devices
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402

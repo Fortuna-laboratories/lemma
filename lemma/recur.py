@@ -18,6 +18,7 @@ induction on the row, that the two tensors are equal at every row.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 
 from . import core
@@ -197,6 +198,149 @@ def reshape(spec: Program, cand: Program, pairs: dict[str, str]) -> dict[str, tu
                 free.remove(s)
                 break
     return found
+
+
+ALIGN_BUDGET = 20_000        # node visits per call: a structural guess, not a proof
+
+
+def align(spec: Program, cand: Program, taken=(), budget: int = ALIGN_BUDGET) -> dict[str, str]:
+    """Candidate tensor -> the spec tensor it computes, matched by structure from the
+    paired outputs. Each pair is only a proposal that Bend must prove. `taken` names
+    tensors already paired as recurrences."""
+    taken = set(taken)
+    left = [budget]
+
+    def spend() -> bool:
+        if left[0] <= 0:
+            return False
+        left[0] -= 1
+        return True
+
+    sdefs, cdefs = {d.name: d for d in spec.defs}, {d.name: d for d in cand.defs}
+    inputs = {i.name for i in spec.inputs}
+    mine: dict[str, str] = {}            # spec name -> candidate name
+    theirs: dict[str, str] = {}          # candidate name -> spec name
+    queue: deque = deque()
+
+    def usable(d):
+        return not isinstance(d.body, Scan)
+
+    def propose(sn, cn):
+        if (sn not in sdefs or cn not in cdefs or sn in mine or cn in theirs
+                or sn in taken or cn in taken or not usable(sdefs[sn]) or not usable(cdefs[cn])):
+            return False
+        mine[sn], theirs[cn] = cn, sn
+        queue.append((sn, cn))
+        return True
+
+    def size_eq(a, b, alpha):
+        sub = {k: IVar(v) for k, v in alpha.items()}
+        return core.subst_i(core.size_expr(a), sub) == core.size_expr(b)
+
+    def walk(a: Expr, b: Expr, alpha: dict[str, str]) -> int:
+        if not spend():
+            return 0
+        if isinstance(a, core.Read) and isinstance(b, core.Read):
+            if a.tensor in inputs or b.tensor in inputs:
+                return 1 if a.tensor == b.tensor else 0
+            return 1 if propose(a.tensor, b.tensor) else 0
+        if type(a) is not type(b):
+            return 0
+        if isinstance(a, core.Const):
+            return 1 if a.value == b.value else 0
+        if isinstance(a, (Add, core.Mul)):
+            best = None
+            for swap in (False, True):
+                saved = (dict(mine), dict(theirs), deque(queue))
+                score = walk(a.a, b.b if swap else b.a, alpha)
+                score += walk(a.b, b.a if swap else b.b, alpha)
+                mine.clear()
+                mine.update(saved[0])
+                theirs.clear()
+                theirs.update(saved[1])
+                queue.clear()
+                queue.extend(saved[2])
+                if best is None or score > best[0]:
+                    best = (score, swap)
+            score, swap = best
+            walk(a.a, b.b if swap else b.a, alpha)
+            walk(a.b, b.a if swap else b.b, alpha)
+            return score
+        if isinstance(a, (core.Neg, core.Fn)):
+            if getattr(a, "name", None) != getattr(b, "name", None):
+                return 0
+            return walk(a.a, b.a, alpha)
+        if isinstance(a, core.Reduction):
+            if type(a) is not type(b) or not size_eq(a.size, b.size, alpha):
+                return 0
+            inner = {**alpha, a.var: b.var}
+            return walk(a.init, b.init, alpha) + walk(a.body, b.body, inner)
+        if isinstance(a, core.Select):
+            return walk(a.a, b.a, alpha) + walk(a.b, b.b, alpha)
+        return 0
+
+    def token(name, side):
+        if name in inputs:
+            return ("i", name)
+        if side == "S":
+            return ("m", mine[name]) if name in mine else ("s", name)
+        return ("m", name) if name in theirs else ("c", name)
+
+    def key(e: Expr, side: str, bound: dict[str, str], depth: int = 0):
+        if not spend():
+            return ("budget",)
+        if isinstance(e, core.Read):
+            return ("r", token(e.tensor, side))
+        if isinstance(e, core.Const):
+            return ("k", e.value)
+        if isinstance(e, (Add, core.Mul)):
+            return (type(e).__name__, frozenset((key(e.a, side, bound, depth),
+                                                key(e.b, side, bound, depth))))
+        if isinstance(e, (core.Neg, core.Fn)):
+            return (type(e).__name__, getattr(e, "name", None), key(e.a, side, bound, depth))
+        if isinstance(e, core.Reduction):
+            sub = {k: IVar(v) for k, v in bound.items()}
+            size = core.subst_i(core.size_expr(e.size), sub)
+            inner = {**bound, e.var: f"v{depth}"}
+            return (type(e).__name__, size, key(e.init, side, bound, depth),
+                    key(e.body, side, inner, depth + 1))
+        if isinstance(e, core.Select):
+            return ("sel", key(e.a, side, bound, depth), key(e.b, side, bound, depth))
+        if isinstance(e, Prev):
+            return ("prev",)
+        return (type(e).__name__,)
+
+    def forward() -> int:
+        added = 0
+        for s in spec.defs:
+            if left[0] <= 0:
+                return added
+            if s.name in mine or s.name in taken or not usable(s):
+                continue
+            for c in cand.defs:
+                if left[0] <= 0:
+                    return added
+                if c.name in theirs or c.name in taken or not usable(c) or c.shape != s.shape:
+                    continue
+                sb = {v: f"a{k}" for k, v in enumerate(s.vars)}
+                cb = {v: f"a{k}" for k, v in enumerate(c.vars)}
+                if key(s.body, "S", sb) == key(c.body, "C", cb):
+                    propose(s.name, c.name)
+                    added += 1
+                    break
+        return added
+
+    for a, b in zip(spec.outputs, cand.outputs, strict=True):
+        propose(a, b)
+    while left[0] > 0:
+        while queue and left[0] > 0:
+            sn, cn = queue.popleft()
+            walk(sdefs[sn].body, cdefs[cn].body, dict(zip(sdefs[sn].vars, cdefs[cn].vars)))
+        if not forward():
+            break
+    return {cn: sn for sn, cn in mine.items()
+            if sdefs[sn].shape == cdefs[cn].shape
+            and sn not in spec.outputs and cn not in cand.outputs}
 
 
 def _size(shape) -> int:

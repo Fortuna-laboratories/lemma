@@ -8,9 +8,12 @@
 /lemma/autoprove.py
 /lemma/glue.py
 /lemma/loop_glue.py
+/lemma/lower_fusion.py
+/lemma/lower_glue.py
 /lemma/normal.py
 /lemma/recur.py
 /lemma/sumproof.py
 /lemma/bend/Lemmas.bend
 /lemma/bend/LoopLemmas.bend
+/lemma/bend/LowerLemmas.bend
 /tests/false_negatives/
