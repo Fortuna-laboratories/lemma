@@ -11,7 +11,7 @@ input layer_down_weight: real[16,32]
 def t0[v0:2, v1:16] = token[v0, v1] * token[v0, v1]
 def t1[v0:2, v1:1] = sum[v2:16](t0[v0, v2])
 def t2[v0:2, v1:1] = t1[v0, 0] * 0.0625
-def t3[v0:2, v1:1] = t2[v0, 0] + 9.999999747378752e-06
+def t3[v0:2, v1:1] = t2[v0, 0] + 1e-05
 def t4[v0:2, v1:1] = sqrt(t3[v0, 0])
 def t5[v0:2, v1:16] = token[v0, v1] / t4[v0, 0]
 def t6[v0:2, v1:8] = sum[v2:16](layer_v_weight[v1, v2] * t5[v0, v2])
@@ -21,7 +21,7 @@ def ret1[v0:16, v1:2, v2:8] = select(v0 == position[0], t7[v1, v2], keys[v0, v1,
 def t8[v0:2, v1:8] = sum[v2:16](layer_q_weight[v1, v2] * t5[v0, v2])
 def t9[v0:16, v1:2, v2:8] = t8[v1, v2] * ret1[v0, v1, v2]
 def t10[v0:16, v1:2, v2:1] = sum[v3:8](t9[v0, v1, v3])
-def t11[v0:16, v1:2, v2:1] = t10[v0, v1, 0] * 0.3535533845424652
+def t11[v0:16, v1:2, v2:1] = t10[v0, v1, 0] * 0.35355338
 def t12[v0:2, v1:1] = max[v2:position[0]](init=t11[0, v0, 0], t11[v2 + 1, v0, 0])
 def t13[v0:16, v1:2, v2:1] = t11[v0, v1, 0] - t12[v1, 0]
 def t14[v0:16, v1:2, v2:1] = exp(t13[v0, v1, 0])
@@ -34,7 +34,7 @@ def t20[v0:2, v1:16] = token[v0, v1] + t19[v0, v1]
 def t21[v0:2, v1:16] = t20[v0, v1] * t20[v0, v1]
 def t22[v0:2, v1:1] = sum[v2:16](t21[v0, v2])
 def t23[v0:2, v1:1] = t22[v0, 0] * 0.0625
-def t24[v0:2, v1:1] = t23[v0, 0] + 9.999999747378752e-06
+def t24[v0:2, v1:1] = t23[v0, 0] + 1e-05
 def t25[v0:2, v1:1] = sqrt(t24[v0, 0])
 def t26[v0:2, v1:16] = t20[v0, v1] / t25[v0, 0]
 def t27[v0:2, v1:32] = sum[v2:16](layer_up_weight[v1, v2] * t26[v0, v2])

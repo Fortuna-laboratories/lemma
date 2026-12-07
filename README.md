@@ -163,7 +163,7 @@ All four backends train on the same initial weights and batch. Time per step is 
 | Loss after 10 steps | 0.401115 | 0.401108 | 0.401114 | 0.401114 |
 | Loss after 1000 steps | 5.81e-5 | 5.82e-5 | 5.82e-5 | 5.81e-5 |
 
-[Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-98e8175e988e/candidate.cu)
+[Benchmark](examples/benchmark_training.py) · [The LLM's CUDA](examples/.lemma/step-df5c20d80fdb/candidate.cu)
 
 > You can also use types to statically analyze the code, this way your LSP can catch the errors before you even run the code! See [docs/typing.md](docs/typing.md) for the same example written strongly typed and mixed.
 

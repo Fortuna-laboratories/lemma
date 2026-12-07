@@ -276,11 +276,17 @@ def _dtype(name: str, text: str):
     """The NumPy dtype a short name (f32, bf16, i8, ...) or a full one (bfloat16, int8, ...)
     stands for, and whether it is "float" or "int"."""
     full = _DTYPES.get(name, name)
+    if full in ("bfloat16", "float8_e4m3fn", "float8_e5m2"):
+        return full, "float"
+
     try:
-        import ml_dtypes  # noqa: F401  (registers bfloat16 and the FP8 types with NumPy)
-        import numpy as np
+        import ml_dtypes  # noqa: F401  (registers additional floating types with NumPy)
+    except ImportError:
+        pass
+    import numpy as np
+    try:
         d = np.dtype(full)
-    except (ImportError, TypeError):
+    except TypeError:
         d = None
     # only names spelled in full: NumPy reads `f8` as an 8-byte float, not FP8
     if d is None or d.name != full or d.kind not in "fiuV" or (d.kind == "V" and "float" not in full):

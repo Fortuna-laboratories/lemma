@@ -1284,7 +1284,7 @@ def test_bad_structured_lowering_fails_fresh_replayed_and_with_saved_cuda(fn, fa
     bad = replace(bad, certificate=r.certificate)
     k = Kernel(fn.__name__, bad.program, bad.sources, bad.sinks, bad.ret, rows=bad.rows)
     if fn is transformer.replay:
-        path = Path(__file__).parents[1] / "examples/.lemma/replay-aa13a69a0887/candidate.cu"
+        path = Path(__file__).parents[1] / "examples/.lemma/replay-d8be962d093e/candidate.cu"
     else:
         path = Path(__file__).parents[1] / "examples/proposals/recurrence/cumsum_n.cu"
     cache_cuda(fn, k, path.read_text())
