@@ -24,5 +24,5 @@ The tests run apart from the main suite, with Bend (and Lean 4 for the theorem) 
 PYTHONPATH=. python -m pytest -q experiments/cache_induction
 ```
 
-The measurements that motivated this work are in the description of the pull request that
-added the folder.
+The measurements behind this work, and the earlier write-ups, are recorded on pull request
+[#41](https://github.com/Fortuna-laboratories/lemma/pull/41).
