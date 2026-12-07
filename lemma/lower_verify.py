@@ -20,10 +20,13 @@ def check(program, bound, cells, candidate, *, proof=None, timeout=600) -> prove
         stated = lower_claim.claim(program, bound, cells, candidate)
     except (source.Unsupported, prove.Unsupported) as e:
         return prove.Result(False, f"unsupported: {e}")
+    # The derivation is untrusted (Tier 1) and is handed the claim object: Bend checks the
+    # text read here, before the derivation runs, whatever the derivation does to the object.
+    claim_text, law = stated.text, stated.law
     if proof is None:
         try:
             proof = LOWER_MARK + lower_glue.derive(stated, candidate.hints)
-        except (prove.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError, ValueError) as e:
+        except Exception as e:  # a bug in the derivation is a missing proof, not a crash
             return prove.Result(False, f"no loop-lowering derivation: {e}")
     if not isinstance(proof, str):
         return prove.Result(False, "expected a Bend derivation")
@@ -38,7 +41,7 @@ def check(program, bound, cells, candidate, *, proof=None, timeout=600) -> prove
         with tempfile.TemporaryDirectory(prefix="lemma-lowering-") as tmp:
             for name in _LOWER_LIBRARIES:
                 shutil.copyfile(os.path.join(prove.HERE, "bend", name), os.path.join(tmp, name))
-            Path(tmp, "CLAIM.bend").write_text(stated.text)
+            Path(tmp, "CLAIM.bend").write_text(claim_text)
             Path(tmp, "GLUE.bend").write_text(proof)
             ok, text = prove._bend(tmp, "GLUE.bend", timeout)
     except subprocess.TimeoutExpired:
@@ -56,5 +59,5 @@ def check(program, bound, cells, candidate, *, proof=None, timeout=600) -> prove
             where = f" at {location[1]}" if location else ""
             reason = (f"Bend rejected the loop-lowering derivation of C.preserves{where}. "
                       "Please report this lowering with the function and input shapes.")
-        return prove.Result(False, reason, [stated.law], output=text)
-    return prove.Result(True, "loop-lowering validation", [stated.law], output=text, certificate=proof, claim=stated.text)
+        return prove.Result(False, reason, [law], output=text)
+    return prove.Result(True, "loop-lowering validation", [law], output=text, certificate=proof, claim=claim_text)
