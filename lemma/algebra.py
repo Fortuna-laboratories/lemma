@@ -51,13 +51,6 @@ def _next(expr, path, expand, render):
         if steps:
             return steps
     if isinstance(expr, Neg):
-        if expand and isinstance(expr.a, Add):
-            a, b = expr.a.a, expr.a.b
-            after = Add(Neg(a), Neg(b))
-            args = ("~R, ~add, ~mul, ~neg, ~(c(0n)), ~(c(1n)), ~add_assoc, ~add_comm, "
-                    "~add_zero, ~add_neg, ~distrib, ~mul_comm, ~mul_one")
-            proof = f"Lem.neg_sum({args}, {render(a)}, {render(b)})"
-            return [_Step(path, after, f"Equal.sym(R, {render(expr)}, {render(after)}, {proof})")]
         return []
 
     op, a, b = type(expr), expr.a, expr.b

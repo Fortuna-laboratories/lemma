@@ -7,7 +7,7 @@ slot equality several times, including under a reduction.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import product
 import re
 
@@ -80,7 +80,6 @@ def _congruence(f, args, domain="R", codomain="R"):
 @dataclass(frozen=True)
 class _Atom(core.Expr):
     text: str
-    ir: core.Expr | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -92,87 +91,10 @@ class _Value:
         return _Value(self.term, eq.then(self.eq))
 
 
-class _StepEmitter(prove._Emitter):
-    """Render a one-token goal in the lowering claim's tensor and size environment."""
-    def __init__(self, claim):
-        program = claim.candidate.program
-        super().__init__(program, program, bounded=False)
-        self.cid, self.sid = claim.cid, claim.sid
-
-    def read(self, name, idx, side):
-        if name.startswith("input"):
-            return f"t({name.removeprefix('input')}n, {_list(idx)})"
-        return _value(int(name.removeprefix("scan")), idx)
-
-
-class _StepProof:
-    """Keep the scalar IR behind opaque row reads and sums for the ordinary IR prover."""
-    def __init__(self, claim, params):
-        from . import autoprove
-        emitter = _StepEmitter(claim)
-        laws = prove.Laws("", [], [], [name for name, _ in params], declarations=params)
-        self.prover = autoprove._Prover(emitter, laws)
-        self.sizes = {f"n({i}n)": size for size, i in claim.sid.items()}
-
-    def index(self, text):
-        # Only reify indices whose binders and meaning we can preserve under substitution.
-        if text == "0n":
-            return core.IConst(0)
-        if text in self.sizes:
-            return core.IConst(self.sizes[text])
-        if re.fullmatch(r"j|[akv][0-9]+", text):
-            return core.IVar(text)
-        return None
-
-    def read(self, name, at):
-        indices = tuple(self.index(i) for i in at)
-        return core.Read(name, indices) if None not in indices else None
-
-    def reduction(self, k, count, init, term, maximum):
-        size = self.index(count)
-        if size is not None:
-            return (core.Max if maximum else core.Sum)(
-                k, size.value if isinstance(size, core.IConst) else size, term, init)
-
-    def expand(self, x):
-        match x:
-            case _Atom(_, None):
-                raise Unsupported("opaque element in one-token proof")
-            case _Atom(_, ir):
-                return self.expand(ir)
-            case core.Reduction():
-                return type(x)(x.var, x.size, self.expand(x.body), self.expand(x.init))
-            case core.Add(a, b) | core.Mul(a, b):
-                return type(x)(self.expand(a), self.expand(b))
-            case core.Fn(name, a):
-                return core.Fn(name, self.expand(a))
-            case core.Neg(a):
-                return core.Neg(self.expand(a))
-            case _:
-                return x
-
-    def equal(self, a, b):
-        from . import autoprove, normal
-        left, right = (normal._rename(self.expand(x), 0) for x in (a, b))
-        axes = sorted(normal._free(left) | normal._free(right))
-        p = self.prover
-        p.remaining = autoprove.SEARCH
-        checkpoint = len(p.helpers)
-        try:
-            proof = p.body(left, right, axes)
-            if proof is not None:
-                return p.named(left, right, axes, proof)
-        except prove.Unsupported:
-            pass  # A bounded proof search may exhaust its budget on a speculative match.
-        del p.helpers[checkpoint:]
-        raise Unsupported("one-token equality unproved")
-
-
 class _Elements:
     """One source or IR element, together with the proof of its simplification."""
     def __init__(self, claim):
         self.c = claim
-        self.step = None
         self.defs = {d.name: d for d in claim.candidate.program.defs}
         self.places = {name: i for i, name in enumerate(reversed(self.defs))}
 
@@ -191,10 +113,6 @@ class _Elements:
 
     def atom(self, text):
         return self.plain(_Atom(text))
-
-    def tensor_read(self, text, name, indices):
-        ir = self.step.read(name, indices) if self.step else None
-        return self.plain(_Atom(text, ir))
 
     def ring(self, a, b):
         left, right = self.render(a), self.render(b)
@@ -216,13 +134,7 @@ class _Elements:
         return _Eq(left, right, proof)
 
     def equal(self, a, b):
-        try:
-            middle = self.ring(a.term, b.term)
-        except Unsupported:
-            if self.step is None:
-                raise
-            middle = _Eq(a.eq.right, b.eq.right, self.step.equal(a.term, b.term))
-        return a.eq.then(middle).then(b.eq.sym()).proof
+        return a.eq.then(self.ring(a.term, b.term)).then(b.eq.sym()).proof
 
     def op(self, op, *args):
         terms = [v.term for v in args]
@@ -300,8 +212,7 @@ class _Elements:
             pf = (f"K.sum_ext(~R, {combine}, ~({init.eq.left}), ~({init.eq.right}), "
                   f"~(+{k} => {summand.eq.left}), ~(+{k} => {summand.eq.right}), "
                   f"~({init.eq.proof}), ~(+{k} => {summand.eq.proof}), {m})")
-        ir = self.step.reduction(k, m, init.term, summand.term, maximum) if self.step else None
-        return _Value(_Atom(result, ir), change.then(_Eq(change.right, result, pf)))
+        return _Value(_Atom(result), change.then(_Eq(change.right, result, pf)))
 
     def index(self, e, env):
         match e:
@@ -318,7 +229,7 @@ class _Elements:
         at = [i if isinstance(i, _Eq) else _same(i) for i in at]
         change = _congruence(raw, at, "Nat")
         if name in self.c.tid:
-            return self.tensor_read(change.right, f"input{self.c.tid[name]}", [i.right for i in at]).after(change)
+            return self.atom(change.right).after(change)
         d = self.defs[name]
         env = dict(zip(d.vars, (i.right for i in at), strict=True))
         if isinstance(d.body, core.Scan):
@@ -330,7 +241,7 @@ class _Elements:
                 env[d.vars[0]] = prev
                 val = self.expr(d.body.step, env, (name, prev), depth)
             else:
-                val = self.tensor_read(change.right, f"scan{self.places[name]}", [i.right for i in at])
+                val = self.atom(change.right)
         else:
             val = self.expr(d.body, env, None, depth)
         return val.after(change)
@@ -369,8 +280,7 @@ class _Elements:
 
         def eval_at(at, depth):
             if op == "input":
-                text = f"t({data}n, {_list(at)})"
-                return self.tensor_read(text, f"input{data}", at)
+                return self.atom(f"t({data}n, {_list(at)})")
             if op == "const":
                 return self.plain(core.Const(data))
             a = args[0]
@@ -509,15 +419,12 @@ def _apply_slot(name, shape, at):
 
 
 class _Proof:
-    def __init__(self, c, *, prove_steps=False):
+    def __init__(self, c):
         self.c, self.src, self.m = c, c.src, _Elements(c)
         self.at = [v if d != 1 else "0n" for v, d in zip(c.axes, c.src.row_shape, strict=True)]
         self.plan = _liveness(c.src)
         used = {"add_assoc", "add_comm", "add_zero", "add_neg", "mul_assoc", "mul_comm", "mul_one", "distrib", "lit_1"}
         hyps = [(a, ty) for a, ty in c.hyps if a in used or a.startswith(("neg_const_", "recip_const_"))]
-        if prove_steps:
-            self.m.step = _StepProof(c, prove.PRE + hyps)
-        self.helpers = self.m.step.prover.helpers if prove_steps else []
         self.params = prove.PRE + hyps + [(a, "Nat") for a in _variables(self.at)]
         self.decl = ", ".join(f"~{a}: {ty}" for a, ty in self.params)
         self.args = ", ".join(f"~{a}" for a, _ in self.params)
@@ -570,7 +477,6 @@ class _Proof:
         shape = loop.entry_shapes[slot]
         at = _axes(shape)
         m = self.m
-        checkpoint = len(self.helpers)
         try:
             m.equal(start[slot](at, 0), m.read(name, ["0n", *at], 0))
             ref = lambda where, depth: m.read(name, ["j", *where], depth)
@@ -582,8 +488,6 @@ class _Proof:
             return True
         except Unsupported:
             return False
-        finally:
-            del self.helpers[checkpoint:]  # The match is only a probe for a scan choice.
 
     def iteration(self, i, loop, live, start, choice):
         """Build the base, universal step hypotheses and observed row of a single loop."""
@@ -698,12 +602,10 @@ class _Proof:
             options.append(scans)
         failure = Unsupported("no matching recurrence for a live carried tensor")
         for names in product(*options):
-            checkpoint = len(self.helpers)
             try:
                 lines, hyps, env, count = self.iteration(i, loop, live, start, dict(zip(carried, names, strict=True)))
                 break
             except Unsupported as exc:
-                del self.helpers[checkpoint:]
                 failure = exc
         else:
             raise failure
@@ -727,7 +629,7 @@ class _Proof:
                 pf = f"Lw.lt_one_zero_n({one}, {v}, lit_1, in_{v})"
                 self.lines.append(f"  %Equal.sym(Nat, {v}, 0n, {pf}) : {goal}")
                 at[i] = "0n"
-        return "\n".join(IMPORTS + self.helpers + self.lines + self.main + [f"  result_{len(self.plan)-1}", ""])
+        return "\n".join(IMPORTS + self.lines + self.main + [f"  result_{len(self.plan)-1}", ""])
 
 
 def derive(stated: LowerClaim, hints=None) -> str:
@@ -735,13 +637,4 @@ def derive(stated: LowerClaim, hints=None) -> str:
     if isinstance(stated.src, Structured):
         from .lower_fusion import Fusion
         return Fusion(stated).derive()
-    try:
-        return _Proof(stated).derive(hints)
-    except Unsupported as original:
-        # Retry with scalar IR for the state and readout obligations of each iteration.
-        if not any(isinstance(d.body, core.Scan) for d in stated.candidate.program.defs):
-            raise
-        try:
-            return _Proof(stated, prove_steps=True).derive(hints)
-        except (Unsupported, prove.Unsupported):
-            raise original
+    return _Proof(stated).derive(hints)

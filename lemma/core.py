@@ -964,8 +964,7 @@ _LADDER = (_bfloat16, lambda v: float(np.float16(v)), lambda v: float(np.float32
 
 @lru_cache(maxsize=65536)
 def real_literal(value) -> float:
-    """The real a constant stands for. Signed powers of two keep their exact values.
-    For other constants use the shortest
+    """The real a constant stands for, the same whatever floating type held it: the shortest
     decimal that rounds to the same number as `value` in a floating type that holds `value`
     exactly (bfloat16, half or float), or in float when none does (a double, such as Python's
     1 - 0.999). So 0.1 in Python, 0.1f in CUDA (0.100000001490...) and 0.1 in bfloat16
@@ -986,10 +985,6 @@ def real_literal(value) -> float:
             target = rounding(v)
             if not math.isfinite(target) or target == 0.0:
                 return v                        # past float's range: the number itself
-            # A binary scale such as 1/1024 is exact in storage. Shortening
-            # it to a decimal that only rounds back in bfloat16 changes float32 execution.
-            if math.frexp(abs(target))[0] == 0.5:
-                return target
             for digits in range(1, 18):
                 d = float(f"{target:.{digits}g}")
                 if rounding(d) == target:

@@ -1,10 +1,10 @@
 input head_norm: real[1024]
-input x: real[24,1024]
+input x: real[1,1024]
 input head_embedding: real[49152,1024]
-def t0[v0:1024] = x[23, v0]
+def t0[v0:1024] = x[0, v0]
 def t1[v0:1024] = t0[v0] * t0[v0]
 def t2[v0:1] = sum[v1:1024](t1[v1])
-def t3[v0:1] = t2[0] * 0.0009765625
+def t3[v0:1] = t2[0] * 0.00098
 def t4[v0:1] = t3[0] + 1e-06
 def t5[v0:1] = sqrt(t4[0])
 def t6[v0:1024] = t0[v0] / t5[0]
