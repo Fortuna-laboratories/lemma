@@ -1,0 +1,134 @@
+{
+  "repeats": 5,
+  "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+  "machine": "x86_64",
+  "numpy": "2.5.5",
+  "compiler_16_tokens": {
+    "parallel": {
+      "status": "refused",
+      "reason": "parallel: could not lower the structured function to tensor IR: unsupported loop construct: concat of a sequence. Rewrite the loop, or try @lm.compile(loops=False) if it can be unrolled at this input shape.",
+      "seconds": 0.008517341999322525
+    },
+    "cached": {
+      "status": "refused",
+      "reason": "cached: could not lower the structured function to tensor IR: unsupported loop construct: a loop body that is not a list of plain assignments. Rewrite the loop, or try @lm.compile(loops=False) if it can be unrolled at this input shape.",
+      "seconds": 0.0014016910008649575
+    }
+  },
+  "cases": {
+    "exact_parallel_cached": {
+      "correct": true,
+      "numeric_matches": {
+        "n0_b1": true,
+        "n0_b2": true,
+        "n1_b1": true,
+        "n1_b2": true,
+        "n3_b1": true,
+        "n3_b2": true,
+        "n8_b1": true,
+        "n8_b2": true,
+        "n16_b1": true,
+        "n16_b2": true,
+        "zeros_16": true
+      },
+      "methods": {
+        "stock": [
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005182849999982864,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005040080013714032,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0003956969994760584,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005062929994892329,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "different instruction at 0/0: load 0 vs apply ('pack', 0, None)",
+            "seconds": 0.0005023850008001318,
+            "bend_calls": 0
+          }
+        ],
+        "stock_with_hint": [
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 8.172200068656821e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.771800013259053e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 1.732199962134473e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 7.005000043136533e-05,
+            "bend_calls": 0
+          },
+          {
+            "status": "refused",
+            "reason": "expected one top-level fold and final return",
+            "seconds": 4.810000064026099e-05,
+            "bend_calls": 0
+          }
+        ],
+        "prototype": [
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.839663136001036,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8380378799993196,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8313023459995748,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8328790320010739,
+            "bend_calls": 7
+          },
+          {
+            "status": "certificate checked",
+            "reason": "ALL PROOFS CHECK",
+            "seconds": 0.8291207920010493,
+            "bend_calls": 7
+          }
+        ]
+      }
+    }
+  }
+}
