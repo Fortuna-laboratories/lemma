@@ -1,4 +1,5 @@
 """Admission gate for a loop lowering. Bend checks a proof against the stock claim."""
+import copy
 import os
 import re
 import shutil
@@ -22,8 +23,10 @@ def check(program, bound, cells, candidate, *, proof=None, timeout=600) -> prove
         return prove.Result(False, f"unsupported: {e}")
     if proof is None:
         try:
-            proof = LOWER_MARK + lower_glue.derive(stated, candidate.hints)
-        except (prove.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError, ValueError) as e:
+            # The derivation is untrusted (Tier 1): it works on a copy, so nothing it does can
+            # change the claim Bend checks or the candidate that is installed.
+            proof = LOWER_MARK + lower_glue.derive(copy.deepcopy(stated), copy.deepcopy(candidate.hints))
+        except Exception as e:  # a bug in the derivation is a missing proof, not a crash
             return prove.Result(False, f"no loop-lowering derivation: {e}")
     if not isinstance(proof, str):
         return prove.Result(False, "expected a Bend derivation")

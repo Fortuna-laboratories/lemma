@@ -26,7 +26,7 @@ If you'd rather keep your optimized kernel and teach Lemma how to prove it:
      lemma verify script.py kernel.cu --prover .lemma/prover    # this check only
      LEMMA_PROVER_DIR=.lemma/prover python script.py            # a whole run
      ```
-   This creates `.lemma/prover/` containing only the 9 untrusted Tier 1 files:
+   This creates `.lemma/prover/` containing only the 9 untrusted Tier 1 files of the flat and row-loop provers (the loop-lowering derivations, `lower_glue.py` and `lower_fusion.py`, are Tier 1 too but are not part of the overlay):
    - Proof search & certificate generation: `algebra.py`, `autoprove.py`, `glue.py`, `loop_glue.py`, `normal.py`, `recur.py`, `sumproof.py`
    - Proved Bend lemma libraries: `bend/Lemmas.bend`, `bend/LoopLemmas.bend`
 

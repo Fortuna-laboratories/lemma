@@ -84,6 +84,7 @@ three.
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 import re
@@ -1704,7 +1705,8 @@ def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600)
             proof = str(data.get("glue_text") or "")
         else:
             try:
-                proof = ROW_MARK + loop_glue.derive(stated, hints)
+                # untrusted (Tier 1): a copy, so it cannot change the claim Bend checks
+                proof = ROW_MARK + loop_glue.derive(copy.deepcopy(stated), hints)
             except (source.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError):
                 return None
     bad = screen(proof, _ROW_IMPORTS, "import ./CLAIM.bend as C")
@@ -1775,7 +1777,8 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False, *, glu
     if pair:
         if glue_text is None:
             from . import glue
-            derived = glue.flat(*pair, l, stated, cuts=cuts)
+            # untrusted (Tier 1): a copy, so it cannot change the claim Bend checks
+            derived = glue.flat(*pair, l, copy.deepcopy(stated), cuts=cuts)
         else:
             derived = glue_text
         files["CLAIM.bend"] = stated.text
