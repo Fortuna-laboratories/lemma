@@ -116,6 +116,10 @@ def test_half_arithmetic_is_the_float_arithmetic_it_rounds():
     # a literal that is another number than the one written
     ("__global__ void f(float* ret, const float* x) { int i = threadIdx.x; ret[i] = x[i] * 0.1; }",
      "f suffix"),
+    # NVRTC also sees the header's hcos(__half), an exact match that clang is not shown
+    ("__device__ float hcos(float a) { return a; }\n"
+     "__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = hcos(x[i]) * 0.5f; }",
+     "own type"),
     # clang's own names for the types are not CUDA's
     ("__global__ void f(float* ret, const __fp16* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }", "reserved"),
     # floats are still not indices, nor indices floats
@@ -145,7 +149,7 @@ def test_one_buffer_holds_one_element_type():
 // lemma: launch g grid 1 block 8
 // lemma: launch f grid 1 block 8
 __global__ void g(__nv_bfloat16* t, const float* x) { int i = threadIdx.x; t[i] = __float2bfloat16(x[i]); }
-__global__ void f(float* ret, const T* t) { int i = threadIdx.x; ret[i] = t[i] * 0.5f; }
+__global__ void f(float* ret, const T* t) { int i = threadIdx.x; ret[i] = (float)t[i] * 0.5f; }
 """
     with pytest.raises(clang.Reject, match="holds bfloat16 elements"):
         kernels.lift(two.replace("T*", "float*"), half_spec())
@@ -157,7 +161,7 @@ __global__ void f(float* ret, const T* t) { int i = threadIdx.x; ret[i] = t[i] *
 def test_the_launcher_refuses_buffers_it_does_not_allocate():
     pytest.importorskip("cupy")
     src = ("#include <cuda_fp16.h>\n// lemma: launch f grid 1 block 8\n"
-           "__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }")
+           "__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = __half2float(x[i]) * 0.5f; }")
     prog, plan = kernels.lift(src, half_spec())
     with pytest.raises(NotImplementedError, match="x as half"):
         gpu.GpuProgram(src, prog, plan=plan)
@@ -227,3 +231,35 @@ def test_jit_at_other_floating_types_stays_jax_jit():
     with pytest.warns(UserWarning, match="bfloat16"):
         out = fast(x)
     assert out.dtype == jnp.bfloat16 and float(out[0]) == 2.0
+
+
+def test_jit_reads_numpy_float64_arguments_as_jax_does():
+    jax, jnp, _, _ = _xla()
+    import warnings
+    import lemma.jax as ljax
+
+    fast = ljax.jit(lambda x: x * 2.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = fast(np.ones(4))                  # float32 to JAX, with x64 off
+    assert out.dtype == jnp.float32
+    assert "float32 only" not in next(iter(fast.specs.values())).note
+
+
+@needs_bend
+def test_a_candidate_that_returns_bfloat16_is_proved_but_not_run():
+    jax, jnp, _, xla = _xla()
+    from lemma import verify
+    spec = Program([Input("x", (4,))], [Def("out", ("i",), (4,), Mul(Read("x", (IVar("i"),)), Const(2.0)))],
+                   ["out"])
+    with pytest.raises(verify.Rejected, match="returns tensor<4xbf16>"):
+        xla.prove(spec, lambda x: (x * 2.0).astype(jnp.bfloat16), ["x"])
+    assert xla.prove(spec, lambda x: (x.astype(jnp.bfloat16) * 2.0).astype(jnp.float32), ["x"]).result.ok
+
+
+def test_python_tensors_of_any_floating_type_are_reals():
+    import lemma as lm
+    for dtype in (np.float16, np.float32):
+        t = lm.tensor(np.array([1.5, -2.0], dtype=dtype))
+        assert t.numpy().dtype == core.real_dtype()
+        np.testing.assert_array_equal(t.numpy(), [1.5, -2.0])

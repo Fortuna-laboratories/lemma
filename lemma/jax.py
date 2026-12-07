@@ -132,9 +132,10 @@ class Jitted:
         # The proof reads every floating type as reals, but a candidate is lowered, compiled
         # and run at float32 arguments and results: at other types it could not take the
         # user's arrays, or would return arrays of another type than the user's function.
-        stored = sorted({str(x.dtype) for x in [*jax.tree.leaves(args), *jax.tree.leaves(lowered.out_info)]
-                         if hasattr(x, "dtype") and jax.numpy.issubdtype(x.dtype, jax.numpy.floating)
-                         and x.dtype != np.float32})
+        dtypes = [jax.dtypes.canonicalize_dtype(x.dtype) for x in [*jax.tree.leaves(args),
+                                                                   *jax.tree.leaves(lowered.out_info)]
+                  if hasattr(x, "dtype")]
+        stored = sorted({str(d) for d in dtypes if jax.numpy.issubdtype(d, jax.numpy.floating) and d != np.float32})
         if stored:
             s.note = (f"stays jax.jit's: its arguments or results are {', '.join(stored)}, and candidates run at "
                       "float32 only")
@@ -205,6 +206,7 @@ class Jitted:
                 text, params = xla.lower_source(source, spec)
                 # in a process of its own: a proof search that runs away is a refusal pi hears about
                 reason = xla.check_isolated(spec, text, params, "candidate", memory_gb=6, timeout=300)
+                xla._runs_at_float32(text, "candidate")
             except verify.Rejected as e:
                 raise ValueError(str(e)) from e
             return f"PASS: proved equal ({reason})."

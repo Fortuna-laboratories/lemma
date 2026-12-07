@@ -116,7 +116,25 @@ def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
     lowered, params = lower(fn, spec, params)
     text = lowered.as_text()
     program, result = _check_text(spec, text, params, fn.__name__)
+    _runs_at_float32(text, fn.__name__)
     return Proved(text, program, result, params, lowered.compile())
+
+
+def _runs_at_float32(text: str, who: str) -> None:
+    """Refuse to run a proved module whose @main takes or returns floats of another type than
+    float32. The proof reads every floating type as the same reals; what runs is passed the
+    spec's float32 arrays and must give back float32 arrays."""
+    module, context = stablehlo.parse(text)
+    with context:
+        for op in module.body.operations:
+            if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main":
+                block = op.regions[0].blocks[0]
+                ret = block.operations[len(block.operations) - 1]
+                for v in [*block.arguments, *ret.operands]:
+                    element = str(v.type.element_type) if hasattr(v.type, "element_type") else str(v.type)
+                    if element.startswith(("f", "bf")) and element != "f32":
+                        raise verify.Rejected(f"{who} takes or returns {v.type}: it is proved over the reals, "
+                                              "but what runs takes and returns float32 arrays")
 
 
 
@@ -468,6 +486,7 @@ def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     results on the device)."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
+    _runs_at_float32(text, "candidate")
     return Proved(text, program, result, params, compile_text(text) if numpy else jit_text(text))
 
 
@@ -518,7 +537,7 @@ Write a module that defines `def candidate(...)`:
   output with a row for each tensor a Python function returns is those rows stacked.
 - import jax, jax.numpy as jnp and jax.lax only. No other libraries, files or randomness.
 
-What is read: arithmetic on floats of any precision (+, -, *, /, negation), exp, log, sqrt, rsqrt, log1p, expm1,
+What is read: float32 arithmetic (+, -, *, /, negation), exp, log, sqrt, rsqrt, log1p, expm1,
 jnp.maximum (max(x, 0) is relu), sums and maxima over axes, matmul/einsum/dot_general, broadcasting,
 reshape, transpose, slices with steps, indexing and jnp.take with the index inputs, one_hot,
 jnp.where on an equality of indices, lax.scan and lax.fori_loop with static bounds (each step may

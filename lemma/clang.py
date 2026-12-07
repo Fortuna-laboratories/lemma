@@ -727,10 +727,15 @@ class _Reader:
             who = "builtin" if ref["id"] in self.builtin else "user"
             result = _ctype(e["type"]["qualType"], self.who)
             values = tuple(self.value(a) for a in args)
-            if who == "user" and any(v.op == "convert" for v in values):
+            def converted(a):
+                while a.get("kind") == "ParenExpr" and len(a.get("inner", [])) == 1:
+                    a = a["inner"][0]
+                return a.get("kind") == "ImplicitCastExpr" and a.get("castKind") == "FloatingCast"
+            if who == "user" and (any(v.op == "convert" for v in values) or any(converted(a) for a in args)):
                 # NVRTC knows functions clang was not shown. An argument of exactly the
                 # parameter's type cannot be a better match for one of those.
-                self.fail(f"call of {name}: pass each argument with its parameter's own type (no int/float conversion)")
+                self.fail(f"call of {name}: pass each argument with its parameter's own type (no conversion "
+                          "between int and float or between floating types)")
             if who == "user" and self.unsure and any(v.type.endswith("*") and not v.type.startswith("const ")
                                                      for v in values):
                 # The equations take both arms of `c ? a : b`, both sides of `&&` and `||`, and
