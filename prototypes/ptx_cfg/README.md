@@ -128,7 +128,7 @@ The finite-launch stem uses a separate closed-word replay. [Stem verification](S
 **How.** Each bit instruction is one more code of Lemma's opaque index operator
 `io(code, a, b)`; `//` and `%` are already codes 0 and 1, so `Kernel.bend` would not change.
 What the instructions do is stated as facts that are true of all naturals, one line each, as
-`qr_b` and `dm_b` are today. All 18 are listed in `schemas.py`, which tests each against
+`qr_b` and `dm_b` are today. All 21 are listed in `schemas.py`, which tests each against
 Python's own operators over small ranges and the 32-bit edges (a sanity test, not a proof).
 Constants above 2^14 are opaque names, because Bend counts in unary (a product near 2^16
 overflows its stack). Whatever is true of their values is a fact Python checks on the

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from lemma.core import Add, Const, Mul, Neg, Read, Fn
+from lemma.core import Add, Const, Fn, Max, Mul, Neg, Read
 import ints
 from ints import Poly, Ranges, Unknown, const
 import sem
@@ -39,6 +39,10 @@ class P:            # a predicate: cmp(a, b)
 
 def _f32(bits):
     return float(np.uint32(bits).view(np.float32))
+
+
+# The variable of the one-term `Max` a `max.f32` reads as; its body never mentions it.
+MAX_VAR = "_max"
 
 
 class Terms:
@@ -215,7 +219,21 @@ class Terms:
         if name == "sqrt": return F(Fn("sqrt", e[0]))
         if name == "rcp": return F(Fn("recip", e[0]))
         if name == "rsqrt": return F(Fn("recip", Fn("sqrt", e[0])))
-        if name == "max": raise Unknown(f"max.{ty} (a Max needs the reduction form)")
+        if name == "max":
+            # max(a, b) over the reals, in the form a spec writes it: a `Max` reduction of
+            # one term with the first operand as its start, `max[k:1](init=a, b)`. Kernel.bend
+            # folds it with the Max combiner, b + relu(a - b), which is how Lemma's CUDA
+            # readers write `fmaxf`; the finite route unrolls both into the same max node.
+            # Against a zero it is relu, as there. `.ftz` flushes subnormals, the same real;
+            # `.NaN` and `.xorsign.abs` refuse.
+            if tuple(mods) not in ((), ("ftz",)):
+                raise Unknown(f"max.{'.'.join(mods)}.{ty}")
+            a, b = e
+            if b == Const(0.0):
+                return F(Fn("relu", a))
+            if a == Const(0.0):
+                return F(Fn("relu", b))
+            return F(Max(MAX_VAR, 1, b, a))
         raise Unknown(f"{name}.{ty}")
 
 
@@ -234,6 +252,7 @@ class Path:
     log: list = field(default_factory=list)      # (phase, shared array, 'ld' | 'st')
     barriers: int = 0
     reads: list = field(default_factory=list)    # derived shared loads: (phase, array, element, site, sigma)
+    gathers: list = field(default_factory=list)  # scratch loads: (buffer, element, site, sigma)
 
 
 def in_bounds(R, buf, e, size):
@@ -253,9 +272,12 @@ class _Mem:
         self.loaded_shared = []
         self.reads = []
         self.derive = None      # a set: collect loads no invariant covers yet (vc derives them)
+        self.gathers = []
 
     written = ()
     index_bounds = {}           # integer index buffers (spec `index[...] < bound`): name -> bound
+    scratch = {}                # scratch buffers an earlier launch wrote: name -> contents (vc._Scratch)
+    scratch_out = frozenset()   # scratch buffers this launch writes
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
@@ -263,6 +285,7 @@ class _Mem:
         m.index_bounds = self.index_bounds
         m.phase, m.shared_inv, m.log = self.phase, self.shared_inv, list(self.log)
         m.reads, m.derive = list(self.reads), self.derive
+        m.scratch, m.scratch_out, m.gathers = self.scratch, self.scratch_out, list(self.gathers)
         return m
 
     def special(self, s):
@@ -348,6 +371,18 @@ class _Mem:
                 self.reads.append((self.phase, buf, e, site, sigma))
                 return F(value)
             return F(ints.canonical(inv(ints.to_iexpr(e)), self.R))
+        if buf in self.scratch_out:
+            raise Unknown(f"scratch buffer {buf} is read by the launch that writes it (read before it is written)")
+        if buf in self.scratch:
+            # A scratch buffer an earlier launch wrote: the value its one writer stored,
+            # through the writer's thread variables solved from the element read. vc checks
+            # every reading thread against the writer's stores by enumeration.
+            if self.R.data_atoms(e):
+                raise Unknown(f"scratch buffer {buf} read at an element that depends on loaded index data")
+            self.index(buf, e, True)
+            value, site, sigma = self.scratch[buf].at(e, self.R)
+            self.gathers.append((buf, e, site, sigma))
+            return F(value)
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
         if buf in self.index_bounds:
@@ -390,7 +425,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
         while True:
             if label in cutpoints and not first:
                 out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log,
-                                reads=mem.reads))
+                                reads=mem.reads, gathers=mem.gathers))
                 return
             if label in visited:
                 raise Unknown(f"cycle at {label} without a cutpoint invariant")
@@ -400,7 +435,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
             for ins in block.instrs:
                 if ins.op[0] == "ret":
                     out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log,
-                                    reads=mem.reads))
+                                    reads=mem.reads, gathers=mem.gathers))
                     return
                 if ins.op[0] == "bra":
                     if ins.guard is None:
