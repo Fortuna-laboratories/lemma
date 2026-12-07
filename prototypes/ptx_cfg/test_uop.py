@@ -1,7 +1,7 @@
 """Instruction-level contracts at the PTX / canonical IR boundary."""
 import unittest
 
-from lemma.core import Add, Const, Fn, Mul, Read
+from lemma.core import Add, Const, Fn, Max, Mul, Read
 import ints
 import ptx
 import sem
@@ -142,6 +142,11 @@ class RealReadingTest(unittest.TestCase):
         half_bits = {"%k": symbolic.I(ints.const(0x3F000000), 32)}
         self.assertEqual(self.run_one("cvt.rn.bf16.f32", "%k", regs=half_bits), Const(0.5))
         self.assertEqual(self.run_one("mul.f32", "%a", "%k", regs=half_bits), Mul(x, Const(0.5)))
+        # max(a, b): a one-term Max with a as its start, as a spec writes it; relu against a zero
+        for spelling in ("max.f32", "max.ftz.f32"):
+            self.assertEqual(self.run_one(spelling, "%a", "%b"), Max(symbolic.MAX_VAR, 1, y, x))
+        self.assertEqual(self.run_one("max.f32", "%a", ("f32", 0)), Fn("relu", x))
+        self.assertEqual(self.run_one("max.ftz.f32", ("f32", 0), "%a"), Fn("relu", x))
 
     def test_what_has_no_real_reading_refuses(self):
         integer = symbolic.I(ints.const(3), 32)
@@ -157,7 +162,6 @@ class RealReadingTest(unittest.TestCase):
             ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(0x7F800000), 32)}),  # infinity
             ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(1), 64)}),           # wrong width
             ("setp.gt.ftz.f32", ("%a", "%b"), None),
-            ("max.ftz.f32", ("%a", "%b"), None),
         ):
             with self.subTest(spelling=spelling), self.assertRaises((ints.Unknown, Refused)):
                 self.run_one(spelling, *args, regs=regs)
