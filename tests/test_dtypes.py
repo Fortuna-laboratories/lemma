@@ -1,0 +1,229 @@
+"""Every floating type holds reals.
+
+The proof is about real numbers, so float, half, bfloat16 and double CUDA, and f32, f16, bf16
+and FP8 StableHLO, are read as the same reals, and a conversion between two of them is the
+identity: the rounding it does is not what the proof is about. What stays typed is memory: a
+buffer is never read as another type's bytes, one buffer holds one element type in every
+kernel that takes it, and a literal is read only as the number it is. Integers are unchanged.
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from lemma import clang, core, gpu, kernels, prove
+from lemma.core import Const, Def, IVar, Input, Mul, Program, Read
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_float4 import SCALAR, dot_spec  # noqa: E402
+
+needs_clang = pytest.mark.skipif(not clang.available(), reason="libclang is not installed")
+needs_bend = pytest.mark.skipif(prove.bend_binary() is None, reason="bend is not installed")
+
+
+# -- CUDA ------------------------------------------------------------------------------------
+
+HALF_DOT = """\
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+// lemma: launch f grid 3 block 2
+__device__ __half mul(__half a, __half b) { return __hmul(a, b); }
+__global__ void f(float* ret, const __half* x, const __nv_bfloat16* w) {
+    int o = blockIdx.x;
+    int t = threadIdx.x;
+    float s = 0.0f;
+    for (int c = 0; c < 2; c++) {
+        __half acc = __float2half(0.0f);
+        for (int k = 0; k < 4; k++) {
+            acc = __hadd(acc, mul(x[t * 8 + c * 4 + k], __float2half(__bfloat162float(w[o * 8 + c * 4 + k]))));
+        }
+        s += __half2float(acc);
+    }
+    ret[t * 3 + o] = s;
+}
+"""
+
+
+def half_spec():
+    i = IVar("i")
+    return Program([Input("x", (8,))], [Def("ret", ("i",), (8,), Mul(Read("x", (i,)), Const(0.5)))], ["ret"])
+
+
+def lift_one(body: str, head: str = "#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n"):
+    return kernels.lift(head + "// lemma: launch f grid 1 block 8\n" + body, half_spec())
+
+
+@needs_clang
+def test_a_half_and_bfloat16_kernel_computes_the_float_kernels_reals():
+    spec = dot_spec()
+    half, plan = kernels.lift(HALF_DOT, spec)
+    one, _ = kernels.lift(SCALAR, spec)
+    assert plan.elements == {"ret": "float", "x": "half", "w": "bfloat16"}
+    rng = np.random.default_rng(0)
+    data = {"x": rng.normal(size=(2, 8)), "w": rng.normal(size=(3, 8))}
+    np.testing.assert_allclose(core.run(half, data)["ret"], core.run(one, data)["ret"], rtol=1e-6)
+
+
+@needs_clang
+@needs_bend
+def test_a_half_and_bfloat16_kernel_is_proved_against_the_float_spec(monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = dot_spec()
+    cand, _ = kernels.lift(HALF_DOT, spec)
+    r = prove.check(spec, cand)
+    assert r.ok and r.claim, r.reason
+
+
+@needs_clang
+@pytest.mark.parametrize("body", [
+    "__global__ void f(float* ret, const float* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }",
+    "__global__ void f(__half* ret, const __half* x) { int i = threadIdx.x; ret[i] = x[i] * __float2half(0.5f); }",
+    "__global__ void f(float* ret, const float* x) { int i = threadIdx.x; "
+    "ret[i] = __half2float(__float2half_rn(x[i])) * 0.5f; }",
+    "__global__ void f(float* ret, const float* x) { int i = threadIdx.x; "
+    "ret[i] = __bfloat162float(__float2bfloat16(x[i])) * __bfloat162float(__float2bfloat16_rn(0.5f)); }",
+    "__global__ void f(float* ret, const __nv_bfloat16* x) { int i = threadIdx.x; ret[i] = (float)x[i] * 0.5f; }",
+    "__global__ void f(double* ret, const double* x) { int i = threadIdx.x; ret[i] = x[i] / 2.0; }",
+    "__global__ void f(float* ret, const half* x) { int i = threadIdx.x; double d = x[i]; ret[i] = d * 0.5; }",
+    "__global__ void f(float* ret, const float* x) { int i = threadIdx.x; __half h = x[i]; "
+    "ret[i] = __half2float(__hmul(h, __float2half(0.5f))); }",
+])
+def test_conversions_between_floating_types_are_the_identity(body):
+    prog, _ = lift_one(body)
+    assert prog.text() == half_spec().text()
+
+
+@needs_clang
+def test_half_arithmetic_is_the_float_arithmetic_it_rounds():
+    body = ("__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; "
+            "__half a = __hsub(__hfma(x[i], x[i], x[i]), __hneg(x[i])); "
+            "ret[i] = __half2float(__hdiv(__hmax(a, __hmin(a, hsqrt(hexp(hlog(a))))), x[i])); }")
+    prog, _ = lift_one(body)
+    ref, _ = lift_one("__global__ void f(float* ret, const float* x) { int i = threadIdx.x; "
+                      "float a = fmaf(x[i], x[i], x[i]) - -x[i]; "
+                      "ret[i] = fmaxf(a, fminf(a, sqrtf(expf(logf(a))))) / x[i]; }")
+    assert prog.text().replace("ret", "_") == ref.text().replace("ret", "_")
+
+
+@needs_clang
+@pytest.mark.parametrize("body, why", [
+    # another type's bytes
+    ("__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = ((const float*)x)[i] * 0.5f; }",
+     "conversion"),
+    ("__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; "
+     "float4 v = *(const float4*)(x + 0); ret[i] = v.x * 0.5f; }", "float4"),
+    # a literal that is another number than the one written
+    ("__global__ void f(float* ret, const float* x) { int i = threadIdx.x; ret[i] = x[i] * 0.1; }",
+     "f suffix"),
+    # clang's own names for the types are not CUDA's
+    ("__global__ void f(float* ret, const __fp16* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }", "reserved"),
+    # floats are still not indices, nor indices floats
+    ("__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; int k = (int)x[i]; ret[i] = x[i] * 0.5f; }",
+     "FloatingToIntegral"),
+])
+def test_what_is_not_the_same_reals_is_refused(body, why):
+    with pytest.raises(clang.Reject, match=why):
+        lift_one(body)
+
+
+@needs_clang
+def test_only_the_half_and_bfloat16_headers_are_included():
+    body = "__global__ void f(float* ret, const float* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }"
+    with pytest.raises(clang.Reject, match="preprocessor"):
+        lift_one(body, head="#include <stdio.h>\n")
+    with pytest.raises(clang.Reject, match="preprocessor"):
+        lift_one(body, head="#include <cuda_fp16.h> /*\n*/ #define X 1\n")
+    with pytest.raises(clang.Reject, match="reserved"):
+        lift_one(body, head="#define half float\n")
+
+
+@needs_clang
+def test_one_buffer_holds_one_element_type():
+    two = """\
+#include <cuda_bf16.h>
+// lemma: launch g grid 1 block 8
+// lemma: launch f grid 1 block 8
+__global__ void g(__nv_bfloat16* t, const float* x) { int i = threadIdx.x; t[i] = __float2bfloat16(x[i]); }
+__global__ void f(float* ret, const T* t) { int i = threadIdx.x; ret[i] = t[i] * 0.5f; }
+"""
+    with pytest.raises(clang.Reject, match="holds bfloat16 elements"):
+        kernels.lift(two.replace("T*", "float*"), half_spec())
+    prog, plan = kernels.lift(two.replace("T*", "__nv_bfloat16*"), half_spec())
+    assert plan.elements == {"t": "bfloat16", "x": "float", "ret": "float"}
+
+
+@needs_clang
+def test_the_launcher_refuses_buffers_it_does_not_allocate():
+    pytest.importorskip("cupy")
+    src = ("#include <cuda_fp16.h>\n// lemma: launch f grid 1 block 8\n"
+           "__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = x[i] * 0.5f; }")
+    prog, plan = kernels.lift(src, half_spec())
+    with pytest.raises(NotImplementedError, match="x as half"):
+        gpu.GpuProgram(src, prog, plan=plan)
+
+
+# -- StableHLO --------------------------------------------------------------------------------
+
+def _xla():
+    jax = pytest.importorskip("jax")
+    from lemma import stablehlo, xla
+    return jax, jax.numpy, stablehlo, xla
+
+
+def test_stablehlo_of_any_floating_type_is_the_f32_programs_reals():
+    jax, jnp, stablehlo, xla = _xla()
+
+    def f(x, w):
+        return jax.nn.relu(x @ w) * 0.5
+
+    def low(x, w):
+        h = x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)
+        h = jax.nn.relu(h.astype(jnp.float16)).astype(jnp.float8_e4m3fn)
+        return h.astype(jnp.float32) * 0.5
+
+    def read(fn, dtype):
+        s = [jax.ShapeDtypeStruct((4, 8), dtype), jax.ShapeDtypeStruct((8, 3), dtype)]
+        with jax.default_matmul_precision("highest"):
+            return xla.read_reference(jax.jit(fn).lower(*s).as_text())[0].text()
+
+    assert read(f, jnp.float32) == read(low, jnp.float32) == read(f, jnp.bfloat16) == read(f, jnp.float16)
+
+
+def test_stablehlo_integers_are_unchanged():
+    _, _, stablehlo, xla = _xla()
+    text = """func.func public @main(%arg0: tensor<4xi64>) -> tensor<4xf32> {
+  %0 = stablehlo.convert %arg0 : (tensor<4xi64>) -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}"""
+    with pytest.raises(stablehlo.Reject, match="32 bit integers"):
+        xla.read_reference(text, {"arg0": 4})
+
+
+@needs_bend
+def test_a_bfloat16_candidate_is_proved_equal_to_an_f32_reference():
+    jax, jnp, _, xla = _xla()
+
+    def ref(x, w):
+        return (x @ w).sum(axis=0) / 4.0
+
+    def cand(x, w):
+        y = (x.astype(jnp.bfloat16) @ w.astype(jnp.float16).astype(jnp.bfloat16)).sum(axis=0)
+        return (y * jnp.bfloat16(0.25)).astype(jnp.float32)
+
+    pair = xla.prove_pair(ref, cand, {"x": ((4, 8), "real"), "w": ((8, 3), "real")})
+    assert pair.result.ok and pair.result.claim is not None
+
+
+def test_jit_at_other_floating_types_stays_jax_jit():
+    jax, jnp, _, _ = _xla()
+    import lemma.jax as ljax
+
+    def f(x):
+        return x * 2.0
+
+    fast = ljax.jit(f)
+    x = jnp.ones((4,), jnp.bfloat16)
+    with pytest.warns(UserWarning, match="bfloat16"):
+        out = fast(x)
+    assert out.dtype == jnp.bfloat16 and float(out[0]) == 2.0

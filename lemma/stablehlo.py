@@ -10,8 +10,10 @@ What this trusts: MLIR's parser (from jaxlib), which turns the text into the ope
 compiles, and XLA, which compiles them. The proof is about this StableHLO. XLA's own passes
 (fusion, layout, algebraic rewrites) run after it and are outside the proof.
 
-Numbers are reals, as everywhere in Lemma. Element types are FP32 for numbers, 32 bit
-integers for indices, and booleans. An integer is read as a natural number with an interval
+Numbers are reals, as everywhere in Lemma. Every floating element type (f32, f16, bf16, the
+FP8 types, ...) holds reals, the same to the reader: a convert from one to another is the
+identity, and a product's precision (TF32 or not) is a rounding the proof does not look
+at. 32 bit integers are indices, and i1 are booleans. An integer is read as a natural number with an interval
 that holds every element: an index input of the spec ranges over [0, bound), so the
 negative-index fix-up JAX writes before a lookup (`x < 0 ? x + n : x`) is decided here, and
 a lookup or a slice is read only where its start is in range, so that XLA's clamping never
@@ -20,7 +22,8 @@ two indices (`one_hot`), which the calculus has (`Select`).
 
     reals      constant (one number repeated), add, subtract, multiply, divide, negate,
                exponential, log, sqrt, rsqrt, logistic, log_plus_one, exponential_minus_one,
-               maximum, select, convert (FP32 to FP32, boolean to FP32, an integer constant to FP32)
+               maximum, select, convert (between floating types, boolean to real, an integer
+               constant to real)
     indices    constant, iota, add, multiply, maximum, minimum, compare, select, clamp, and, or,
                not, convert, divide and remainder by a positive constant (maximum, minimum,
                compare and clamp only where the intervals decide them)
@@ -181,14 +184,14 @@ def _type(t) -> tuple[str, tuple[int, ...]]:
     if t.encoding is not None:
         raise Reject(f"type {t}: a tensor with an encoding (sparse, or a layout)")
     e = t.element_type
-    if isinstance(e, ir.F32Type):
-        kind = "real"
+    if isinstance(e, ir.FloatType):
+        kind = "real"                   # any floating type: a real
     elif isinstance(e, ir.IntegerType) and e.width == 1:
         kind = "bool"
     elif isinstance(e, ir.IntegerType) and e.width == 32 and (e.is_signless or e.is_unsigned):
         kind = "int"                    # (unsigned: the device number, partition_id)
     else:
-        raise Reject(f"type {t}: Lemma reads FP32 numbers and 32 bit integers only")
+        raise Reject(f"type {t}: Lemma reads floating numbers, 32 bit integers and booleans only")
     if any(n < 1 for n in t.shape):
         raise Reject(f"type {t}: an empty tensor")
     return kind, tuple(int(n) for n in t.shape)
@@ -368,7 +371,7 @@ class _Reader:
                 raise Reject(f"argument {name} has shape {list(shape)}, the spec's input {list(spec_input.shape)}")
             if spec_input.kind == "real":
                 if kind != "real":
-                    raise Reject(f"argument {name} is {a.type}; the spec's input holds FP32 numbers")
+                    raise Reject(f"argument {name} is {a.type}; the spec's input holds real numbers")
                 args.append(_Real(shape, lambda idx, n=name: Read(n, tuple(idx))))
             else:
                 if kind != "int":
@@ -391,7 +394,7 @@ class _Reader:
         for value, name in zip(ret.operands, self.spec.outputs):
             kind, shape = _type(value.type)
             if kind != "real" or shape != tuple(self.spec.shape_of(name)):
-                raise Reject(f"result for {name} is {value.type}; the spec's output is FP32 of shape "
+                raise Reject(f"result for {name} is {value.type}; the spec's output is real numbers of shape "
                              f"{list(self.spec.shape_of(name))}")
             self.outputs.setdefault(_key(value), name)
         results = self.block(block, args, {})
@@ -512,7 +515,7 @@ class _Reader:
         if kind == "int":
             return [self.integer(name, args, shape)]
         if kind != "real" or any(not isinstance(a, _Real) for a in args):
-            raise Reject(f"{name} on {op.results[0].type}: only FP32 numbers are read there")
+            raise Reject(f"{name} on {op.results[0].type}: only floating numbers are read there")
         return [self.arithmetic(op, name, args, shape)]
 
     def result(self, op, shape, at) -> _Real:
@@ -603,7 +606,7 @@ class _Reader:
         for r, v, dims in zip(op.results, values, out_dims):
             kind, shape = _type(r.type)
             if kind != "real" or not isinstance(v, _Real):
-                raise Reject("a shard_map result that is not FP32 numbers")
+                raise Reject("a shard_map result that is not floating numbers")
             if _block_shape(shape, dims, sizes) != v.shape:
                 raise Reject(f"shard_map: the body returns {list(v.shape)}, a block of {r.type} is not that")
             name = self.outputs.pop(_key(r), None)
@@ -754,7 +757,7 @@ class _Reader:
             raise Reject(f"{name} over mesh axes {axes}, which are not all manual axes of the shard_map")
         if len(args) != 1 or not isinstance(args[0], _Real):
             raise Reject(f"{name} of several tensors at once, or of indices or conditions: one tensor of "
-                         "FP32 numbers is read")
+                         "floating numbers is read")
         shapes = [_type(r.type)[1] for r in op.results]
         n = math.prod(sizes[a] for a in axes)
         combiner = None if name in ("stablehlo.all_gather", "stablehlo.all_to_all") else _combiner(op.regions[0])
@@ -820,7 +823,8 @@ class _Reader:
                 raise Reject("a constant of numbers that is not a float")
             value = float(v.value)
             if math.isfinite(value) and float(np.float32(value)) != value:
-                raise Reject(f"constant {value!r} is not an FP32 number")
+                # Lemma's constants are float32 numbers; this one would be read as another
+                raise Reject(f"constant {value!r} is not exactly a float32 number")
             return _real_splat(shape, value)
         if kind == "bool":
             if isinstance(v, ir.BoolAttr):
@@ -993,7 +997,7 @@ class _Reader:
             return self.define(shape, at)
         if isinstance(x, _Int) and kind == "real" and x.lo == x.hi and not x.wraps and x.lo < 2**24:
             # one integer, the same everywhere (pmean divides by the number of devices so): that
-            # number, which FP32 holds exactly
+            # number, which a float32 constant holds exactly
             return _real_splat(shape, float(x.lo))
         raise Reject(f"convert to {op.results[0].type}: the calculus does not turn indices into numbers "
                      "or numbers into indices")
@@ -1188,7 +1192,6 @@ class _Reader:
         dn = stablehlo.DotDimensionNumbers(op.attributes["dot_dimension_numbers"])
         lb, rb = list(dn.lhs_batching_dimensions), list(dn.rhs_batching_dimensions)
         lc, rc = list(dn.lhs_contracting_dimensions), list(dn.rhs_contracting_dimensions)
-        _highest(op)
         if len(lb) != len(rb) or len(lc) != len(rc):
             raise Reject("dot_general: unpaired dimensions")
         lfree = [d for d in range(len(lhs.shape)) if d not in lb and d not in lc]
@@ -1228,7 +1231,6 @@ class _Reader:
         ir, stablehlo = _mlir()[:2]
         if not isinstance(lhs, _Real) or not isinstance(rhs, _Real):
             raise Reject("convolution of indices")
-        _highest(op)
         dn = stablehlo.ConvDimensionNumbers(op.attributes["dimension_numbers"])
         ib, ifeat, isp = dn.input_batch_dimension, dn.input_feature_dimension, list(dn.input_spatial_dimensions)
         ki, ko, ksp = dn.kernel_input_feature_dimension, dn.kernel_output_feature_dimension, list(dn.kernel_spatial_dimensions)
@@ -1777,16 +1779,6 @@ def _identity(combiner: str, init, what: str) -> None:
     if init.splat != {"stablehlo.add": 0.0, "stablehlo.maximum": -math.inf}.get(combiner):
         raise Reject(f"{what} from {init.splat}, not from the identity of {combiner}: what it gives is "
                      "left to the implementation")
-
-
-def _highest(op) -> None:
-    """Refuse a product at a precision that lets XLA round FP32 inputs."""
-    ir, stablehlo = _mlir()[:2]
-    # an absent precision_config means DEFAULT
-    precisions = list(ir.ArrayAttr(op.attributes["precision_config"])) if "precision_config" in op.attributes else []
-    if not precisions or any(stablehlo.PrecisionAttr(p).value != "HIGHEST" for p in precisions):
-        raise Reject(f"{op.name} at precision DEFAULT or HIGH, which lets XLA round FP32 inputs "
-                     "(TF32 on NVIDIA GPUs): lower under jax.default_matmul_precision('highest')")
 
 
 def _window(op, attr: str, n: int, default) -> list[int]:

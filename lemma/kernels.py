@@ -212,6 +212,10 @@ class Plan:
     launches: tuple[Launch, ...]
     buffers: dict[str, int]        # every buffer a launch writes -> its length
     updates: dict = field(default_factory=dict)   # output -> the input whose memory it is, updated in place
+    # every buffer a launch is passed -> the type its elements are stored as: "float", "half",
+    # "bfloat16", "double" or "int". The proof reads them all as reals (or indices); the
+    # launcher needs the bytes.
+    elements: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -382,6 +386,7 @@ class _Lift:
     def __init__(self, unit: clang.Unit, spec: Program):
         self.unit, self.spec = unit, spec
         self.buffers: dict[str, Buffer] = {}
+        self.elements: dict[str, str] = {}      # buffer -> its element type, as every launch declares it
         self.bounds = {i.name: i.bound for i in spec.inputs}
         self.out_shapes = {d.name: d.shape for d in spec.defs if d.name in spec.outputs}
         self.defs: list[Def] = []
@@ -465,7 +470,7 @@ class _Lift:
             if _MARKED(d.body):         # cannot happen: a mark is replaced where its loop ends
                 raise Reject(f"{d.name} reads a value carried through a loop outside that loop")
         prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
-        return core.normalize(prog), Plan(tuple(launches), written, updated)
+        return core.normalize(prog), Plan(tuple(launches), written, updated, dict(self.elements))
 
 
 class _Kernel:
@@ -571,6 +576,12 @@ class _Kernel:
                           "an int size")
             if target in args:
                 self.fail(f"buffer {target} is passed twice")
+            # One buffer holds one element type: a parameter of another type would read its
+            # bytes as other numbers.
+            held = self.L.elements.setdefault(target, prm.kids[0])
+            if held != prm.kids[0]:
+                self.fail(f"parameter {name}: buffer {target} holds {held} elements, and this "
+                          f"kernel takes it as {prm.kids[0]}")
             args.append(target)
             self.env[name] = _Pointer(target, {}, prm.type.startswith("const"))
             self.frames[0].local.add(name)

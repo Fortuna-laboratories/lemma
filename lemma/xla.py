@@ -26,7 +26,8 @@ inputs int32 arrays. It returns what the Lemma function returns, in the same ord
 
 What the proof covers is the StableHLO that JAX emits. XLA's passes run after it, and are
 trusted, as nvcc is for CUDA. Matrix products are lowered at precision HIGHEST, so that XLA
-does not round FP32 inputs to TF32 on NVIDIA GPUs; the reader refuses any other precision.
+does not round FP32 inputs to TF32 on NVIDIA GPUs. The reader reads any precision, and any
+floating type, as the same reals: rounding is not what the proof is about.
 """
 from __future__ import annotations
 
@@ -71,7 +72,7 @@ def lower(fn, spec: Program, params: list[str] | None = None):
         raise verify.Rejected(f"{fn.__name__} takes {', '.join(unknown)}, which the spec has no input for; "
                               f"its inputs are {', '.join(inputs)}")
     if jax.config.jax_enable_x64:
-        raise verify.Rejected("jax_enable_x64 is on: Lemma reads FP32 programs only")
+        raise verify.Rejected("jax_enable_x64 is on: its indices are 64 bit integers, and Lemma reads int32 indices")
     structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.float32 if inputs[p].kind == "real" else jnp.int32)
                for p in params]
     with jax.default_matmul_precision("highest"):
@@ -517,7 +518,7 @@ Write a module that defines `def candidate(...)`:
   output with a row for each tensor a Python function returns is those rows stacked.
 - import jax, jax.numpy as jnp and jax.lax only. No other libraries, files or randomness.
 
-What is read: float32 arithmetic (+, -, *, /, negation), exp, log, sqrt, rsqrt, log1p, expm1,
+What is read: arithmetic on floats of any precision (+, -, *, /, negation), exp, log, sqrt, rsqrt, log1p, expm1,
 jnp.maximum (max(x, 0) is relu), sums and maxima over axes, matmul/einsum/dot_general, broadcasting,
 reshape, transpose, slices with steps, indexing and jnp.take with the index inputs, one_hot,
 jnp.where on an equality of indices, lax.scan and lax.fori_loop with static bounds (each step may

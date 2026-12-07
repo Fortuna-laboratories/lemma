@@ -129,6 +129,17 @@ class Jitted:
             s.note = f"stays jax.jit's: its StableHLO is not read ({e})"
             warnings.warn(f"lemma.jax.jit({self.fn.__name__}): {s.note}", stacklevel=3)
             return s
+        # The proof reads every floating type as reals, but a candidate is lowered, compiled
+        # and run at float32 arguments and results: at other types it could not take the
+        # user's arrays, or would return arrays of another type than the user's function.
+        stored = sorted({str(x.dtype) for x in [*jax.tree.leaves(args), *jax.tree.leaves(lowered.out_info)]
+                         if hasattr(x, "dtype") and jax.numpy.issubdtype(x.dtype, jax.numpy.floating)
+                         and x.dtype != np.float32})
+        if stored:
+            s.note = (f"stays jax.jit's: its arguments or results are {', '.join(stored)}, and candidates run at "
+                      "float32 only")
+            warnings.warn(f"lemma.jax.jit({self.fn.__name__}): {s.note}", stacklevel=3)
+            return s
         # named by the program read, not the text: the text carries source locations, which
         # change with every caller
         digest = hashlib.sha256((s.reference.text() + repr(s.params)).encode()).hexdigest()[:16]

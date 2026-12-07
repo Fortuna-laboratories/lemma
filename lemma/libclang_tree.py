@@ -99,6 +99,9 @@ _KINDS = {
 _CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR"}
 _INTEGERS = {"INT", "UINT", "BOOL", "SHORT", "USHORT", "LONG", "ULONG", "LONGLONG", "ULONGLONG",
              "CHAR_S", "CHAR_U", "SCHAR", "UCHAR"}
+# The floating types a value may have, as clang spells them canonically: CUDA's half and
+# bfloat16 are __fp16 and __bf16 to clang (see `clang.PRELUDE`).
+_FLOATING = {"float", "double", "__fp16", "__bf16"}
 _EVAL_INT, _EVAL_FLOAT = 1, 2                     # CXEval_Int, CXEval_Float
 
 
@@ -145,14 +148,14 @@ class _Walk:
             return "IntegralCast"
         if a.kind.name in _INTEGERS and b.kind == K.BOOL:
             return "IntegralToBoolean"
-        if a.kind.name in _INTEGERS and b.kind == K.FLOAT:
+        # The binding has no TypeKind for __bf16: floating types are told by their spelling.
+        if a.kind.name in _INTEGERS and _bare(b) in _FLOATING:
             return "IntegralToFloating"
-        # Refused by the reader; named for its messages.
-        floating = (K.FLOAT, K.DOUBLE, K.LONGDOUBLE, K.HALF)
-        if a.kind in floating and b.kind.name in _INTEGERS:
-            return "FloatingToBoolean" if b.kind == K.BOOL else "FloatingToIntegral"
-        if a.kind in floating and b.kind in floating:
+        if _bare(a) in _FLOATING and _bare(b) in _FLOATING:
             return "FloatingCast"
+        # Refused by the reader; named for its messages.
+        if _bare(a) in _FLOATING | {"long double"} and b.kind.name in _INTEGERS:
+            return "FloatingToBoolean" if b.kind == K.BOOL else "FloatingToIntegral"
         return f"Unknown({a.spelling} to {b.spelling})"
 
     def node(self, cur) -> dict:
@@ -207,6 +210,10 @@ class _Walk:
             v = self._evaluate(cur)
             if v is None:
                 out["kind"] = "UnsupportedLiteral"
+            elif not _is_float32(v):
+                # A literal whose number no float holds (0.1 without the f): the reader would
+                # see another number than the one written, so it is not read.
+                out["kind"] = "InexactFloatingLiteral"
             else:
                 out["value"] = _nine_digits(v)
         elif name in ("DECL_REF_EXPR", "MEMBER_REF_EXPR"):
@@ -237,6 +244,14 @@ class _Walk:
                 out["hasVar"] = True
         out["inner"] = [self.node(k) for k in kids]
         return out
+
+
+def _is_float32(v: float) -> bool:
+    """Whether a float (32 bits) holds exactly the number v."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0] == v
+    except OverflowError:
+        return False
 
 
 def _nine_digits(v: float) -> str:

@@ -20,7 +20,9 @@ The tree:
     values     int, float, var, thread, unary, binary, convert, index, call, select
 
 Every value carries its C type: "int", "uint", "bool", "float", "float*",
-"const float*", "int*", "const int*", or "float[N]".
+"const float*", "int*", "const int*", or "float[N]". "float" is every floating type
+(float, double, __half, __nv_bfloat16): each holds a real. What a pointer parameter's
+elements are stored as is kept apart, on the parameter (`element`).
 """
 from __future__ import annotations
 
@@ -56,13 +58,64 @@ __device__ float fmaxf(float, float);
 __device__ float fminf(float, float);
 __device__ float fmaf(float, float, float);
 struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
+typedef __fp16 __half;
+typedef __half half;
+typedef __bf16 __nv_bfloat16;
+typedef __nv_bfloat16 nv_bfloat16;
+__device__ float __half2float(__half);
+__device__ __half __float2half(float);
+__device__ __half __float2half_rn(float);
+__device__ float __bfloat162float(__nv_bfloat16);
+__device__ __nv_bfloat16 __float2bfloat16(float);
+__device__ __nv_bfloat16 __float2bfloat16_rn(float);
+__device__ __half __hadd(__half, __half);
+__device__ __half __hsub(__half, __half);
+__device__ __half __hmul(__half, __half);
+__device__ __half __hdiv(__half, __half);
+__device__ __half __hneg(__half);
+__device__ __half __hfma(__half, __half, __half);
+__device__ __half __hmax(__half, __half);
+__device__ __half __hmin(__half, __half);
+__device__ __half hexp(__half);
+__device__ __half hlog(__half);
+__device__ __half hsqrt(__half);
+__device__ __nv_bfloat16 __hadd(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hsub(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hmul(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hdiv(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hneg(__nv_bfloat16);
+__device__ __nv_bfloat16 __hfma(__nv_bfloat16, __nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hmax(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 __hmin(__nv_bfloat16, __nv_bfloat16);
+__device__ __nv_bfloat16 hexp(__nv_bfloat16);
+__device__ __nv_bfloat16 hlog(__nv_bfloat16);
+__device__ __nv_bfloat16 hsqrt(__nv_bfloat16);
 struct lemma_prelude_ends_here;
 """
+# The floating types, by the names a kernel writes them with. Each holds a real number: the
+# proof is about reals, so they are one type to the reader ("float"), and differ only in
+# the memory a buffer of them takes (`ELEMENT`). clang is shown CUDA's half and bfloat16
+# (from cuda_fp16.h and cuda_bf16.h, structs to NVRTC) as its own __fp16 and __bf16, two
+# floating types of their own: a pointer to one is no pointer to another, so a buffer is
+# never read as another type's bytes. NVRTC computes the same real operations on them,
+# each rounded to the type's precision, which the proof does not look at.
+FLOATS = {"float": "float", "double": "double", "__half": "half", "half": "half",
+          "__nv_bfloat16": "bfloat16", "nv_bfloat16": "bfloat16"}
+# Conversions between floating types: the same real.
+CONVERSIONS = ("__half2float", "__float2half", "__float2half_rn", "__bfloat162float", "__float2bfloat16",
+               "__float2bfloat16_rn")
+# Half and bfloat16 arithmetic, as the float function or operator it rounds.
+HALF_MATH = {"__hadd": "+", "__hsub": "-", "__hmul": "*", "__hdiv": "/", "__hneg": "neg", "__hfma": "fmaf",
+             "__hmax": "fmaxf", "__hmin": "fminf", "hexp": "expf", "hlog": "logf", "hsqrt": "sqrtf"}
+# The headers that declare them. NVRTC includes them; the reader blanks the line out, since
+# the prelude declares what it reads of them (`without_compiler_hints`).
+HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
-BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf")
-_CUDA_WORDS = {"__global__", "__device__", "__shared__", "__forceinline__", "__syncthreads"}
-_SCALARS = {"int": "int", "unsigned int": "uint", "float": "float", "bool": "bool", "void": "void"}
+BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", *CONVERSIONS, *HALF_MATH)
+_CUDA_WORDS = {"__global__", "__device__", "__shared__", "__forceinline__", "__syncthreads", "__half",
+               "__nv_bfloat16", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
+_SCALARS = {"int": "int", "unsigned int": "uint", "bool": "bool", "void": "void", **{f: "float" for f in FLOATS}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +149,10 @@ def available() -> bool:
     return libclang_tree.available()
 
 
+# -fnative-half-arguments-and-returns: half values may be passed to and returned from
+# functions, as CUDA's __half may (clang otherwise allows __fp16 only behind a pointer).
 _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c++14",
-         "-Werror=implicit-function-declaration"]
+         "-Werror=implicit-function-declaration", "-Xclang", "-fnative-half-arguments-and-returns"]
 
 
 # A number in a launch or shape line is written without spaces: digits, the name of a size,
@@ -186,7 +241,7 @@ def screen(src: str) -> None:
             m = _DEFINE.match(line)
             if not m:
                 raise Reject("the only preprocessor directive is an object-like `#define NAME value`")
-            if m[1].startswith("__") or m[1] in THREAD or m[1] in BUILTINS:
+            if m[1].startswith("__") or m[1] in THREAD or m[1] in BUILTINS or m[1] in FLOATS:
                 raise Reject(f"`#define {m[1]}` redefines a reserved name")
     for word in re.findall(r"[A-Za-z_]\w*", code):
         if (word.startswith("__") and word not in _CUDA_WORDS) or word in ("asm", "defined", SENTINEL):
@@ -225,6 +280,7 @@ def _tree(src: str) -> dict:
 
 
 _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]{0,3})?[ \t]*\Z")
+_INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in HEADERS) + r")>[ \t]*\Z")
 _KERNEL_HEAD = re.compile(r"__global__\s+void\s+[A-Za-z_]\w*\s*\(([^()]*)\)")
 _RESTRICT_PARAM = re.compile(r"(?:const\s+)?(?:float|int)\s*\*\s*__restrict__\s+[A-Za-z_]\w*")
 
@@ -299,7 +355,13 @@ def without_compiler_hints(src: str) -> str:
             start += len(param) + 1
     for at in spots:
         src = src[:at] + " " * len("__restrict__") + src[at + len("__restrict__"):]
-    return src
+    lines = src.split("\n")
+    for k, line in enumerate(code.split("\n")):
+        # `#include <cuda_fp16.h>` and `<cuda_bf16.h>`, on a line of their own (comments
+        # aside): NVRTC reads CUDA's header, the reader the declarations in PRELUDE.
+        if _INCLUDE.match(line) and k not in crossed:
+            lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
+    return "\n".join(lines)
 
 
 def parse(src: str) -> Unit:
@@ -311,18 +373,24 @@ def parse(src: str) -> Unit:
 def _ctype(qual: str, who: str) -> str:
     """One of the value types, from clang's spelling of a C type."""
     q = " ".join(qual.split())
-    m = re.fullmatch(r"(const )?(float|int) \*(?:const)?", q)
-    if m:
-        return ("const " if m[1] else "") + m[2] + "*"
-    m = re.fullmatch(r"(?:const )?float\[(\d+)\]", q)
-    if m:
-        return f"float[{int(m[1])}]"
+    m = re.fullmatch(r"(const )?(\w+) \*(?:const)?", q)
+    if m and (m[2] == "int" or m[2] in FLOATS):
+        return ("const " if m[1] else "") + ("int" if m[2] == "int" else "float") + "*"
+    m = re.fullmatch(r"(?:const )?(\w+)\[(\d+)\]", q)
+    if m and m[1] in FLOATS:
+        return f"float[{int(m[2])}]"
     q = q.removeprefix("const ")
     if q in _SCALARS:
         return _SCALARS[q]
-    if q == "double":
-        raise Reject(f"{who}: double is not supported; write float literals with an f suffix (1.5f)")
     raise Reject(f"{who}: unsupported type `{qual}`")
+
+
+def element(qual: str) -> str:
+    """The type of the elements a pointer parameter points to, as stored: "float", "half",
+    "bfloat16", "double" or "int"."""
+    q = " ".join(qual.split()).removeprefix("const ")
+    name = q.split(" ")[0]
+    return "int" if name == "int" else FLOATS[name]
 
 
 class _Reader:
@@ -418,8 +486,11 @@ class _Reader:
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
-                params.append(Node("param", _ctype(k["type"]["qualType"], self.who), self.name(k)))
-                if kind == "global" and params[-1].type == "const float*":
+                ctype = _ctype(k["type"]["qualType"], self.who)
+                # a buffer's element type, as stored, for the launcher and across kernels
+                held = (element(k["type"]["qualType"]),) if ctype.endswith("*") else ()
+                params.append(Node("param", ctype, self.name(k), held))
+                if kind == "global" and params[-1].type == "const float*" and held == ("float",):
                     self.inputs.add(params[-1].value)
             elif k.get("kind") == "CompoundStmt":
                 body = self.stmt(k)
@@ -599,9 +670,10 @@ class _Reader:
         if kind == "CXXBoolLiteralExpr":
             return Node("int", "bool", int(bool(e["value"])))
         if kind == "FloatingLiteral":
-            if ctype != "float":
-                self.fail("write float literals with an f suffix (1.5f); double is not supported")
             return Node("float", "float", float(e["value"]))
+        if kind == "InexactFloatingLiteral":
+            self.fail("a float literal whose number a float does not hold exactly; write it with an f "
+                      "suffix (1.5f), which is the number read")
         if kind == "DeclRefExpr":
             ref = e.get("referencedDecl", {})
             if ref.get("id") in self.vars:
@@ -666,6 +738,15 @@ class _Reader:
                 # only, and a loop's header once an iteration: a store made there happens
                 # another number of times than the one the equations assume.
                 self.fail(f"call of {name} where C++ may not evaluate it exactly once: it is passed memory it can write")
+            if who == "builtin" and name in CONVERSIONS:
+                return values[0]                # the same real, in another floating type
+            if who == "builtin" and name in HALF_MATH:
+                op = HALF_MATH[name]
+                if op == "neg":
+                    return Node("unary", "float", "-", values)
+                if op in ("+", "-", "*", "/"):
+                    return Node("binary", "float", op, values)
+                name = op
             return Node("call", result, name, (Node(who), *values))
         self.fail(f"unsupported expression {kind}")
 
@@ -684,6 +765,8 @@ class _Reader:
             return Node("convert", to, kids=(a,))
         if kind == "IntegralToFloating" and a.type in ("int", "uint") and to == "float":
             return Node("convert", "float", kids=(a,))
+        if kind == "FloatingCast" and a.type == "float" and to == "float":
+            return a                    # from one floating type to another: the same real
         if kind == "IntegralToBoolean" and a.type in ("int", "uint"):
             return Node("binary", "bool", "!=", (a, Node("int", a.type, 0)))
         self.fail(f"unsupported conversion {kind} from {a.type} to {to}")

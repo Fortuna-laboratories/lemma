@@ -232,6 +232,15 @@ class GpuProgram:
         # earlier call left it.
         self.updates = {source: out for out, source in plan.updates.items()} if plan is not None else {}
         if plan is not None:
+            stored = {b: t for b, t in plan.elements.items() if t not in ("float", "int")}
+            if stored:
+                # The proof reads every floating type as reals; this launcher's memory holds
+                # float and int elements only, and another type's kernel would read its bytes
+                # as other numbers.
+                raise NotImplementedError(
+                    "the launcher allocates float and int buffers only; this CUDA stores "
+                    + ", ".join(f"{b} as {t}" for b, t in sorted(stored.items()))
+                    + " (it is proved over the reals all the same)")
             # The candidate chose its own launches (`kernels.lift`): run exactly those.
             # Its text is compiled as it stands, as C++, and NVRTC is asked for each
             # kernel's linked name: a helper may then share a name with a CUDA built-in

@@ -233,7 +233,7 @@ READ = "    int t = threadIdx.x;\n"
     (READ + "    o[t] = b[t + 125];", "index may reach 128"),
     (READ + "    o[t + 1] = b[t];", "past the end of a buffer of 4"),
     (READ + "    o[t] = b[t - 1];", "may go below zero"),
-    (READ + "    o[t] = b[t] * 0.5;", "f suffix"),
+    (READ + "    o[t] = b[t] * 0.1;", "f suffix"),
     (READ + "    float s = 0.0f;\n    float u = 0.0f;\n    for (int k = 0; k < 128; k++) {\n"
             "        float w = s;\n        s = u + b[k];\n        u = w * 0.5f;\n    }\n    o[t] = s;",
      "read each other"),
