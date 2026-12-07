@@ -844,7 +844,7 @@ class _Reader:
             if not isinstance(v, ir.FloatAttr):
                 raise Reject("a constant of numbers that is not a float")
             value = float(v.value)
-            # the real it stands for, whatever its type's precision (`core.real_literal`)
+            # the number it stores, exactly (`core.real_literal`)
             return _real_splat(shape, core.real_literal(value) if math.isfinite(value) else value)
         if kind == "bool":
             if isinstance(v, ir.BoolAttr):
