@@ -932,7 +932,7 @@ def normalize(p: Program) -> Program:
     """Unit-axis clean-up, applied to every program before it is compared:
     an index into an axis of size 1 is 0, a variable ranging over one value
     is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
-    Constants are the reals they stand for, whatever type wrote them (`real_literal`), and the
+    Constants are the reals they stand for, in the type that wrote them (`real_literal`), and the
     reciprocal of a power of two is the constant it is (`x / 8` is `x * 0.125`; `x / 3` stays a division).
     Index expressions are written as polynomials in one fixed order
     (`ipoly`), by rewrites that hold for every natural number."""
@@ -958,45 +958,42 @@ def _bfloat16(v: float) -> float:
     return float(np.array(bits, dtype=np.uint32).view(np.float32))
 
 
-# Floating types from the narrowest, each as the rounding from a double into it.
-_LADDER = (_bfloat16, lambda v: float(np.float16(v)), lambda v: float(np.float32(v)))
+# Each floating type a constant can be written in, as the rounding from a double into it.
+_ROUNDING = {"bfloat16": _bfloat16,
+             "float16": lambda v: float(np.float16(v)),
+             "float32": lambda v: float(np.float32(v))}
 
 
 @lru_cache(maxsize=65536)
-def real_literal(value) -> float:
-    """The real a constant stands for. Signed powers of two keep their exact values.
-    For other constants use the shortest
-    decimal that rounds to the same number as `value` in a floating type that holds `value`
-    exactly (bfloat16, half or float), or in float when none does (a double, such as Python's
-    1 - 0.999). So 0.1 in Python, 0.1f in CUDA (0.100000001490...) and 0.1 in bfloat16
-    (0.10009765625) are all 0.1, 0.0010000000000000009 is 0.001, and 1/8 is 0.125.
-    Programs carry no number types: a constant is a real, and the precision that wrote it
-    down is not part of what it means. Returned as the double nearest that decimal, which
-    this function maps to itself."""
+def real_literal(value, dtype: str = "float32") -> float:
+    """The real a constant stands for: the shortest decimal that rounds to `value` in the
+    floating type that wrote it down, `dtype`. The default is float, which is how CUDA's
+    `0.1f`, a double such as Python's 0.1 or 1 - 0.999, and every untyped constant are read.
+    Only a reader that knows the narrower type (StableHLO's bf16 and f16) passes it.
+    So 0.1 in Python, 0.1f in CUDA (0.100000001490...) and 0.1 in bfloat16 (0.10009765625)
+    are all 0.1, and 0.0010000000000000009 is 0.001. Two different floats never stand for
+    the same real, and the real rounds back to the float, so a program run in float32 runs
+    with the constant that was written. (Guessing the type from the value read the float 768
+    as 770, the shortest decimal that rounds to 768 in bfloat16.) A power of two, such as
+    1/1024, is itself in every type. Returned as a double, which this function maps to
+    itself in every type."""
     v = float(value)
     if not math.isfinite(v):
         raise ValueError(f"constant {value!r} is not a finite real")
     if v == 0.0:
         return 0.0
-    best = None
+    rounding = _ROUNDING[dtype]
     with np.errstate(over="ignore"):
-        for k, rounding in enumerate(_LADDER):
-            if rounding(v) != v and k < len(_LADDER) - 1:
-                continue                        # this type does not hold the value
-            target = rounding(v)
-            if not math.isfinite(target) or target == 0.0:
-                return v                        # past float's range: the number itself
-            # A binary scale such as 1/1024 is exact in storage. Shortening
-            # it to a decimal that only rounds back in bfloat16 changes float32 execution.
-            if math.frexp(abs(target))[0] == 0.5:
-                return target
-            for digits in range(1, 18):
-                d = float(f"{target:.{digits}g}")
-                if rounding(d) == target:
-                    if best is None or digits < best[0]:
-                        best = (digits, d)
-                    break
-    return best[1]
+        target = rounding(v)
+    if not math.isfinite(target) or target == 0.0:
+        return v                                # past the type's range: the number itself
+    if math.frexp(abs(target))[0] == 0.5:
+        return target                           # a power of two
+    for digits in range(1, 18):
+        d = float(f"{target:.{digits}g}")
+        if rounding(d) == target:
+            return d
+    return target
 
 
 def float32_literal(value):

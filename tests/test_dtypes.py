@@ -429,7 +429,8 @@ def test_jax_x64_mode_is_read_too():
 
 def test_a_constant_is_the_real_it_stands_for_whatever_type_wrote_it():
     from lemma.core import real_literal as literal
-    assert literal(0.1) == literal(float(np.float32(0.1))) == literal(0.10009765625) == 0.1   # bf16's 0.1
+    assert literal(0.1) == literal(float(np.float32(0.1))) == literal(0.10009765625, "bfloat16") == 0.1
+    assert literal(float(np.float16(0.1)), "float16") == 0.1
     assert literal(1 - 0.999) == 0.001 and literal(0.125) == 0.125
     assert literal(1 / 48 ** 0.5) == literal(float(np.float32(1 / 48 ** 0.5)))
     for v in (0.1, 1 / 3, 1e-8, -128.0, 3.0, 1e40):
@@ -452,19 +453,53 @@ def test_exact_binary_scales_keep_their_float32_value(scale, rounded):
     assert core.real_literal(float(np.float32(rounded))) != scale
 
 
+@pytest.mark.parametrize("value", [768, 1536, 3072, 11008, 3 / 1024, 1.0078125, 0.10009765625])
+def test_a_float_is_not_read_as_the_bfloat16_decimal_it_happens_to_equal(value):
+    """Each of these is a bfloat16 number, whose shortest bfloat16 decimal (770, 1540, 3070,
+    11000, 0.00293, 1.01, 0.1) is another float."""
+    assert core.real_literal(value) == core.real_literal(float(np.float32(value)))
+    assert np.float32(core.real_literal(value)) == np.float32(value)
+    shortest = core.real_literal(value, "bfloat16")
+    assert np.float32(shortest) != np.float32(value)
+    assert core.real_literal(shortest) != core.real_literal(value)
+
+
+def test_every_float_reads_back_as_itself():
+    rng = np.random.default_rng(0)
+    bits = rng.integers(0x00800000, 0x7F000000, size=4000, dtype=np.uint32)
+    floats = [float(x) for x in np.concatenate([bits, bits | 0x80000000]).view(np.float32)]
+    reals = [core.real_literal(v) for v in floats]
+    assert all(np.float32(r) == np.float32(v) for r, v in zip(reals, floats))
+    assert len(set(reals)) == len(set(floats))
+    assert all(core.real_literal(r) == r for r in reals)
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_a_narrow_constant_reads_the_same_in_float(dtype):
+    """`normalize` reads a constant again, as float: what a narrow type gave must not move."""
+    rounding = core._ROUNDING[dtype]
+    rng = np.random.default_rng(1)
+    for v in rng.normal(scale=100, size=2000):
+        r = core.real_literal(rounding(float(v)), dtype)
+        assert core.real_literal(r) == r and rounding(r) == rounding(float(v))
+
+
 @needs_clang
 @needs_bend
-def test_granite_rms_scale_rejects_the_rounded_coefficient(monkeypatch):
+@pytest.mark.parametrize("scale,written,wrong", [(1 / 1024, "0.0009765625", "0.00098"),
+                                                 (768.0, "768.0", "770.0")])
+def test_a_rounded_coefficient_is_rejected(scale, written, wrong, monkeypatch):
+    """Granite's RMS scale, and a width whose shortest bfloat16 decimal is another float."""
     monkeypatch.setenv("LEMMA_STRICT", "1")
     spec = core.normalize(Program([Input("x", (8,))], [
-        Def("ret", ("i",), (8,), Mul(Read("x", (IVar("i"),)), Const(1 / 1024)))], ["ret"]))
-    def lifted(scale):
+        Def("ret", ("i",), (8,), Mul(Read("x", (IVar("i"),)), Const(scale)))], ["ret"]))
+    def lifted(text):
         src = ("// lemma: launch f grid 1 block 8\n__global__ void f(float* ret, const float* x) "
-               f"{{ int i = threadIdx.x; ret[i] = x[i] * {scale}f; }}")
+               f"{{ int i = threadIdx.x; ret[i] = x[i] * {text}f; }}")
         return kernels.lift(src, spec)[0]
-    accepted = prove.check(spec, lifted("0.0009765625"))
+    accepted = prove.check(spec, lifted(written))
     assert accepted.ok and accepted.claim
-    assert not prove.check(spec, lifted("0.00098")).ok
+    assert not prove.check(spec, lifted(wrong)).ok
 
 
 def test_stablehlo_constants_of_any_type_are_the_same_real():
