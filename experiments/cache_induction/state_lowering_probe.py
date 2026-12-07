@@ -95,10 +95,7 @@ def probe():
             result = lowering(ref, cand, args)
             if n == 4:
                 assert result['numerical_match'] == (cand is not delta_outputs_stale)
-            if ref is cand:
-                assert result['checked'], result
-            if cand is delta_outputs_stale:
-                assert not result['checked'], result
+            assert result['checked'] == (cand is not delta_outputs_stale), result
             print(n, ref.__name__, cand.__name__, json.dumps(result), flush=True)
 
 if __name__ == '__main__':

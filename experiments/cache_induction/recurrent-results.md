@@ -1,5 +1,11 @@
 # Induction on recurrent state
 
+The loop verifier now uses the scalar prover when its ordinary induction step cannot relate a carried tensor to the candidate recurrence. Bend checks that step inside the production `C.preserves` proof. For the reordered Gated DeltaNet update, the median verification times over five CPU runs after one warmup were 0.32 s at 4 tokens and 0.35 s at 65,536 tokens. Capture and numerical execution were outside the timed section. The induction helpers were identical across lengths. Each complete certificate also checked on replay against its own shape-specific claim.
+
+The regression tests cover a scaled dense ReLU RNN and a Gated DeltaNet update that emits the correct first output and forgets to write the new memory. Both fresh verification and replay of the valid certificate decline the wrong update. [Regression tests](../../tests/test_recurrent_step_lowering.py)
+
+## Baseline before the fallback
+
 Tested PR #36 at `81bcc985`. The shipping loop verifier checked the gated linear scan, a dense ReLU RNN, and the Gated DeltaNet matrix update at 4 and 65,536 tokens. Each checked program had the same number of tensor IR definitions at both lengths. For Gated DeltaNet, returning the history of the 3 × 2 state matrices and returning the history of the query readouts were checked separately. These tests cover the recurrent operator with supplied inputs and gates. [Gated DeltaNet paper](https://jankautz.com/publications/GatedDeltaNet_ICLR25.pdf)
 
 | Gated DeltaNet comparison | Result |
