@@ -55,7 +55,7 @@ class _Mem:
         return arr, off
 
     def load(self, space, base, offset, ins):
-        arr, off = self._where(ins.op[1], base + offset)
+        arr, off = self._where(space, base + offset)
         if off % 4:
             raise sem.Refused("misaligned")
         return int(arr.view(np.uint32).reshape(-1)[off // 4])
@@ -91,10 +91,11 @@ def _thread(kernel, mem):
                     label, jumped = ins.args[0], True
                     break
                 continue
-            if ins.op[0] == "bar":
+            stmt = sem.lower(ins)
+            if stmt.value.op == sem.Op.BARRIER:
                 yield ins.text
                 continue
-            sem.step(ins, regs, dom, mem)
+            sem.execute(stmt, regs, dom, mem)
         if not jumped:
             nxt = [s for s in block.succ]
             label = nxt[-1] if block.instrs and block.instrs[-1].op[0] == "bra" else nxt[0]

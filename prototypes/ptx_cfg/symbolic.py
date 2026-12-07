@@ -62,6 +62,8 @@ class Terms:
         return p
 
     def iop(self, name, ty, args, mods=()):
+        if mods:
+            raise Unknown("integer modifiers must be lowered first")
         w = sem.WIDTH[ty]
         if any(not isinstance(x, I) for x in args):
             raise Unknown(f"{name}.{ty} on a float or predicate")
@@ -72,16 +74,7 @@ class Terms:
         if name == "add": r = p[0] + p[1]
         elif name == "sub": r = p[0] - p[1]
         elif name == "neg": r = -p[0]
-        elif name == "mul":
-            r = p[0] * p[1]
-            if "wide" in mods:
-                return I(r, 2 * w)
-            if "hi" in mods:
-                raise Unknown("mul.hi (division by a constant through a magic multiplier)")
-        elif name == "mad":
-            if "wide" in mods or "hi" in mods:
-                raise Unknown(f"mad.{mods}")
-            r = p[0] * p[1] + p[2]
+        elif name == "mul": r = p[0] * p[1]
         elif name == "shl":
             k = p[1].const()
             if k is None: raise Unknown("shift by a variable")

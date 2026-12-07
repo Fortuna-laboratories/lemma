@@ -135,6 +135,7 @@ class Graph:
         self.k = kernel
         self.params = dict(kernel.params)
         self.checked = set()
+        self.statements = {}
 
     def check(self, ins):
         op = ".".join(ins.op)
@@ -179,6 +180,8 @@ class Graph:
         if label not in self.checked:
             for ins in block.instrs:
                 self.check(ins)
+            self.statements[label] = tuple(None if ins.op[0] in ("ret", "bra") else sem.lower(ins)
+                                           for ins in block.instrs)
             self.checked.add(label)
         return block
 
@@ -204,13 +207,14 @@ class Graph:
         regs, label = {}, self.k.entry
         for _ in range(4096):  # termination obligation at this shape, including on mutated graphs
             block = self.block(label)
-            for pc, ins in enumerate(block.instrs):
-                if self.collective and ins.op[0] in ("bar", "ldmatrix", "mma"):
+            for pc, stmt in enumerate(self.statements[label]):
+                ins = block.instrs[pc]
+                if self.collective and stmt and stmt.value.op in (sem.Op.BARRIER, sem.Op.LDMATRIX, sem.Op.MMA):
                     yield label, pc, regs
                     continue
                 if ins.op == ("ret",):
                     return
-                if ins.op == ("bar", "sync"):
+                if stmt and stmt.value.op == sem.Op.BARRIER:
                     yield label, pc
                 elif ins.op[0] == "bra":
                     label = block.succ[0]
@@ -230,7 +234,7 @@ class Graph:
                         self.join_byte_branch(block, ins, p, regs, dom, mem)
                     break
                 else:
-                    sem.step(ins, regs, dom, mem)
+                    sem.execute(stmt, regs, dom, mem)
             else:
                 label = block.succ[0]
         raise Refused("lane exceeded the block visit limit")
