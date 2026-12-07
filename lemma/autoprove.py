@@ -987,7 +987,53 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
     right = expander.expand(core.Def(tensor, d.vars, d.shape, over(d.body.step)))
     if left == right:
         return "{==}"
-    return prover.body(left, right, list(d.vars)) or "{==}"
+    computed, back = _max_of_one(right, prover)
+    if back is None:
+        return prover.body(left, right, list(d.vars)) or "{==}"
+    if recur._same(left, computed):
+        return back
+    there = prover.body(left, computed, list(d.vars))
+    if there is None:
+        return "{==}"
+    r = prover.render
+    return f"Equal.trans(R, {r(left)}, {r(computed)}, {r(right)}, {there}, {back})"
+
+
+def _max_of_one(right, prover):
+    """A running maximum written as the maximum of one term from the row before, as XLA
+    writes max(m, e) (`recur`): a maximum over n(1) terms is the one over 1n (`lit_1`),
+    which computes to e + relu(m - e). Return `right` with every such maximum written so,
+    and the proof that it equals `right`; or (right, None)."""
+    if "lit_1" not in prover.known:
+        return right, None
+    k = "one_"
+    found = []
+
+    def walk(e, size):
+        if isinstance(e, core.Max) and e.size == 1:
+            found.append(e)
+            body = core.subst(walk(e.body, size), {e.var: core.IConst(0)})
+            init = walk(e.init, size)
+            if size is None:
+                return core.Add(body, core.Fn("relu", core.Add(init, core.Neg(body))))
+            return replace(e, size=size, init=init, body=walk(e.body, size))
+        if isinstance(e, (core.Add, core.Mul)):
+            return type(e)(walk(e.a, size), walk(e.b, size))
+        if isinstance(e, (core.Neg, core.Fn)):
+            return replace(e, a=walk(e.a, size))
+        if isinstance(e, core.Reduction):
+            return replace(e, init=walk(e.init, size), body=walk(e.body, size))
+        if isinstance(e, core.Select):
+            return replace(e, a=walk(e.a, size), b=walk(e.b, size))
+        return e
+
+    computed = walk(right, None)
+    if not found:
+        return right, None
+    over_k = prover.render(walk(right, core.IVar(k)))
+    n1 = prover.emitter.i(core.IConst(1))
+    # {right at 1n == right at n(1)}: the left side computes to `computed`
+    return computed, f"Equal.cong(Nat, R, {k} => {over_k}, 1n, {n1}, Equal.sym(Nat, {n1}, 1n, lit_1))"
 
 
 def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prover: _Prover) -> str:

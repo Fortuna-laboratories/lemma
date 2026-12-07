@@ -132,6 +132,17 @@ AGREE = {
         lambda b: lax.fori_loop(0, 4, lambda t, b: lax.dynamic_update_slice(b, (b[t] * 2.0)[None], (t, 0)), b),
         {"b": R(4, 3)}),
     "a loop that runs no times": (lambda s: lax.fori_loop(3, 3, lambda t, s: s * 2.0, s) + 1.0, {"s": R(3)}),
+    # one iteration is the body, read once with the counter at its first value
+    "a loop that runs once, from 3": (lambda s, x: lax.fori_loop(3, 4, lambda t, s: 0.5 * s + x[t], s),
+                                      {"s": R(3), "x": R(6, 3)}),
+    "a scan of one step": (lambda s, x: lax.scan(lambda c, xt: (0.5 * c + xt, c + xt), s, x),
+                           {"s": R(3), "x": R(1, 3)}),
+    # a carried value that reads another, one way: the running sum of a running maximum
+    "a carried value that reads another": (
+        lambda m, l, x: lax.fori_loop(0, 4, lambda t, c: (jnp.maximum(c[0], x[t]),
+                                                          c[1] * jnp.exp(c[0] - jnp.maximum(c[0], x[t])) + x[t]),
+                                      (m, l)),
+        {"m": R(3), "l": R(3), "x": R(4, 3)}),
     "clamp that never moves": (lambda w, y: w[lax.clamp(0, y, 9)], {"w": R(10, 2), "y": Ix(10, 3)}),
     "or with a side that is known": (
         lambda y, a, b: jnp.where((y >= 0)[:, None] | (jnp.arange(5)[None, :] == y[:, None]), a, b),

@@ -31,6 +31,8 @@ on:
       - tests/test_small_architectures.py
       - tests/test_stablehlo.py
       - tests/test_shipped_candidate.py
+      - tests/test_tiled_attention_induction.py
+      - examples/jax_tiled_attention.py
       - .github/workflows/verify-speed.yml
       - .github/workflows/verify-speed-comment.yml
   workflow_dispatch:

@@ -635,6 +635,10 @@ What is refused: comparisons of floats (jnp.where(x > 0, ...), abs, sign, jax.nn
 silu on a GPU, which branch on the sign: write 1 / (1 + jnp.exp(-x)) instead), tanh, sin, cos,
 power, concatenating or padding floats, constant arrays with different elements, custom calls,
 loops whose length depends on data, reductions starting from another value than 0 or -inf.
+A loop may carry values that read each other one way, as online softmax over tiles of keys keeps
+a running maximum m, a sum l and an output o that read m: start m at a score (s[:, 0]), not at
+-inf, which is not a real; rescale by jnp.exp(m - m_new), not 1 / jnp.exp(m_new - m); use tiles
+whose size divides the number of keys.
 Equality is over the reals: keep every constant and every division as the spec has them
 (x / n where it divides, x * c where it multiplies by c). Reassociating sums, reordering
 products and fusing operations are all fine.
