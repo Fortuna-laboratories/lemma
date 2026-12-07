@@ -414,22 +414,27 @@ def _const_program(c):
     return Program([Input("a", (2,))], [Def("o", ("i",), (2,), Mul(Read("a", (IVar("i"),)), Const(c)))], ["o"])
 
 
-@pytest.mark.filterwarnings("ignore:overflow encountered in cast")     # np.float32(1e60), inside normalize's own check
-@pytest.mark.parametrize("c", [1e-60, -1e-60, 1e-46, 1e60, -1e60, 3.5e38, float("inf")])
-def test_normalize_refuses_constants_float32_cannot_hold(c):
-    """A constant that would become 0 or inf as a CUDA literal is not the same program any more."""
-    with pytest.raises(ValueError, match="is outside the float32 range"):
+@pytest.mark.parametrize("c", [1e-60, -1e-60, 1e-46, 1e60, -1e60, 3.5e38])
+def test_normalize_keeps_constants_of_any_size(c):
+    """A constant is a real: no number type bounds it (a reader refuses a CUDA literal that
+    would be inf or 0 on the GPU, as `kernels` does)."""
+    assert core.normalize(_const_program(c)).defs[0].body.b == core.Const(c)
+
+
+@pytest.mark.parametrize("c", [float("inf"), float("nan")])
+def test_normalize_refuses_constants_that_are_not_reals(c):
+    with pytest.raises(ValueError, match="is not a finite real"):
         core.normalize(_const_program(c))
-    core.run(_const_program(c), {"a": np.ones(2)})           # the interpreter itself has no such limit
 
 
 @pytest.mark.parametrize("c", [0.0, -0.0, 1e-45, 1e-38, -1e-30, 3.4e38, -3.4e38, 0.1, 1e-8])
-def test_normalize_rounds_constants_to_float32(c):
+def test_normalize_reads_a_constant_as_the_real_it_stands_for(c):
     body = core.normalize(_const_program(c)).defs[0].body
     if c == 0.0:
-        assert body == core.Const(0.0)                       # a * 0 is 0: nothing left to round
+        assert body == core.Const(0.0)                       # a * 0 is 0
     else:
-        assert body.b == core.Const(float(np.float32(c))) and body.b.value != 0.0 and np.isfinite(body.b.value)
+        # the same constant whether float, double or bfloat16 wrote it down
+        assert body.b == core.Const(core.real_literal(float(np.float32(c)))) == core.Const(core.real_literal(c))
 
 
 def test_select_and_narrow_match_numpy():

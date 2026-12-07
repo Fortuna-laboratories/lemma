@@ -113,9 +113,6 @@ def test_half_arithmetic_is_the_float_arithmetic_it_rounds():
      "conversion"),
     ("__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; "
      "float4 v = *(const float4*)(x + 0); ret[i] = v.x * 0.5f; }", "float4"),
-    # a literal that is another number than the one written
-    ("__global__ void f(float* ret, const float* x) { int i = threadIdx.x; ret[i] = x[i] * 0.1; }",
-     "f suffix"),
     # NVRTC also sees the header's hcos(__half), an exact match that clang is not shown
     ("__device__ float hcos(float a) { return a; }\n"
      "__global__ void f(float* ret, const __half* x) { int i = threadIdx.x; ret[i] = hcos(x[i]) * 0.5f; }",
@@ -325,10 +322,8 @@ def test_the_older_cuda_form_reads_every_floating_type_as_reals(src):
     assert cuda.lift(src, half_spec()).text() == half_spec().text()
 
 
-def test_the_older_cuda_form_keeps_literals_and_the_preprocessor_exact():
+def test_the_older_cuda_form_keeps_the_preprocessor_and_buffers_exact():
     from lemma import cuda
-    with pytest.raises(cuda.Reject, match="write 0.1f"):
-        cuda.lift(OLD.replace("BODY", "x[i] * 0.1"), half_spec())
     with pytest.raises(cuda.Reject, match="no preprocessor"):
         cuda.lift("#include <stdio.h>\n" + OLD.replace("BODY", "x[i] * 0.5f"), half_spec())
     two = OLD.replace("BODY", "x[i] * 0.5f") + OLD.replace("ret(", "r2(").replace("const float* x", "const __half* x")
@@ -427,3 +422,32 @@ def test_jax_x64_mode_is_read_too():
     with enable_x64():                       # indices are int64 here, and iota too
         pair = xla.prove_pair(ref, cand, {"table": ((10, 4), "real"), "ids": ((6,), "index", 10)})
     assert pair.result.ok
+
+
+
+# -- constants -----------------------------------------------------------------------------------
+
+def test_a_constant_is_the_real_it_stands_for_whatever_type_wrote_it():
+    from lemma.core import real_literal as literal
+    assert literal(0.1) == literal(float(np.float32(0.1))) == literal(0.10009765625) == 0.1   # bf16's 0.1
+    assert literal(1 - 0.999) == 0.001 and literal(0.125) == 0.125
+    assert literal(1 / 48 ** 0.5) == literal(float(np.float32(1 / 48 ** 0.5)))
+    for v in (0.1, 1 / 3, 1e-8, -128.0, 3.0, 1e40):
+        assert literal(literal(v)) == literal(v)
+
+
+@needs_clang
+def test_a_literal_without_the_f_is_the_same_real():
+    tenth = Program([Input("x", (8,))], [Def("ret", ("i",), (8,), Mul(Read("x", (IVar("i"),)), Const(0.1)))], ["ret"])
+    for lit in ("0.1", "0.1f", "1e-1", "0.100000001f"):
+        prog, _ = kernels.lift("// lemma: launch f grid 1 block 8\n__global__ void f(float* ret, const float* x) "
+                               f"{{ int i = threadIdx.x; ret[i] = x[i] * {lit}; }}", tenth)
+        assert prog.text() == core.normalize(tenth).text()
+
+
+def test_stablehlo_constants_of_any_type_are_the_same_real():
+    jax, jnp, _, xla = _xla()
+    read = lambda dtype: xla.read_reference(jax.jit(lambda x: (x.astype(dtype) * dtype(0.1)).astype(jnp.float32))
+                                            .lower(jax.ShapeDtypeStruct((4,), jnp.float32)).as_text())[0].text()
+    for dtype in (jnp.float32, jnp.bfloat16, jnp.float16):
+        assert "* 0.1\n" in read(dtype)

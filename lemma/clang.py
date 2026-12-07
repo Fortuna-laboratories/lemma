@@ -687,9 +687,6 @@ class _Reader:
             return Node("int", "bool", int(bool(e["value"])))
         if kind == "FloatingLiteral":
             return Node("float", "float", float(e["value"]))
-        if kind == "InexactFloatingLiteral":
-            self.fail("a float literal whose number a float does not hold exactly; write it with an f "
-                      "suffix (1.5f), which is the number read")
         if kind == "DeclRefExpr":
             ref = e.get("referencedDecl", {})
             if ref.get("id") in self.vars:

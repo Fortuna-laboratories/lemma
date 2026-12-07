@@ -1956,8 +1956,9 @@ class _Kernel:
         if op == "float":
             v = float(np.float32(e.value))
             if not np.isfinite(v) or (v == 0.0) != (e.value == 0.0):
+                # a float literal past float's range is inf, or 0, on the GPU: not the number
                 self.fail(f"float literal {e.value!r} is outside the float32 range")
-            return Const(v)
+            return Const(core.real_literal(v))               # 0.1 and 0.1f both stand for 0.1
         if op == "var":
             return self.read(e.value)
         if op == "thread":
@@ -1968,7 +1969,7 @@ class _Kernel:
                 k = _constant(a)
                 if k is None:
                     self.fail("only a constant integer is converted to float")
-                return Const(float(np.float32(k)))
+                return Const(float(k))
             if isinstance(a, dict):
                 self.checked(a)     # int and unsigned hold the same number only up to INT_MAX
             return a

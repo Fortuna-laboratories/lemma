@@ -98,10 +98,6 @@ def _tokens(src: str) -> list[tuple[str, str]]:
                 v = float(np.float32(exact))
                 if not np.isfinite(v) or (v == 0.0) != (exact == 0.0):
                     raise Reject(f"float literal {text} is outside the float32 range")
-                if text[-1] not in "fF" and v != exact:
-                    # a double literal is read as the number it is, which no float holds
-                    raise Reject(f"float literal {text}: a float does not hold this number; write {text}f, "
-                                 "which is the number read")
         if kind != "ws":
             out.append((kind, text))
     return out
@@ -296,7 +292,10 @@ class _Parser:
 
 
 def _fval(tok: str) -> float:
-    return float(np.float32(float(tok.rstrip("fF"))))
+    """The real a literal stands for: its value in its type (float with the f, else double),
+    read as `core.real_literal` reads every constant, so 0.1 and 0.1f both stand for 0.1."""
+    v = float(tok.rstrip("fF"))
+    return core.real_literal(float(np.float32(v)) if tok[-1] in "fF" else v)
 
 
 # --------------------------------------------------------------------------

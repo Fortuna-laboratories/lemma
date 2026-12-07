@@ -844,10 +844,8 @@ class _Reader:
             if not isinstance(v, ir.FloatAttr):
                 raise Reject("a constant of numbers that is not a float")
             value = float(v.value)
-            if math.isfinite(value) and float(np.float32(value)) != value:
-                # Lemma's constants are float32 numbers; this one would be read as another
-                raise Reject(f"constant {value!r} is not exactly a float32 number")
-            return _real_splat(shape, value)
+            # the real it stands for, whatever its type's precision (`core.real_literal`)
+            return _real_splat(shape, core.real_literal(value) if math.isfinite(value) else value)
         if kind == "bool":
             if isinstance(v, ir.BoolAttr):
                 return _bool_splat(shape, bool(v.value))
@@ -856,9 +854,7 @@ class _Reader:
             raise Reject("an integer constant that is not an integer")
         if int(v.value) < 0:
             # not an index (indices are natural numbers): a number, as a zero point is
-            if float(np.float32(float(v.value))) != float(v.value):
-                raise Reject(f"constant {int(v.value)} is not exactly a float32 number")
-            return _real_splat(shape, float(v.value))
+            return _real_splat(shape, core.real_literal(int(v.value)))
         return _int_splat(shape, int(v.value))
 
     # -- layout -----------------------------------------------------------------------------
@@ -1033,9 +1029,9 @@ class _Reader:
                 return Select(i, j, Const(1.0), Const(0.0)) if same else Select(i, j, Const(0.0), Const(1.0))
 
             return self.define(shape, at)
-        if isinstance(x, _Int) and kind == "real" and x.lo == x.hi and not x.wraps and x.lo < 2**24:
+        if isinstance(x, _Int) and kind == "real" and x.lo == x.hi and not x.wraps:
             # one integer, the same everywhere (pmean divides by the number of devices so): that
-            # number, which a float32 constant holds exactly
+            # number
             return _real_splat(shape, float(x.lo))
         raise Reject(f"convert to {op.results[0].type}: the calculus does not turn indices into numbers "
                      "or numbers into indices")

@@ -10,11 +10,13 @@ It is part of the trusted reader, and it is written to fail closed. A cursor it 
 know becomes a kind that `_Reader` refuses. libclang does not expose an implicit
 conversion's kind, so `castKind` is worked out from the two types. Only the conversions
 `_Reader` accepts are named, and anything else gets a name it refuses. A float literal's
-value is printed as the clang program prints it: nine significant digits, cut off.
+value is printed as the clang program prints it: nine significant digits, cut off (a
+double literal is first rounded to a float; `core.real_literal` reads both as the same real).
 """
 from __future__ import annotations
 
 import ctypes
+import math
 import struct
 import os
 import tempfile
@@ -210,10 +212,6 @@ class _Walk:
             v = self._evaluate(cur)
             if v is None:
                 out["kind"] = "UnsupportedLiteral"
-            elif not _is_float32(v):
-                # A literal whose number no float holds (0.1 without the f): the reader would
-                # see another number than the one written, so it is not read.
-                out["kind"] = "InexactFloatingLiteral"
             else:
                 out["value"] = _nine_digits(v)
         elif name in ("DECL_REF_EXPR", "MEMBER_REF_EXPR"):
