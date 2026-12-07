@@ -22,7 +22,7 @@ from lemma import core, kernels, prove
 pytestmark = pytest.mark.skipif(prove.bend_binary() is None, reason="needs Bend")
 
 SHIPPED = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                       "examples", ".lemma", "replay-aa13a69a0887", "candidate.cu")
+                       "examples", ".lemma", "replay-d8be962d093e", "candidate.cu")
 
 
 def spec_at(tokens, monkeypatch, tmp_path):

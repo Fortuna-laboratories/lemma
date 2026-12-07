@@ -10,11 +10,13 @@ It is part of the trusted reader, and it is written to fail closed. A cursor it 
 know becomes a kind that `_Reader` refuses. libclang does not expose an implicit
 conversion's kind, so `castKind` is worked out from the two types. Only the conversions
 `_Reader` accepts are named, and anything else gets a name it refuses. A float literal's
-value is printed as the clang program prints it: nine significant digits, cut off.
+value is printed as the clang program prints it: nine significant digits, cut off (a
+double literal is first rounded to a float; `core.real_literal` reads both as the same real).
 """
 from __future__ import annotations
 
 import ctypes
+import math
 import struct
 import os
 import tempfile
@@ -99,6 +101,9 @@ _KINDS = {
 _CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR"}
 _INTEGERS = {"INT", "UINT", "BOOL", "SHORT", "USHORT", "LONG", "ULONG", "LONGLONG", "ULONGLONG",
              "CHAR_S", "CHAR_U", "SCHAR", "UCHAR"}
+# The floating types a value may have, as clang spells them canonically: CUDA's half and
+# bfloat16 are __fp16 and __bf16 to clang (see `clang.PRELUDE`).
+_FLOATING = {"float", "double", "__fp16", "__bf16"}
 _EVAL_INT, _EVAL_FLOAT = 1, 2                     # CXEval_Int, CXEval_Float
 
 
@@ -145,14 +150,14 @@ class _Walk:
             return "IntegralCast"
         if a.kind.name in _INTEGERS and b.kind == K.BOOL:
             return "IntegralToBoolean"
-        if a.kind.name in _INTEGERS and b.kind == K.FLOAT:
+        # The binding has no TypeKind for __bf16: floating types are told by their spelling.
+        if a.kind.name in _INTEGERS and _bare(b) in _FLOATING:
             return "IntegralToFloating"
-        # Refused by the reader; named for its messages.
-        floating = (K.FLOAT, K.DOUBLE, K.LONGDOUBLE, K.HALF)
-        if a.kind in floating and b.kind.name in _INTEGERS:
-            return "FloatingToBoolean" if b.kind == K.BOOL else "FloatingToIntegral"
-        if a.kind in floating and b.kind in floating:
+        if _bare(a) in _FLOATING and _bare(b) in _FLOATING:
             return "FloatingCast"
+        # Refused by the reader; named for its messages.
+        if _bare(a) in _FLOATING | {"long double"} and b.kind.name in _INTEGERS:
+            return "FloatingToBoolean" if b.kind == K.BOOL else "FloatingToIntegral"
         return f"Unknown({a.spelling} to {b.spelling})"
 
     def node(self, cur) -> dict:
@@ -237,6 +242,14 @@ class _Walk:
                 out["hasVar"] = True
         out["inner"] = [self.node(k) for k in kids]
         return out
+
+
+def _is_float32(v: float) -> bool:
+    """Whether a float (32 bits) holds exactly the number v."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0] == v
+    except OverflowError:
+        return False
 
 
 def _nine_digits(v: float) -> str:

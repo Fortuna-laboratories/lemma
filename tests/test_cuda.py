@@ -246,7 +246,7 @@ REJECTED = {
     "int buffer declared float": (PICK, "const int* y", "const float* y", "index buffer"),
     "float buffer declared int": (MATVEC, "const float* b", "const int* b", "real buffer"),
     "by-value parameter": (MATVEC, "const float* b", "const float b", None),
-    "double buffer": (MATVEC, "const float* b", "const double* b", "float\\* or int\\*"),
+    "long buffer": (MATVEC, "const float* b", "const long* b", "float\\* or int\\*"),
     "kernel named after an input": (MATVEC, "void o(", "void b(", "name is taken"),
     # loops
     "loop variable reused in a nested loop": (
@@ -358,9 +358,6 @@ REJECTED = {
     "post-decrement": (MATVEC, "    out[i] = s;", "    out[i] = s--;", "'--'"),
     "minus minus between operands": (MATVEC, "    out[i] = s;", "    out[i] = s--s;", "'--'"),
     "increment statement": (MATVEC, "    out[i] = s;", "    s++;\n    out[i] = s;", "unsupported statement"),
-    "float literal without f": (MATVEC, "    out[i] = s;", "    out[i] = s * 1.0;", "number '1.': write ints as 12 and floats as 1.5f"),
-    "float initialiser without f": (MATVEC, "float s = 0.0f;", "float s = 0.0;", "write ints as 12 and floats as 1.5f"),
-    "exponent literal without f": (MATVEC, "    out[i] = s;", "    out[i] = s * 1e3;", "number '1e'"),
     "long double literal": (MATVEC, "    out[i] = s;", "    out[i] = s * 1.0L;", "write ints as 12 and floats as 1.5f"),
     "octal-looking index": (MATVEC, "* b[k];", "* b[010];", "number '01'"),
     "octal-looking loop bound": (MATVEC, "k < 128;", "k < 0200;", "number '02'"),

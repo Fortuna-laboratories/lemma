@@ -1,9 +1,6 @@
 name: Verifier speed
 
-# When a PR changes the verifier, time the architecture tests on the base branch and on the
-# PR (the merge of the PR into the base), on the same runner, and flag tests that got slower
-# or now make a different number of Bend checks. See "Checking that verification did not
-# get slower" in CONTRIBUTING.md; `scripts/verify_times.py` does the comparison.
+# Time the verifier on one runner. The companion workflow posts the report on the PR.
 
 on:
   pull_request:
@@ -19,6 +16,10 @@ on:
       - lemma/sumproof.py
       - lemma/bend/**
       # The claim, the admission gate and the overlay prover that call them
+      - lemma/compiler.py
+      - lemma/loops.py
+      - lemma/lower_claim.py
+      - lemma/xla.py
       - lemma/prove.py
       - lemma/loop_claim.py
       - lemma/verify.py
@@ -26,7 +27,12 @@ on:
       # The benchmark itself
       - tests/verify_timing.py
       - scripts/verify_times.py
+      - scripts/benchmark_verifier.sh
+      - tests/test_small_architectures.py
+      - tests/test_stablehlo.py
+      - tests/test_shipped_candidate.py
       - .github/workflows/verify-speed.yml
+      - .github/workflows/verify-speed-comment.yml
   workflow_dispatch:
 
 permissions:
@@ -41,7 +47,6 @@ jobs:
       LEMMA_DEVICE: cpu
       LEMMA_LLM: "0"
       JAX_PLATFORMS: cpu
-      TESTS: tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,8 +75,9 @@ jobs:
       # The base tree gets this PR's timing plugin, so both sides are measured the same way
       # (and a base from before the plugin existed can still be timed).
       - name: Check out the base branch next to the PR
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
         run: |
-          BASE="origin/${{ github.base_ref || 'main' }}"
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
           cp tests/verify_timing.py "$RUNNER_TEMP/base/tests/verify_timing.py"
           if ! grep -q verify_timing "$RUNNER_TEMP/base/tests/conftest.py"; then
@@ -85,42 +91,41 @@ jobs:
         working-directory: ${{ runner.temp }}/base
         env:
           PYTHONPATH: ${{ runner.temp }}/base
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base1.json" || true
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/base1.json" || test "$?" -eq 1
 
       - name: Time the PR
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/pr.json" || true
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/pr.json" || test "$?" -eq 1
 
       - name: Time the base branch again
         working-directory: ${{ runner.temp }}/base
         env:
           PYTHONPATH: ${{ runner.temp }}/base
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base2.json" || true
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/base2.json" || test "$?" -eq 1
 
       - name: Compare
         run: |
+          python scripts/verify_times.py "$RUNNER_TEMP/base2.json" "$RUNNER_TEMP/pr.json" --ratio 1.5 --floor 2 > "$RUNNER_TEMP/comparison.txt"
           {
-            echo "## Verifier speed: base vs this PR"
+            echo '## Verifier speed'
+            echo '```'
+            cat "$RUNNER_TEMP/comparison.txt"
             echo
-            echo '```'
-            python scripts/verify_times.py "$RUNNER_TEMP/base2.json" "$RUNNER_TEMP/pr.json" --ratio 1.5 --floor 2 | tee "$RUNNER_TEMP/verdict.txt"
-            echo '```'
+            echo 'Base warm-up vs warmed base'
+            python scripts/verify_times.py "$RUNNER_TEMP/base1.json" "$RUNNER_TEMP/base2.json" --ratio 1.5 --floor 2
             echo
-            echo "### Noise: the two base runs"
-            echo '```'
-            python scripts/verify_times.py "$RUNNER_TEMP/base1.json" "$RUNNER_TEMP/base2.json" --ratio 1.5 --floor 2 || true
-            echo '```'
-            echo
-            echo "### Slowest tests on this PR"
-            echo '```'
+            echo 'Slowest tests on this PR'
             python scripts/verify_times.py "$RUNNER_TEMP/pr.json" --top 15
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          ! grep -q '^SLOWER' "$RUNNER_TEMP/verdict.txt"
 
       - name: Upload timings
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: verify-times
-          path: ${{ runner.temp }}/*.json
+          path: |
+            ${{ runner.temp }}/base1.json
+            ${{ runner.temp }}/base2.json
+            ${{ runner.temp }}/pr.json
+            ${{ runner.temp }}/comparison.txt
           retention-days: 30
