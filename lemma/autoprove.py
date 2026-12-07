@@ -150,7 +150,62 @@ class _Prover:
             del self.helpers[checkpoint:]
         return (algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
                 or self.blocked(left, right, axes) or self.appended(left, right, axes)
-                or self.shifted_one(left, right, axes))
+                or self.shifted_one(left, right, axes) or self.exchanged(left, right, axes))
+
+    def exchanged(self, left, right, axes):
+        """Sums nested the other way round on each side: sum over k of (sum over j of f) * g
+        against sum over j of h * (sum over k of e), as in (a @ b) @ c against a @ (b @ c).
+        Each side becomes one double sum (`double`), and the left one is exchanged."""
+        a, b = self.double(left, axes), self.double(right, axes)
+        if a is None or b is None:
+            return None
+        (outer, pa), (other, pb) = a, b
+        if (outer.size, outer.body.size) != (other.body.size, other.size):
+            return None
+        k, j, term = outer.var, outer.body.var, outer.body.body
+        swapped = normal._rename(core.Sum(j, outer.body.size, core.Sum(k, outer.size, term)),
+                                 normal._Normalizer.depth(axes))
+        rest = self.body(swapped, other, axes)
+        if rest is None:
+            return None
+        em = self.emitter
+        swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+                f"~(+{k} => +{j} => {self.render(term)}), {em.i(core.size_expr(outer.size))}, "
+                f"{em.i(core.size_expr(outer.body.size))})")
+        proof = self.chain([left, outer, swapped, other, right], [pa, swap, rest, self.sym(right, other, pb)])
+        return self.named(left, right, axes, proof)
+
+    def double(self, s, axes):
+        """`s` is a sum from zero whose term is a product holding one sum from zero: the
+        double sum with the other factors moved into the inner one (`sum_scale`), and the
+        proof. None for any other `s`."""
+        from . import algebra
+
+        if not (isinstance(s, core.Sum) and s.init == core.ZERO and isinstance(s.size, int)):
+            return None
+        factors = normal._factors(s.body)
+        sums = [i for i, x in enumerate(factors)
+                if isinstance(x, core.Sum) and x.init == core.ZERO and isinstance(x.size, int)]
+        if len(sums) != 1 or len(factors) < 2:
+            return None
+        inner = factors[sums[0]]
+        k = normal._product(factors[:sums[0]] + factors[sums[0] + 1:])
+        grouped = core.Mul(k, inner)
+        regroup = None
+        if grouped != s.body:
+            steps = algebra.proof(s.body, grouped, self.render)
+            if steps is None:
+                return None
+            regroup = self.named(s.body, grouped, axes + [s.var], steps)
+        moved = core.Sum(inner.var, inner.size, core.Mul(k, inner.body))
+        em = self.emitter
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"~(+{inner.var} => {self.render(inner.body)}), {em.i(core.size_expr(inner.size))}, "
+                 f"{self.render(k)})")
+        term = self.chain([s.body, grouped, moved], [regroup, self.sym(moved, grouped, scale)])
+        p = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{s.var} => {self.render(s.body)}), "
+             f"~(+{s.var} => {self.render(moved)}), ~(+{s.var} => {term}), {em.i(core.size_expr(s.size))})")
+        return core.Sum(s.var, s.size, moved), p
 
     def _normalize(self, left, right, axes):
         key = (left, right, tuple(axes), self.normalization_scope())
