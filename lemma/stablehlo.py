@@ -198,18 +198,6 @@ def _type(t) -> tuple[str, tuple[int, ...]]:
     return kind, tuple(int(n) for n in t.shape)
 
 
-def _literal_type(e) -> str:
-    """The type `core.real_literal` reads a constant of element type `e` in: f16 as half,
-    bf16 and the 8-, 6- and 4-bit types (all of whose numbers are bfloat16 numbers) as
-    bfloat16, and every other floating type as float."""
-    name = str(e)
-    if name == "f16":
-        return "float16"
-    if name == "bf16" or name.startswith(("f8", "f6", "f4")):
-        return "bfloat16"
-    return "float32"
-
-
 def _limit(t) -> int:
     """The largest number an integer tensor type holds. An index is a natural number, so only
     the top of the range matters: an index that may pass it wraps around (to another element,
@@ -856,9 +844,8 @@ class _Reader:
             if not isinstance(v, ir.FloatAttr):
                 raise Reject("a constant of numbers that is not a float")
             value = float(v.value)
-            # the real it stands for, read in its own type (`core.real_literal`)
-            dtype = _literal_type(attr.type.element_type)
-            return _real_splat(shape, core.real_literal(value, dtype) if math.isfinite(value) else value)
+            # the number it stores, exactly (`core.real_literal`)
+            return _real_splat(shape, core.real_literal(value) if math.isfinite(value) else value)
         if kind == "bool":
             if isinstance(v, ir.BoolAttr):
                 return _bool_splat(shape, bool(v.value))
