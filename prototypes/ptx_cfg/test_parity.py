@@ -481,6 +481,23 @@ __global__ void rows(float* y, const float* x) {
 """
 
 
+SUM_MAX = """// lemma: launch rows grid 1 block 4
+__global__ void rows(float* y, const float* x, const float* z) {
+    unsigned r = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < 4; j++) s += x[r * 4 + j] * 3.0f;
+    y[r] = VALUE;
+}
+"""
+
+
+def sum_max_spec(value):
+    r, j = core.IVar("r"), core.IVar("j")
+    s = core.Sum("j", 4, core.Mul(core.Read("x", (r, j)), core.Const(3.0)))
+    y = core.Def("y", ("r",), (4,), value(s, core.Read("z", (r,))))
+    return core.Program([core.Input("x", (4, 4)), core.Input("z", (4,))], [y], ["y"])
+
+
 def pair_spec(value):
     i = core.IVar("i")
     x, z = core.Read("x", (i,)), core.Read("z", (i,))
@@ -527,6 +544,19 @@ class FloatMaximumTest(unittest.TestCase):
         r = compiled(ROW_MAX.replace("START", "1"), row_max_spec())
         self.assertEqual((r.passed, r.cpu, r.claims), (3, "pass", 0))
         self.assertIn("accepted only through a translated claim", r.reason)
+
+    def test_a_maximum_of_an_unrolled_sum_derives(self):
+        # not the spec verbatim: Lemma's normalizer gathers nvcc's unrolled sum first
+        r = compiled(SUM_MAX.replace("VALUE", "fmaxf(s, 0.0f)"), sum_max_spec(lambda s, z: core.Fn("relu", s)))
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+        r = compiled(SUM_MAX.replace("VALUE", "fmaxf(z[r], s)"), sum_max_spec(lambda s, z: fmax(z, s)))
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_an_unrolled_sum_as_the_start_is_a_known_gap(self):
+        # The normalizer gathers written-out terms in a Max's body, not in its start.
+        r = compiled(SUM_MAX.replace("VALUE", "fmaxf(s, z[r])"), sum_max_spec(fmax))
+        self.assertEqual((r.passed, r.cpu, r.claims), (3, "pass", 0))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
 
     def test_maximum_and_addition_are_not_confused(self):
         r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[i])"), pair_spec(core.Add))
