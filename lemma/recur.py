@@ -15,10 +15,6 @@ are taken to agree row for row (`pair`). The candidate's is given the spec's nam
 makes it a tensor both programs have, and its law is two laws: the bases are equal, and
 the steps are equal when both read the same row before. `glue` proves from those, again by
 induction on the row, that the two tensors are equal at every row.
-
-The same matching, without the row induction, names the plain intermediates two
-independently lowered programs share (`align`): the proof can then cut there instead of
-expanding the whole output.
 """
 from __future__ import annotations
 
@@ -208,23 +204,9 @@ ALIGN_BUDGET = 20_000        # node visits per call: a structural guess, not a p
 
 
 def align(spec: Program, cand: Program, taken=(), budget: int = ALIGN_BUDGET) -> dict[str, str]:
-    """Candidate tensor -> the spec tensor it computes, by structure alone.
-
-    Two independently lowered programs name their intermediates differently, and a
-    layout may put the same axes in another order.  This walks both from the outputs
-    the claim already pairs: at a matched pair, reads of inputs match by name, a read
-    of a definition proposes its producer, additions and multiplications try both
-    operand orders, and a reduction matches when its kind, size and body do (under a
-    renaming of its bound variable).  Index expressions are not compared for tensor
-    identity: a layout is exactly a different index of the same tensor.  Then a
-    forward pass proposes any remaining same-shape pair whose bodies have the same
-    fingerprint, reading a matched tensor as one common token, and the backward walk
-    continues from there.
-
-    Every returned pair is only a proposal: the caller states it as an equation and
-    Bend has to prove it.  A wrong proposal costs search, never soundness.  `taken`
-    names tensors already paired elsewhere (the recurrences `pair` matched).
-    """
+    """Candidate tensor -> the spec tensor it computes, matched by structure from the
+    paired outputs. Each pair is only a proposal that Bend must prove. `taken` names
+    tensors already paired as recurrences."""
     taken = set(taken)
     left = [budget]
 

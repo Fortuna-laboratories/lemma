@@ -961,13 +961,8 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True, aligne
     shaped = recur.reshape(spec, cand, pairs)
     pairs.update({mine: theirs for mine, (theirs, _, _) in shaped.items()})
     maps = {theirs: (f, m) for theirs, f, m in shaped.values()}
-    # Tensors the two programs compute that the structural walk can name the same, even
-    # though their lowerings named them differently (`recur.align`). They are common
-    # tensors like a recurrence pair, so `glue` proves each equality and the claim reads
-    # them as one. Only on the optional cuts route, and only when no tensor already
-    # matches by name: then the existing cut points are the ones that were proved to
-    # work, and a speculative extra one could only make that derivation harder. Bend
-    # rejects a wrong equality in any case.
+    # Intermediates matched by structure (`recur.align`) become common tensors, like a
+    # recurrence pair. Only when no tensor matches by name; Bend rejects a wrong match.
     private = {d.name for d in spec.defs} - set(spec.outputs)
     named = any(d.name in private for d in cand.defs)
     if cuts and not named:
@@ -1606,8 +1601,7 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
         named_cuts = any(d.name in private for d in cand.defs)
 
         def alignment():
-            # The structural walk is a guess: pay for it only after the ordinary proof
-            # failed, and only when no tensor already matches by name.
+            # Only after the ordinary proof failed, and only when no tensor matches by name.
             return {} if named_cuts else _alignment(spec, cand)
 
         overlay = prover_overlay.prover_dir()
