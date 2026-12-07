@@ -463,5 +463,102 @@ def half_roll_spec():
     return core.Program([core.Input("x", (32,))], [y], ["y"])
 
 
+# max.f32 over the reals: a one-term `Max`, max[k:1](init=a, b), as the spec writes it.
+PAIR_MAX = """// lemma: launch pick grid 1 block 8
+__global__ void pick(float* y, const float* x, const float* z) {
+    unsigned i = threadIdx.x;
+    y[i] = VALUE;
+}
+"""
+
+ROW_MAX = """// lemma: launch rows grid 1 block 4
+__global__ void rows(float* y, const float* x) {
+    unsigned r = threadIdx.x;
+    float m = x[r * 4];
+    for (int j = START; j < 4; j++) m = fmaxf(m, x[r * 4 + j]);
+    y[r] = m;
+}
+"""
+
+
+def pair_spec(value):
+    i = core.IVar("i")
+    x, z = core.Read("x", (i,)), core.Read("z", (i,))
+    y = core.Def("y", ("i",), (8,), value(x, z))
+    return core.Program([core.Input("x", (8,)), core.Input("z", (8,))], [y], ["y"])
+
+
+def row_max_spec(start=1):
+    r, j = core.IVar("r"), core.IVar("j")
+    body = core.Read("x", (r, core.IBin("+", j, core.IConst(start)) if start else j))
+    y = core.Def("y", ("r",), (4,), core.Max("j", 4 - start, body, core.Read("x", (r, core.IConst(0)))))
+    return core.Program([core.Input("x", (4, 4))], [y], ["y"])
+
+
+def fmax(a, b):
+    return core.Max("k", 1, b, a)
+
+
+class FloatMaximumTest(unittest.TestCase):
+    """`max.f32` (and `max.ftz.f32` under fast math) reads as max(a, b) over the reals,
+    the one-term `Max` with the first operand as the start; against a zero, relu."""
+
+    def test_a_pairwise_maximum_proves(self):
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[i])"), pair_spec(fmax))
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_fast_math_ftz_maximum_proves(self):
+        source = PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[i])")
+        self.assertIn("max.ftz.f32", parity.compile_ptx(source, {"pick": "pick"}, nvrtc_options() + ["--use_fast_math"])[0])
+        r = parity.measure(parity.Case("pick", source, "test", lambda: pair_spec(fmax), True),
+                           (*nvrtc_options(), "--use_fast_math"), 30)
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_a_maximum_against_zero_is_relu(self):
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i] * 3.0f, 0.0f)"),
+                     pair_spec(lambda x, z: core.Fn("relu", core.Mul(x, core.Const(3.0)))))
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_an_unrolled_row_maximum_is_a_known_gap(self):
+        # The chain of one-term maxima nvcc unrolls is max[j:3](init=x[r, 0], x[r, j + 1])
+        # term by term, but Lemma's flat normalizer gathers written-out terms into a
+        # reduction for sums only (normal.gather), so the derived claim is missing; only
+        # the finite translated route checks it, which the parity gate does not count.
+        r = compiled(ROW_MAX.replace("START", "1"), row_max_spec())
+        self.assertEqual((r.passed, r.cpu, r.claims), (3, "pass", 0))
+        self.assertIn("accepted only through a translated claim", r.reason)
+
+    def test_maximum_and_addition_are_not_confused(self):
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[i])"), pair_spec(core.Add))
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+        r = compiled(PAIR_MAX.replace("VALUE", "x[i] + z[i]"), pair_spec(fmax))
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_a_wrong_operand_is_refused(self):
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[(i + 1) % 8])"), pair_spec(fmax))
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], x[i])"), pair_spec(fmax))
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+        r = compiled(ROW_MAX.replace("START", "2"), row_max_spec())       # one term short
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_swapped_operands_are_a_known_false_negative(self):
+        # max is commutative over the reals, but the claim compares the two one-term
+        # maxima as written: fmaxf(z, x) against max[k:1](init=x, z) does not derive.
+        r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(z[i], x[i])"), pair_spec(fmax))
+        self.assertEqual((r.passed, r.cpu), (3, "pass"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_the_bit_exact_word_domain_is_unchanged(self):
+        import bounded
+        import inspect
+        self.assertIn('self.term(".".join((name, *mods, "f32")), *args)', inspect.getsource(bounded.Words.fop))
+
+
 if __name__ == "__main__":
     unittest.main()

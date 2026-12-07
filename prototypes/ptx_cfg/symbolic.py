@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from lemma.core import Add, Const, Mul, Neg, Read, Fn
+from lemma.core import Add, Const, Fn, Max, Mul, Neg, Read
 import ints
 from ints import Poly, Ranges, Unknown, const
 import sem
@@ -39,6 +39,10 @@ class P:            # a predicate: cmp(a, b)
 
 def _f32(bits):
     return float(np.uint32(bits).view(np.float32))
+
+
+# The variable of the one-term `Max` a `max.f32` reads as; its body never mentions it.
+MAX_VAR = "_max"
 
 
 class Terms:
@@ -215,7 +219,21 @@ class Terms:
         if name == "sqrt": return F(Fn("sqrt", e[0]))
         if name == "rcp": return F(Fn("recip", e[0]))
         if name == "rsqrt": return F(Fn("recip", Fn("sqrt", e[0])))
-        if name == "max": raise Unknown(f"max.{ty} (a Max needs the reduction form)")
+        if name == "max":
+            # max(a, b) over the reals, in the form a spec writes it: a `Max` reduction of
+            # one term with the first operand as its start, `max[k:1](init=a, b)`. Kernel.bend
+            # folds it with the Max combiner, b + relu(a - b), which is how Lemma's CUDA
+            # readers write `fmaxf`; the finite route unrolls both into the same max node.
+            # Against a zero it is relu, as there. `.ftz` flushes subnormals, the same real;
+            # `.NaN` and `.xorsign.abs` refuse.
+            if tuple(mods) not in ((), ("ftz",)):
+                raise Unknown(f"max.{'.'.join(mods)}.{ty}")
+            a, b = e
+            if b == Const(0.0):
+                return F(Fn("relu", a))
+            if a == Const(0.0):
+                return F(Fn("relu", b))
+            return F(Max(MAX_VAR, 1, b, a))
         raise Unknown(f"{name}.{ty}")
 
 
