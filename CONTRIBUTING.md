@@ -90,7 +90,8 @@ CI uses display thresholds of 1.5x and 2 s. Performance changes are informationa
      tests/test_autoprove.py tests/test_normal.py tests/test_prove.py \
      tests/test_fold_soundness.py tests/test_recurrence.py \
      tests/test_kernel_recurrence.py tests/test_tiled_prefix.py \
-     tests/test_varying_sums.py tests/test_carried_loop.py -q
+     tests/test_varying_sums.py tests/test_carried_loop.py \
+     tests/test_lower_validation.py -q
    LEMMA_STRICT=1 PYTHONPATH=. pytest tests/false_negatives -q
    ```
 4. Open a PR against `main` on [Fortuna-laboratories/lemma](https://github.com/Fortuna-laboratories/lemma).
