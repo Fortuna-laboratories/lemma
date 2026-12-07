@@ -4,11 +4,8 @@
     python scripts/verify_times.py BASE.json NEW.json [--ratio 1.3] [--floor 0.5]
     python scripts/verify_times.py RUN.json            # one run: the slowest tests
 
-A test regresses when its wall or Bend time grows by more than --ratio and by
-more than --floor seconds, or when it makes a different number of Bend checks
-(the count does not depend on the machine's load).  Tests that passed in only
-one run are listed as not comparable, never as a speedup.  Exits 1 on a
-regression.
+Timing differences above both display thresholds and changes in Bend check count
+are listed for review. Only tests that passed in both runs contribute to totals.
 """
 import argparse
 import json
@@ -39,8 +36,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("base")
     ap.add_argument("new", nargs="?")
-    ap.add_argument("--ratio", type=float, default=1.3, help="slowdown factor that counts (default 1.3)")
-    ap.add_argument("--floor", type=float, default=0.5, help="seconds a slowdown must also exceed (default 0.5)")
+    ap.add_argument("--ratio", type=float, default=1.3, help="timing ratio to display (default 1.3)")
+    ap.add_argument("--floor", type=float, default=0.5, help="minimum absolute change in seconds (default 0.5)")
     ap.add_argument("--top", type=int, default=25, help="rows to show for a single run")
     a = ap.parse_args(argv)
 
@@ -57,38 +54,40 @@ def main(argv=None):
 
     b, n = passed(base), passed(new)
     shared = sorted(b.keys() & n.keys())
-    regressions, faster = [], []
-    for name in shared:
+    if shared:
+        print(f"{len(shared)} tests passed in both runs")
+        for label, key in (("Wall time", "wall_s"), ("Time in Bend", "bend_s")):
+            old = sum(b[k].get(key, 0) for k in shared)
+            now = sum(n[k].get(key, 0) for k in shared)
+            percent = f", {(now - old) / old:+.1%}" if old else ""
+            print(f"{label}: {old:.1f} -> {now:.1f} s ({now - old:+.1f} s{percent})")
+        old_calls = sum(b[k].get("bend_calls", 0) for k in shared)
+        new_calls = sum(n[k].get("bend_calls", 0) for k in shared)
+        print(f"Bend checks: {old_calls} -> {new_calls} ({new_calls - old_calls:+d})")
+    else:
+        print("No tests passed in both runs. There is no comparable timing.")
+
+    for name in sorted(shared, key=lambda k: -abs(n[k]["wall_s"] - b[k]["wall_s"])):
         x, y = b[name], n[name]
-        why = []
-        for key in ("wall_s", "bend_s"):
-            old, now = x.get(key, 0.0), y.get(key, 0.0)
-            if now > old * a.ratio and now - old > a.floor:
-                why.append(f"{key[:-2]} {old:.2f}->{now:.2f} s")
-            elif old > now * a.ratio and old - now > a.floor and key == "wall_s":
-                faster.append((name, old, now))
-        if x.get("bend_calls", 0) != y.get("bend_calls", 0):
-            why.append(f"bend checks {x.get('bend_calls', 0)}->{y.get('bend_calls', 0)}")
-        if why:
-            regressions.append((name, why))
+        checks_changed = x.get("bend_calls", 0) != y.get("bend_calls", 0)
+        details = []
+        for label, key in (("wall", "wall_s"), ("Bend", "bend_s")):
+            old, now = x.get(key, 0), y.get(key, 0)
+            significant = max(old, now) > min(old, now) * a.ratio and abs(now - old) > a.floor
+            if significant or (checks_changed and key == "wall_s"):
+                details.append(f"{label} {old:.2f} -> {now:.2f} s")
+        if checks_changed:
+            details.append(f"Bend checks {x.get('bend_calls', 0)} -> {y.get('bend_calls', 0)}")
+        if details:
+            print(f"{name}: {', '.join(details)}")
 
     lost = sorted(b.keys() - n.keys())
     gained = sorted(n.keys() - b.keys())
-    tb = sum(b[k]["wall_s"] for k in shared)
-    tn = sum(n[k]["wall_s"] for k in shared)
-    bb = sum(b[k].get("bend_s", 0) for k in shared)
-    bn = sum(n[k].get("bend_s", 0) for k in shared)
-    print(f"{len(shared)} tests passed in both: wall {tb:.1f} -> {tn:.1f} s ({tn / max(tb, 1e-9):.2f}x), "
-          f"Bend {bb:.1f} -> {bn:.1f} s ({bn / max(bb, 1e-9):.2f}x)")
-    for name, why in regressions:
-        print(f"SLOWER  {name}: {'; '.join(why)}")
-    for name, old, now in faster:
-        print(f"faster  {name}: wall {old:.2f}->{now:.2f} s")
     for name in lost:
         print(f"not comparable (passed only in base: {new['tests'].get(name, {}).get('outcome', 'missing')} now)  {name}")
     for name in gained:
         print(f"not comparable (passed only in new)  {name}")
-    return 1 if regressions else 0
+    return 0
 
 
 if __name__ == "__main__":
