@@ -195,6 +195,14 @@ def step(ins: Instr, regs: dict, dom, mem):
     name = op[0]
     if ins.guard is not None and name not in ("bra",):
         raise Refused(f"guarded {ins.text}")          # nvcc emits guards on branches only, here
+    if name == "cp" and hasattr(mem, "async_step"):
+        mem.async_step(ins, regs)
+        return
+    if op == ("cvt", "rn", "bf16x2", "f32") and hasattr(dom, "term"):
+        # PTX puts the last source in the low half.
+        regs[a[0]] = tuple(dom.cvt("bf16", "f32", operand(x, regs, dom, "f32"), ("rn",))
+                           for x in reversed(a[1:]))
+        return
     if any(isinstance(arg, Vector) for arg in a):
         if name == "mov" and hasattr(dom, "vector_mov"):
             dom.vector_mov(ins, regs)
@@ -219,8 +227,13 @@ def step(ins: Instr, regs: dict, dom, mem):
     if name == "ld":
         space = op[1]
         if space == "param":
+            if isinstance(a[1], Mem) and hasattr(mem, "param_load"):
+                regs[a[0]] = mem.param_load(a[1], WIDTH[_ty(op)] // 8)
+                return
             if not isinstance(a[1], Mem) or a[1].offset:
                 raise Refused(f"parameter access {ins}")
+            if hasattr(mem, "k") and a[1].base in mem.k.aggregates:
+                raise Refused("aggregate load requires a bounded launch ABI")
             regs[a[0]] = mem.param(a[1].base)
             return
         if _ty(op) not in getattr(mem, "scalar_types", ("b32", "f32", "s32", "u32")):
@@ -271,3 +284,47 @@ def step(ins: Instr, regs: dict, dom, mem):
             t = {"s32": "s64", "u32": "u64"}[ty]
         srcs.append(operand(x, regs, dom, t))
     regs[a[0]] = dom.iop(name, ty, srcs, mods)
+
+
+def ldmatrix_x4(lanes, dst, rows):
+    """rows[lane] is the aligned 16-byte row supplied by that address lane."""
+    if len(lanes) != 32 or len(rows) != 32 or any(len(row) != 8 for row in rows):
+        raise Refused("incomplete ldmatrix warp")
+    for lane, regs in enumerate(lanes):
+        col = 2 * (lane % 4)
+        for matrix, reg in enumerate(dst.regs):
+            regs[reg] = tuple(rows[8 * matrix + lane // 4][col:col + 2])
+
+
+def mma_bf16(ins, lanes, product):
+    """Decode A[16,16], transposed B[8,16], and C[16,8], then scatter D.
+
+    product implements D[m,n] = MMA16(A[m,:], B[:,n], C[m,n]) for a
+    common PTX-permitted accumulation contract. All sources precede writes.
+    """
+    if len(lanes) != 32:
+        raise Refused("incomplete MMA warp")
+    dst, a, b, c = (v.regs for v in ins.args)
+    rows = [[None] * 16 for _ in range(16)]
+    columns = [[None] * 16 for _ in range(8)]
+    acc = [[None] * 8 for _ in range(16)]
+    for lane, regs in enumerate(lanes):
+        group, thread = divmod(lane, 4)
+        for i, reg in enumerate(a + b):
+            pair = regs[reg]
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise Refused("unpacked MMA operand")
+            if i < 4:
+                vector = rows[group + 8 * (i % 2)]
+                k = thread * 2 + 8 * (i // 2)
+            else:
+                vector = columns[group]
+                k = thread * 2 + 8 * (i - 4)
+            vector[k:k + 2] = pair
+        for i, reg in enumerate(c):
+            acc[group + 8 * (i // 2)][thread * 2 + i % 2] = regs[reg]
+    result = product(rows, columns, acc)
+    for lane, regs in enumerate(lanes):
+        group, thread = divmod(lane, 4)
+        for i, reg in enumerate(dst):
+            regs[reg] = result[group + 8 * (i // 2)][thread * 2 + i % 2]

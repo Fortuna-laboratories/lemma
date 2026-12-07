@@ -58,6 +58,11 @@ class Kernel:
     shared_align: dict[str, int] = field(default_factory=dict)
     reg_types: dict[str, str] = field(default_factory=dict)
     ptr_align: dict[str, int] = field(default_factory=dict)
+    version: str | None = None
+    target: str | None = None
+    aggregates: dict[str, tuple[int, int]] = field(default_factory=dict)  # bytes, alignment
+    extern_shared: dict[str, int] = field(default_factory=dict)  # symbol -> alignment
+    minnctapersm: int | None = None
 
     def check_block(self, block):
         if not 1 <= len(block) <= 3 or min(block) < 1:
@@ -67,8 +72,9 @@ class Kernel:
 
 
 _ENTRY = re.compile(r"\.entry\s+(\w+)\s*\(([^()]*)\)\s*"
-                    r"(?:\.maxntid\s+(\d+(?:\s*,\s*\d+){0,2})\s*)?\{(.*)\}\s*\Z", re.S)
-_PRELUDE = re.compile(r"\s*(?:\.version\s+\d+\.\d+\s+\.target\s+sm_\w+\s+\.address_size\s+64\s+)?"
+                    r"(?:\.maxntid\s+(\d+(?:\s*,\s*\d+){0,2})\s*)?(?:\.minnctapersm\s+([1-9]\d*)\s*)?\{(.*)\}\s*\Z", re.S)
+_PRELUDE = re.compile(r"\s*(?:\.version\s+(?P<version>\d+\.\d+)\s+\.target\s+(?P<target>sm_\w+)\s+\.address_size\s+64\s+)?"
+                      r"(?:\.extern\s+\.shared\s+\.align\s+(?P<align>\d+)\s+\.b8\s+(?P<extern>\w+)\[\];\s*)?"
                       r"(?:\.visible\s+)?")
 _PARAM = re.compile(r"\.param\s+\.(\w+)(?:\s+(\.ptr))?(?:\s+\.align\s+(\d+))?\s+(\w+)")
 _SHARED = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.b8\s+(\w+)\[(\d+)\]")
@@ -108,13 +114,23 @@ def read(text: str) -> Kernel:
     entry = _ENTRY.search(text)
     if len(re.findall(r"\.entry\b", text)) != 1 or not entry:
         raise Unreadable("expected one supported .entry")
-    if not _PRELUDE.fullmatch(text[:entry.start()]):
+    header = _PRELUDE.fullmatch(text[:entry.start()])
+    if not header:
         raise Unreadable("unsupported module header")
-    name, params, maxntid, body = entry.groups()
+    name, params, maxntid, minncta, body = entry.groups()
     kernel = Kernel(name, [], {}, {}, "")
+    kernel.version, kernel.target = header["version"], header["target"]
+    if header["extern"]:
+        kernel.extern_shared[header["extern"]] = _alignment(header["align"])
+    kernel.minnctapersm = int(minncta) if minncta else None
     if maxntid:
         kernel.maxntid = tuple(map(int, maxntid.split(",")))
     for decl in params.split(",") if params.strip() else ():
+        agg = re.fullmatch(r"\.param\s+\.align\s+(\d+)\s+\.b8\s+(\w+)\[([1-9]\d*)\]", decl.strip())
+        if agg:
+            kernel.aggregates[agg[2]] = int(agg[3]), _alignment(agg[1])
+            kernel.params.append((agg[2], "b8[]"))
+            continue
         m = _PARAM.fullmatch(decl.strip())
         if not m:
             raise Unreadable(f"parameter {decl.strip()}")
@@ -123,6 +139,8 @@ def read(text: str) -> Kernel:
         kernel.params.append((param, ty))
         if ptr:
             kernel.ptr_align[param] = alignment
+    if len(dict(kernel.params)) != len(kernel.params):
+        raise Unreadable("duplicate parameter")
     # nvcc puts individual inline-asm instructions in private scopes. Unwrap only
     # a single instruction without declarations, nested scopes or labels.
     body = re.sub(r"(?m)^[ \t]*\{\s*([a-z][\w.]*[ \t]+[^{};:\n]+;)\s*\}[ \t]*$", r"\1", body)
@@ -159,7 +177,7 @@ def read(text: str) -> Kernel:
             m = _SHARED.fullmatch(stmt)
             if not m:
                 raise Unreadable(stmt)
-            if m[2] in kernel.shared:
+            if m[2] in kernel.shared or m[2] in kernel.extern_shared:
                 raise Unreadable(stmt)
             kernel.shared[m[2]] = int(m[3])
             kernel.shared_align[m[2]] = _alignment(m[1])
