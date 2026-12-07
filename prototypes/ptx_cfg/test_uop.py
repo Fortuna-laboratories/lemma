@@ -107,6 +107,16 @@ class LoweringTest(unittest.TestCase):
                             Bits(), None)
 
 
+class WordDomainTest(unittest.TestCase):
+    def test_the_bit_exact_word_domain_refuses_the_new_float_forms(self):
+        from bounded import Words
+        for spelling, arity in (("setp.gt.ftz.f32", 2), ("setp.leu.f32", 2), ("cvt.rn.f16.f32", 1),
+                                ("cvt.f32.f16", 1), ("mul.f16", 2), ("add.f64", 2)):
+            with self.subTest(spelling=spelling), self.assertRaises(Refused):
+                sem.execute(decode(spelling, "%d", *("%a", "%b")[:arity]),
+                            {"%a": 0x3F800000, "%b": 0x40000000}, Words(), None)
+
+
 class RealReadingTest(unittest.TestCase):
     """The symbolic domain reads every floating type and modifier as the real operation."""
 

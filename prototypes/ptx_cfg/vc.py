@@ -400,13 +400,18 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # The threads that take each path are computed exactly, over the whole launch. A path
     # no thread takes is dropped; a path some threads take is split into boxes of threads
     # whose union is exactly those threads, and its accesses and stores range over them.
-    grid_env = _thread_grid(thread_vars)
+    grid_env = None                    # every thread's indices, built for the first condition
     pre = None
     for path in symbolic.explore(kernel, kernel.entry, {}, set(heads), mem):
-        mask = _taken(path.conds, grid_env, tshape)
-        if not mask.any():
-            continue
-        if mask.all():
+        mask = None                     # None: every thread takes the path
+        if path.conds:
+            grid_env = grid_env if grid_env is not None else _thread_grid(thread_vars)
+            mask = _taken(path.conds, grid_env, tshape)
+            if not mask.any():
+                continue
+            if mask.all():
+                mask = None
+        if mask is None:
             for buf, e, size in path.bounds:
                 symbolic.in_bounds(R, buf, e, size)
         else:

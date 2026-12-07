@@ -11,6 +11,7 @@ import ptx
 import sem
 from wordproof import Replay
 from sem import Bits, Refused
+from uop import UNORDERED
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,15 @@ class Words(Bits):
                 return self.term("masked-byte", word, mask)
         raise Refused(f"symbolic operand of {name}.{ty}")
 
+    # The word laws know ordered comparisons and binary32/bf16 values only: refuse the
+    # flush-to-zero and unordered comparisons and the half/double conversions that the
+    # concrete runner (Bits) computes, rather than record them under another law's name.
+    def setp_flags(self, cmp, ty, a, b, flags):
+        raise Refused(f"setp.{cmp}.{'.'.join(flags)}.{ty} in the word domain")
+
     def setp(self, cmp, ty, a, b):
+        if cmp in UNORDERED:
+            raise Refused(f"unordered comparison setp.{cmp}.{ty} in the word domain")
         if isinstance(a, int) and isinstance(b, int):
             return self.proofs.word(("setp", cmp, ty), (a, b), super().setp(cmp, ty, a, b))
         if isinstance(a, Term):
@@ -81,6 +90,8 @@ class Words(Bits):
         return self.term(".".join((name, *mods, "f32")), *args)
 
     def cvt(self, to, frm, a, mods=()):
+        if {to, frm} & {"f16", "f64"}:
+            raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the word domain")
         if "bf16" in (to, frm):
             if not isinstance(a, (int, Term)):
                 raise Refused(f"packed value or address in cvt.{to}.{frm}")
