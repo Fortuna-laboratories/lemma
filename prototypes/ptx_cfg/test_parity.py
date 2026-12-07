@@ -560,5 +560,135 @@ class FloatMaximumTest(unittest.TestCase):
         self.assertIn('self.term(".".join((name, *mods, "f32")), *args)', inspect.getsource(bounded.Words.fop))
 
 
+# A scratch buffer between two launches on different grids: `parts` (4 blocks of 8) writes
+# `part`, which the spec does not name; `total` (1 block of 4) reads it.
+SCRATCH = """// lemma: shape part 4 8
+// lemma: launch parts grid 4 block 8
+__global__ void parts(float* part, const float* x) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    WRITE
+}
+// lemma: launch total grid 1 block 4
+__global__ void total(float* y, const float* part) {
+    unsigned r = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < 8; j++) s += part[READ];
+    y[r] = s;
+}
+"""
+
+
+def scratch(write="part[i] = x[i] * 3.0f;", read="r * 8 + j", order=("parts", "total"), extra=""):
+    source = SCRATCH.replace("WRITE", write).replace("READ", read)
+    lines = {name: f"// lemma: launch {name} grid {g} block {b}" for name, g, b in (("parts", 4, 8), ("total", 1, 4))}
+    source = source.replace(lines["parts"], "PARTS").replace(lines["total"], "TOTAL")
+    head = "\n".join(lines[n] for n in order)
+    return head + "\n" + source.replace("PARTS\n", "").replace("TOTAL\n", "") + extra
+
+
+def scratch_spec():
+    r, j = core.IVar("r"), core.IVar("j")
+    y = core.Def("y", ("r",), (4,), core.Sum("j", 8, core.Mul(core.Read("x", (r, j)), core.Const(3.0))))
+    return core.Program([core.Input("x", (4, 8))], [y], ["y"])
+
+
+# The writer takes its thread number apart into digits; the reader's element solves them.
+DIGITS = """// lemma: shape part 2 4 4
+// lemma: launch parts grid 4 block 8
+__global__ void parts(float* part, const float* x) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned sample = i / 16;
+    unsigned hidden = (i / 4) % 4;
+    unsigned c = i % 4;
+    part[(sample * 4 + hidden) * 4 + c] = x[sample * 16 + hidden * 4 + c] * 3.0f;
+}
+// lemma: launch total grid 1 block 8
+__global__ void total(float* y, const float* part) {
+    unsigned r = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < 4; j++) s += part[r * 4 + j];
+    y[r] = s;
+}
+"""
+
+
+def digits_spec():
+    r, j = core.IVar("r"), core.IVar("j")
+    y = core.Def("y", ("r",), (8,), core.Sum("j", 4, core.Mul(core.Read("x", (r, j)), core.Const(3.0))))
+    return core.Program([core.Input("x", (8, 4))], [y], ["y"])
+
+
+class ScratchBufferTest(unittest.TestCase):
+    """A buffer outside the spec that one launch writes and a later launch reads: the
+    reader's claims carry the writer's stores, element by element, from its one writer."""
+
+    def test_scratch_contents_prove_across_grids(self):
+        r = compiled(scratch(), scratch_spec())
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+        r = compiled(DIGITS, digits_spec())        # writer digits rejoined in the reader's claim
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_an_unwritten_element_is_refused(self):
+        r = compiled(scratch(write="if (i < 31) part[i] = x[i] * 3.0f;"), scratch_spec())
+        self.assertEqual((r.passed, r.cpu, r.kind), (3, "fail", "Scratch buffers between launches"))
+        self.assertIn("an unwritten element or a wrong writer", r.reason)
+
+    def test_a_duplicate_writer_is_refused(self):
+        r = compiled(scratch(write="part[i % 16] = x[i] * 3.0f;"), scratch_spec())
+        self.assertEqual((r.passed, r.kind), (3, "Scratch buffers between launches"))
+        self.assertIn("launch 1 of 2", r.reason)
+        self.assertIn("stored by more than one thread (duplicate writers)", r.reason)
+
+    def test_a_wrong_read_index_is_refused(self):
+        r = compiled(scratch(read="r * 8 + j / 2"), scratch_spec())       # written, but the wrong elements
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_a_read_before_the_writer_launch_is_refused(self):
+        r = compiled(scratch(order=("total", "parts")), scratch_spec())
+        self.assertEqual((r.passed, r.cpu, r.kind), (3, "fail", "Scratch buffers between launches"))
+        self.assertIn("launch 1 of 2", r.reason)
+        self.assertIn("read before it is written", r.reason)
+
+    def test_a_second_writer_launch_is_refused(self):
+        extra = """// lemma: launch again grid 4 block 8
+__global__ void again(float* part, const float* x) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    part[i] = x[i];
+}
+"""
+        source = scratch(extra=extra)
+        r = compiled(source, scratch_spec())
+        self.assertEqual((r.passed, r.kind), (3, "Scratch buffers between launches"))
+        self.assertIn("launch 3 of 3", r.reason)
+        self.assertIn("stored by a second launch", r.reason)
+
+    def test_a_scratch_buffer_never_read_is_refused(self):
+        # the result left in a scratch buffer: nothing proves what it holds
+        source = scratch(order=("parts",)).replace(SCRATCH[SCRATCH.index("__global__ void total"):], "")
+        source = source.replace("// lemma: shape part 4 8", "// lemma: shape part 4 8\n// lemma: launch fill grid 1 block 4")
+        source += """__global__ void fill(float* y, const float* x) {
+    unsigned r = threadIdx.x;
+    float s = 0.0f;
+    for (int j = 0; j < 8; j++) s += x[r * 8 + j] * 3.0f;
+    y[r] = s;
+}
+"""
+        r = compiled(source, scratch_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("scratch buffer part is written but no later launch reads it", r.reason)
+
+    def test_a_spec_tensor_is_never_scratch(self):
+        import vc
+        from ints import Unknown
+        source = scratch()
+        text = nvrtc_ptx(source)
+        kernels = {k.name: k for k in parity.ptx.read_module(text).values()}
+        parts = next(k for n, k in kernels.items() if "parts" in n)
+        with self.assertRaisesRegex(Unknown, "scratch buffer y is a spec tensor"):
+            vc.verify_launches(scratch_spec(), [(parts, (4,), (8,), {p: b for (p, _), b in zip(parts.params, ("y", "x"))})],
+                               scratch={"y": (4,)})
+
+
 if __name__ == "__main__":
     unittest.main()

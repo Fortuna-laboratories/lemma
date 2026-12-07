@@ -111,6 +111,7 @@ class Launch:
     block: int
     args: dict             # PTX parameter -> tensor name or scalar value
     types: dict            # tensor name -> CUDA element type
+    scratch: dict = field(default_factory=dict)   # scratch buffer (not in the spec) -> shape
 
 
 # Launches beyond this many in one source are not proved or replayed (a budget, reported
@@ -132,8 +133,13 @@ def bind(source, kernels, symbols, declarations, spec):
     With `// lemma: launch` lines: those launches, parameters bound to buffers by name and
     to sizes by `// lemma: size`. Without: the legacy form, one kernel per tensor named
     after it, in source order, 256 threads per block and `if (i >= N) return;` bounding
-    the tensor's N elements; its `out` parameter is that tensor."""
+    the tensor's N elements; its `out` parameter is that tensor.
+
+    A pointer to a buffer the spec does not name is a scratch buffer when a `// lemma:
+    shape` line declares it (Lemma's launcher allocates it at that shape); a spec name
+    is always the spec's tensor, whatever shape line it also has."""
     sizes = {n: spec.shape_of(buf)[int(axis)] for n, buf, axis in clang._SIZE.findall(source)}
+    declared = {m[1]: m[2].split() for m in clang._SHAPE.finditer(source)}
     if clang._UPDATE.search(source):
         raise ParityError("in-place update binding required")
     entry_of = {name: entry for entry, name in symbols.items()}
@@ -156,7 +162,7 @@ def bind(source, kernels, symbols, declarations, spec):
         if name not in declarations or name not in entry_of or entry_of[name] not in kernels:
             raise ParityError(f"no PTX entry for the launch of {name}")
         kernel = kernels[entry_of[name]]
-        args, types = {}, {}
+        args, types, scratch = {}, {}, {}
         for (param, ty), decl in zip(kernel.params, declarations[name].split(","), strict=True):
             m = re.search(r"(\w+)\s*$", decl)
             if not m:
@@ -168,7 +174,9 @@ def bind(source, kernels, symbols, declarations, spec):
                 if legacy and buf == "out":
                     buf = name
                 if not spec.input(buf) and not spec.get(buf):
-                    raise ParityError(f"buffer {buf} is neither a spec input nor a spec definition")
+                    if buf not in declared:
+                        raise ParityError(f"buffer {buf} is neither a spec input nor a spec definition")
+                    scratch[buf] = tuple(clang.size_value(v, sizes, f"shape of {buf}") for v in declared[buf])
                 args[param] = buf
                 elem = " ".join(re.sub(r"\b(?:const|__restrict__)\b|\*", "", decl[:m.start()]).split())
                 if types.setdefault(buf, elem) != elem:
@@ -177,7 +185,7 @@ def bind(source, kernels, symbols, declarations, spec):
                 args[param] = sizes[buf]
             else:
                 raise ParityError(f"no concrete value for scalar {buf} ({ty})")
-        out.append(Launch(entry_of[name], grid, block, args, types))
+        out.append(Launch(entry_of[name], grid, block, args, types, scratch))
     return out
 
 
@@ -199,10 +207,12 @@ def check_bend(kernels, spec, launches, timeout):
         if (ty, index) not in (("float", False), ("int", True)):
             raise ParityError(f"VC memory has no typed tensor contract for {buf} ({ty})")
     reports = vc.verify_launches(spec, [(kernels[l.entry], (l.grid,), (l.block,), l.args) for l in launches],
-                                 timeout=timeout, types=types)
+                                 timeout=timeout, types=types, scratch=scratch_shapes(launches))
     claims = 0
     for report in reports:
-        if not report.result or not report.stores:
+        # a launch that writes only scratch buffers has no claim of its own: what it
+        # stores is proved in the claims of the launches that read it
+        if (not report.result or not report.stores) and not report.scratch:
             raise ParityError("VC returned no store claims")
         for name, result, _, _ in report.result:
             if not result.ok:
@@ -213,7 +223,18 @@ def check_bend(kernels, spec, launches, timeout):
             if not ok:
                 raise ParityError(f"failed integer check: {name}")
         claims += len(report.result)
+    if not claims:
+        raise ParityError("VC returned no store claims")
     return claims
+
+
+def scratch_shapes(launches):
+    shapes = {}
+    for launch in launches:
+        for buf, shape in launch.scratch.items():
+            if shapes.setdefault(buf, shape) != shape:
+                raise ParityError(f"scratch buffer {buf} has two shapes")
+    return shapes
 
 
 def replay(kernels, spec, launches):
@@ -249,10 +270,11 @@ def replay(kernels, spec, launches):
     expected = dict(data)
     for d in spec.defs:
         expected[d.name] = core.evaluate(d, expected)
+    scratch = scratch_shapes(launches)
     for name, ty in types.items():
         if not spec.input(name):
             # every buffer a launch writes starts as NaN: an unwritten element shows
-            data[name] = np.full(spec.shape_of(name), np.nan, np.float32)
+            data[name] = np.full(scratch[name] if name in scratch else spec.shape_of(name), np.nan, np.float32)
         if ty == "__nv_bfloat16":
             data[name] = (data[name].view(np.uint32) >> 16).astype(np.uint16)
         else:
@@ -340,6 +362,7 @@ def score_module(case, kernels, symbols, decls, timeout, r):
 
 def proof_category(reason):
     for fragment, category in (
+        ("scratch buffer", "Scratch buffers between launches"),
         ("beyond the flat gate's budget", "Claim size budget"),
         ("data-dependent condition", "Data-dependent branch"),
         ("loaded index data", "Data-dependent index elements"),

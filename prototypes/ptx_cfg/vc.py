@@ -50,6 +50,8 @@ class Report:
     float_vcs: list = field(default_factory=list)     # (name, vars, shape, from the PTX, wanted)
     stores: list = field(default_factory=list)        # (buffer, Poly element, var ranges, site)
     result: object = None
+    scratch: dict = field(default_factory=dict)       # scratch buffer this launch wrote -> _Scratch
+    scratch_reads: list = field(default_factory=list) # (buffer, element, site, sigma) it read
 
 
 def verify_one_barrier(kernel, *, grid_x, block_x, make_mem):
@@ -351,32 +353,63 @@ def stage_spec(spec: Program, outs, held) -> Program:
     return Program(inputs, defs, list(outs))
 
 
-def verify_launches(spec: Program, launches, *, timeout=600, types=None):
+def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch=None):
     """An ordered sequence of launches, each `(kernel, grid, block, names)`, against one
     spec. Launch k is verified against `stage_spec`: it may read the spec's inputs and the
     buffers launches before it wrote (each proved to hold its spec definition in full),
     and must write each other buffer it is passed, exactly once per element. A buffer is
     written by one launch only; every spec output must be written. By composition the
-    outputs then hold the spec's values."""
+    outputs then hold the spec's values.
+
+    `scratch` names temporary buffers outside the spec, with their shapes. The one launch
+    that writes a scratch buffer proves nothing about it by itself: what it stores, each
+    element by at most one thread, is carried as derived contents (`_Scratch`). A later
+    launch, on any grid, reads at element j the value the thread that stored j stored,
+    and its own claims then cover that computation; every element it reads is checked,
+    thread by thread, to have that one writer. A scratch buffer is never a spec tensor, is
+    read only after its writer launch, is written by one launch, and must be read by a
+    later launch: written and never read, its contents would leave the module unproved."""
+    scratch = dict(scratch or {})
+    spec_names = {i.name for i in spec.inputs} | {d.name for d in spec.defs} | set(spec.outputs)
+    for name in scratch:
+        if name in spec_names:
+            raise Unknown(f"scratch buffer {name} is a spec tensor: its contents must be proved, not carried")
     held = [i.name for i in spec.inputs]
+    written, read = {}, set()          # scratch buffer -> contents; scratch buffers some launch read
     reports = []
     for kernel, grid, block, names in launches:
         bufs = list(dict.fromkeys(b for b in names.values() if isinstance(b, str)))
-        outs = [b for b in bufs if b not in held]
-        if not outs:
+        s_in = {b: written[b] for b in bufs if b in written}
+        s_out = {b: scratch[b] for b in bufs if b in scratch and b not in written}
+        outs = [b for b in bufs if b not in held and b not in scratch]
+        if not outs and not s_out and not s_in:
             raise Unknown(f"launch of {kernel.name} writes no buffer")
+        # tensors the scratch contents read (earlier launches' proved buffers) are inputs here too
+        carried = set()
+        for contents in s_in.values():
+            for site in contents.sites:
+                core.map_reads(site.value, lambda r: carried.add(r.tensor) or r, lambda r: r)
         try:
-            stage = stage_spec(spec, outs, [h for h in held if h in bufs])
-            reports.append(verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout,
-                                  types=types))
+            stage = stage_spec(spec, outs, [h for h in held if h in bufs or h in carried])
+            rep = verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout,
+                         types=types, scratch_in=s_in, scratch_out=s_out)
         except Unknown as exc:
             if len(launches) == 1:
                 raise
             raise Unknown(f"launch {len(reports) + 1} of {len(launches)} ({kernel.name}): {exc}") from exc
+        if not outs and not s_out:
+            raise Unknown(f"launch of {kernel.name} writes no buffer")
+        reports.append(rep)
         held.extend(outs)
+        written.update(rep.scratch)
+        read |= {g[0] for g in rep.scratch_reads}
     missing = [o for o in spec.outputs if o not in held]
     if missing:
         raise Unknown(f"no launch writes {', '.join(missing)}")
+    unread = [b for b in written if b not in read]
+    if unread:
+        raise Unknown(f"scratch buffer {', '.join(unread)} is written but no later launch reads it "
+                      "(its contents would leave the module unproved)")
     return reports
 
 
@@ -573,9 +606,246 @@ def _check_derived(taken, derived, env, thread_vars, shapes, R, rep):
                               f"stored in phase {d.phase} (an uninitialized read or a wrong writer)")
 
 
-def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None):
+def _index_vars(e) -> set:
+    """Every index variable `e` mentions, in reads, selects and reduction sizes, less the
+    variables its reductions bind."""
+    out = set()
+
+    def look(x):
+        if isinstance(x, IVar):
+            out.add(x.name)
+        elif isinstance(x, IBin):
+            look(x.a); look(x.b)
+        elif isinstance(x, core.IRead):
+            for i in x.idx:
+                look(i)
+        return x
+
+    bound = set()
+
+    def walk(x):
+        if isinstance(x, core.Reduction):
+            bound.add(x.var)
+        for f in getattr(x, "__dataclass_fields__", ()):
+            y = getattr(x, f)
+            for z in (y if isinstance(y, tuple) else (y,)):
+                if isinstance(z, core.IExpr):
+                    look(z)
+                elif hasattr(z, "__dataclass_fields__"):
+                    walk(z)
+        return x
+
+    walk(e)
+    return out - bound
+
+
+def _one_atom(p: Poly):
+    """The atom when `p` is exactly one atom with coefficient 1, else None."""
+    if len(p.terms) == 1 and p.terms[0][1] == 1 and len(p.terms[0][0]) == 1:
+        return p.terms[0][0][0]
+    return None
+
+
+def _rejoin(p: Poly, R) -> Poly:
+    """`p` with a number taken apart into digits put back together, by identities of
+    floor division and remainder over the naturals (every atom's argument is one):
+
+        (Q % M) % b = Q % b                    for b dividing M
+        (Q // a) // b = Q // (a * b)
+        (M / b) * (Q // M) + (Q % M) // b = Q // b     for b dividing M (b = 1: Q)
+
+    A writer that numbers its threads `bx * 8 + tx` and a reader that solves them as
+    digits of the element it reads meet in such sums. `_Scratch.carry` checks every
+    rewrite by evaluation over the reading launch."""
+    out = const(0)
+    for mono, c in p.terms:
+        t = const(c)
+        for a in mono:
+            if a.kind == "var":
+                t = t * var(a.name)
+                continue
+            arg = _rejoin(a.arg, R)
+            inner = _one_atom(arg)
+            if inner is not None and a.kind == "mod" and inner.kind == "mod" and inner.c % a.c == 0:
+                t = t * ints.mod(inner.arg, a.c, R)
+            elif inner is not None and a.kind == "div" and inner.kind == "div":
+                t = t * ints.div(inner.arg, inner.c * a.c, R)
+            else:
+                t = t * (ints.div(arg, a.c, R) if a.kind == "div" else ints.mod(arg, a.c, R))
+        out = out + t
+    while True:
+        d = out.d()
+        for mono, k in d.items():
+            if len(mono) != 1 or mono[0].kind == "var":
+                continue
+            a = mono[0]
+            if a.kind == "mod":                       # (Q % M) // 1
+                rem, b = a, 1
+            elif a.kind == "div" and _one_atom(a.arg) is not None and _one_atom(a.arg).kind == "mod":
+                rem, b = _one_atom(a.arg), a.c
+            else:
+                continue
+            if rem.c % b:
+                continue
+            quo = (ints.Atom("div", arg=rem.arg, c=rem.c),)
+            if d.get(quo, 0) != k * (rem.c // b):
+                continue
+            out = out - Poly.of({mono: k, quo: k * (rem.c // b)}) + const(k) * ints.div(rem.arg, b, R)
+            break
+        else:
+            return out
+
+
+class _Scratch:
+    """What a scratch buffer holds after the one launch that writes it: at element j, the
+    value the one thread that stored j stored, read through that thread's variables solved
+    from j. The values are over the writer's thread variables and ranges (`R`); a reading
+    launch substitutes the solved variables into them under its own ranges."""
+
+    def __init__(self, buf, size, sites, thread_vars, R, launch):
+        self.buf, self.size, self.sites, self.thread_vars, self.R = buf, size, sites, thread_vars, R
+        self.launch = launch
+        self.vars = tuple(v for v, _ in thread_vars)
+        self.count = np.zeros(size, np.int64)
+        self.owner = np.full(size, -1, np.int64)
+        self.reader = None          # the reading launch's thread grid, set by verify: (env, shape)
+
+    def solve(self, k, f, R):
+        """The writer's thread variables, as polynomials over the reader's, with element
+        e(sigma) = f: a mixed-radix reading of site k's element (`_invert`, over all of
+        the writer's thread variables). A heuristic: `_check_scratch_reads` checks it."""
+        site = self.sites[k]
+        sigma = _invert(site.e, f, self.vars, R)
+        if set(sigma) != set(self.vars):
+            raise Unknown(f"scratch buffer {self.buf}: element {site.e} does not name every writer thread "
+                          f"variable {self.vars}")
+        return sigma
+
+    def carry(self, value, sigma, R):
+        """The writer's value with its thread variables replaced, all at once, by `sigma`
+        (over the reader's variables), each index in normal form under the reader's ranges
+        with its digits rejoined. Each rejoined index is checked equal to the substituted
+        one at every thread of the reading launch."""
+        def index(x):
+            p = _sub_poly(ints.from_iexpr(x, self.R), sigma, R)
+            q = _rejoin(p, R)
+            if q != p:
+                if self.reader is None:
+                    raise Unknown(f"scratch buffer {self.buf}: no reading grid to check {p} = {q} on")
+                env, shape = self.reader
+                if not np.array_equal(_eval_poly(p, env, shape), _eval_poly(q, env, shape)):
+                    raise Unknown(f"scratch buffer {self.buf}: rejoining digits changed {p} into {q}")
+            return ints.to_iexpr(q)
+        return core.map_index(value, index)
+
+    def at(self, f: Poly, R):
+        found = []
+        for k in range(len(self.sites)):
+            try:
+                found.append((k, self.solve(k, f, R)))
+            except Unknown:
+                continue
+        if len(found) > 1 and self.reader is not None:
+            # several sites solve symbolically: keep the one that owns the elements read
+            env, shape = self.reader
+            try:
+                fv = _eval_poly(f, env, shape).reshape(-1)
+                fv = fv[(fv >= 0) & (fv < self.size)]
+                owners = set(self.owner[fv].tolist())
+                found = [(k, sg) for k, sg in found if owners == {k}]
+            except Unknown:
+                pass
+        if len(found) != 1:
+            raise Unknown(f"a read of scratch buffer {self.buf} at {f}: {len(found)} store sites of launch "
+                          f"{self.launch} could have written it (one is needed)")
+        k, sigma = found[0]
+        value = self.carry(self.sites[k].value, sigma, R)
+        free = _index_vars(value) - set(R.r)
+        if free:
+            raise Unknown(f"scratch buffer {self.buf}: the value read at {f} still names {sorted(free)}")
+        return value, k, sigma
+
+
+def _collect_scratch(taken, outs, shapes, thread_vars, R, name):
+    """The scratch buffers this launch writes: each store site, the threads that execute
+    it, and how often each element is stored. Every element at most once."""
+    tshape = tuple(n for _, n in thread_vars)
+    env = _thread_grid(thread_vars)
+    every = np.ones(tshape, bool)
+    out = {}
+    for buf in outs:
+        size = int(np.prod(shapes[buf]))
+        sites = []
+        for path, mask in taken:
+            mask = every if mask is None else mask
+            for sp, b, e, val in path.stores:
+                if b != buf or sp != "global":
+                    continue
+                if R.data_atoms(e) or any(v in R.data for v in _index_vars(val.e)):
+                    raise Unknown(f"scratch buffer {buf}: a stored value or element depends on loaded index data")
+                for site in sites:
+                    if site.e == e and site.value == val.e:
+                        site.mask = site.mask | mask
+                        break
+                else:
+                    sites.append(_Site(e, val.e, mask.copy()))
+        if not sites:
+            continue
+        contents = _Scratch(buf, size, sites, thread_vars, R, name)
+        for k, site in enumerate(sites):
+            el = _eval_poly(site.e, env, tshape)[site.mask]
+            if el.size and (el.min() < 0 or el.max() >= size):
+                raise Unknown(f"scratch buffer {buf}: a store outside [0, {size})")
+            np.add.at(contents.count, el, 1)
+            contents.owner[el] = k
+        if (contents.count > 1).any():
+            raise Unknown(f"scratch buffer {buf}: {int((contents.count > 1).sum())} elements are stored by more "
+                          "than one thread (duplicate writers)")
+        out[buf] = contents
+    return out
+
+
+def _check_scratch_reads(taken, scratch_in, thread_vars, shapes, rep):
+    """Each scratch read, at every thread that takes its path: the element is in the
+    buffer, the solved writer is a thread of the writer's launch that executes the solved
+    store site, that site stores exactly this element there, and nothing else stores it."""
+    tshape = tuple(n for _, n in thread_vars)
+    env = _thread_grid(thread_vars)
+    every = np.ones(tshape, bool)
+    for path, mask in taken:
+        mask = every if mask is None else mask
+        for buf, f, k, sigma in path.gathers:
+            d = scratch_in[buf]
+            site = d.sites[k]
+            fv = _eval_poly(f, env, tshape)[mask]
+            ok = not fv.size or (fv.min() >= 0 and fv.max() < d.size)
+            writer = {}
+            for v, n in d.thread_vars:
+                w = _eval_poly(sigma[v], env, tshape)[mask]
+                ok = ok and (not w.size or (w.min() >= 0 and w.max() < n))
+                writer[v] = w
+            if ok and fv.size:
+                at = tuple(writer[v] for v, _ in d.thread_vars)
+                ok = bool(site.mask[at].all()) if d.thread_vars else bool(site.mask)
+                ok = ok and np.array_equal(_eval_poly(site.e, writer, fv.shape), fv)
+                ok = ok and bool((d.count[fv] == 1).all())
+            rep.int_checks.append((f"each read of scratch {buf} at {f} is the one store of launch {d.launch} "
+                                   f"by thread {sigma}", "", ok))
+            if not ok:
+                raise Unknown(f"scratch buffer {buf}: a read at {f} is not of an element exactly one thread of "
+                              f"launch {d.launch} stored (an unwritten element or a wrong writer)")
+            rep.scratch_reads.append((buf, f, k, sigma))
+
+
+def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None,
+           scratch_in=None, scratch_out=None):
     """`types`, when given, is each buffer's element type as the source declares it
-    (`int`, `float`): an index input must be `int` memory and every other buffer `float`."""
+    (`int`, `float`): an index input must be `int` memory and every other buffer `float`.
+    `scratch_in` (name -> `_Scratch`) and `scratch_out` (name -> shape) are the scratch
+    buffers earlier launches wrote and this one writes (see `verify_launches`)."""
+    scratch_in, scratch_out = dict(scratch_in or {}), dict(scratch_out or {})
+    if loops and (scratch_in or scratch_out):
+        raise Unknown("scratch buffers with loop invariants (not in this driver)")
     if kernel.aggregates or kernel.extern_shared:
         raise Unknown("aggregate parameters and dynamic shared memory require a bounded launch ABI")
     kernel.check_block(block)
@@ -611,7 +881,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             raise Unknown(f"buffer {buf} bound to parameter {p} of type {ty}")
         ranges["@" + buf] = (1 << 32, 1 << 44)
         params[p] = I(var("@" + buf), 64)
-        shapes[buf] = spec.shape_of(buf)
+        shapes[buf] = (scratch_out[buf] if buf in scratch_out else
+                       (scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
         inp = next((i for i in spec.inputs if i.name == buf), None)
         want = "int" if inp is not None and inp.kind == "index" else "float"
         if types is not None and types.get(buf) != want:
@@ -637,6 +908,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
         m.index_bounds = index
+        m.scratch, m.scratch_out = scratch_in, frozenset(scratch_out)
         return m
 
     tv = tuple(v for v, _ in thread_vars)
@@ -648,7 +920,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 
     def store_events(path, vars_, shape_, sub=None, lp=None, box=False):
         for k, (space, buf, e, val) in enumerate(path.stores):
-            if space == "bar":
+            if space == "bar" or buf in scratch_out:      # scratch: _collect_scratch
                 continue
             if space.startswith("shared@"):
                 if not loops:           # derived contents: _check_derived covers these stores
@@ -687,6 +959,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         mask = _taken(path.conds, grid(), tshape)
         return None if mask.all() else mask
 
+    for contents in scratch_in.values():      # which site owns what this launch reads
+        contents.reader = (grid(), tshape)
     if loops:
         entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), mem)
     else:
@@ -712,6 +986,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, grid(), thread_vars, shapes, R)
         taken = [(p, m) for p in entry_paths for m in [mask_of(p)] if m is None or m.any()]
         _check_derived(taken, derived, grid_env, thread_vars, shapes, R, rep)
+        if scratch_in:
+            _check_scratch_reads(taken, scratch_in, thread_vars, shapes, rep)
+        if scratch_out:
+            rep.scratch = _collect_scratch(taken, scratch_out, shapes, thread_vars, R, kernel.name)
 
     pre = None
     for path in entry_paths:
@@ -881,6 +1159,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 
     # stores: values ---------------------------------------------------------------------
     for buf, e, vars_, shape_, val, site, box in sites:
+        if buf in scratch_in:
+            raise Unknown(f"scratch buffer {buf} is stored by a second launch (an earlier launch wrote it)")
         if buf not in outputs:
             raise Unknown(f"store to {buf}, which is not an output")
         d = spec.get(buf)
