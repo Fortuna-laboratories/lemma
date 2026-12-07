@@ -17,15 +17,22 @@
   <br><sub>RTX 5090, FP32, median ms, data already on the GPU. Each framework runs the code a user writes in it, at default settings, one size per model. Prompt passes are in the tables below.</sub>
 </p>
 
-
 > [!CAUTION]
 > This is not a production-ready ML library, it's just a proof of concept. Consult a priest before deploying Lemma code in your datacenter
-
 
 ```bash
 # Code to install lemma
 pip install "lemma-ml[cuda]"
 ```
+
+Use it from Python (below), from the terminal, or on JAX code you already have:
+
+```bash
+lemma spec train.py                          # what each compiled function must compute
+lemma verify train.py kernel.cu              # prove your agent's CUDA equal to it
+lemma python naive.py python fast.py         # run two JAX scripts, prove they compute the same
+```
+`@lemma.jax.jit(model=...)` is a drop-in `jax.jit` that asks an LLM for faster JAX and runs it once Bend proves it equal ([docs/xla.md](docs/xla.md)). `lemma guide` prints the guide for coding agents.
 
 ## The idea: LLMs as stochastic compilers
 
@@ -73,7 +80,7 @@ Both sides are translated into the same small language, the **IR**. An IR progra
 </p>
 
 - **Your Lemma code** becomes IR through Lemma's own naive lowering.
-- **The LLM's CUDA** is parsed by [clang](https://clang.llvm.org/), the usual C/CUDA front end. Here it compiles nothing, it only builds a syntax tree. A small *lifter* (about 1,800 lines of Python) then reads that tree and writes the IR.
+- **The LLM's CUDA** is parsed by [clang](https://clang.llvm.org/) into a syntax tree, and a *lifter* (about 1,800 lines of Python) reads the tree and writes the IR.
 - The **Bend** verifier proves that the two IRs are equal.
 
 ### What is verifiably correct
@@ -91,7 +98,7 @@ So:
 Being able to verify instead of having to "trust" is quite awesome, but some other parts of the code need to be trusted
 
 ### What is trusted
-Right now we have to trust that both the compilation to the IR are correct
+The compiler from Lemma code to IR no longer needs trust for its hardest part: Bend proves every loop lowering it does. Tracing Python and reading the CUDA are still trusted, and floating point rounding is not covered.
 
 <p align="center">
   <picture>
@@ -102,15 +109,8 @@ Right now we have to trust that both the compilation to the IR are correct
 
 Bend never sees the CUDA itself. It sees the equations the lifter read from it, so:
 
-- **If the CUDA -> IR compiler makes a mistake**, for this to happen there must be a mistake in the clang compiler or in the ~1800 lines of python code lifter
-- **If the Lemma -> IR compiler makes a mistake**, however this step is kept deliberately naive: each Lemma operation is written straight down as its own equation, with no optimisation and no clever rewriting, so it is short and easy to check by hand.
-
-| Proved by Bend | Trusted: code and tools | Not covered |
-|---|---|---|
-| CUDA equations match the spec at every index inside each output, allowing reordered sums, fused steps and padded tiles. | Clang, the ~1,800-line CUDA lifter, translation to Bend, NVRTC, the driver, and hardware. | Floating point arithmetic rounding, Lemma's gradient rules |
-
-
-
+- **The CUDA -> IR reading** can only be wrong through a bug in clang or in the lifter.
+- **The Python -> IR tracing** is kept deliberately naive: each operation is written down as its own equation, so it is short and easy to check by hand.
 
 # A very simple training run
 Here is a very simple mock training run (adapted from the tinygrad README example)
@@ -148,8 +148,7 @@ x, y = lm.rand(4, 1, 28, 28), lm.tensor([2, 4, 3, 7])
 for i in range(10):
     print(i, step(x, y).item())
 ```
-That's because the Lemma code is just a spec-- a constraint that the efficient CUDA code must follow, but all the LLM optimizations are left to the harness.
-That's why for example you don't need to specify the device. The LLM figures that out.
+The Lemma code is just a spec that the fast CUDA must follow; every optimization, even the choice of device, is left to the LLM.
 
 > [!NOTE]
 > I only have one GPU for now, but multi-GPU is where Lemma should shine: you write the Lemma code, the LLM picks the sharding, and the verifier proves it correct. Multi-GPU support isn't ready yet. 
