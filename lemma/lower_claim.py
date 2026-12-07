@@ -127,11 +127,11 @@ class _SourceReader:
         return TensorExpr("input", tensor.shape, data=tid)
 
     def constant(self, v):
-        """Use the same float32 literal as core.normalize in either execution dtype."""
+        """Use the same constant as core.normalize (`core.real_literal`)."""
         if type(v) not in (int, float):
             _fail("expected a real scalar operand")
         try:
-            rounded = core.float32_literal(v)
+            rounded = core.real_literal(v)
         except (OverflowError, ValueError):
             _fail("scalar outside the real literal range")
         self.constants.add(rounded)

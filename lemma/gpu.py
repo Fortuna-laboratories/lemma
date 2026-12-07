@@ -231,6 +231,16 @@ class GpuProgram:
         # between calls: every call gives it memory of its own, or updates it where an
         # earlier call left it.
         self.updates = {source: out for out, source in plan.updates.items()} if plan is not None else {}
+        held = plan.elements if plan is not None else cuda.elements(src)
+        stored = {b: t for b, t in held.items() if t not in ("float", "int")}
+        if stored:
+            # The proof reads every floating type as reals; this launcher's memory holds
+            # float and int elements only, and another type's kernel would read its bytes
+            # as other numbers.
+            raise NotImplementedError(
+                "the launcher allocates float and int buffers only; this CUDA stores "
+                + ", ".join(f"{b} as {t}" for b, t in sorted(stored.items()))
+                + " (it is proved over the reals all the same)")
         if plan is not None:
             # The candidate chose its own launches (`kernels.lift`): run exactly those.
             # Its text is compiled as it stands, as C++, and NVRTC is asked for each

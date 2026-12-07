@@ -69,6 +69,12 @@ __global__ void ret(float* out, const float* x, const float* y) {
 CUDA that states its own launches (`// lemma: launch ...` lines) is read with clang instead.
 There every parameter is named after the buffer it is bound to: a spec input, a spec
 output, or private memory. Use this form for several kernels, shared memory or blocks.
+In this form a buffer or a value may also be `__half` or `__nv_bfloat16`
+(`#include <cuda_fp16.h>` and `<cuda_bf16.h>` are allowed): every floating type is read as
+the same reals, and `__half2float`, `__float2half`, `__hadd`, `__hmul`, `hexp` and the like
+as the float operations they round. An index buffer may hold `signed char`, `unsigned char`,
+`short` or `unsigned short` elements when they hold every index below its bound. Lemma's own
+launcher still runs only float and int buffers.
 
 ## 3. Prove your CUDA
 

@@ -131,7 +131,7 @@ def test_replay_runs_the_cuda_the_llm_wrote_for_it(device, monkeypatch, rng):
         shutil.copyfile(candidate, cache / candidate.parent.name / "candidate.cu")
     layer = transformer.TransformerLayer(features=16, head=8, hidden=32)
     replay = lm.compile(transformer.replay, model="test/model", effort="high")
-    shipped = (Path(EXAMPLES) / ".lemma" / "replay-aa13a69a0887" / "candidate.cu").read_bytes()
+    shipped = (Path(EXAMPLES) / ".lemma" / "replay-d8be962d093e" / "candidate.cu").read_bytes()
     for tokens in (8, 1, 5, 16):
         x = lm.tensor(rng.normal(size=(2, tokens, 16)))
         first = replay(x, layer)

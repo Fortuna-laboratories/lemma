@@ -94,8 +94,8 @@ lemma equiv --fn attention "uv run naive.py" "uv run fast.py"
 Without quotes, the second command starts at the next occurrence of the first one's first
 word (`python`, `uv`, ...). Each command runs as it is (Hydra overrides, flags, pytrees of
 parameters), with JAX told to dump every module it hands to XLA (`JAX_DUMP_IR_TO`) and to
-lower matrix products at precision HIGHEST (`JAX_DEFAULT_MATMUL_PRECISION`), the only
-precision the reader reads. No line of either program changes.
+lower matrix products at precision HIGHEST (`JAX_DEFAULT_MATMUL_PRECISION`). No line of
+either program changes.
 
 Each jitted function compiled by both runs is compared, matched by name; JAX's one-operation
 helpers (`jnp.zeros` and the like) are skipped. `--fn NAME` compares one function and stops
@@ -267,7 +267,9 @@ running a proved program on several devices is not done here.
   imply) and its collectives (an all_reduce sums what each device holds).
 
 `xla.lower` lowers matrix products at precision HIGHEST. Without it, XLA may round FP32
-inputs to TF32 on NVIDIA GPUs. The reader refuses `dot_general` at any other precision.
+inputs to TF32 on NVIDIA GPUs. The reader reads any precision, and any floating element type
+(f32, f16, bf16, the FP8 types), as the same reals; a `convert` between floating types is the
+identity. Rounding is not what the proof is about.
 
 ## What is read
 
@@ -310,9 +312,12 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
   `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
-- Integers turned into numbers or numbers into integers, except one integer constant turned
-  into a number (`pmean` divides by the number of devices so). Integers other than int32 (FP32
-  only also means `jax_enable_x64` off).
+- Positions or indices turned into numbers (`jnp.arange(n).astype(float)`), except one integer
+  constant (`pmean` divides by the number of devices so), and numbers rounded to integers.
+  An integer input given a bound holds indices, of any width; index arithmetic that may pass
+  the largest number its type holds is refused, since it wraps around to another element. An
+  integer input given no bound holds numbers (quantized weights): it is read as reals, with
+  add, subtract, multiply and negate, and a convert to a floating type is the identity.
 
 ## Same reals, or refused
 

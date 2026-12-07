@@ -264,28 +264,65 @@ def cmd_verify(a) -> int:
                 os.environ["LEMMA_PROVER_DIR"] = saved_env
 
 
-_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>[a-z0-9_]+)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+
+
+_DTYPES = {"f32": "float32", "f16": "float16", "bf16": "bfloat16", "f8e4m3fn": "float8_e4m3fn",
+           "f8e5m2": "float8_e5m2", "i8": "int8", "i16": "int16", "i32": "int32", "i64": "int64",
+           "u8": "uint8", "u16": "uint16", "u32": "uint32"}
+
+
+def _dtype(name: str, text: str):
+    """The NumPy dtype a short name (f32, bf16, i8, ...) or a full one (bfloat16, int8, ...)
+    stands for, and whether it is "float" or "int"."""
+    full = _DTYPES.get(name, name)
+    if full in ("bfloat16", "float8_e4m3fn", "float8_e5m2"):
+        return full, "float"
+
+    try:
+        import ml_dtypes  # noqa: F401  (registers additional floating types with NumPy)
+    except ImportError:
+        pass
+    import numpy as np
+    try:
+        d = np.dtype(full)
+    except TypeError:
+        d = None
+    # only names spelled in full: NumPy reads `f8` as an 8-byte float, not FP8
+    if d is None or d.name != full or d.kind not in "fiuV" or (d.kind == "V" and "float" not in full):
+        raise ValueError(f"--input {text!r}: {name} is not a floating or integer type")
+    return full, "int" if d.kind in "iu" else "float"
 
 
 def _inputs(specs: list[str]) -> dict[str, tuple]:
-    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs."""
+    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs. Every floating type
+    (f32, bf16, f16, f8e4m3fn, f8e5m2, or a full name such as bfloat16) holds reals, and so does
+    an integer type without a bound (i8[...]: numbers, as quantized weights are). An integer
+    type with a bound (<BOUND) holds indices below it. The functions are lowered at the type."""
     out = {}
     for text in specs:
         m = _TYPE.match(text.replace(" ", ""))
         if m is None:
-            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
+            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] (or bf16, i8, ...) or "
+                             "NAME=i32[d0,...]<BOUND")
         shape = tuple(int(n) for n in m["shape"].split(",") if n)
         if m["name"] in out:
             raise ValueError(f"--input {m['name']} is given twice")
-        if m["dtype"] == "f32":
-            if m["bound"] is not None:
-                raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
-            out[m["name"]] = (shape, "real")
+        dtype, kind = _dtype(m["dtype"], text)
+        if m["bound"] is not None:
+            if kind != "int":
+                raise ValueError(f"--input {text!r}: only an index (integer) input takes a bound")
+            out[m["name"]] = (shape, "index", int(m["bound"])) if dtype == "int32" else \
+                (shape, "index", int(m["bound"]), dtype)
         else:
-            if m["bound"] is None:
-                raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
-            out[m["name"]] = (shape, "index", int(m["bound"]))
+            out[m["name"]] = (shape, "real") if dtype == "float32" else (shape, "real", dtype)
     return out
+
+
+def _shown(v: tuple) -> str:
+    """The short name of an input's type, as --input writes it."""
+    full = (v[2] if len(v) > 2 else "float32") if v[1] == "real" else (v[3] if len(v) > 3 else "int32")
+    return next((k for k, f in _DTYPES.items() if f == full), full)
 
 
 def _function(ref: str):
@@ -407,7 +444,7 @@ def _equiv_files(a) -> int:
     except Exception as e:                                  # noqa: BLE001 (the user's files)
         print(f"lemma: {e}", file=sys.stderr)
         return ERROR
-    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else 'i32'}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
+    shown = ", ".join(f"{n} {_shown(v)}{list(v[0])}" + (f"<{v[2]}" if v[1] == "index" else "")
                       for n, v in inputs.items())
     try:
         pair = xla.prove_pair(reference, candidate, inputs)
@@ -563,7 +600,8 @@ def parser() -> argparse.ArgumentParser:
                    help="an int32 argument holds indices below N")
     e.add_argument("--timeout", type=float, help="seconds each command may run")
     e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
-                   help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...], or "
+                   help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...] (or bf16, f16, "
+                        "f8e4m3fn, ...), or "
                         "NAME=i32[d0,...]<BOUND for indices below BOUND")
     e.add_argument("--save", metavar="DIR", help="keep the dumps, and for each proved pair both StableHLO "
                    "texts, both programs as read, and CLAIM.bend, in DIR")

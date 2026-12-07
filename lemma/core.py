@@ -15,6 +15,9 @@ used at two levels:
 """
 from __future__ import annotations
 
+from fractions import Fraction
+from functools import lru_cache
+import math
 from dataclasses import dataclass, field
 import os
 from typing import Iterable
@@ -929,8 +932,8 @@ def normalize(p: Program) -> Program:
     """Unit-axis clean-up, applied to every program before it is compared:
     an index into an axis of size 1 is 0, a variable ranging over one value
     is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
-    Constants are rounded to float32, the precision CUDA literals have, and the reciprocal of
-    a power of two is the constant it is (`x / 8` is `x * 0.125`; `x / 3` stays a division).
+    Constants are the reals they stand for, whatever type wrote them (`real_literal`), and the
+    reciprocal of a power of two is the constant it is (`x / 8` is `x * 0.125`; `x / 3` stays a division).
     Index expressions are written as polynomials in one fixed order
     (`ipoly`), by rewrites that hold for every natural number."""
     shapes = {i.name: i.shape for i in p.inputs} | {d.name: d.shape for d in p.defs}
@@ -938,22 +941,62 @@ def normalize(p: Program) -> Program:
 
 
 def exact_reciprocal(c: float) -> float | None:
-    """1/c when it is exactly an FP32 number, as it is for a power of two; otherwise None."""
+    """1/c when it is exactly a number, as it is for a power of two; otherwise None."""
     if c == 0 or not np.isfinite(c):
         return None
     m, _ = np.frexp(abs(c))
     if m != 0.5:
         return None
     r = 1.0 / c
-    return r if np.isfinite(r) and r != 0 and float(np.float32(r)) == r else None
+    return r if np.isfinite(r) and r != 0 and Fraction(r) * Fraction(c) == 1 else None
+
+
+def _bfloat16(v: float) -> float:
+    """v rounded to bfloat16 (to nearest, ties to even), through float32's bits."""
+    bits = int(np.array(v, dtype=np.float32).view(np.uint32))
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return float(np.array(bits, dtype=np.uint32).view(np.float32))
+
+
+# Floating types from the narrowest, each as the rounding from a double into it.
+_LADDER = (_bfloat16, lambda v: float(np.float16(v)), lambda v: float(np.float32(v)))
+
+
+@lru_cache(maxsize=65536)
+def real_literal(value) -> float:
+    """The real a constant stands for, the same whatever floating type held it: the shortest
+    decimal that rounds to the same number as `value` in a floating type that holds `value`
+    exactly (bfloat16, half or float), or in float when none does (a double, such as Python's
+    1 - 0.999). So 0.1 in Python, 0.1f in CUDA (0.100000001490...) and 0.1 in bfloat16
+    (0.10009765625) are all 0.1, 0.0010000000000000009 is 0.001, and 1/8 is 0.125.
+    Programs carry no number types: a constant is a real, and the precision that wrote it
+    down is not part of what it means. Returned as the double nearest that decimal, which
+    this function maps to itself."""
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"constant {value!r} is not a finite real")
+    if v == 0.0:
+        return 0.0
+    best = None
+    with np.errstate(over="ignore"):
+        for k, rounding in enumerate(_LADDER):
+            if rounding(v) != v and k < len(_LADDER) - 1:
+                continue                        # this type does not hold the value
+            target = rounding(v)
+            if not math.isfinite(target) or target == 0.0:
+                return v                        # past float's range: the number itself
+            for digits in range(1, 18):
+                d = float(f"{target:.{digits}g}")
+                if rounding(d) == target:
+                    if best is None or digits < best[0]:
+                        best = (digits, d)
+                    break
+    return best[1]
 
 
 def float32_literal(value):
-    """The real constant represented by a CUDA float literal."""
-    rounded = float(np.float32(value))
-    if not np.isfinite(rounded) or (rounded == 0.0) != (value == 0.0):
-        raise ValueError(f"constant {value!r} is outside the float32 range")
-    return rounded
+    """Old name of `real_literal`: no constant is rounded to float32 any more."""
+    return real_literal(value)
 
 
 def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
@@ -984,7 +1027,7 @@ def normalize_def(d: Def, shapes: dict[str, tuple[int, ...]]) -> Def:
 
     def g(x: Expr, m) -> Expr:
         if isinstance(x, Const):
-            return Const(float32_literal(x.value))
+            return Const(real_literal(x.value))
         if isinstance(x, Read):
             return Read(x.tensor, idx(x.tensor, x.idx, m))
         if isinstance(x, Add):

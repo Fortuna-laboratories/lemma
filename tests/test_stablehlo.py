@@ -282,9 +282,11 @@ def test_the_reader_refuses(name):
         lift(fn, inputs)
 
 
-def test_a_product_that_may_round_to_tf32_is_refused():
-    with pytest.raises(stablehlo.Reject, match="precision"):
-        lift(lambda a, b: a @ b, {"a": R(3, 4), "b": R(4, 5)}, precision="default")
+def test_a_product_that_may_round_to_tf32_is_the_same_reals():
+    # TF32 rounds the inputs of a product: a precision, which the reading does not look at
+    fast = lift(lambda a, b: a @ b, {"a": R(3, 4), "b": R(4, 5)}, precision="default")
+    exact = lift(lambda a, b: a @ b, {"a": R(3, 4), "b": R(4, 5)})
+    assert fast.text() == exact.text()
 
 
 def test_text_that_is_not_stablehlo_is_refused():

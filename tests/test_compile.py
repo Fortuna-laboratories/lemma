@@ -1162,12 +1162,11 @@ def test_copying_weights_inside_a_compiled_step(rng):
 
 # -- constants outside the float32 range -------------------------------------------------------------
 
-@pytest.mark.filterwarnings("ignore:overflow encountered in cast")     # np.float32(1e60), inside normalize's own check
 @pytest.mark.parametrize("c", [1e-60, 1e60, -1e-50, -1e60])
 @pytest.mark.parametrize("how", ["mul", "add", "div"])
-def test_constant_outside_the_float32_range_runs_as_the_reference(c, how):
-    """Such a constant has no CUDA literal, so core.normalize refuses the program.  The function
-    then simply runs as written: no naive lowering, no cache directory, no candidate."""
+def test_a_constant_past_the_float32_range_is_still_a_real(c, how):
+    """No number type bounds a constant in the IR: the program is traced and read like any
+    other (a CUDA literal for it would be inf or 0 on the GPU, which the reader refuses)."""
     ops = {"mul": lambda x: x * c, "add": lambda x: x + c, "div": lambda x: x / c}
 
     @lm.compile(model="test/model", effort="high")
@@ -1176,11 +1175,8 @@ def test_constant_outside_the_float32_range_runs_as_the_reference(c, how):
 
     x = np.array([1.0, 2.0])
     close(f(T(x)), ops[how](x))                  # the tracing call
-    close(f(T(x * 3)), ops[how](x * 3))          # and the replayed one, in float64 on the interpreter
-    assert len(f.kernels) == 1
-    assert f.status == "reference" and "is outside the float32 range" in f.last.detail
-    assert f.last.ir is None and f.last.executor is None and f.last.candidate is None and f.last.dir is None
-    assert not os.path.exists(os.environ["LEMMA_CACHE"]) or os.listdir(os.environ["LEMMA_CACHE"]) == []
+    close(f(T(x * 3)), ops[how](x * 3))          # and the replayed one
+    assert len(f.kernels) == 1 and f.last.ir is not None
 
 
 def test_small_constants_inside_the_float32_range_are_fine():

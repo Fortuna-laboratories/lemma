@@ -212,6 +212,10 @@ class Plan:
     launches: tuple[Launch, ...]
     buffers: dict[str, int]        # every buffer a launch writes -> its length
     updates: dict = field(default_factory=dict)   # output -> the input whose memory it is, updated in place
+    # every buffer a launch is passed -> the type its elements are stored as: "float", "half",
+    # "bfloat16", "double" or "int". The proof reads them all as reals (or indices); the
+    # launcher needs the bytes.
+    elements: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -382,6 +386,7 @@ class _Lift:
     def __init__(self, unit: clang.Unit, spec: Program):
         self.unit, self.spec = unit, spec
         self.buffers: dict[str, Buffer] = {}
+        self.elements: dict[str, str] = {}      # buffer -> its element type, as every launch declares it
         self.bounds = {i.name: i.bound for i in spec.inputs}
         self.out_shapes = {d.name: d.shape for d in spec.defs if d.name in spec.outputs}
         self.defs: list[Def] = []
@@ -465,7 +470,7 @@ class _Lift:
             if _MARKED(d.body):         # cannot happen: a mark is replaced where its loop ends
                 raise Reject(f"{d.name} reads a value carried through a loop outside that loop")
         prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
-        return core.normalize(prog), Plan(tuple(launches), written, updated)
+        return core.normalize(prog), Plan(tuple(launches), written, updated, dict(self.elements))
 
 
 class _Kernel:
@@ -558,6 +563,12 @@ class _Kernel:
                 kind = "real" if "float" in prm.type else "index"
                 if buf is None or buf.kind != kind or buf.shared:
                     self.fail(f"parameter {name} is not a {kind} input or a buffer written by an earlier launch")
+                top = clang.top(prm.kids[0])
+                if kind == "index" and top is not None and prm.kids[0] != "int" and (self.L.bounds.get(target) is None
+                                                            or self.L.bounds[target] - 1 > top):
+                    # its elements must hold every index the spec allows, or they would wrap
+                    self.fail(f"parameter {name}: {prm.kids[0]} elements do not hold every index of {target} "
+                              f"(below {self.L.bounds.get(target)})")
             elif prm.type == "float*":
                 if target in {i.name for i in self.L.spec.inputs} and target not in self.L.updates:
                     self.fail(f"parameter {name}: an input is read through a const pointer, unless an "
@@ -571,6 +582,12 @@ class _Kernel:
                           "an int size")
             if target in args:
                 self.fail(f"buffer {target} is passed twice")
+            # One buffer holds one element type: a parameter of another type would read its
+            # bytes as other numbers.
+            held = self.L.elements.setdefault(target, prm.kids[0])
+            if held != prm.kids[0]:
+                self.fail(f"parameter {name}: buffer {target} holds {held} elements, and this "
+                          f"kernel takes it as {prm.kids[0]}")
             args.append(target)
             self.env[name] = _Pointer(target, {}, prm.type.startswith("const"))
             self.frames[0].local.add(name)
@@ -1939,8 +1956,9 @@ class _Kernel:
         if op == "float":
             v = float(np.float32(e.value))
             if not np.isfinite(v) or (v == 0.0) != (e.value == 0.0):
+                # a float literal past float's range is inf, or 0, on the GPU: not the number
                 self.fail(f"float literal {e.value!r} is outside the float32 range")
-            return Const(v)
+            return Const(core.real_literal(v))               # 0.1 and 0.1f both stand for 0.1
         if op == "var":
             return self.read(e.value)
         if op == "thread":
@@ -1951,7 +1969,7 @@ class _Kernel:
                 k = _constant(a)
                 if k is None:
                     self.fail("only a constant integer is converted to float")
-                return Const(float(np.float32(k)))
+                return Const(float(k))
             if isinstance(a, dict):
                 self.checked(a)     # int and unsigned hold the same number only up to INT_MAX
             return a

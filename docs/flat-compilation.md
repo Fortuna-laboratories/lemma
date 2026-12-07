@@ -32,4 +32,4 @@ Each agent session has its own directory under `pi-sessions/`. A generated `cand
 
 ## Worked examples
 
-**MLP training step.** The shipped batch-4 MLP has 101 equations and an estimated 7,252,493 scalar operations per step. The candidate uses 29 kernels and 5,720,244 operations. Bend checks 20 equality obligations, including the sparse cross-entropy gradient and the regrouped Adam updates. [MLP artifacts](../examples/.lemma/step-98e8175e988e/)
+**MLP training step.** The shipped batch-4 MLP has 101 equations and an estimated 7,252,493 scalar operations per step. The candidate uses 29 kernels and 5,720,244 operations. Bend checks 20 equality obligations, including the sparse cross-entropy gradient and the regrouped Adam updates. [MLP artifacts](../examples/.lemma/step-df5c20d80fdb/)
