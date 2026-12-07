@@ -145,3 +145,123 @@ def test_a_mesh_is_part_of_the_specialization(tmp_path):
     assert run.returncode == 0, run.stderr[-2000:]
     line = run.stdout.strip().splitlines()[-1]
     assert line == "[(3.0, 3.0), (-3.0, -3.0), (-3.0, -3.0)] 3 True", line
+
+
+SHARDED_MLP = '''
+import sys
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+import numpy as np
+
+import lemma.jax
+from lemma import verify, xla
+from examples.sharding.one_device import INPUTS, mlp
+
+SOURCE = """
+import jax
+import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
+
+@jax.shard_map(in_specs=(P("data", None), P(None, "model"), P("model", None)),
+               out_specs=P("data", None), check_vma=False)
+def candidate(x, w1, w2):
+    partial = jnp.maximum(x @ w1, 0.0) @ w2
+    return jax.lax.psum(partial, "model")
+"""
+CASE = sys.argv[1]
+axis_type = AxisType.Explicit if CASE == "explicit_output" else AxisType.Auto
+mesh = jax.make_mesh((2, 3), ("data", "model"), axis_types=(axis_type,) * 2)
+rng = np.random.default_rng(0)
+args = tuple(rng.standard_normal(shape, dtype=np.float32) for shape in INPUTS.values())
+tol = 1e-4  # the sharded sum adds FP32 terms in a different order
+if CASE == "committed_inputs":
+    args = tuple(jax.device_put(a, NamedSharding(mesh, P())) for a in args)
+
+def replicated_mlp(x, w1, w2):
+    return jax.sharding.reshard(mlp(x, w1, w2), P())
+
+fn = replicated_mlp if CASE == "explicit_output" else mlp
+with jax.sharding.set_mesh(mesh), jax.default_matmul_precision("highest"):
+    reference = lemma.jax.jit(fn)
+    want = reference(*args)
+    (s,) = reference.specs.values()
+    assert s.run is None and "no saved candidate" in s.note, s.note
+    source = SOURCE
+    if CASE == "missing_psum":
+        source = source.replace('jax.lax.psum(partial, "model")', 'partial')
+    if CASE == "unsharded":
+        source = """
+import jax.numpy as jnp
+def candidate(x, w1, w2):
+    return jnp.maximum(x @ w1, 0.0) @ w2
+"""
+    if CASE == "explicit_output":
+        source = source.replace("def candidate(", "def block(") + """
+def candidate(x, w1, w2):
+    return block(jax.sharding.reshard(x, P("data", None)),
+                 jax.sharding.reshard(w1, P(None, "model")),
+                 jax.sharding.reshard(w2, P("model", None)))
+"""
+    s.directory.mkdir(parents=True)
+    (s.directory / "candidate.py").write_text(source)
+    wrapped = lemma.jax.jit(fn)
+    out = wrapped(*args)
+    (installed,) = wrapped.specs.values()
+    if CASE == "missing_psum":
+        assert installed.run is None and "not proved" in installed.note, installed.note
+        assert "on_devices" in installed.note, installed.note
+    elif CASE == "unsharded":
+        assert installed.run is None and "refused" in installed.note, installed.note
+        assert "partitions" in installed.note or "declared mesh" in installed.note, installed.note
+    else:
+        assert installed.run is not None and "proved equal on 6 devices" in installed.note, installed.note
+        assert {shard.device for shard in out.addressable_shards} == set(mesh.devices.flat)
+        if CASE == "explicit_output":
+            assert out.sharding == want.sharding
+            assert out.sharding.is_fully_replicated
+        elif CASE != "committed_inputs":
+            assert len({shard.replica_id for shard in out.addressable_shards}) == 3
+    np.testing.assert_allclose(out, want, rtol=tol, atol=tol)
+
+    if CASE == "grad":
+        derivative = lambda f: jax.grad(lambda x: f(x, *args[1:]).sum())(args[0])
+        np.testing.assert_allclose(derivative(wrapped), derivative(jax.jit(mlp)), rtol=tol, atol=tol)
+        assert any(s.run is None and "no concrete mesh" in s.note for s in wrapped.specs.values())
+    if CASE in ("wrong_partition_count", "wrong_mesh_topology"):
+        proved = xla.prove_source(s.reference, source, numpy=False, mesh=mesh)
+        other = jax.make_mesh((1, 2) if CASE == "wrong_partition_count" else (1, 6),
+                              ("data", "model"), axis_types=(AxisType.Auto,) * 2)
+        try:
+            xla.compile_mesh_text(proved.text, other)
+        except verify.Rejected as exc:
+            reason = "partitions" if CASE == "wrong_partition_count" else "declared mesh"
+            assert reason in str(exc), str(exc)
+        else:
+            raise AssertionError("XLA was allowed to load a candidate for another mesh")
+
+if CASE == "switched_mesh":
+    # Same logical mesh, different concrete device order. Neither cache entry may be reused.
+    other = Mesh(mesh.devices[::-1], mesh.axis_names, axis_types=mesh.axis_types)
+    with jax.sharding.set_mesh(other), jax.default_matmul_precision("highest"):
+        changed = wrapped(*args)
+    previous, current = wrapped.specs.values()
+    assert previous.run is not None and current.run is None
+    assert previous.directory != current.directory and "no saved candidate" in current.note
+    np.testing.assert_allclose(changed, want, rtol=tol, atol=tol)
+'''
+
+
+@pytest.mark.parametrize("case", ["installed", "missing_psum", "grad", "switched_mesh", "committed_inputs",
+                                  "explicit_output", "unsharded", "wrong_partition_count", "wrong_mesh_topology"])
+def test_saved_candidate_on_a_mesh(tmp_path, case):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "LEMMA_CACHE": str(tmp_path), "LEMMA_STRICT": "1",
+           "JAX_NUM_CPU_DEVICES": "6", "JAX_PLATFORMS": "cpu"}
+    run = subprocess.run([sys.executable, "-c", SHARDED_MLP, case], env=env,
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr
