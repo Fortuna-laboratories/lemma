@@ -322,6 +322,37 @@ class IndexMemoryTest(unittest.TestCase):
         self.assertEqual(r.passed, 3)
         self.assertIn("depends on loaded index data (a scatter)", r.reason)
 
+    def test_a_box_reads_the_value_before_it_shifts(self):
+        import ints
+        import vc
+        # threads 8..15 as the box tx + 8, tx in 0..7: tx // 8 there is 1, not 0
+        R = ints.Ranges({"tx": (0, 15)})
+        R.data_var("tokens", ints.const(0), 8)                    # a data atom, as in a gather
+        Rb = R.narrowed({"tx": (0, 7)})
+        e = core.Read("table", (core.IBin("//", core.IVar("tx"), core.IConst(8)),))
+        got = vc._subst_expr(e, {"tx": ints.var("tx") + ints.const(8)}, R, Rb)
+        self.assertEqual(got, core.Read("table", (core.IConst(1),)))
+
+    def test_a_split_gather_proves_only_its_own_columns(self):
+        source = """// lemma: launch g grid 1 block 16
+__global__ void g(float* y, float* z, const float* table, const int* tokens) {
+    unsigned i = threadIdx.x;
+    y[i] = table[tokens[0] * 4 + i / 8];
+    if (i >= 8) z[i % 8] = table[tokens[0] * 4 + 3];
+}
+"""
+        def spec(column):
+            v = core.IVar("v")
+            tok = core.IRead("tokens", (core.IConst(0),))
+            y = core.Def("y", ("v",), (16,), core.Read("table", (tok, column(v))))
+            z = core.Def("z", ("v",), (8,), core.Read("table", (tok, core.IConst(3))))
+            return core.Program([core.Input("table", (8, 4)), core.Input("tokens", (1,), "index", 8)], [y, z], ["y", "z"])
+        r = compiled(source, spec(lambda v: core.IBin("//", v, core.IConst(8))))
+        self.assertEqual((r.passed, r.cpu, r.reason), (4, "pass", ""))
+        r = compiled(source, spec(lambda v: core.IConst(0)))     # threads 8..15 read column 1
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_[0-9]+: (bend rejected|Bend returned no derived claim)")
+
     def test_the_verifier_checks_the_types_itself(self):
         import ints
         import ptx

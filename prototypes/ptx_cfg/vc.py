@@ -112,12 +112,17 @@ def _sub_poly(p: Poly, m: dict, R) -> Poly:
     return out
 
 
-def _subst_expr(e, sub: dict, R):
+def _subst_expr(e, sub: dict, R, R_to=None):
     """`e` with thread variables replaced by the polynomials of `sub`, in canonical form.
-    Index expressions go through `_sub_poly`, so data atoms move with their elements."""
+    Index expressions go through `_sub_poly`, so data atoms move with their elements.
+    `e` is read under R, the ranges of its own variables; the result is simplified under
+    R_to (default R), the ranges of the variables `sub` puts in. A box from v + lo reads
+    `e` launch-wide and simplifies the result over the box: never `e` over the box."""
+    R_to = R if R_to is None else R_to
     if not sub:
-        return ints.canonical(e, R)
-    return core.map_index(e, lambda x: ints.to_iexpr(_sub_poly(ints.from_iexpr(x, R), sub, R)))
+        return ints.canonical(e, R_to) if R_to is R else core.map_index(
+            e, lambda x: ints.to_iexpr(_sub_poly(ints.from_iexpr(x, R), {}, R_to)))
+    return core.map_index(e, lambda x: ints.to_iexpr(_sub_poly(ints.from_iexpr(x, R), sub, R_to)))
 
 
 def _iread(x, R, shapes):
@@ -641,7 +646,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     shared_sites = []                  # (phase, array, element, vars, shape, value, invariant)
     block_vars = tuple(v for v in tv if v.startswith("t"))
 
-    def store_events(path, vars_, shape_, sub=None, lp=None):
+    def store_events(path, vars_, shape_, sub=None, lp=None, box=False):
         for k, (space, buf, e, val) in enumerate(path.stores):
             if space == "bar":
                 continue
@@ -659,11 +664,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
                 e = _sub_poly(e, sub, Rb)
                 if R.data:
-                    val = F(_subst_expr(val.e, sub, Rb))
+                    val = F(_subst_expr(val.e, sub, R, Rb))
                 else:
                     val = F(ints.canonical(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}), Rb))
-            shifted = bool(sub) and any(v in vars_ for v in sub)
-            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", shifted))
+            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", box))
 
     # entry ------------------------------------------------------------------------------
     # The threads that take each path are computed exactly, over the whole launch. A path
@@ -725,7 +729,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             for vars_, shape_, sub in _boxes_of(mask, thread_vars):
                 rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
                                        path.conds, True))
-                store_events(path, vars_, shape_, sub=sub)
+                store_events(path, vars_, shape_, sub=sub, box=True)
             continue
         if path.end == "ret":
             store_events(path, tv, tshape)
@@ -876,7 +880,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             raise Unknown(f"{buf}: {why}")
 
     # stores: values ---------------------------------------------------------------------
-    for buf, e, vars_, shape_, val, site, shifted in sites:
+    for buf, e, vars_, shape_, val, site, box in sites:
         if buf not in outputs:
             raise Unknown(f"store to {buf}, which is not an output")
         d = spec.get(buf)
@@ -884,9 +888,9 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         m.R = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_) if v in R.r})   # this site's box
         idx = symbolic._Mem.index(m, buf, e, defer=True)   # bounds: checked per path
         want = core.subst(d.body, {v: ints.to_iexpr(i) for v, i in zip(d.vars, idx)})
-        if shifted:
-            # a box from v + lo: the spec's own index arithmetic, (v + 16) % 16, in the
-            # box's normal form too, where it is over the box's variables alone
+        if box:
+            # a box of the threads on a guarded path: the spec's own index arithmetic,
+            # (v + 16) % 16 or v // 8, in the box's normal form too, as the PTX side is
             want = core.map_index(want, lambda x, Rb=m.R: _canonical_or_same(x, Rb))
         rep.float_vcs.append((f"store_{len(rep.stores)}", vars_, shape_, val.e, want))
         rep.stores.append((buf, e, vars_, shape_, site))
