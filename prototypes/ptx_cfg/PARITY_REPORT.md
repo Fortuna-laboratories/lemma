@@ -1,38 +1,36 @@
 # Compiled CUDA parity with Lemma's source readers
 
-**Bend proved 32 of 146 corpus sources, with default math and with fast math alike** (28 before this round, 2 and 0 before the previous one). Every one of the 146 compiled modules parses, and 144 lower completely in both modes. This round added two things. Integer index tensors are now read as bounded naturals and read back as `IRead`, and shared memory with no hand-written invariant now gets its contents derived across barriers. Two shipped pairs now prove: both `arrive` lookups, 9 derived claims each. Two other sources also prove: the saved test `tests/cuda/3ffb31ef8ce4ac63.cu` and the inline `LOOKUP[int]` test. Of the other 17 shipped pairs, none stops at the two blockers this round targeted, but each now stops at a later one:
+**Bend proved 32 of 146 corpus sources, with default math and with fast math alike**, as in the round before (28 before that). This round added two things: `max.f32` is read over the reals, and scratch buffers that the spec does not name are carried from the launch that writes them into the launches that read them. Neither adds a proved source. Every shipped pair they targeted now stops at a later blocker:
 
-- **Index-tensor pairs.** `embed` x2 stop at nvcc's signed division by 896, a `mul.hi.s32` magic number that is negative as an immediate. `decode_at` stops at `fmaxf` (`max.f32`), and `experts-b59703eded86` at a loop with no cutpoint invariant.
-- **Shared-memory pairs.** `logits` x4, `attend`, `attend_decode` and `decode` now derive their shared contents and reach the flat gate. There each store claim is an unrolled reduction of 896 or 1,024 squares, 7,242 to 18,130 terms, against `sum[...]`. This is beyond the new budget of 4,096 terms per claim. With the budget lifted, the smallest of them (`logits-697c4fe88c89`, 7,242 terms) ran about 10 minutes per claim in Lemma's prover and ended in its own "proof search budget exceeded", with no derived claim (19.7 minutes for the launch's two claims, 1.5 GB peak). `replay` stops at `fmaxf`.
-- **Unchanged pairs.** The scratch-buffer pairs `step`, `block` and `experts-cf23027df4a9` stop at `partial`, `pd` and `hd`, which are not spec tensors. Part 3 of this round, scratch buffers between launches, was deferred. The recurrences `gated` and `lif` still stop at a loop invariant and at a float comparison.
+- **`max.f32` pairs.** `decode_at` now stops at a negative immediate in a natural-number certificate (nvcc's arithmetic on its signed `int` indices), and `replay` at a loop that runs to `blockIdx.x / 2`, which has no cutpoint invariant. The 7 sources whose first blocker was `Float maximum` all moved on. Two saved tests (`5db54243…`, `7ee9be3f…`) now pass launch 1, which contains a maximum, and stop at a false constant fact in launch 2. The `fmaxf` math probe now proves in both builds.
+- **Scratch-buffer pairs.** `step`, `block` and `experts-cf23027df4a9` now bind, with `partial`, `pd` and `hd` as scratch. Each stops inside launch 1, before any scratch buffer is read. `step` stops at the signed division magic of `int i / 3584` in `hidden_partials` (a `mul.hi.s32` by -1840700269), `experts` at a negative immediate in the signed index arithmetic of `hidden`, and `block` at a 7,242-term claim in `norm1`. `Launch/spec binding` first blockers went from 10 to 1, the 101-launch budget. Two more inline tests (`PARTS`, `SIZED`) now replay on the CPU and match. So no corpus pair yet reads a scratch buffer in its proof: the scratch route is exercised by the synthetic tests below only.
 
 The positive results are fixed-launch store proofs. Production admission still needs a candidate `Program` and launch plan for the complete module. [Source scorecard](#source-scorecard) · [Ranked blockers](#ranked-blockers) · [Retirement checklist](#checklist-for-retiring-the-cuda-readers)
 
 ## What changed in this round
 
-- **Typed integer index memory.** A launch may now bind a `const int*` parameter to a spec input `index[...] < bound`, and must: `run_parity.check_bend` and `vc.verify(types=...)` both require `int` memory for exactly the index inputs and `float` memory for everything else. A 32-bit load (`b32`, `s32` or `u32`) from such a buffer is a *data atom*: an integer variable over `[0, bound - 1]`, registered on `ints.Ranges` with the tensor and the element it reads. Its signed and unsigned readings agree because the bound is at most 2^31. The index arithmetic, its no-wrap range checks, the bit certificates (`bitproof.py`, Bend) and the bounds of every gather use that interval. On a guarded path the bounds are checked per box of threads by interval arithmetic. A substitution of thread variables moves each atom's element with it, so a box and a derived shared read stay correct. Before the flat gate each atom is read back as `IRead(tensor, idx)`, which `prove.check` already understands. Refused: a load as `f32`, a store or an index-tensor read at a data-dependent element (a scatter or a gather of a gather), a branch on loaded data, and a bound past the table it indexes. [Data atoms](ints.py) · [Memory](symbolic.py) · [VCs](vc.py)
-- **Shared memory derived across barriers.** For a launch with no loop invariants, a shared load in phase p that no invariant covers gets an opaque value, and exploration continues. `vc._derive` then reads the contents from the last phase q < p that stores the array, and the kernel is explored again until no opaque value is left. The writer's thread variables are solved from the element read, as a mixed-radix numbering, and the writer's stored value is substituted. The checks run over exactly the threads that take each path, by enumeration at this launch shape:
-  - Every thread passes the same barrier instructions in the same order.
-  - No array is both loaded and stored in one phase.
-  - In phase q every element of the array has at most one writer.
-  - At every reading thread, the element read is stored in phase q by the solved thread, on a path that thread takes.
-  - The stores of each phase are the same on the final exploration as when its contents were derived.
+- **`max.f32` over the reals.** `max.f32 d, a, b` and `max.ftz.f32` read as `max[k:1](init=a, b)`. That is a one-term `Max`, the form a spec writes a maximum in, with the first operand as the start. Kernel.bend folds it with the `Max` combiner b + relu(a − b), which is how Lemma's CUDA readers write `fmaxf`. Against a zero it reads as `relu`, as there. `.ftz` flushes subnormals and is the same real. `.NaN` and `.xorsign.abs` are refused. The bit-exact word domain (`bounded.Words`) is unchanged. Two known false negatives are pinned by tests:
+  - Swapped operands, `fmaxf(z, x)` against `max(x, z)`.
+  - An unrolled row maximum against `max[j:n](...)`. Lemma's flat normalizer gathers written-out terms into a reduction for sums only (`normal.gather`). Such a claim checks only through the finite translated route, which the parity gate does not count. `network_step` has the same shape plus a folded `fmaxf(x, x)`.
 
-  Hand-written `Loop.shared` invariants are unchanged and still required inside loops (`run_mm.py`). [Derivation](vc.py)
-- **Also changed.**
-  - A guarded path's stores and spec indices are put in normal form over the box's own variable ranges, so `(tx + 16) % 16` becomes `tx` there.
-  - An integer register stored to float memory must hold a constant bit pattern.
-  - A barrier records which instruction it is.
-  - There is one new trusted bit schema, `f_orhi`: the existing `f_or` with the operands of the `or` swapped. It is sanity-tested in `schemas.py` like the other 18, and nvcc's `position * 32 | i` needs it.
-  - Claims above 4,096 terms are refused as `Claim size budget`. Every claim proved before had at most 121, and the smallest refused one ends in Lemma's proof search budget anyway (measured above).
-- **Deferred: scratch buffers between launches.** `partial`, `pd` and `hd` need launch k's stores carried into launch k + 1 as derived contents over a different thread grid. That is the shared derivation lifted to global memory and across launches. `step`, `block` and `experts` also have later blockers: loops, `max.f32` and unrolled reductions. So this round leaves them with their binding refusal.
-- **New tests.** `test_parity.py` has positive tests and negatives, each negative differing from its positive twin only in the defect:
-  - Index memory: a bounded gather proves; refused are a bound one past the table, a shifted gather column, `unsigned` and `float` memory, a type mismatch passed straight to `vc.verify_launches`, a missing bound, an `ld.global.f32` of an index tensor, and a scatter.
-  - Shared memory: a rotated read and a half-block writer prove; refused are a missing barrier, an unwritten element, a duplicate writer (two kinds), a wrong read, an array no phase stores, and a barrier under a thread-dependent branch.
+  [Domain](symbolic.py)
+- **Scratch buffers between launches.** `run_parity.bind` treats a pointer the spec does not name as a scratch buffer when a `// lemma: shape` line declares it. A spec name is always the spec's tensor. `vc.verify_launches(scratch=...)` then works as follows:
+  - **Writer.** The launch that writes a scratch buffer proves nothing about it alone. `_collect_scratch` keeps each store site, the mask of threads that run it, and a count per element. Two stores to one element are refused.
+  - **Reader.** A later launch, on any grid, reads element f as the value its writer stored. The writer's thread variables (`bx`, `tx`, …) are solved from f as a mixed-radix numbering (`_invert`) and substituted all at once under the reader's ranges. The two launches use the same variable names, so a partial substitution would capture. The substitution must cover every writer variable, and the result may mention only the reader's. The writer's digits are then rejoined (`_rejoin`: (M/b)·(Q // M) + (Q % M) // b = Q // b and two more identities over the naturals). Each rewritten index is checked equal to the substituted one at every reading thread. The reader's own claims then cover the writer's arithmetic.
+  - **Read check.** `_check_scratch_reads` runs at every thread that takes each path, by enumeration. The element must lie in the buffer, and the solved writer must be a thread of the writer launch that runs the solved store site. That site must store exactly this element there, and no other store may.
+  - **Refused.** A read before the writer launch, a second writer launch, a scratch buffer that no later launch reads (its contents would leave the module unproved), a spec tensor bound as scratch, and index data in a scratch element or stored value.
+  - **Plumbing.** Tensors that the carried values read become stage inputs of the reader. A launch that writes only scratch has no claims of its own. The CPU replay allocates scratch buffers at their declared shapes.
+
+  [Launch proofs](vc.py) · [Binding](run_parity.py)
+- **New tests.** `test_parity.py` went from 28 to 44 tests. Each negative differs from its positive twin only in the defect.
+  - **Maximum.** Proved: a pairwise maximum (default and fast math), relu against a zero. Refused: maximum versus addition both ways, a wrong operand, `fmaxf(x, x)`, a row one term short. Pinned as false negatives: swapped operands, an unrolled row maximum.
+  - **Scratch.** Proved: a 4×8-thread writer and a 1×4-thread reader, and a writer that takes its thread number apart into digits (rejoined in the claim). Refused: an unwritten element read, a duplicate writer, a wrong read index (Bend refuses and the CPU replay differs), a read before the writer launch, a second writer launch, a scratch buffer never read, a spec tensor passed as scratch.
+  - **`test_uop.py`.** It now pins `max.f32` and `max.ftz.f32` as the one-term `Max`, where before it listed `max.ftz.f32` as having no real reading.
 
 ### The round before
 
-Multi-entry modules (`ptx.read_module`), ordered launch proofs (`vc.verify_launches`, spec intermediates inlined capture-free), by-value sizes and exact thread guards, dtype-blind f16/bf16/f64/`.ftz`/`.approx` lowering in the real-number domain, and a wider restricted `spec.lm` decoder. [Reader](ptx.py) · [Launch proofs](vc.py) · [Lowerer](lower_ptx.py) · [Reference binding](parity_cases.py)
+Typed integer index memory: a load from a spec `index[...] < bound` input is a data atom over its bound, read back as `IRead`. Shared memory in loop-free launches is derived across barriers from the one writer of each element. One trusted bit schema was added, `f_orhi`. Claims above 4,096 terms are refused. 28 → 32 sources, with both `arrive` lookups proved. Before that: multi-entry modules (`ptx.read_module`), ordered launch proofs (`vc.verify_launches`, spec intermediates inlined capture-free), by-value sizes and exact thread guards, dtype-blind f16/bf16/f64/`.ftz`/`.approx` lowering in the real-number domain, and a wider restricted `spec.lm` decoder. [Reader](ptx.py) · [Launch proofs](vc.py) · [Lowerer](lower_ptx.py) · [Reference binding](parity_cases.py)
+
 
 ## What was measured
 
@@ -67,9 +65,9 @@ CuPy 14.2.0, NVRTC 13.5, `compute_120`, C++14, 30 seconds per Bend invocation. P
 | Shipped candidate/spec pairs | 19 | 63 | 19 | 19 | 19 | 4 | 4 | 2 |
 | Other tracked CUDA files | 39 | 126 | 39 | 39 | 39 | 10 | 10 | 2 |
 | Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 21 |
-| Inline tests | 28 | 30 | 28 | 28 | 27 | 25 | 11 | 7 |
+| Inline tests | 28 | 30 | 28 | 28 | 27 | 27 | 13 | 7 |
 | Runtime | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
-| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 74 | 59 | 32 |
+| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 76 | 61 | 32 |
 
 The instruction census decoded and lowered every instruction form in **3,876 of 3,878** entry bodies. Module parsing and proof have their own columns above.
 
@@ -84,25 +82,28 @@ Each unproved corpus source contributes once to the first-blocker table in each 
 | First blocker | Default sources | Fast sources |
 |---|---|---|
 | Reference unavailable | 29 | 29 |
-| Loop cutpoint invariants | 13 | 13 |
-| Signed integer certificates | 13 | 13 |
-| Launch/spec binding | 10 | 10 |
+| Signed integer certificates | 19 | 19 |
+| Loop cutpoint invariants | 16 | 16 |
 | Typed tensor memory | 10 | 10 |
-| Claim size budget | 7 | 7 |
-| Float maximum | 7 | 7 |
+| Claim size budget | 8 | 8 |
 | Integer range bounds | 7 | 7 |
+| Disjoint bits in index arithmetic | 3 | 3 |
 | Float predicates | 3 | 3 |
-| Disjoint bits in index arithmetic | 2 | 2 |
 | Tensor proof | 2 | 2 |
 | div.s32 | 2 | 2 |
 | or.pred | 2 | 2 |
+| Base-2 exp/log (no real reading) | 0 | 3 |
 | Data-dependent branch | 1 | 1 |
+| Launch/spec binding | 1 | 1 |
 | Lower cvt.rni.f32.f32 | 1 | 1 |
 | Lower ld.global.b8 | 1 | 1 |
 | Vector memory | 1 | 1 |
 | and of [-1*(37*tx // 256) + tx, 254] | 1 | 1 |
+| cvt.sat.f32.f32 | 2 | 0 |
+| launch 1 of 2 (_Z6halvesPfPKfi): cannot eliminate rem? | 1 | 1 |
+| launch 2 of 10 (_Z2t1PfPKfS1_): constant fact c_lt_879609302528_2147483647 is false | 1 | 1 |
+| launch 2 of 6 (_Z2t1PfPKfS1_): constant fact c_lt_879609302528_2147483647 is false | 1 | 1 |
 | not.b32 | 1 | 1 |
-| Base-2 exp/log (no real reading) | 0 | 1 |
 | launch 2 of 6 (_Z2t1PfPKf): cvt.sat.f32.f32 | 1 | 0 |
 
 | Concrete replay refusal | Default sources | Fast sources |
@@ -133,7 +134,7 @@ Call sites count literal CUDA calls outside comments. Each probe compiles a sepa
 
 | Intrinsic | Sources | Call sites | Default PTX | Fast PTX | First refusal or proof |
 |---|---|---|---|---|---|
-| `fmaxf` | 43 | 300 | `max.f32` | `max.ftz.f32` | `max.f32 (a Max needs the reduction form)` |
+| `fmaxf` | 43 | 300 | `max.f32` | `max.ftz.f32` | 1 Bend claim |
 | `expf` | 33 | 272 | `fma.rn.f32` `cvt.sat.f32.f32` `mov.b32` `fma.rm.f32` `add.f32` `neg.f32` `shl.b32` `ex2.approx.ftz.f32` `mul.f32` | `mul.ftz.f32` `ex2.approx.ftz.f32` | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
 | `sqrtf` | 30 | 129 | `sqrt.rn.f32` | `sqrt.approx.ftz.f32` | 1 Bend claim |
 | `logf` | 5 | 5 | `setp.lt.f32` `mul.f32` `selp.f32` `add.s32` `and.b32` `sub.s32` `cvt.rn.f32.s32` `fma.rn.f32` `add.f32` `setp.gt.u32` `setp.eq.f32` | `lg2.approx.ftz.f32` `mul.ftz.f32` | Default `a float comparison`<br>Fast `lg2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
@@ -160,42 +161,42 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `examples/.lemma/arrive-ff0e41a9200d/candidate.cu` | 1 | pass | pass | pass | pass | pass | 9 Bend claims |
 | `examples/.lemma/attend-348c940e9d9b/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/attend_decode-0dbb914bad07/candidate.cu` | 8 | pass | pass | pass | — | fail | `launch 1 of 8 (_Z5norm1PfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
-| `examples/.lemma/block-e4cda715085f/candidate.cu` | 10 | pass | pass | pass | — | fail | `buffer pd is neither a spec input nor a spec definition` |
+| `examples/.lemma/block-e4cda715085f/candidate.cu` | 10 | pass | pass | pass | — | fail | `launch 1 of 10 (_Z5norm1PfPKfS1_): store_0: a claim of 7242 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/decode-58c47f2e7407/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): store_0: a claim of 7242 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
-| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
+| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `negative immediate in a natural-number certificate` |
 | `examples/.lemma/embed-3572cf96a917/candidate.cu` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
 | `examples/.lemma/embed-361c90cce049/candidate.cu` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
 | `examples/.lemma/experts-b59703eded86/candidate.cu` | 3 | pass | pass | pass | — | fail | `launch 1 of 3 (_Z6hiddenPfPKfS1_PKi): cycle at $L__BB0_1 without a cutpoint invariant` |
-| `examples/.lemma/experts-cf23027df4a9/candidate.cu` | 4 | pass | pass | pass | — | fail | `buffer hd is neither a spec input nor a spec definition` |
+| `examples/.lemma/experts-cf23027df4a9/candidate.cu` | 4 | pass | pass | pass | — | fail | `launch 1 of 4 (_Z6hiddenPfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/.lemma/gated-58836fb00129/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_6 without a cutpoint invariant` |
 | `examples/.lemma/lif-2f31af185510/candidate.cu` | 1 | pass | pass | pass | — | fail | `a float comparison` |
 | `examples/.lemma/logits-13ec27d565d7/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/logits-1b1b12e3d439/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 16122 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/logits-3195ab56515f/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 18130 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/logits-697c4fe88c89/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 7242 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
-| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
-| `examples/.lemma/step-df5c20d80fdb/candidate.cu` | 4 | pass | pass | pass | — | fail | `buffer partial is neither a spec input nor a spec definition` |
+| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_31 without a cutpoint invariant` |
+| `examples/.lemma/step-df5c20d80fdb/candidate.cu` | 4 | pass | pass | pass | — | fail | `launch 1 of 4 (_Z15hidden_partialsPfPKfS1_): negative immediate in a natural-number certificate` |
 
 ### Other tracked CUDA files
 
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
-| `examples/attention_10k/attend.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
-| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `max.f32 (a Max needs the reduction form)` |
+| `examples/attention_10k/attend.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
+| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
 | `examples/proposals/codex/image_resnet.cu` | 5 | pass | pass | pass | — | fail | `launch 1 of 5 (_Z9stem_reluPfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/codex/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `examples/proposals/codex/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `buffer hidden_parts is neither a spec input nor a spec definition` |
+| `examples/proposals/codex/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z15hidden_partialsPfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/codex/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `-7*(9363*tx // 65536) + tx may leave the u16 range [-14, 20]` |
 | `examples/proposals/codex/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `buffer partial is neither a spec input nor a spec definition` |
-| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `max.f32 (a Max needs the reduction form)` |
+| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): negative immediate in a natural-number certificate` |
+| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
 | `examples/proposals/fused/image_resnet.cu` | 1 | pass | pass | pass | — | fail | `-14*((18725*(tx // 2) // 65536) // 2) + tx may leave the u16 range [-1022, 1023]` |
 | `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_22 without a cutpoint invariant` |
 | `examples/proposals/fused/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/proposals/fused/mnist_mlp.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
 | `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `and of [-1*(37*tx // 256) + tx, 254]` |
 | `examples/proposals/fused/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
+| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z7projectPfS_S_PKfS1_S1_S1_S1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/historical/image_resnet.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z2t1PfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/historical/lenet_mnist.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z2t2PfPKfS1_S1_): (-24*((715827883*((183251938048*bx + 715827883*tx // 4294967296) // 4) // 4294967296) // 4) + (4*((183251938048*bx + 715827883*tx // 4294967296) // 4) + 256*bx + tx // 28)) % 28 of a value that may be negative` |
 | `examples/proposals/historical/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z2t3PfPKfS1_S1_): cycle at $L__BB0_2 without a cutpoint invariant` |
@@ -217,7 +218,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/false_negatives/astra_cumsum/call19.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
 | `tests/false_negatives/astra_cumsum/call23.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
 | `tests/false_negatives/astra_cumsum/call5.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_13 without a cutpoint invariant` |
-| `tests/false_negatives/astra_cumsum/call6.cu` | 2 | pass | pass | pass | — | fail | `buffer chunks is neither a spec input nor a spec definition` |
+| `tests/false_negatives/astra_cumsum/call6.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z5partsPfPKfi): or of Nat.mul(Nat.add(Nat.mul(io(0n, bx, 8n), 16n), Nat.mul(io(1n, io(0n, io(0n, tx, 16n), 2n), 32n), 2n)), 256n) and Nat.add(Nat.mul(io(1n, io(0n, Nat.mul(bx, 32n), 32n), 8n), 32n), io(1n, tx, 32n)) that is not an addition` |
 | `tests/false_negatives/astra_cumsum/call9.cu` | 1 | pass | pass | pass | — | fail | `negative immediate in a natural-number certificate` |
 
 ### Saved CUDA tests
@@ -248,7 +249,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/4f0b5b3abf382e7c.cu` | 12 | pass | pass | pass | pass | fail | `launch 7 of 12 (_Z2t5PfPKiPKf): $y0 depends on loaded index data ($y0): a data-dependent condition` |
 | `tests/cuda/59b377aab1a41628.cu` | 21 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/5bc9e448f24b0296.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail | `launch 1 of 10 (_Z2t0PfPKf): max.f32 (a Max needs the reduction form)` |
+| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail | `launch 2 of 10 (_Z2t1PfPKfS1_): constant fact c_lt_879609302528_2147483647 is false` |
 | `tests/cuda/5f16ed5e0f88139f.cu` | 3 | pass | pass | pass | pass | pass | 3 Bend claims |
 | `tests/cuda/600a5fd7e60c20bb.cu` | 124 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/61c01950f02cddfe.cu` | 2 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
@@ -260,7 +261,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/706fde1bccc7594d.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/76ca647b1d3ba206.cu` | 1 | pass | pass | pass | pass | fail | `a float comparison` |
 | `tests/cuda/7871d736a9723d5f.cu` | 4 | pass | pass | pass | pass | fail | `launch 1 of 4 (_Z2t0PfPKfS1_): negative immediate in a natural-number certificate` |
-| `tests/cuda/7ee9be3f7fe49331.cu` | 6 | pass | pass | pass | pass | fail | `launch 1 of 6 (_Z2t0PfPKf): max.f32 (a Max needs the reduction form)` |
+| `tests/cuda/7ee9be3f7fe49331.cu` | 6 | pass | pass | pass | pass | fail | `launch 2 of 6 (_Z2t1PfPKfS1_): constant fact c_lt_879609302528_2147483647 is false` |
 | `tests/cuda/8220e2ce2df1ceec.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/929418c2a15ccdf5.cu` | 6 | pass | pass | pass | pass | fail | `launch 5 of 6 (_Z2t4PfPKfS1_): negative immediate in a natural-number certificate` |
 | `tests/cuda/92efbecc18589ee7.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
@@ -312,10 +313,10 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/test_kernels.py::TILED_2D` | 1 | pass | pass | pass | pass | fail | `or of [(tx % 4) + 8*(tx // 4), 4*(bx % 2)] that is not an addition` |
 | `tests/test_kernels.py::TWO_COLUMNS` | 1 | pass | pass | pass | pass | fail | `store_1: bend rejected the proof of eq_store_1` |
 | `tests/test_kernels.py::REGISTERS` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `tests/test_kernels.py::PARTS` | 2 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
+| `tests/test_kernels.py::PARTS` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z2mmPfPKfS1_): cycle at $L__BB0_7 without a cutpoint invariant` |
 | `tests/test_kernels.py::PADDED` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
 | `tests/test_kernels.py::WIDE` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
-| `tests/test_kernels.py::SIZED[n=5]` | 2 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
+| `tests/test_kernels.py::SIZED[n=5]` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z6halvesPfPKfi): cannot eliminate rem?` |
 
 ### Runtime
 
@@ -393,11 +394,11 @@ All listed entries inherit their source's module verdict. Each cell below gives 
 
 ## Checklist for retiring the CUDA readers
 
-1. [ ] **Read and compose complete modules.** *Done: every module parses; ordered launches with spec-named intermediates compose (`vc.verify_launches`). Open (scratch buffers deferred this round): device functions and calls, intermediate buffers that are not spec tensors (`partial`, `pd`, `hd`), in-place updates.* Preserve module-scope declarations, each entry's symbol and parameter layout, shared allocations, device functions and calls. Bind the ordered launch plan, intermediate buffer lifetimes and in-place updates. Use the four-entry training step and the two-launch `PARTS` and `SIZED` tests as acceptance cases. A module pass should include every launch needed for the final outputs. [Reader](ptx.py) · [Current launch plan](../../lemma/kernels.py)
+1. [ ] **Read and compose complete modules.** *Done: every module parses. Ordered launches with spec-named intermediates compose (`vc.verify_launches`). Scratch buffers outside the spec are carried from their one writer launch into later launches on other grids (this round, synthetic tests only so far). Open: device functions and calls, in-place updates, and scratch buffers written inside loops or read at index-data elements.* Preserve module-scope declarations, each entry's symbol and parameter layout, shared allocations, device functions and calls. Bind the ordered launch plan, intermediate buffer lifetimes and in-place updates. Use the four-entry training step and the two-launch `PARTS` and `SIZED` tests as acceptance cases. A module pass should include every launch needed for the final outputs. [Reader](ptx.py) · [Current launch plan](../../lemma/kernels.py)
 2. [ ] **Prove the launch bounds and integer memory model.** *Done: by-value sizes and exact thread-dependent guards on loop-free paths (previous round); bounded `int` index loads read as data atoms and back as `IRead`, with type, bound and scatter refusals (this round). Open: guards before loops, signed division magic (`embed`), branches on loaded data, gathers of gathers.* Bind by-value sizes to named spec dimensions. Carry lane predicates through tail returns, model bounded index loads, and prove signed narrowing, masks and constant-division rewrites over the path's actual range. The guards and by-value sizes that were first refusals in 19 and 14 sources before this round now pass; the saved legacy tests they blocked prove, and the recurrences moved on to loop invariants. Check the legacy six-element reduction in its actual 256-thread block, both embedding shapes, and the same recurrence CUDA at multiple values of `n`. [Integer domain](symbolic.py) · [Bit certificates](bitproof.py)
 3. [ ] **Generate and check loop and shared-memory invariants.** *Done this round: loop-free launches need no shared-memory invariant; each phase's contents are derived from the one writer of each element in the last phase that stores the array, checked by thread over the launch. Open: shared memory inside loops still needs `Loop.shared`; in-phase read/write of distinct elements (tree reductions) is refused; unrolled reductions above the claim budget.* Provide loop heads, trip counts, carried registers, and per-barrier tile contents from a checked proposal. Prove convergence, memory bounds, unique writers and complete output coverage, including guarded stores. Exercise the MATVEC backedge, padded and register-tiled products, and the Astra cumulative sums. Derive a reusable tensor program with intermediate definitions in scope for the store proof. Both linear-readout proposals now prove, with the intermediate `t0` inlined into the store claim. [VCs](vc.py) · [Tiled tests](../../tests/test_kernels.py) · [Cumulative-sum regressions](../../tests/false_negatives/test_astra_cumsum.py)
-4. [ ] **Give math instructions a checked interpretation for each compiler mode.** *Done this round: `.ftz`, `.approx`, f16/bf16/f64 and float conversions read as reals; 144 of 146 modules lower in both modes. Open: base-2 exp/log (`expf`, `logf`), float comparisons and `max`, the default `expf` bit tricks.* Default `expf` already contains a flush-to-zero approximate exponential in all 33 sources that call it. Fast math emitted `.ftz` arithmetic (`add.ftz.f32` in 106 sources), which now lowers and reads as reals. Model float predicates, rounding modes, saturation and libdevice sequences, and state the relationship between approximate operations and the spec. The default `sqrtf` probe proves a real square root. The fast `sqrtf` probe and both `rsqrtf` probes now prove as the real square root and its reciprocal. Check the intrinsic probes and the compiled attention/softmax modules under both flags. [Lowerer](lower_ptx.py) · [Operation domains](uop.py)
+4. [ ] **Give math instructions a checked interpretation for each compiler mode.** *Done this round: `.ftz`, `.approx`, f16/bf16/f64 and float conversions read as reals; 144 of 146 modules lower in both modes. `max.f32` reads as a one-term `Max` (this round). Open: base-2 exp/log (`expf`, `logf`), float comparisons, the default `expf` bit tricks, and gathering unrolled maxima into a `Max` reduction in Lemma's normalizer.* Default `expf` already contains a flush-to-zero approximate exponential in all 33 sources that call it. Fast math emitted `.ftz` arithmetic (`add.ftz.f32` in 106 sources), which now lowers and reads as reals. Model float predicates, rounding modes, saturation and libdevice sequences, and state the relationship between approximate operations and the spec. The default `sqrtf` probe proves a real square root. The fast `sqrtf` probe and both `rsqrtf` probes now prove as the real square root and its reciprocal. Check the intrinsic probes and the compiled attention/softmax modules under both flags. [Lowerer](lower_ptx.py) · [Operation domains](uop.py)
 5. [ ] **Preserve tensor element and vector semantics.** Connect scalar and vector widths to the actual buffer element type, alignment and bounds. Cover byte and halfword indices, float4, fp16, bf16 and fp64 arithmetic and conversions. Compare the scalar and vector dot products against the same spec, retain refusals for type punning and for unsupported device allocations, and rerun the stem and MMA mutation suites. [Float4 tests](../../tests/test_float4.py) · [Dtype tests](../../tests/test_dtypes.py) · [Stem](STEM_REPORT.md) · [MMA convolution](CONV3X3_REPORT.md)
 6. [ ] **Wire the proved artifact into admission and execution.** Return the candidate `Program`, launch plan, certificate and claim from the PTX route. Bind cache entries to the compiled artifact, target, flags, launch ABI and spec. Load the checked PTX in `GpuProgram` and test both the parameter-block and CuPy launch paths. Replace the two source-reader dispatches in verification and the agent workspace, and migrate the launch/size metadata, legacy signatures, element types, reserved names, shared exception types and availability checks. Run strict admission, CPU/GPU output, cache replay and negative/mutation tests before removing `clang.py`, `cuda.py`, `libclang_tree.py` and the libclang dependency. [Admission](../../lemma/verify.py) · [Agent checks](../../lemma/agent_workspace.py) · [GPU launcher](../../lemma/gpu.py) · [Package dependencies](../../pyproject.toml)
 
-The 26 tracked CUDA files under `prototypes/ptx_cfg/` are development fixtures for the PTX experiments, including deliberately incorrect kernels. The unified prototype has its own verification suite. All ten requested scripts (`run_rowsum.py`, `run_all.py`, `run_mm.py`, `run_bits.py`, `test_bitproof.py`, `test_uop.py`, `run_stem.py`, `test_stem.py`, `run_conv3x3.py`, `test_conv3x3.py`) and `test_parity.py` (26 tests, 13 of them new for index memory and shared-memory derivation) passed after this round; `run_mm.py` still proves its tiled product with its hand-written shared invariants. The six-CTA stem run checked 124,684 closed word equations, all 2,916 stencil coordinates and both traced outputs in Bend. The two-CTA convolution checked both residual modes under its bf16 MMA contract. These fixed-launch results use their existing proof evidence and are outside the 146-source denominator. [Stem verification](STEM_REPORT.md) · [Convolution verification](CONV3X3_REPORT.md)
+The 26 tracked CUDA files under `prototypes/ptx_cfg/` are development fixtures for the PTX experiments, including deliberately incorrect kernels. The unified prototype has its own verification suite. All ten requested scripts (`run_rowsum.py`, `run_all.py`, `run_mm.py`, `run_bits.py`, `test_bitproof.py`, `test_uop.py`, `run_stem.py`, `test_stem.py`, `run_conv3x3.py`, `test_conv3x3.py`) and `test_parity.py` (44 tests, 16 of them new for `max.f32` and scratch buffers) passed after this round; `test_uop.py` needed its `max.ftz.f32` expectation turned from refused to the one-term `Max`; `run_mm.py` still proves its tiled product with its hand-written shared invariants. The six-CTA stem run checked 124,684 closed word equations, all 2,916 stencil coordinates and both traced outputs in Bend. The two-CTA convolution checked both residual modes under its bf16 MMA contract. These fixed-launch results use their existing proof evidence and are outside the 146-source denominator. [Stem verification](STEM_REPORT.md) · [Convolution verification](CONV3X3_REPORT.md)
