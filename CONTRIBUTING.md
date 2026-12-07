@@ -51,12 +51,15 @@ Bugs in Tier 2 can introduce **false positives** (soundness bugs), so Tier 2 PRs
 
 ## Measuring verifier speed
 
-The architecture tests double as a benchmark of the verifier. Record a baseline
-on `main`, then the same tests on your branch, and compare:
+The benchmark exercises the public compiler with its default loop handling. It
+measures saved architecture candidates, transformer prefill and cached decode,
+and XLA candidates including a scan and an incorrect MLP. The prefill case
+includes 16 tokens and checks that compilation preserved the loop. Record the
+same workload on both revisions:
 
 ```bash
-pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=base.json
-pytest tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py --verify-times=new.json
+bash scripts/benchmark_verifier.sh --verify-times=base.json
+bash scripts/benchmark_verifier.sh --verify-times=new.json
 python scripts/verify_times.py base.json new.json
 ```
 
