@@ -445,6 +445,28 @@ def test_a_literal_without_the_f_is_the_same_real():
         assert prog.text() == core.normalize(tenth).text()
 
 
+@pytest.mark.parametrize("scale,rounded", [(1 / 1024, 0.00098), (1 / 64, 0.0156),
+                                         (-1 / 32, -0.0312), (4096, 4100)])
+def test_exact_binary_scales_keep_their_float32_value(scale, rounded):
+    assert core.real_literal(scale) == core.real_literal(float(np.float32(scale))) == scale
+    assert core.real_literal(float(np.float32(rounded))) != scale
+
+
+@needs_clang
+@needs_bend
+def test_granite_rms_scale_rejects_the_rounded_coefficient(monkeypatch):
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = core.normalize(Program([Input("x", (8,))], [
+        Def("ret", ("i",), (8,), Mul(Read("x", (IVar("i"),)), Const(1 / 1024)))], ["ret"]))
+    def lifted(scale):
+        src = ("// lemma: launch f grid 1 block 8\n__global__ void f(float* ret, const float* x) "
+               f"{{ int i = threadIdx.x; ret[i] = x[i] * {scale}f; }}")
+        return kernels.lift(src, spec)[0]
+    accepted = prove.check(spec, lifted("0.0009765625"))
+    assert accepted.ok and accepted.claim
+    assert not prove.check(spec, lifted("0.00098")).ok
+
+
 def test_stablehlo_constants_of_any_type_are_the_same_real():
     jax, jnp, _, xla = _xla()
     read = lambda dtype: xla.read_reference(jax.jit(lambda x: (x.astype(dtype) * dtype(0.1)).astype(jnp.float32))
