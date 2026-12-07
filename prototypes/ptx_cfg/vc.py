@@ -923,7 +923,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 
 
 # The flat gate normalizes each claim as a tree; past a few thousand terms (a long unrolled
-# reduction) it runs for many minutes. Every claim proved so far has at most a few hundred.
+# reduction) it runs for many minutes. Every claim proved so far has at most a few hundred;
+# a 7,242-term claim (logits-697c4fe88c89) ran 10 minutes and hit the prover's own search budget.
 MAX_CLAIM_TERMS = 4096
 
 
