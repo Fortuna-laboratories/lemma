@@ -463,5 +463,76 @@ def half_roll_spec():
     return core.Program([core.Input("x", (32,))], [y], ["y"])
 
 
+# The shipped `embed` pairs at 2 rows: for `int i`, nvcc writes i / 896 as mul.hi.s32 by the
+# negative immediate -1840700269, the dividend added back, shr.s32 9 plus the sign bit, and
+# i / 1024 in the sign-shift form; i % d is i - (i / d) d (with and.b32 -1024 for 1024).
+EMBED = """// lemma: launch embed grid GRID block 256
+__global__ void embed(float* y, const float* table, const int* tokens) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    y[i] = table[tokens[i / DIVISOR] * ROW + i % MODULUS];
+}
+"""
+
+
+def embed(d=896, w=None, m=None):
+    w = w or d
+    return (EMBED.replace("GRID", str(2 * w // 256)).replace("DIVISOR", str(d)).replace("ROW", str(w))
+            .replace("MODULUS", str(m or d)))
+
+
+def embed_spec(w=896):
+    r, c = core.IVar("r"), core.IVar("c")
+    y = core.Def("y", ("r", "c"), (2, w), core.Read("table", (core.IRead("tokens", (r,)), c)))
+    return core.Program([core.Input("table", (4, w)), core.Input("tokens", (2,), "index", 4)], [y], ["y"])
+
+
+def edited(source, spec, old, new):
+    """The pipeline on NVRTC's PTX for `source` with one instruction text replaced."""
+    from lemma import clang
+    decls = dict(parity.SIGNATURE.findall(clang.strip_comments(source)))
+    text, symbols = parity.compile_ptx(source, decls, nvrtc_options())
+    assert text.count(old) == 1, old
+    with patch.object(parity, "compile_ptx", return_value=(text.replace(old, new), symbols)):
+        return parity.measure(parity.Case("case", source, "test", lambda: spec, True), (), 30)
+
+
+class SignedDivisionTest(unittest.TestCase):
+    """bitproof.py proves nvcc's signed division and remainder by a constant in Bend
+    (f_mulhis, f_sub, Magic.bend); a wrong divisor or multiplier is refused."""
+
+    def test_division_by_896_through_a_negative_multiplier_proves(self):
+        self.assertIn("mul.hi.s32", nvrtc_ptx(embed()))
+        r = compiled(embed(), embed_spec())
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_division_by_1024_in_the_sign_shift_form_proves(self):
+        self.assertIn("and.b32", nvrtc_ptx(embed(1024)))
+        r = compiled(embed(1024), embed_spec(1024))
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_a_wrong_divisor_is_refused(self):
+        r = compiled(embed(895, 896), embed_spec())             # i / 895 and i % 895 for rows of 896
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertIn("tokens: element (256*bx + tx // 895) may be outside [0, 2)", r.reason)
+        r = compiled(embed(897, 896, 896), embed_spec())        # in bounds, the wrong row at i = 896
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_a_wrong_multiplier_is_refused(self):
+        r = edited(embed(), embed_spec(), "-1840700269", "-1840700270")    # wrong from i = 896
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        # no magic law for it, so i / 896 stays (i m // 2^32) // 512 and i % 896 no remainder
+        self.assertIn("negative coefficient", r.reason)
+
+    def test_a_high_word_without_the_add_back_is_refused(self):
+        source = embed()
+        text = nvrtc_ptx(source)
+        add = next(line.strip() for line in text.splitlines() if line.strip().startswith("add.s32"))
+        dest, high, _ = add.removeprefix("add.s32").replace(";", "").replace(",", " ").split()
+        r = edited(source, embed_spec(), add, f"add.s32 {dest}, {high}, 0;")
+        self.assertEqual(r.passed, 3)
+        self.assertIn("negative immediate", r.reason)
+
+
 if __name__ == "__main__":
     unittest.main()

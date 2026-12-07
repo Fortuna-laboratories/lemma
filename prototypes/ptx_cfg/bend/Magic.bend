@@ -89,3 +89,44 @@ def magic(io, f_floor, f_qr, f_modlt, M, dp, S, e, A, hp1, hp2, hp3, a, ha):
                  Le.le_eq(Nat.mul(1n+a, S), Nat.mul(Nat.mul(1n+Q, 1n+dp), S), X, Le.le_mul(1n+a, Nat.mul(1n+Q, 1n+dp), S, succ_le), swapB)))
   +upper = Le.lt_cancel(aM, Nat.mul(1n+Q, S), dp, upper_d)
   f_floor(aM, S, Q, lower, upper)
+
+# nvcc's form of the same division: the high word of a M (a // W, W = 2^32), then a shift
+# by P = 2^s. Through f_divdiv it is a M // (W P), and with S = W P the law above gives
+# a // d. Both nvcc's unsigned multiplier and its signed one (once the dividend is added
+# back, bitproof.py's f_mulhis) reach this form.
+law magic_hi:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~f_floor: @x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> {Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}
+  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}
+  for ~f_modlt: @k: Nat -> @b: Nat -> {Nat.is_lt(io(1n, k, 1n+b), 1n+b) == True{} : Bool}
+  for ~f_divdiv: @x: Nat -> @b: Nat -> @c: Nat -> {io(0n, io(0n, x, b), c) == io(0n, x, Nat.mul(b, c)) : Nat}
+  for +M: Nat
+  for +dp: Nat
+  for +W: Nat
+  for +P: Nat
+  for +S: Nat
+  for +e: Nat
+  for +A: Nat
+  for +hs: {Nat.mul(W, P) == S : Nat}
+  for +hp1: {Nat.mul(M, 1n+dp) == Nat.add(S, e) : Nat}
+  for +hp2: {Nat.is_le(Nat.mul(A, e), S) == True{} : Bool}
+  for +hp3: {Nat.is_lt(0n, S) == True{} : Bool}
+  for +a: Nat
+  for +ha: {Nat.is_lt(a, A) == True{} : Bool}
+  {io(0n, io(0n, Nat.mul(a, M), W), P) == io(0n, a, 1n+dp) : Nat}
+
+def magic_hi(io, f_floor, f_qr, f_modlt, f_divdiv, M, dp, W, P, S, e, A, hs, hp1, hp2, hp3, a, ha):
+  +aM = Nat.mul(a, M)
+  Equal.trans(Nat, io(0n, io(0n, aM, W), P), io(0n, aM, Nat.mul(W, P)), io(0n, a, 1n+dp),
+    f_divdiv(aM, W, P),
+    Equal.trans(Nat, io(0n, aM, Nat.mul(W, P)), io(0n, aM, S), io(0n, a, 1n+dp),
+      Equal.cong(Nat, Nat, v => io(0n, aM, v), Nat.mul(W, P), S, hs),
+      magic(~io, ~f_floor, ~f_qr, ~f_modlt, M, dp, S, e, A, hp1, hp2, hp3, a, ha)))
+
+# For generated certificates, which import this file and not Lemmas.bend.
+law add_zero_r:
+  for +a: Nat
+  {Nat.add(a, 0n) == a : Nat}
+
+def add_zero_r(a):
+  Lem.add_zero_r(a)

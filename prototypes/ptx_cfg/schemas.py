@@ -3,8 +3,9 @@ Python's own operators over small ranges. A sanity test of the statements (it ca
 swapped i and j), not a proof: the facts are assumed, as Lemma's qr_b and dm_b are.
 
 Codes of io(code, a, b): 0 //, 1 %, 2 and, 3 or, 4 shl, 5 shr.u, 6 shr.s, 7 wrap to 32 bits,
-8 sign-extend 32 to 64 bits, 9 mul.hi.s32. bitproof.py models shr.s as shr of a sext;
-MagicUse.bend uses code 6 directly; both are below.
+8 sign-extend 32 to 64 bits, 9 mul.hi.s32, 10 sub.s32 (wraps). bitproof.py models shr.s as shr
+of a sext; MagicUse.bend uses code 6 directly; both are below. Operands are 32-bit words: a
+negative immediate is its bits, 2^32 - |v|, so a signed multiplier m >= 2^31 stands for m - 2^32.
 """
 import itertools
 
@@ -15,6 +16,7 @@ def sext(x):   return x if x < T31 else x - W32
 def wrap(x):   return x % W32
 def sshr(x, k): return wrap(sext(x) >> k)
 def mulhi(a, m): return wrap((sext(a) * sext(m)) >> 32)
+def sub(x, y):  return wrap(x - y)
 
 N = range(0, 300)
 SCHEMAS = {
@@ -39,6 +41,21 @@ SCHEMAS = {
     "f_qr     (k // (b+1)) (b+1) + k % (b+1) = k": lambda k, b: (k // (b + 1)) * (b + 1) + k % (b + 1) == k,
     "f_floor  q D <= x < (q+1) D -> x // D = q": lambda x, D, q: not (q * D <= x < (q + 1) * D) or x // D == q,
     "f_mulhi  a, m < 2^31 -> mulhi(a, m) = (a m) // 2^32": lambda a, m: a >= T31 or m >= T31 or mulhi(a, m) == (a * m) // W32,
+    # nvcc's signed magic for a // d: a multiplier word m >= 2^31 is m - 2^32, so the high
+    # word is (a m) // 2^32 - a; nvcc adds the dividend back
+    "f_mulhis a < 2^31 <= m < 2^32 -> wrap(mulhi(a, m) + a) = (a m) // 2^32":
+        lambda a, m: a >= T31 or not T31 <= m < W32 or wrap(mulhi(a, m) + a) == (a * m) // W32,
+    "f_sub    b + r < 2^32 -> sub(b + r, b) = r": lambda b, r: b + r >= W32 or sub(b + r, b) == r,
+}
+
+# Where a premise is rarely met on the small grids: the points that meet it, so the test
+# reaches the conclusion (it fails if none does).
+MULTS = [T31, T31 + 1, 2454267027, 2290649225, W32 - 2, W32 - 1]   # 2454267027: -1840700269, a // 896
+PREMISE = {
+    "f_mulhis": (lambda a, m: a < T31 and T31 <= m < W32,
+                 lambda: itertools.product([*range(0, 3000), T31 - 2, T31 - 1, 12345678 * 64], MULTS)),
+    "f_sub": (lambda b, r: b + r < W32,
+              lambda: itertools.product([0, 1, 895, 896, T31, W32 - 897, W32 - 2], [0, 1, 895, 896])),
 }
 
 if __name__ == "__main__":
@@ -51,5 +68,13 @@ if __name__ == "__main__":
             grid += [(e,) for e in edge]
         elif name.split()[0] in ("f_mulhi", "f_lo", "f_divsmall", "f_modlt", "f_qr"):
             grid += list(itertools.product(edge, repeat=2))
+        met = None
+        if name.split()[0] in PREMISE:
+            premise, points = PREMISE[name.split()[0]]
+            grid += list(points())
+            met = sum(premise(*g) for g in grid)
         bad = [g for g in grid if not f(*g)]
-        print(("ok  " if not bad else "FALSE ") + name + ("" if not bad else f"  e.g. {bad[:3]}"))
+        if met == 0:
+            bad = bad or ["the premise holds at no grid point"]
+        print(("ok  " if not bad else "FALSE ") + name + ("" if not bad else f"  e.g. {bad[:3]}")
+              + ("" if met is None else f"  (premise met at {met} points)"))
