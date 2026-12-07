@@ -59,8 +59,8 @@ class Proved:
 
 def lower(fn, spec: Program, params: list[str] | None = None, dtypes: dict[str, str] | None = None):
     """`fn` lowered by JAX at the shapes of the spec's inputs, and the input each argument is.
-    Real inputs are float32 arrays, or the floating type `dtypes` names for them: the reader
-    reads every one as the same reals."""
+    Real inputs are float32 arrays and index inputs int32 arrays, or the type `dtypes` names
+    for them: the reader reads a real input of any type, floating or integer, as reals."""
     import jax
     import jax.numpy as jnp
 
@@ -74,8 +74,8 @@ def lower(fn, spec: Program, params: list[str] | None = None, dtypes: dict[str, 
         raise verify.Rejected(f"{fn.__name__} takes {', '.join(unknown)}, which the spec has no input for; "
                               f"its inputs are {', '.join(inputs)}")
     dtypes = dtypes or {}
-    structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.dtype(dtypes.get(p, "float32")) if inputs[p].kind == "real"
-                                    else jnp.int32) for p in params]
+    structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.dtype(dtypes.get(p, "float32" if inputs[p].kind == "real"
+                                                                         else "int32"))) for p in params]
     with jax.default_matmul_precision("highest"):
         # keep_unused: every parameter stays an argument of @main, even one fn does not read
         return jax.jit(fn, keep_unused=True).lower(*structs), params
@@ -117,23 +117,26 @@ def prove(spec: Program, fn, params: list[str] | None = None) -> Proved:
     lowered, params = lower(fn, spec, params)
     text = lowered.as_text()
     program, result = _check_text(spec, text, params, fn.__name__)
-    _runs_at_float32(text, fn.__name__)
+    _runs_at_float32(text, fn.__name__, spec, params)
     return Proved(text, program, result, params, lowered.compile())
 
 
-def _runs_at_float32(text: str, who: str) -> None:
-    """Refuse to run a proved module whose @main takes or returns floats of another type than
-    float32. The proof reads every floating type as the same reals; what runs is passed the
-    spec's float32 arrays and must give back float32 arrays."""
+def _runs_at_float32(text: str, who: str, spec: Program | None = None, params: list[str] | None = None) -> None:
+    """Refuse to run a proved module unless every real input and every result is float32. The
+    proof reads every floating type, and integers that hold numbers, as the same reals; what
+    runs is passed the spec's float32 arrays and must give back float32 arrays."""
+    kinds = {} if spec is None else {i.name: i.kind for i in spec.inputs}
     module, context = stablehlo.parse(text)
     with context:
         for op in module.body.operations:
             if op.operation.name == "func.func" and str(op.attributes["sym_name"]).strip('"') == "main":
                 block = op.regions[0].blocks[0]
                 ret = block.operations[len(block.operations) - 1]
-                for v in [*block.arguments, *ret.operands]:
-                    element = str(v.type.element_type) if hasattr(v.type, "element_type") else str(v.type)
-                    if element.startswith(("f", "bf")) and element != "f32":
+                names = list(params) if params is not None else [None] * len(block.arguments)
+                values = [(v, kinds.get(n, "real")) for v, n in zip(block.arguments, names)]
+                for v, kind in values + [(v, "real") for v in ret.operands]:
+                    element = str(v.type.element_type)
+                    if kind == "real" and element != "f32":
                         raise verify.Rejected(f"{who} takes or returns {v.type}: it is proved over the reals, "
                                               "but what runs takes and returns float32 arrays")
 
@@ -183,8 +186,10 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
     from .core import Const, Def
 
     given = Program(interface(inputs), [], [])
-    # a real input may name the floating type it is lowered at: (shape, "real", "bfloat16")
-    dtypes = {compiler._ident(n): v[2] for n, v in inputs.items() if v[1] == "real" and len(v) > 2}
+    # an input may name the type it is lowered at: (shape, "real", "bfloat16"), (shape, "real",
+    # "int8") for integers that hold numbers, (shape, "index", bound, "int8")
+    dtypes = {compiler._ident(n): v[2 if v[1] == "real" else 3] for n, v in inputs.items()
+              if len(v) > (2 if v[1] == "real" else 3)}
     try:
         lowered, params = lower(reference, given, dtypes=dtypes)
         results = jax.tree_util.tree_leaves(lowered.out_info)
@@ -209,8 +214,8 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
 def signature(text: str, bounds: dict[str, int] | None = None):
     """The interface of a lowered module, read from its @main: an IR input for each argument,
     named after the argument's location (JAX's pytree path, `params['w']` as `params_w`), and
-    the shape of each result. An integer argument holds indices and needs its bound in `bounds`
-    (by name, or by position as `arg<k>`); any other element type is not read."""
+    the shape of each result. An integer argument given a bound in `bounds` (by name, or by
+    position as `arg<k>`) holds indices below it; one given none holds numbers, read as reals."""
     import re as _re
     from .core import Input
     bounds = dict(bounds or {})
@@ -239,18 +244,16 @@ def signature(text: str, bounds: dict[str, int] | None = None):
                 inputs.append(Input(name, shape))
             elif kind == "int":
                 bound = bounds.get(path, bounds.get(name, bounds.get(f"arg{k}")))
-                if bound is None:
-                    raise stablehlo.Reject(f"argument {k} ({path}) holds integer indices: give the bound every "
-                                           f"value is below, --bound {name}=N")
-                inputs.append(Input(name, shape, "index", int(bound)))
+                # with a bound, indices below it; without, numbers (as quantized weights are)
+                inputs.append(Input(name, shape) if bound is None else Input(name, shape, "index", int(bound)))
             else:
                 raise stablehlo.Reject(f"argument {k} ({path}) is {a.type}: Lemma reads floating and integer arguments")
             params.append(name)
         ret = block.operations[len(block.operations) - 1]
         results = [stablehlo._type(v.type) for v in ret.operands]
     for kind, _ in results:
-        if kind != "real":
-            raise stablehlo.Reject("a result is not FP32: Lemma compares FP32 results only")
+        if kind not in ("real", "int"):
+            raise stablehlo.Reject("a result is conditions: Lemma compares results that are numbers")
     return inputs, params, [shape for _, shape in results]
 
 
@@ -489,7 +492,7 @@ def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
     results on the device)."""
     text, params = lower_source(source, spec)
     program, result = _check_text(spec, text, params, "candidate")
-    _runs_at_float32(text, "candidate")
+    _runs_at_float32(text, "candidate", spec, params)
     return Proved(text, program, result, params, compile_text(text) if numpy else jit_text(text))
 
 

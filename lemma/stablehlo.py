@@ -207,6 +207,11 @@ def _limit(t) -> int:
     return 2 ** e.width - 1 if e.is_unsigned else 2 ** (e.width - 1) - 1
 
 
+# Where numbers are used as indices: say how an integer input becomes indices.
+_BOUND_HINT = (" (an integer input given no bound holds numbers; give it one, --bound NAME=N, to read "
+               "it as indices)")
+
+
 def _ints(attr) -> list[int]:
     ir = _mlir()[0]
     return [int(x) for x in ir.DenseI64ArrayAttr(attr)]
@@ -378,7 +383,8 @@ class _Reader:
             if shape != tuple(spec_input.shape):
                 raise Reject(f"argument {name} has shape {list(shape)}, the spec's input {list(spec_input.shape)}")
             if spec_input.kind == "real":
-                if kind != "real":
+                # floating, or integers that hold numbers (quantized weights): reals either way
+                if kind not in ("real", "int"):
                     raise Reject(f"argument {name} is {a.type}; the spec's input holds real numbers")
                 args.append(_Real(shape, lambda idx, n=name: Read(n, tuple(idx))))
             else:
@@ -405,11 +411,13 @@ class _Reader:
             raise Reject(f"@main returns {len(ret.operands)} values, the spec has {len(self.spec.outputs)} outputs")
         for value, name in zip(ret.operands, self.spec.outputs):
             kind, shape = _type(value.type)
-            if kind != "real" or shape != tuple(self.spec.shape_of(name)):
+            if kind not in ("real", "int") or shape != tuple(self.spec.shape_of(name)):
                 raise Reject(f"result for {name} is {value.type}; the spec's output is real numbers of shape "
                              f"{list(self.spec.shape_of(name))}")
             self.outputs.setdefault(_key(value), name)
         results = self.block(block, args, {})
+        if any(not isinstance(v, _Real) for v in results):
+            raise Reject("a result is indices or conditions, where the spec's output is real numbers")
         named = {d.name for d in self.defs}
         for value, name in zip(results, self.spec.outputs):
             if name not in named:
@@ -524,6 +532,8 @@ class _Reader:
             return [self.gather(op, args[0], args[1], shape)]
         if name == "stablehlo.scatter":
             return [self.scatter(op, args, shape)]
+        if kind == "int" and any(isinstance(a, _Real) for a in args):
+            return [self.numbers(op, name, args, shape)]
         if kind == "int":
             return [self.integer(name, args, shape, _limit(op.results[0].type))]
         if kind != "real" or any(not isinstance(a, _Real) for a in args):
@@ -844,6 +854,11 @@ class _Reader:
             raise Reject("a boolean constant that is neither true nor false")
         if not isinstance(v, ir.IntegerAttr):
             raise Reject("an integer constant that is not an integer")
+        if int(v.value) < 0:
+            # not an index (indices are natural numbers): a number, as a zero point is
+            if float(np.float32(float(v.value))) != float(v.value):
+                raise Reject(f"constant {int(v.value)} is not exactly a float32 number")
+            return _real_splat(shape, float(v.value))
         return _int_splat(shape, int(v.value))
 
     # -- layout -----------------------------------------------------------------------------
@@ -992,7 +1007,13 @@ class _Reader:
 
     def convert(self, x, kind, shape, op):
         if isinstance(x, _Real) and kind == "real":
-            return x
+            return x                        # from any floating or integer type that holds numbers
+        if isinstance(x, _Real) and kind == "int":
+            ir = _mlir()[0]
+            if isinstance(op.operands[0].type.element_type, ir.IntegerType):
+                return x                    # numbers in an integer type of another width
+            raise Reject(f"convert to {op.results[0].type}: a number rounded to an integer is not the same real; "
+                         "only integers that hold numbers are read in an integer type")
         if isinstance(x, _Int) and kind == "int":
             # integers to integers of another width: the same numbers, unless the new type's
             # top is below the largest; then the value may have wrapped
@@ -1018,6 +1039,25 @@ class _Reader:
             return _real_splat(shape, float(x.lo))
         raise Reject(f"convert to {op.results[0].type}: the calculus does not turn indices into numbers "
                      "or numbers into indices")
+
+    def numbers(self, op, name, args, shape) -> _Real:
+        """Integer arithmetic on integers that hold numbers (an integer input the spec reads as
+        reals, as quantized weights are): the same arithmetic on reals, where the integer type
+        only bounds the precision. Division, remainder and bit operations on integers round or
+        look at bits, so they are not read."""
+        if name not in ("stablehlo.add", "stablehlo.subtract", "stablehlo.multiply", "stablehlo.negate"):
+            raise Reject(f"{name} of integers that hold numbers: only add, subtract, multiply and negate "
+                         "are read on them")
+        reals = []
+        for a in args:
+            if isinstance(a, _Int):
+                if a.lo != a.hi or a.wraps:
+                    raise Reject(f"{name}: a position or an index turned into a number")
+                a = _real_splat(a.shape, float(a.lo))
+            elif not isinstance(a, _Real):
+                raise Reject(f"{name}: a condition used as a number")
+            reals.append(a)
+        return self.arithmetic(op, name, reals, shape)
 
     def arithmetic(self, op, name, args, shape) -> _Real:
         if name in _UNARY:
@@ -1080,7 +1120,7 @@ class _Reader:
         ir, stablehlo = _mlir()[:2]
         direction = stablehlo.ComparisonDirectionAttr(op.attributes["comparison_direction"]).value
         if not isinstance(a, _Int) or not isinstance(b, _Int):
-            raise Reject(f"compare {direction} of numbers: only comparisons of indices are read")
+            raise Reject(f"compare {direction} of numbers: only comparisons of indices are read" + _BOUND_HINT)
         _use(a, b)
         if "compare_type" in op.attributes:
             ctype = stablehlo.ComparisonTypeAttr(op.attributes["compare_type"]).value
@@ -1341,7 +1381,7 @@ class _Reader:
     def gather(self, op, x, start, shape):
         ir, stablehlo = _mlir()[:2]
         if not isinstance(x, _Real) or not isinstance(start, _Int):
-            raise Reject("gather: numbers looked up at indices are read")
+            raise Reject("gather: numbers looked up at indices are read" + _BOUND_HINT)
         dn = stablehlo.GatherDimensionNumbers(op.attributes["dimension_numbers"])
         offset, collapsed = list(dn.offset_dims), list(dn.collapsed_slice_dims)
         obatch, sbatch = list(dn.operand_batching_dims), list(dn.start_indices_batching_dims)

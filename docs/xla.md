@@ -312,10 +312,12 @@ The body is read once, for an iteration that stands for all of them. Bend proves
 - Lookups that promise sorted or unique indices, which Lemma cannot check. `jax.vmap` of a
   `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
-- Integers turned into numbers or numbers into integers, except one integer constant turned
-  into a number (`pmean` divides by the number of devices so). Integers of any width are
-  indices; index arithmetic that may pass the largest number its type holds is refused, since
-  it wraps around to another element.
+- Positions or indices turned into numbers (`jnp.arange(n).astype(float)`), except one integer
+  constant (`pmean` divides by the number of devices so), and numbers rounded to integers.
+  An integer input given a bound holds indices, of any width; index arithmetic that may pass
+  the largest number its type holds is refused, since it wraps around to another element. An
+  integer input given no bound holds numbers (quantized weights): it is read as reals, with
+  add, subtract, multiply and negate, and a convert to a floating type is the identity.
 
 ## Same reals, or refused
 

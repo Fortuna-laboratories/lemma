@@ -104,10 +104,8 @@ FLOATS = {"float": "float", "double": "double", "__half": "half", "half": "half"
 # Integer element types an index buffer may hold, by clang's spelling, with the largest number
 # each holds. A load is promoted to int before any arithmetic, so the reader reads it as an
 # int; a value of such a type is never declared, cast to or stored ("narrow" refuses it).
-INTEGERS = {"int": ("int", 2**31 - 1), "unsigned int": ("uint32", 2**32 - 1),
-            "signed char": ("int8", 127), "unsigned char": ("uint8", 255),
-            "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1),
-            "long long": ("int64", 2**63 - 1), "unsigned long long": ("uint64", 2**64 - 1)}
+INTEGERS = {"int": ("int", 2**31 - 1), "signed char": ("int8", 127), "unsigned char": ("uint8", 255),
+            "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1)}
 # Conversions between floating types: the same real.
 CONVERSIONS = ("__half2float", "__float2half", "__float2half_rn", "__bfloat162float", "__float2bfloat16",
                "__float2bfloat16_rn")

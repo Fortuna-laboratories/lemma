@@ -336,13 +336,15 @@ def test_the_older_cuda_form_keeps_literals_and_the_preprocessor_exact():
         cuda.elements("#include <cuda_fp16.h>\n" + two)
 
 
-def test_lemma_equiv_takes_inputs_of_any_floating_type():
+def test_lemma_equiv_takes_inputs_of_any_type():
     from lemma import cli
     assert cli._inputs(["x=bf16[2,3]", "y=f32[4]", "z=f8e4m3fn[1]", "w=float16[2]", "ids=i32[3]<7"]) == {
         "x": ((2, 3), "real", "bfloat16"), "y": ((4,), "real"), "z": ((1,), "real", "float8_e4m3fn"),
         "w": ((2,), "real", "float16"), "ids": ((3,), "index", 7)}
-    with pytest.raises(ValueError, match="not a floating type"):
-        cli._inputs(["x=q7[2]"])
+    assert cli._inputs(["q=i8[4]", "ids=u8[3]<7"]) == {"q": ((4,), "real", "int8"), "ids": ((3,), "index", 7, "uint8")}
+    for bad in ("x=q7[2]", "x=f8[2]"):         # NumPy reads f8 as an 8-byte float: only full names
+        with pytest.raises(ValueError, match="not a floating or integer type"):
+            cli._inputs([bad])
     with pytest.raises(ValueError, match="only an index"):
         cli._inputs(["x=bf16[2]<4"])
 
@@ -353,3 +355,75 @@ def test_two_functions_lowered_at_bfloat16_inputs_are_proved_equal():
     pair = xla.prove_pair(lambda x: x.sum(axis=-1) / 4.0, lambda x: x.sum(axis=-1) * 0.25,
                           {"x": ((3, 4), "real", "bfloat16")})
     assert "bf16" in pair.reference_text and pair.result.ok
+
+
+
+# -- integers that hold numbers ----------------------------------------------------------------
+
+@needs_bend
+def test_int8_weights_dequantized_are_proved_equal_to_the_float_form():
+    jax, jnp, _, xla = _xla()
+
+    def ref(x, q):
+        return x @ ((q.astype(jnp.float32) + 128.0) * 0.5)
+
+    def cand(x, q):
+        w = (q.astype(jnp.int32) - jnp.int32(-128)).astype(jnp.bfloat16) * jnp.bfloat16(0.5)
+        return (x.astype(jnp.bfloat16) @ w).astype(jnp.float32)
+
+    pair = xla.prove_pair(ref, cand, {"x": ((2, 4), "real"), "q": ((4, 3), "real", "int8")})
+    assert "i8" in pair.reference_text and pair.result.ok
+
+
+@pytest.mark.parametrize("fn, why", [
+    (lambda q: (q // 2).astype("float32"), "divide of integers that hold numbers"),
+    (lambda q: (q >> 1).astype("float32"), "shift_right_arithmetic is not read"),
+    (lambda q: jnp_take(q), "--bound"),
+    (lambda q: q.astype("float32").astype("int32").astype("float32"), "rounded to an integer"),
+])
+def test_what_integers_that_hold_numbers_do_not_mean_is_refused(fn, why):
+    jax, jnp, stablehlo, xla = _xla()
+    text = jax.jit(fn).lower(jax.ShapeDtypeStruct((4,), jnp.int8)).as_text()
+    with pytest.raises(stablehlo.Reject, match=why):
+        xla.read_reference(text)
+
+
+def jnp_take(q):
+    import jax.numpy as jnp
+    return jnp.take(jnp.ones((8,), jnp.float32), q)
+
+
+def test_a_negative_integer_constant_is_a_number():
+    jax, jnp, _, xla = _xla()
+    text = jax.jit(lambda q: (q + jnp.int8(-3)).astype(jnp.float32)).lower(jax.ShapeDtypeStruct((4,), jnp.int8)).as_text()
+    assert "-3" in xla.read_reference(text)[0].text()
+
+
+def test_what_runs_takes_and_returns_float32_numbers():
+    jax, jnp, _, xla = _xla()
+    from lemma import verify
+    spec = Program([Input("q", (4,))], [Def("out", ("i",), (4,), Mul(Read("q", (IVar("i"),)), Const(2.0)))], ["out"])
+    # proved over the reals, but `lower` passes float32 arrays where the text takes int8
+    text = jax.jit(lambda q: q.astype(jnp.float32) * 2.0).lower(jax.ShapeDtypeStruct((4,), jnp.int8)).as_text()
+    with pytest.raises(verify.Rejected, match="xi8"):
+        xla._runs_at_float32(text, "candidate", spec, ["q"])
+    ids = Program([Input("q", (4,), "index", 8)], spec.defs, ["out"])
+    xla._runs_at_float32(text.replace("xi8", "xi32"), "candidate", ids, ["q"])   # indices may be integers
+
+
+@needs_bend
+def test_jax_x64_mode_is_read_too():
+    jax, jnp, _, xla = _xla()
+    enable_x64 = getattr(jax, "enable_x64", None)
+    if enable_x64 is None:
+        from jax.experimental import enable_x64
+
+    def ref(table, ids):
+        return jnp.take(table, ids, axis=0).sum(axis=-1) / 4.0
+
+    def cand(table, ids):
+        return table.sum(axis=-1)[ids] * 0.25
+
+    with enable_x64():                       # indices are int64 here, and iota too
+        pair = xla.prove_pair(ref, cand, {"table": ((10, 4), "real"), "ids": ((6,), "index", 10)})
+    assert pair.result.ok
