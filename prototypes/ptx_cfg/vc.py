@@ -144,6 +144,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     params, shapes = {}, {}
     for p, ty in kernel.params:
         buf = names[p]
+        if isinstance(buf, int):
+            raise Unknown(f"by-value parameter {p} = {buf} requires a scalar VC binding")
         ranges["@" + buf] = (1 << 32, 1 << 44)
         params[p] = I(var("@" + buf), 64)
         shapes[buf] = spec.shape_of(buf)

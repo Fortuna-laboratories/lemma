@@ -276,11 +276,14 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     """Every path from `start` to the next cutpoint or `ret`, executing symbolically."""
     out = []
 
-    def go(label, regs, conds, mem, first):
+    def go(label, regs, conds, mem, first, visited):
         while True:
             if label in cutpoints and not first:
                 out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log))
                 return
+            if label in visited:
+                raise Unknown(f"cycle at {label} without a cutpoint invariant")
+            visited.add(label)
             first = False
             block = kernel.blocks[label]
             for ins in block.instrs:
@@ -296,7 +299,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                         p = P(p.cmp, p.a, p.b, not p.neg)
                     fall = block.succ[1] if len(block.succ) > 1 else None
                     m2 = mem.fork()
-                    go(ins.args[0], dict(regs), conds + ((p, True),), m2, False)
+                    go(ins.args[0], dict(regs), conds + ((p, True),), m2, False, visited.copy())
                     conds = conds + ((p, False),)
                     label = fall
                     break
@@ -304,5 +307,5 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
             else:
                 label = block.succ[0]
 
-    go(start, dict(regs), tuple(conds), mk_mem(), True)
+    go(start, dict(regs), tuple(conds), mk_mem(), True, set())
     return out

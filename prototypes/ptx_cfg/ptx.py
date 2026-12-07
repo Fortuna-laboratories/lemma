@@ -109,6 +109,20 @@ def _operand(s: str):
     raise Unreadable(f"operand {s}")
 
 
+def read_instruction(stmt: str) -> Instr:
+    m = _INSTR.fullmatch(stmt)
+    if not m:
+        raise Unreadable(stmt)
+    neg, guard, op, rest = m.groups()
+    args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})", rest)) if rest else ()
+    ins = Instr(tuple(op.split(".")), args, guard, neg == "!", stmt)
+    if ins.op[0] == "bra" and (op not in ("bra", "bra.uni") or len(args) != 1 or not isinstance(args[0], str)):
+        raise Unreadable(stmt)
+    if ins.op[0] in ("ret", "exit") and (guard or args or len(ins.op) != 1):
+        raise Unreadable(stmt)
+    return ins
+
+
 def read(text: str) -> Kernel:
     text = re.sub(r"//[^\n]*", "", text)
     entry = _ENTRY.search(text)
@@ -182,16 +196,7 @@ def read(text: str) -> Kernel:
             kernel.shared[m[2]] = int(m[3])
             kernel.shared_align[m[2]] = _alignment(m[1])
             continue
-        m = _INSTR.fullmatch(stmt)
-        if not m:
-            raise Unreadable(stmt)
-        neg, guard, op, rest = m.groups()
-        args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})", rest)) if rest else ()
-        ins = Instr(tuple(op.split(".")), args, guard, neg == "!", stmt)
-        if ins.op[0] == "bra" and (op not in ("bra", "bra.uni") or len(args) != 1 or not isinstance(args[0], str)):
-            raise Unreadable(stmt)
-        if ins.op[0] in ("ret", "exit") and (guard or args or len(ins.op) != 1):
-            raise Unreadable(stmt)
+        ins = read_instruction(stmt)
         instrs.append(ins)
         if ins.op[0] in ("bra", "ret", "exit"):
             close(f"%after{len(order)}")

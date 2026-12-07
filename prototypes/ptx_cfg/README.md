@@ -16,6 +16,10 @@ Both the stem and the tiled 3×3 convolution execute typed micro-ops from
 warp matrix loads and bf16 MMA for two CTAs with the residual on and off.
 [Convolution contract and mutation tests](CONV3X3_REPORT.md)
 
+For the compiled CUDA corpus, the parity harness measures whole-module parsing,
+instruction lowering, concrete launches and Bend claims with both NVRTC math
+modes. [Scorecard and source-reader retirement checklist](PARITY_REPORT.md)
+
 ## Original cutpoint experiments
 
 It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.

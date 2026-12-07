@@ -742,7 +742,7 @@ def test_spec_text_for_a_small_program():
                                             "output ret"]
 
 
-def test_plain_cuda_for_hand_built_definitions(data):
+def hand_built_spec():
     """Constructs the tracer rarely produces: a sum with a start value, a select on constants, nested sums."""
     from lemma.core import Add, Fn, IConst, IVar, Mul, Neg, Read, Select, Sum
     v0, k, j = IVar("v0"), IVar("k"), IVar("j")
@@ -751,7 +751,11 @@ def test_plain_cuda_for_hand_built_definitions(data):
                Select(v0, IConst(2), Neg(Const(0.25)), Fn("recip", Read("b", (v0,)))))
     spec = spec_with({"o": (4,)})
     spec = Program(spec.inputs, [Def("o", ("v0",), (4,), body)], ["o"])
-    ir = core.normalize(spec)
+    return core.normalize(spec)
+
+
+def test_plain_cuda_for_hand_built_definitions(data):
+    ir = hand_built_spec()
     back = cuda.lift(saved_cuda.for_program(ir), ir)
     assert back.text() == ir.text()
     a, b, m, s0 = data["a"], data["b"], data["m"], data["sc"]
