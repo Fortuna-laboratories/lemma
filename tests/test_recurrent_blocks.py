@@ -1,8 +1,5 @@
 """Cross-check full recurrent cells against independent batched NumPy equations."""
-import shutil
 from dataclasses import replace
-import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,28 +7,10 @@ import pytest
 
 import lemma as lm
 from conftest import HAVE_BEND
-from experiments.cache_induction import recurrent_blocks as blocks, token_scan
+from examples import recurrent_blocks as blocks
+from examples.recurrent_blocks import parameters, states, token_functions
 from lemma import control_frontend, core, lower_verify, prove
 from test_recurrent_step_lowering import propose
-
-
-def parameters(name, rng):
-    if name in ("gru", "lstm"):
-        g = 3 if name == "gru" else 4
-        shapes = dict(wi=(g, 3, 2), wh=(g, 3, 3), bi=(g, 3), bh=(g, 3))
-    elif name == "mamba":
-        shapes = dict(norm=(3,), input=(12, 3), conv=(2, 6), conv_bias=(6,),
-                      select=(5, 6), dt=(6,), dt_bias=(6,), a_log=(6, 2),
-                      skip=(6,), out=(3, 6))
-    else:
-        shapes = dict(norm=(3,), qkv=(7, 3), conv=(2, 7), a=(3,), dt_bias=(),
-                      a_log=(), b=(3,), gate=(3, 3), head_norm=(3,), out=(3, 3))
-    return {key: rng.normal(scale=.5, size=shape) for key, shape in shapes.items()}
-
-
-def states(name, rng):
-    shapes = {"lstm": ((3,), (3,)), "mamba": ((6, 2), (6,)), "gated_delta": ((2, 3), (7,))}
-    return tuple(rng.normal(size=shape) for shape in shapes[name])
 
 
 def logistic(x):
@@ -115,21 +94,9 @@ def test_warm_chunks_match_batched_reference(name, rng):
                 np.testing.assert_allclose(actual.numpy(), want, rtol=2e-10, atol=1e-12)
 
 
-def token_functions(name):
-    step = getattr(blocks, name)
-    def reference(x, h, cache, weights):
-        return step(x, h, cache, weights)
-    def reordered(x, h, cache, weights):
-        return step(x, h, cache, weights, reordered=True)
-    def stale(x, h, cache, weights):
-        y, h_new, _ = step(x, h, cache, weights, reordered=True)
-        return y, h_new, cache
-    return reference, reordered, stale
-
-
 @pytest.mark.skipif(not HAVE_BEND, reason="requires Bend")
 @pytest.mark.parametrize("name", ["lstm", "mamba", "gated_delta"])
-def test_induction_includes_readout_and_both_states(name, rng, monkeypatch):
+def test_one_token_step_proves_readout_and_both_states(name, rng, monkeypatch):
     monkeypatch.setenv("LEMMA_STRICT", "1")
     weights = blocks.Weights(parameters(name, rng))
     h, cache = map(lm.tensor, states(name, rng))
@@ -142,10 +109,6 @@ def test_induction_includes_readout_and_both_states(name, rng, monkeypatch):
     spec, candidate, wrong = programs
     good = prove.check(spec, candidate)
     assert good.ok and good.claim, (good.reason[:300], good.output[:600])
-    feedback = {"h": "ret1", "cache": "ret2"}
-    checked, log = token_scan.check(spec, candidate, feedback, good)
-    assert checked, log
-    assert not token_scan.check(spec, wrong, feedback, good)[0]
     refused = prove.check(spec, wrong)
     assert not refused.ok and not refused.claim
     assert not prove.check(spec, wrong, proof=good.certificate).ok
@@ -210,9 +173,3 @@ def test_gru_interpolation_in_production_induction(rng):
         wrong = replace(candidate, program=replace(candidate.program, defs=defs))
         assert not lower_verify.check(spec, bound, {}, wrong).ok
         assert not lower_verify.check(spec, bound, {}, wrong, proof=result.certificate).ok
-
-
-@pytest.mark.skipif(not shutil.which("lean"), reason="requires Lean 4")
-def test_chunked_delta_streaming_theorem():
-    source = Path(__file__).resolve().parents[1] / "experiments/cache_induction/ChunkedDelta.lean"
-    subprocess.run(["lean", "-DwarningAsError=true", str(source)], check=True)

@@ -4,13 +4,30 @@ import pytest
 
 import lemma as lm
 from conftest import HAVE_BEND
-from experiments.cache_induction.state_lowering_probe import delta_outputs, delta_outputs_reordered
 from lemma import control_frontend, core, lower_verify
 from lemma.compiler import Compiled
 from lemma.control_compile import ControlKernel
 
 
 pytestmark = pytest.mark.skipif(not HAVE_BEND, reason="needs Bend")
+
+
+def delta_outputs(q, k, v, a, b, h):
+    out = []
+    for t in range(q.shape[0]):
+        decayed = a[t] * h
+        h = decayed + k[t] * (b[t] * (v[t] - (k[t] * decayed).sum(0)))
+        out.append((q[t] * h).sum(0))
+    return tuple(out)
+
+
+def delta_outputs_reordered(q, k, v, a, b, h):
+    out = []
+    for t in range(q.shape[0]):
+        prediction = a[t] * (h * k[t]).sum(0)
+        h = (b[t] * k[t]) * (v[t] - prediction) + h * a[t]
+        out.append((h * q[t]).sum(0))
+    return tuple(out)
 
 
 def inputs(length):

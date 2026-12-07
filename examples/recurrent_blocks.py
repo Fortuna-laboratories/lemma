@@ -106,3 +106,36 @@ class Weights(lm.nn.Module):
     def __init__(self, arrays):
         for name, value in arrays.items():
             setattr(self, name, lm.tensor(value))
+
+
+# Sample weights and states, drawn from `rng`, for the tests and the experiment.
+def parameters(name, rng):
+    if name in ("gru", "lstm"):
+        g = 3 if name == "gru" else 4
+        shapes = dict(wi=(g, 3, 2), wh=(g, 3, 3), bi=(g, 3), bh=(g, 3))
+    elif name == "mamba":
+        shapes = dict(norm=(3,), input=(12, 3), conv=(2, 6), conv_bias=(6,),
+                      select=(5, 6), dt=(6,), dt_bias=(6,), a_log=(6, 2),
+                      skip=(6,), out=(3, 6))
+    else:
+        shapes = dict(norm=(3,), qkv=(7, 3), conv=(2, 7), a=(3,), dt_bias=(),
+                      a_log=(), b=(3,), gate=(3, 3), head_norm=(3,), out=(3, 3))
+    return {key: rng.normal(scale=.5, size=shape) for key, shape in shapes.items()}
+
+
+def states(name, rng):
+    shapes = {"lstm": ((3,), (3,)), "mamba": ((6, 2), (6,)), "gated_delta": ((2, 3), (7,))}
+    return tuple(rng.normal(size=shape) for shape in shapes[name])
+
+
+def token_functions(name):
+    """One-token reference, a reordered rewrite, and a wrong one that keeps the old cache."""
+    step = globals()[name]
+    def reference(x, h, cache, weights):
+        return step(x, h, cache, weights)
+    def reordered(x, h, cache, weights):
+        return step(x, h, cache, weights, reordered=True)
+    def stale(x, h, cache, weights):
+        y, h_new, _ = step(x, h, cache, weights, reordered=True)
+        return y, h_new, cache
+    return reference, reordered, stale
