@@ -233,6 +233,7 @@ class Path:
     bounds: list = field(default_factory=list)   # (buffer, element, size) every access must be inside
     log: list = field(default_factory=list)      # (phase, shared array, 'ld' | 'st')
     barriers: int = 0
+    reads: list = field(default_factory=list)    # derived shared loads: (phase, array, element, site, sigma)
 
 
 def in_bounds(R, buf, e, size):
@@ -250,13 +251,18 @@ class _Mem:
         self.stores, self.barriers, self.bounds = [], 0, []
         self.phase, self.shared_inv, self.log = 0, {}, []
         self.loaded_shared = []
+        self.reads = []
+        self.derive = None      # a set: collect loads no invariant covers yet (vc derives them)
 
     written = ()
+    index_bounds = {}           # integer index buffers (spec `index[...] < bound`): name -> bound
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
         m.stores, m.written, m.bounds = list(self.stores), self.written, list(self.bounds)
+        m.index_bounds = self.index_bounds
         m.phase, m.shared_inv, m.log = self.phase, self.shared_inv, list(self.log)
+        m.reads, m.derive = list(self.reads), self.derive
         return m
 
     def special(self, s):
@@ -310,6 +316,13 @@ class _Mem:
         idx.append(e)
         return tuple(reversed(idx))
 
+    def index_of(self, buf, e):
+        """An index tensor's element: in bounds (checked per path) and itself independent of
+        loaded data (a gather of a gather would need the inner bound threaded through)."""
+        if self.R.data_atoms(e):
+            raise Unknown(f"{buf} read at an element that depends on loaded index data")
+        self.index(buf, e, True)
+
     def load(self, space, base, offset, ins):
         buf, sp, e = self._split(base.p + const(offset))
         if sp != space:
@@ -319,16 +332,45 @@ class _Mem:
             # the phase before (checked in vc.py), unchanged since (no store in this phase)
             self.index(buf, e, True)
             inv = self.shared_inv.get(self.phase, {}).get(buf)
+            if inv is None and self.derive is not None:
+                # not derived yet: an opaque value for now; vc derives this phase's contents
+                # from the stores before it and explores again, until no such value is left
+                self.derive.add((self.phase, buf))
+                self.log.append((self.phase, buf, "ld"))
+                return F(Read(f"unresolved {buf}", ()))
             if inv is None:
                 raise Unknown(f"a load of {buf} in phase {self.phase}, for which no invariant says what it holds")
             self.log.append((self.phase, buf, "ld"))
+            if hasattr(inv, "at"):              # derived contents: the writer's value
+                if self.R.data_atoms(e):
+                    raise Unknown(f"a load of {buf} at an element that depends on loaded index data")
+                value, site, sigma = inv.at(e, self.R)
+                self.reads.append((self.phase, buf, e, site, sigma))
+                return F(value)
             return F(ints.canonical(inv(ints.to_iexpr(e)), self.R))
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
+        if buf in self.index_bounds:
+            # A 32-bit integer element of an index tensor: by the spec's contract a natural
+            # below its bound, so its signed and unsigned readings agree. The value is a
+            # data atom over that interval; the VC reads it back as `IRead(buf, ...)`.
+            ty = ins.op[-1] if getattr(ins, "op", None) else None
+            if ty not in ("b32", "s32", "u32"):
+                raise Unknown(f"{buf} holds 32-bit integers (an index tensor), loaded as {ty}")
+            self.index_of(buf, e)                   # its element in bounds, and not data-indexed
+            return I(self.R.data_var(buf, e, self.index_bounds[buf]), 32)
         return F(Read(buf, tuple(ints.to_iexpr(i) for i in self.index(buf, e, True))))
 
     def store(self, space, base, offset, value, ins):
         buf, sp, e = self._split(base.p + const(offset))
+        if self.R.data_atoms(e):
+            raise Unknown(f"a store to {buf} at an element that depends on loaded index data (a scatter)")
+        if isinstance(value, I):
+            # float memory: an integer register stored there holds a constant bit pattern,
+            # the finite float those bits encode; a computed integer is a bit trick
+            value = self.dom.as_float(value, "f32")
+        elif not isinstance(value, F):
+            raise Unknown(f"a store to {buf} of a predicate")
         self.index(buf, e, True)
         if space == "shared":
             self.log.append((self.phase, buf, "st"))
@@ -336,7 +378,7 @@ class _Mem:
         self.stores.append((space, buf, e, value))
 
     def barrier(self, ins):
-        self.stores.append(("bar", None, None, None))
+        self.stores.append(("bar", id(ins), None, None))      # which barrier: its instruction
         self.phase += 1
 
 
@@ -347,7 +389,8 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     def go(label, regs, conds, mem, first, visited):
         while True:
             if label in cutpoints and not first:
-                out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log))
+                out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log,
+                                reads=mem.reads))
                 return
             if label in visited:
                 raise Unknown(f"cycle at {label} without a cutpoint invariant")
@@ -356,7 +399,8 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
             block = kernel.blocks[label]
             for ins in block.instrs:
                 if ins.op[0] == "ret":
-                    out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log))
+                    out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log,
+                                    reads=mem.reads))
                     return
                 if ins.op[0] == "bra":
                     if ins.guard is None:

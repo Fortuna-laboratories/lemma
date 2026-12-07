@@ -6,7 +6,8 @@ widening. `eliminate` turns it into arithmetic (+, *, // and % by constants) and
 a Bend proof that the two are equal, using only
 
 * facts about the instructions, true of all naturals (the trusted part, one line each):
-  `f_shl`, `f_shr`, `f_low`, `f_field`, `f_or`, `f_wrap`, `f_sext`, `f_modlt`, `f_divlt`;
+  `f_shl`, `f_shr`, `f_low`, `f_field`, `f_or` (and `f_orhi`, its operands swapped), `f_wrap`,
+  `f_sext`, `f_modlt`, `f_divlt`;
 * facts about the constants above SMALL (Bend counts in unary): each one checked here,
   in Python, on the numbers before it is stated, as Lemma's `sz_` facts are;
 * lemmas proved once (NatLt.bend), for the bounds that show nothing wraps.
@@ -214,10 +215,10 @@ class Writer:
                 below = pl if B == K else f"Lt.lt_trans({self.r(lo)}, {self.k(B)}, {self.k(K)}, {pl}, {self.k_lt(B, K)})"
                 hi_form = ("mul", q, ("c", K))
                 out = ("add", hi_form, lo)
-                if not lo_first:
-                    raise NoProof("or with the high part first")
-                fact = self._or_fact(K)
-                return out, self._trans(t, ("or", lo, hi), out, inner, f"{fact}({self.r(q)}, {self.r(lo)}, {below})", via_hi=(hi, hi_form))
+                fact = self._or_fact(K, lo_first)
+                mid = ("or", lo, hi) if lo_first else ("or", hi, lo)
+                return out, self._trans(t, mid, out, inner, f"{fact}({self.r(q)}, {self.r(lo)}, {below})",
+                                        via_hi=(hi, hi_form, 2 if lo_first else 1))
             raise NoProof(f"or of {self.r(a)} and {self.r(b)} that is not an addition")
         if op == "wrap" or op == "sext":
             a, pa = self.eliminate(t[1])
@@ -238,8 +239,11 @@ class Writer:
             return ("c", t[1] // low), low
         return None
 
-    def _or_fact(self, K):
+    def _or_fact(self, K, lo_first=True):
         k = K.bit_length() - 1
+        if not lo_first:                 # the same schema with the operands of the or swapped
+            return self.fact(f"f_orhi{k}", f"@a: Nat -> @b: Nat -> {{Nat.is_lt(b, {self.k(K)}) == True{{}} : Bool}} -> "
+                             f"{{io(3n, Nat.mul(a, {self.k(K)}), b) == Nat.add(Nat.mul(a, {self.k(K)}), b) : Nat}}", True)
         return self.fact(f"f_or{k}", f"@a: Nat -> @b: Nat -> {{Nat.is_lt(b, {self.k(K)}) == True{{}} : Bool}} -> "
                          f"{{io(3n, b, Nat.mul(a, {self.k(K)})) == Nat.add(Nat.mul(a, {self.k(K)}), b) : Nat}}", True)
 
@@ -269,14 +273,16 @@ class Writer:
     def _trans(self, t, mid, out, inner, step, via_hi=None):
         """t == mid (inner, by the children) then mid == out (step)."""
         if via_hi is not None:                 # the high part of an or, spelled q * 2^k
-            hi, form = via_hi
+            hi, form, at = via_hi              # `at`: the or operand (1 or 2) the high part is
             if self.r(hi) != self.r(form):
                 # a constant: q * 2^k computes to it (both small), or a fact says so
                 q, K = form[1][1], form[2][1]
                 if q * K > SMALL:
                     name = self.k_mul(q, K)
-                    step = (f"Equal.trans(Nat, {self.r(mid)}, io(3n, {self.r(mid[1])}, {self.r(form)}), {self.r(out)}, "
-                            f"Equal.cong(Nat, Nat, v => io(3n, {self.r(mid[1])}, v), {self.r(hi)}, {self.r(form)}, "
+                    other = self.r(mid[3 - at])
+                    ctx = (lambda v: f"io(3n, {other}, {v})") if at == 2 else (lambda v: f"io(3n, {v}, {other})")
+                    step = (f"Equal.trans(Nat, {self.r(mid)}, {ctx(self.r(form))}, {self.r(out)}, "
+                            f"Equal.cong(Nat, Nat, v => {ctx('v')}, {self.r(hi)}, {self.r(form)}, "
                             f"Equal.sym(Nat, {self.r(form)}, {self.r(hi)}, {name})), {step})")
         if inner is None:
             return step
@@ -415,13 +421,13 @@ def _checked_statement(name, tree, plain, bounds, proposal):
         w.k(n)
     for fact, _ in proposal.facts:
         arithmetic = re.fullmatch(r"c_(add|mul|lt)_(\d+)_(\d+)", fact)
-        bits = re.fullmatch(r"f_(or|shl)(\d+)", fact)
+        bits = re.fullmatch(r"f_(orhi|or|shl)(\d+)", fact)
         if arithmetic:
             op, a, b = arithmetic.groups()
             rule = {"add": w.k_add, "mul": w.k_mul, "lt": w.k_lt}[op]
             rule(int(a), int(b))
-        elif bits and bits[1] == "or":
-            w._or_fact(1 << int(bits[2]))
+        elif bits and bits[1] in ("or", "orhi"):
+            w._or_fact(1 << int(bits[2]), bits[1] == "or")
         elif bits:
             k = int(bits[2])
             w.fact(f"f_shl{k}", f"@a: Nat -> {{io(4n, a, {k}n) == Nat.mul(a, {w.k(1 << k)}) : Nat}}", True)

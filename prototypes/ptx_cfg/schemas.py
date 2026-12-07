@@ -29,6 +29,7 @@ SCHEMAS = {
     "f_low    a & (2^k - 1) = a % 2^k": lambda a, k: (a & (2 ** k - 1)) == a % 2 ** k,
     "f_field  a & ((2^j-1) 2^i) = ((a // 2^i) % 2^j) 2^i": lambda a, i, j: (a & ((2 ** j - 1) * 2 ** i)) == ((a // 2 ** i) % 2 ** j) * 2 ** i,
     "f_or     b < 2^k -> b | a 2^k = a 2^k + b": lambda a, b, k: b >= 2 ** k or (b | (a * 2 ** k)) == a * 2 ** k + b,
+    "f_orhi   b < 2^k -> a 2^k | b = a 2^k + b": lambda a, b, k: b >= 2 ** k or ((a * 2 ** k) | b) == a * 2 ** k + b,
     "f_modlt  a % (b+1) < b+1": lambda a, b: a % (b + 1) < b + 1,
     "f_divlt  a < c b -> a // b < c": lambda a, b, c: b == 0 or a >= c * b or a // b < c,
     "f_cancel (a (k+1)) // ((b+1)(k+1)) = a // (b+1)": lambda a, b, k: (a * (k + 1)) // ((b + 1) * (k + 1)) == a // (b + 1),

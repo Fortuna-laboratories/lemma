@@ -96,7 +96,13 @@ def _sub_poly(p: Poly, m: dict, R) -> Poly:
     for mono, c in p.terms:
         t = const(c)
         for a in mono:
-            if a.kind == "var":
+            if a.kind == "var" and a.name in R.data and a.name not in m:
+                # tensor[element]: the substitution moves its element, so its atom too
+                tensor, element = R.data[a.name]
+                moved = _sub_poly(element, m, R)
+                t = t * (var(a.name) if moved == element else
+                         R.data_var(tensor, moved, R._data_ranges[a.name][1] + 1))
+            elif a.kind == "var":
                 t = t * (m[a.name] if a.name in m else var(a.name))
             elif a.kind == "div":
                 t = t * ints.div(_sub_poly(a.arg, m, R), a.c, R)
@@ -104,6 +110,46 @@ def _sub_poly(p: Poly, m: dict, R) -> Poly:
                 t = t * ints.mod(_sub_poly(a.arg, m, R), a.c, R)
         out = out + t
     return out
+
+
+def _subst_expr(e, sub: dict, R):
+    """`e` with thread variables replaced by the polynomials of `sub`, in canonical form.
+    Index expressions go through `_sub_poly`, so data atoms move with their elements."""
+    if not sub:
+        return ints.canonical(e, R)
+    return core.map_index(e, lambda x: ints.to_iexpr(_sub_poly(ints.from_iexpr(x, R), sub, R)))
+
+
+def _iread(x, R, shapes):
+    """An index expression with each data atom read back as the index tensor's element it
+    stands for: `IRead(tensor, multi-index)`."""
+    if isinstance(x, IVar) and x.name in R.data:
+        tensor, element = R.data[x.name]
+        shape = shapes[tensor]
+        idx, e = [], element
+        for d in reversed(shape[1:]):
+            idx.append(ints.mod(e, d, R))
+            e = ints.div(e, d, R)
+        idx.append(e)
+        return core.IRead(tensor, tuple(_iread(ints.to_iexpr(i), R, shapes) for i in reversed(idx)))
+    if isinstance(x, IBin):
+        return IBin(x.op, _iread(x.a, R, shapes), _iread(x.b, R, shapes))
+    return x
+
+
+def _canonical_or_same(x, R):
+    """An index expression in normal form under R, or unchanged when it mentions what R
+    does not range (a reduction variable, an index tensor read)."""
+    try:
+        return ints.to_iexpr(ints.from_iexpr(x, R))
+    except (Unknown, KeyError):
+        return x
+
+
+def _with_ireads(e, R, shapes):
+    if not R.data:
+        return e
+    return core.map_index(e, lambda x: _iread(x, R, shapes))
 
 
 MAX_THREADS = 1 << 24
@@ -142,6 +188,8 @@ def _eval_poly(p: Poly, env: dict, shape=()):
         for a in mono:
             if a.kind == "var":
                 if a.name not in env:
+                    if a.name.startswith("$"):
+                        raise Unknown(f"{p} depends on loaded index data ({a.name}): a data-dependent condition")
                     raise Unknown(f"{p} depends on {a.name}, which is not a thread or loop variable here")
                 x = env[a.name]
             else:
@@ -170,7 +218,14 @@ def _taken(conds, env, shape):
     return mask
 
 
-def _in_bounds_where(buf, e, size, env, mask, shape):
+def _in_bounds_where(buf, e, size, env, mask, shape, R=None, thread_vars=()):
+    if R is not None and R.data_atoms(e):
+        # An element that depends on loaded index data: over each box of the threads that
+        # take the path, its interval (the data atoms over their spec bounds) is inside.
+        for vars_, shape_, sub in _boxes_of(mask, thread_vars):
+            Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
+            symbolic.in_bounds(Rb, buf, _sub_poly(e, sub, Rb), size)
+        return
     vals = _eval_poly(e, env, shape)[mask]
     if vals.size and (vals.min() < 0 or vals.max() >= size):
         raise Unknown(f"{buf}: element {e} is outside [0, {size}) for threads that take this path "
@@ -291,7 +346,7 @@ def stage_spec(spec: Program, outs, held) -> Program:
     return Program(inputs, defs, list(outs))
 
 
-def verify_launches(spec: Program, launches, *, timeout=600):
+def verify_launches(spec: Program, launches, *, timeout=600, types=None):
     """An ordered sequence of launches, each `(kernel, grid, block, names)`, against one
     spec. Launch k is verified against `stage_spec`: it may read the spec's inputs and the
     buffers launches before it wrote (each proved to hold its spec definition in full),
@@ -307,7 +362,8 @@ def verify_launches(spec: Program, launches, *, timeout=600):
             raise Unknown(f"launch of {kernel.name} writes no buffer")
         try:
             stage = stage_spec(spec, outs, [h for h in held if h in bufs])
-            reports.append(verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout))
+            reports.append(verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout,
+                                  types=types))
         except Unknown as exc:
             if len(launches) == 1:
                 raise
@@ -319,7 +375,202 @@ def verify_launches(spec: Program, launches, *, timeout=600):
     return reports
 
 
-def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600):
+def _thread_atoms(p: Poly, names) -> bool:
+    """Whether `p` mentions any of the variables `names`, inside atoms too."""
+    for mono, _ in p.terms:
+        for a in mono:
+            if (a.kind == "var" and a.name in names) or (a.kind != "var" and _thread_atoms(a.arg, names)):
+                return True
+    return False
+
+
+def _invert(e: Poly, f: Poly, block_vars, R):
+    """Writer thread variables `sigma` with e(sigma) = f, read as a mixed-radix numbering:
+    e = offset + sum of c_k * digit_k, a digit being a block thread variable v or one of
+    v // c, v % c. Each digit is (f - offset) // c_k, modulo the next coefficient over
+    c_k. A heuristic: vc checks every reader thread by enumeration."""
+    off, digits = const(0), []
+    for mono, c in e.terms:
+        term = Poly.of({mono: c})
+        if not _thread_atoms(term, block_vars):
+            off = off + term
+            continue
+        a = mono[0] if len(mono) == 1 else None
+        if a is None or c <= 0:
+            raise Unknown(f"shared element {e} is not a numbering of the block's threads")
+        if a.kind == "var" and a.name in block_vars:
+            digits.append((c, a.name, "all", None))
+        elif (a.kind in ("div", "mod") and len(a.arg.terms) == 1 and a.arg.terms[0][1] == 1
+              and len(a.arg.terms[0][0]) == 1 and a.arg.terms[0][0][0].kind == "var"
+              and a.arg.terms[0][0][0].name in block_vars):
+            digits.append((c, a.arg.terms[0][0][0].name, a.kind, a.c))
+        else:
+            raise Unknown(f"shared element {e} is not a numbering of the block's threads")
+    digits.sort(key=lambda d: d[0])
+    rest = f - off
+    parts = {}
+    for k, (c, v, kind, dc) in enumerate(digits):
+        x = ints.div(rest, c, R)
+        if k + 1 < len(digits):
+            nxt = digits[k + 1][0]
+            if nxt % c:
+                raise Unknown(f"shared element {e}: coefficients {c} and {nxt} are not a mixed radix")
+            x = ints.mod(x, nxt // c, R)
+        parts.setdefault(v, {})[kind] = (dc, x)
+    sigma = {}
+    for v, got in parts.items():
+        if set(got) == {"all"}:
+            sigma[v] = got["all"][1]
+        elif set(got) == {"div", "mod"} and got["div"][0] == got["mod"][0]:
+            sigma[v] = got["div"][1] * const(got["div"][0]) + got["mod"][1]
+        else:
+            raise Unknown(f"shared element {e} does not number {v} one to one")
+    return sigma
+
+
+@dataclass
+class _Site:
+    e: Poly                 # element, over the writer's thread variables
+    value: object           # core.Expr stored, over the same
+    mask: object            # bool array over the launch's threads: who executes this store
+
+
+class _Derived:
+    """What a shared array holds after the barrier that ends the last phase storing it: at
+    element j, the value its one writer stored, read through the writer's thread variables
+    solved from j. `vc._check_derived` checks every read against the stores, by thread."""
+
+    def __init__(self, buf, phase, sites, block_vars, R):
+        self.buf, self.phase, self.sites, self.block_vars = buf, phase, sites, block_vars
+        self.R = R
+
+    def at(self, f: Poly, R):
+        found = []
+        for k, site in enumerate(self.sites):
+            try:
+                sigma = _invert(site.e, f, self.block_vars, R)
+            except Unknown:
+                continue
+            found.append((k, sigma))
+        if len(found) != 1:
+            raise Unknown(f"a load of {self.buf} at {f}: {len(found)} store sites of phase {self.phase} "
+                          f"could have written it (one is needed)")
+        k, sigma = found[0]
+        return _subst_expr(self.sites[k].value, sigma, R), k, sigma
+
+
+def _shared_stores(path, phase, buf):
+    return [(e, val) for sp, b, e, val in path.stores if sp == f"shared@{phase}" and b == buf]
+
+
+def _derive(taken, p, buf, env, thread_vars, shapes, R):
+    """The contents of `buf` read in phase p: the stores of the last phase q < p that
+    stores it, by the threads that take each path (`taken`: (path, mask))."""
+    tshape = tuple(n for _, n in thread_vars)
+    every = np.ones(tshape, bool)
+    stored = {int(sp.split("@")[1]) for path, _ in taken for sp, b, _, _ in path.stores
+              if b == buf and sp.startswith("shared@")}
+    q = max((x for x in stored if x < p), default=None)
+    if p in stored:
+        raise Unknown(f"{buf} is loaded and stored in phase {p} (no barrier between a store and a load)")
+    if q is None:
+        raise Unknown(f"{buf} is loaded in phase {p}, but no earlier phase stores it (an uninitialized read)")
+    size = int(np.prod(shapes[buf]))
+    bvars = [v for v, _ in thread_vars if v.startswith("b")]
+    count = np.zeros(tuple(n for v, n in thread_vars if v.startswith("b")) + (size,), np.int64)
+    sites = []
+    for path, mask in taken:
+        mask = every if mask is None else mask
+        for e, val in _shared_stores(path, q, buf):
+            el = _eval_poly(e, env, tshape)[mask]
+            if el.size and (el.min() < 0 or el.max() >= size):
+                raise Unknown(f"{buf}: a store of phase {q} outside [0, {size})")
+            np.add.at(count, tuple(env[v][mask] for v in bvars) + (el,), 1)
+            for s in sites:
+                if s.e == e and s.value == val.e:
+                    s.mask = s.mask | mask
+                    break
+            else:
+                sites.append(_Site(e, val.e, mask.copy()))
+    if (count > 1).any():
+        raise Unknown(f"{buf}: {int((count > 1).sum())} elements are stored by more than one thread in "
+                      f"phase {q} (duplicate writers)")
+    block_vars = tuple(v for v, _ in thread_vars if v.startswith("t"))
+    d = _Derived(buf, q, sites, block_vars, R)
+    d.count = count
+    return d
+
+
+def _check_barriers(taken, rep):
+    """Every thread passes the same barrier instructions in the same order, so a phase
+    number names the same span of the launch for all of them."""
+    seqs = {tuple(st[1] for st in path.stores if st[0] == "bar") for path, _ in taken}
+    ok = len(seqs) <= 1
+    rep.int_checks.append(("every thread reaches the same barriers", len(seqs), ok))
+    if not ok:
+        raise Unknown("the threads reach different barriers (a barrier under a thread-dependent branch)")
+
+
+def _check_derived(taken, derived, env, thread_vars, shapes, R, rep):
+    """The checks that make derived shared contents what the threads read, over exactly the
+    threads that take each path: one barrier sequence for all threads; no array loaded and
+    stored in one phase; and each derived load reads, at every thread, an element that one
+    thread stored in the phase it was derived from, the thread its solved variables name."""
+    _check_barriers(taken, rep)
+    kinds = {}
+    for path, _ in taken:
+        for ph, buf, kind in path.log:
+            kinds.setdefault((ph, buf), set()).add(kind)
+    for (ph, buf), k in sorted(kinds.items()):
+        ok = k != {"ld", "st"}
+        rep.int_checks.append((f"phase {ph}: {buf} is loaded or stored, not both", sorted(k), ok))
+        if not ok:
+            raise Unknown(f"{buf} is loaded and stored in phase {ph} (no barrier between a store and a load)")
+    if not derived:
+        return
+    tshape = tuple(n for _, n in thread_vars)
+    every = np.ones(tshape, bool)
+    bvars = [v for v, _ in thread_vars if v.startswith("b")]
+    for ph, bufs in derived.items():        # the final paths store what the derivation used
+        for buf, d in bufs.items():
+            again = _derive(taken, ph, buf, env, thread_vars, shapes, R)
+            same = (again.phase == d.phase and len(again.sites) == len(d.sites) and all(
+                a.e == b.e and a.value == b.value and np.array_equal(a.mask, b.mask) for a, b in zip(again.sites, d.sites)))
+            if not same:
+                raise Unknown(f"{buf}: the stores of phase {d.phase} changed once later phases were derived")
+    for path, mask in taken:
+        mask = every if mask is None else mask
+        for ph, buf, f, k, sigma in path.reads:
+            d = derived[ph][buf]
+            site = d.sites[k]
+            size = int(np.prod(shapes[buf]))
+            fv = _eval_poly(f, env, tshape)[mask]
+            if fv.size and (fv.min() < 0 or fv.max() >= size):
+                raise Unknown(f"{buf}: a load of phase {ph} outside [0, {size})")
+            writer = {}
+            for v, n in thread_vars:
+                if v in d.block_vars:
+                    if v not in sigma:
+                        raise Unknown(f"{buf}: element {site.e} does not name the writer's {v}")
+                    w = _eval_poly(sigma[v], env, tshape)[mask]
+                    if w.size and (w.min() < 0 or w.max() >= n):
+                        raise Unknown(f"{buf}: element {f} of phase {ph} solves to a thread outside the block")
+                    writer[v] = w
+                else:
+                    writer[v] = env[v][mask]
+            ok = bool(site.mask[tuple(writer[v] for v, _ in thread_vars)].all()) if thread_vars else bool(site.mask)
+            ok = ok and np.array_equal(_eval_poly(site.e, writer, fv.shape), fv)
+            ok = ok and bool((d.count[tuple(env[v][mask] for v in bvars) + (fv,)] == 1).all())
+            rep.int_checks.append((f"phase {ph}: each load of {buf} at {f} reads the one store of phase {d.phase} "
+                                   f"by thread {sigma}", "", ok))
+            if not ok:
+                raise Unknown(f"{buf}: a load of phase {ph} at {f} reads an element that no single thread "
+                              f"stored in phase {d.phase} (an uninitialized read or a wrong writer)")
+
+
+def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None):
+    """`types`, when given, is each buffer's element type as the source declares it
+    (`int`, `float`): an index input must be `int` memory and every other buffer `float`."""
     if kernel.aggregates or kernel.extern_shared:
         raise Unknown("aggregate parameters and dynamic shared memory require a bounded launch ABI")
     kernel.check_block(block)
@@ -342,7 +593,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for axis in "xyz":
         ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
         ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
-    params, shapes, scalars = {}, {}, {}
+    params, shapes, scalars, index = {}, {}, {}, {}
     for p, ty in kernel.params:
         buf = names[p]
         if isinstance(buf, bool):
@@ -356,6 +607,15 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ranges["@" + buf] = (1 << 32, 1 << 44)
         params[p] = I(var("@" + buf), 64)
         shapes[buf] = spec.shape_of(buf)
+        inp = next((i for i in spec.inputs if i.name == buf), None)
+        want = "int" if inp is not None and inp.kind == "index" else "float"
+        if types is not None and types.get(buf) != want:
+            raise Unknown(f"{buf} is passed as {types.get(buf)}, but the spec makes it {want} memory"
+                          + (f" (index[...] < {inp.bound})" if want == "int" else ""))
+        if want == "int":
+            if inp.bound is None or not 0 < inp.bound <= 1 << 31:
+                raise Unknown(f"index tensor {buf} has no bound that fits a non-negative int ({inp.bound})")
+            index[buf] = inp.bound
     for s, nbytes in kernel.shared.items():
         ranges["&" + s] = (0, 1 << 16)
         shapes[s] = (nbytes // 4,)
@@ -371,6 +631,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     def mem():
         m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
+        m.index_bounds = index
         return m
 
     tv = tuple(v for v, _ in thread_vars)
@@ -385,32 +646,74 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             if space == "bar":
                 continue
             if space.startswith("shared@"):
+                if not loops:           # derived contents: _check_derived covers these stores
+                    continue
                 phase = int(space.split("@")[1])
                 inv = (lp.shared.get(phase + 1, {}) if lp else {}).get(buf)
                 if inv is None or sub:
                     raise Unknown(f"a store to {buf} in phase {phase}: no invariant for what the next phase reads")
                 shared_sites.append((phase, buf, e, vars_, shape_, val, inv))
                 continue
-            if sub:
-                e = _sub_poly(e, sub, R)
-                val = F(ints.canonical(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}), R))
-            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}"))
+            if sub is not None:
+                # canonical over the box: its variables range over 0 .. extent - 1 only
+                Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
+                e = _sub_poly(e, sub, Rb)
+                if R.data:
+                    val = F(_subst_expr(val.e, sub, Rb))
+                else:
+                    val = F(ints.canonical(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}), Rb))
+            shifted = bool(sub) and any(v in vars_ for v in sub)
+            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", shifted))
 
     # entry ------------------------------------------------------------------------------
     # The threads that take each path are computed exactly, over the whole launch. A path
     # no thread takes is dropped; a path some threads take is split into boxes of threads
     # whose union is exactly those threads, and its accesses and stores range over them.
     grid_env = None                    # every thread's indices, built for the first condition
+
+    def grid():
+        nonlocal grid_env
+        grid_env = grid_env if grid_env is not None else _thread_grid(thread_vars)
+        return grid_env
+
+    def mask_of(path):
+        """Which threads take the path: None for all of them."""
+        if not path.conds:
+            return None
+        mask = _taken(path.conds, grid(), tshape)
+        return None if mask.all() else mask
+
+    if loops:
+        entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), mem)
+    else:
+        # Without loops the shared arrays need no invariant: each phase's contents are
+        # derived from the stores of the phase before, one phase at a time, exploring again
+        # once a phase is known, until every shared load reads derived contents.
+        derived = {}
+        while True:
+            pending = set()
+
+            def dmem():
+                m = mem()
+                m.shared_inv, m.derive = derived, pending
+                return m
+            entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), dmem)
+            if not pending:
+                break
+            taken = [(p, m) for p in entry_paths for m in [mask_of(p)] if m is None or m.any()]
+            _check_barriers(taken, rep)
+            first = min(ph for ph, _ in pending)
+            for ph, buf in sorted(pending):
+                if ph == first:
+                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, grid(), thread_vars, shapes, R)
+        taken = [(p, m) for p in entry_paths for m in [mask_of(p)] if m is None or m.any()]
+        _check_derived(taken, derived, grid_env, thread_vars, shapes, R, rep)
+
     pre = None
-    for path in symbolic.explore(kernel, kernel.entry, {}, set(heads), mem):
-        mask = None                     # None: every thread takes the path
-        if path.conds:
-            grid_env = grid_env if grid_env is not None else _thread_grid(thread_vars)
-            mask = _taken(path.conds, grid_env, tshape)
-            if not mask.any():
-                continue
-            if mask.all():
-                mask = None
+    for path in entry_paths:
+        mask = mask_of(path)            # None: every thread takes the path
+        if mask is not None and not mask.any():
+            continue
         if mask is None:
             for buf, e, size in path.bounds:
                 symbolic.in_bounds(R, buf, e, size)
@@ -418,11 +721,11 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             if path.end != "ret":
                 raise Unknown("a thread-dependent condition before a loop (not in this driver)")
             for buf, e, size in path.bounds:
-                _in_bounds_where(buf, e, size, grid_env, mask, tshape)
+                _in_bounds_where(buf, e, size, grid_env, mask, tshape, R, thread_vars)
             for vars_, shape_, sub in _boxes_of(mask, thread_vars):
                 rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
                                        path.conds, True))
-                store_events(path, vars_, shape_, sub=sub or None)
+                store_events(path, vars_, shape_, sub=sub)
             continue
         if path.end == "ret":
             store_events(path, tv, tshape)
@@ -573,12 +876,18 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             raise Unknown(f"{buf}: {why}")
 
     # stores: values ---------------------------------------------------------------------
-    for buf, e, vars_, shape_, val, site in sites:
+    for buf, e, vars_, shape_, val, site, shifted in sites:
         if buf not in outputs:
             raise Unknown(f"store to {buf}, which is not an output")
         d = spec.get(buf)
-        idx = symbolic._Mem.index(mem(), buf, e, defer=True)   # bounds: checked per path
+        m = mem()
+        m.R = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_) if v in R.r})   # this site's box
+        idx = symbolic._Mem.index(m, buf, e, defer=True)   # bounds: checked per path
         want = core.subst(d.body, {v: ints.to_iexpr(i) for v, i in zip(d.vars, idx)})
+        if shifted:
+            # a box from v + lo: the spec's own index arithmetic, (v + 16) % 16, in the
+            # box's normal form too, where it is over the box's variables alone
+            want = core.map_index(want, lambda x, Rb=m.R: _canonical_or_same(x, Rb))
         rep.float_vcs.append((f"store_{len(rep.stores)}", vars_, shape_, val.e, want))
         rep.stores.append((buf, e, vars_, shape_, site))
 
@@ -598,8 +907,34 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         raise Unknown(str(exc)) from exc
 
     # floats: one flat gate call ---------------------------------------------------------
+    if R.data:                     # data atoms become the index tensors' reads they stand for
+        rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
+    for name, _, _, got, want in rep.float_vcs:
+        n = max(_terms(got, {}), _terms(want, {}))
+        if n > MAX_CLAIM_TERMS:
+            raise Unknown(f"{name}: a claim of {n} terms is beyond the flat gate's budget of {MAX_CLAIM_TERMS} "
+                          "(an unrolled reduction)")
     rep.result = [(v[0],) + _flat(spec, [v], timeout) for v in rep.float_vcs]    # one claim per condition
     return rep
+
+
+# The flat gate normalizes each claim as a tree; past a few thousand terms (a long unrolled
+# reduction) it runs for many minutes. Every claim proved so far has at most a few hundred.
+MAX_CLAIM_TERMS = 4096
+
+
+def _terms(e, memo):
+    """The size of an expression as a tree (shared subterms counted at each use)."""
+    if id(e) in memo:
+        return memo[id(e)]
+    n = 1
+    for f in getattr(e, "__dataclass_fields__", ()):
+        x = getattr(e, f)
+        for y in (x if isinstance(x, tuple) else (x,)):
+            if hasattr(y, "__dataclass_fields__"):
+                n += _terms(y, memo)
+    memo[id(e)] = n
+    return n
 
 
 def _one_writer(stores, size, R):

@@ -248,5 +248,189 @@ class GuardTest(unittest.TestCase):
                 verify_guarded(guarded(), n=bad)
 
 
+def nvrtc_options():
+    from pathlib import Path
+    import cupy
+    options = ["--std=c++14", "--gpu-architecture=compute_120"]
+    if cupy.cuda.get_cuda_path():
+        options.append("-I" + str(Path(cupy.cuda.get_cuda_path()) / "include"))
+    return options
+
+
+def nvrtc_ptx(source):
+    from lemma import clang
+    decls = dict(parity.SIGNATURE.findall(clang.strip_comments(source)))
+    return parity.compile_ptx(source, decls, nvrtc_options())[0]
+
+
+def compiled(source, spec, name="case"):
+    """The whole pipeline on NVRTC's PTX for `source`: compile, parse, lower, prove, replay."""
+    return parity.measure(parity.Case(name, source, "test", lambda: spec, True), nvrtc_options(), 30)
+
+
+# A gather through a bounded index tensor: y[r, c] = table[tokens[r], c].
+GATHER = """// lemma: launch gather grid 1 block 12
+__global__ void gather(float* y, const float* table, const TOKENS* tokens) {
+    unsigned i = threadIdx.x;
+    y[i] = table[tokens[i / 4] * 4 + COLUMN];
+}
+"""
+
+
+def gather_spec(bound=8):
+    r, c = core.IVar("r"), core.IVar("c")
+    y = core.Def("y", ("r", "c"), (3, 4), core.Read("table", (core.IRead("tokens", (r,)), c)))
+    return core.Program([core.Input("table", (8, 4)), core.Input("tokens", (3,), "index", bound)], [y], ["y"])
+
+
+def gather(tokens="int", column="i % 4"):
+    return GATHER.replace("TOKENS", tokens).replace("COLUMN", column)
+
+
+class IndexMemoryTest(unittest.TestCase):
+    """Integer index tensors: a load is a natural below the spec's bound, read back as
+    `IRead`; the bound must keep every gather in bounds, and the types must match."""
+
+    def test_a_bounded_gather_proves(self):
+        r = compiled(gather(), gather_spec())
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+
+    def test_an_index_bound_past_the_table_is_refused(self):
+        r = compiled(gather(), gather_spec(bound=9))      # tokens may name row 8 of 8
+        self.assertEqual(r.passed, 3)
+        self.assertRegex(r.reason, r"table: element .* may be outside \[0, 32\)")
+
+    def test_a_wrong_gather_index_is_refused(self):
+        r = compiled(gather(column="(i + 1) % 4"), gather_spec())
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_a_wrong_buffer_type_is_refused(self):
+        r = compiled(gather(tokens="unsigned"), gather_spec())    # an index tensor as unsigned memory
+        self.assertEqual(r.passed, 3)
+        self.assertIn("no typed tensor contract for tokens (unsigned)", r.reason)
+        spec = gather_spec()                                       # int memory for a real input
+        spec.inputs[0] = core.Input("table", (8, 4), "index", 8)
+        r = compiled(gather(), spec)
+        self.assertEqual(r.passed, 3)
+        self.assertIn("no typed tensor contract for table (float)", r.reason)
+
+    def test_a_scatter_through_an_index_is_refused(self):
+        source = GATHER.replace("TOKENS", "int").replace("y[i] = table[tokens[i / 4] * 4 + COLUMN];",
+                                                          "y[(tokens[i / 4] & 1) * 4 + i % 4] = table[i];")
+        r = compiled(source, gather_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("depends on loaded index data (a scatter)", r.reason)
+
+    def test_the_verifier_checks_the_types_itself(self):
+        import ints
+        import ptx
+        import run_parity
+        import vc
+        from lemma import clang
+        source = gather()
+        decls = dict(run_parity.SIGNATURE.findall(clang.strip_comments(source)))
+        text, symbols = run_parity.compile_ptx(source, decls, nvrtc_options())
+        kernel = ptx.read(text)
+        p = [name for name, _ in kernel.params]
+        names = {p[0]: "y", p[1]: "table", p[2]: "tokens"}
+        launch = [(kernel, (1,), (12,), names)]
+        with self.assertRaisesRegex(ints.Unknown, "tokens is passed as float"):
+            vc.verify_launches(gather_spec(), launch, timeout=30, types={"y": "float", "table": "float", "tokens": "float"})
+        with self.assertRaisesRegex(ints.Unknown, "no bound"):
+            vc.verify_launches(gather_spec(bound=None), launch, timeout=30)
+        # an index tensor loaded as a float is refused at the load
+        floaty = kernel_from(text.replace("ld.global.b32 \t%r", "ld.global.f32 \t%r", 1))
+        with self.assertRaisesRegex(ints.Unknown, "tokens holds 32-bit integers .* loaded as f32"):
+            vc.verify_launches(gather_spec(), [(floaty, (1,), (12,), names)], timeout=30)
+
+
+def kernel_from(text):
+    import ptx
+    return ptx.read(text)
+
+
+# Shared memory across one barrier: the contents are derived from the stores before it.
+SHARED = """// lemma: launch roll grid 1 block 32
+__global__ void roll(float* y, const float* x) {
+    __shared__ float s[32];
+    int i = threadIdx.x;
+    WRITE
+    BARRIER
+    y[i] = s[READ];
+}
+"""
+
+
+def shared(write="s[i] = x[i] * 3.0f;", barrier="__syncthreads();", read="(i + 1) % 32"):
+    return SHARED.replace("WRITE", write).replace("BARRIER", barrier).replace("READ", read)
+
+
+def roll_spec(step=1, n=32):
+    i = core.IVar("i")
+    at = core.IBin("%", core.IBin("+", i, core.IConst(step)), core.IConst(n))
+    y = core.Def("y", ("i",), (32,), core.Mul(core.Read("x", (at,)), core.Const(3.0)))
+    return core.Program([core.Input("x", (32,))], [y], ["y"])
+
+
+class SharedPhaseTest(unittest.TestCase):
+    """Shared arrays without a hand-written invariant: what a phase reads is what the one
+    thread that stored each element in the phase before stored."""
+
+    def test_derived_contents_prove(self):
+        r = compiled(shared(), roll_spec())
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
+        # a guarded writer: half the threads store, every thread reads
+        r = compiled(shared(write="if (i < 16) s[i] = x[i] * 3.0f;", read="i % 16"), half_roll_spec())
+        self.assertEqual((r.passed, r.cpu, r.reason), (4, "pass", ""))
+
+    def test_a_missing_barrier_is_refused(self):
+        r = compiled(shared(barrier=""), roll_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("is loaded and stored in phase 0", r.reason)
+
+    def test_an_unwritten_element_is_refused(self):
+        r = compiled(shared(write="if (i < 31) s[i] = x[i] * 3.0f;"), roll_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("no single thread stored in phase 0", r.reason)
+
+    def test_a_duplicate_writer_is_refused(self):
+        r = compiled(shared(write="s[i % 16] = x[i] * 3.0f;", read="i % 16"), half_roll_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("stored by more than one thread in phase 0 (duplicate writers)", r.reason)
+        r = compiled(shared(write="s[0] = x[0];"), roll_spec())          # 32 writers of s[0]
+        self.assertEqual(r.passed, 3)
+        self.assertIn("duplicate writers", r.reason)
+
+    def test_a_wrong_read_is_refused(self):
+        r = compiled(shared(read="(i + 2) % 32"), roll_spec())
+        self.assertEqual((r.passed, r.cpu), (3, "fail"))
+        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+
+    def test_a_read_of_an_array_never_stored_is_refused(self):
+        # nvcc drops a load of shared memory nothing stores; delete the store from the PTX
+        source = shared()
+        text = nvrtc_ptx(source)
+        store = next(line for line in text.splitlines() if "st.shared" in line)
+        case = parity.Case("roll", source, "test", lambda: roll_spec(), True)
+        with patch.object(parity, "compile_ptx", return_value=(text.replace(store, ""), {"_Z4rollPfPKf": "roll"})):
+            r = parity.measure(case, (), 30)
+        self.assertEqual(r.passed, 3)
+        self.assertIn("no earlier phase stores it (an uninitialized read)", r.reason)
+
+    def test_a_barrier_under_a_thread_dependent_branch_is_refused(self):
+        source = shared(write="s[i] = x[i] * 3.0f; if (i < 16) __syncthreads();", barrier="")
+        r = compiled(source, roll_spec())
+        self.assertEqual(r.passed, 3)
+        self.assertIn("different barriers", r.reason)
+
+
+def half_roll_spec():
+    i = core.IVar("i")
+    at = core.IBin("%", i, core.IConst(16))
+    y = core.Def("y", ("i",), (32,), core.Mul(core.Read("x", (at,)), core.Const(3.0)))
+    return core.Program([core.Input("x", (32,))], [y], ["y"])
+
+
 if __name__ == "__main__":
     unittest.main()

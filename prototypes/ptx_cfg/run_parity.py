@@ -191,13 +191,15 @@ def buffer_types(launches):
 
 
 def check_bend(kernels, spec, launches, timeout):
-    # The generic VC memory currently reads every global word as a real. It
-    # cannot certify another element representation even if the equations match.
-    for buf, ty in buffer_types(launches).items():
-        if ty != "float" or (spec.input(buf) and spec.input(buf).kind != "real"):
+    # The VC memory reads a float word as a real and an int word of an index input as a
+    # natural below the spec's bound. It certifies no other element representation.
+    types = buffer_types(launches)
+    for buf, ty in types.items():
+        index = spec.input(buf) is not None and spec.input(buf).kind == "index"
+        if (ty, index) not in (("float", False), ("int", True)):
             raise ParityError(f"VC memory has no typed tensor contract for {buf} ({ty})")
     reports = vc.verify_launches(spec, [(kernels[l.entry], (l.grid,), (l.block,), l.args) for l in launches],
-                                 timeout=timeout)
+                                 timeout=timeout, types=types)
     claims = 0
     for report in reports:
         if not report.result or not report.stores:
@@ -338,6 +340,21 @@ def score_module(case, kernels, symbols, decls, timeout, r):
 
 def proof_category(reason):
     for fragment, category in (
+        ("beyond the flat gate's budget", "Claim size budget"),
+        ("data-dependent condition", "Data-dependent branch"),
+        ("loaded index data", "Data-dependent index elements"),
+        ("holds 32-bit integers", "Typed tensor memory"),
+        ("the spec makes it", "Typed tensor memory"),
+        ("duplicate writers", "Shared-memory derivation"),
+        ("uninitialized read", "Shared-memory derivation"),
+        ("different barriers", "Shared-memory derivation"),
+        ("no barrier between a store and a load", "Shared-memory derivation"),
+        ("store sites of phase", "Shared-memory derivation"),
+        ("numbering of the block's threads", "Shared-memory derivation"),
+        ("not a mixed radix", "Shared-memory derivation"),
+        ("does not name the writer", "Shared-memory derivation"),
+        ("solves to a thread outside", "Shared-memory derivation"),
+        ("changed once later phases", "Shared-memory derivation"),
         ("by-value", "Scalar size parameters"),
         ("cutpoint invariant", "Loop cutpoint invariants"),
         ("no invariant", "Shared-memory phase invariant"),

@@ -1,18 +1,38 @@
 # Compiled CUDA parity with Lemma's source readers
 
-**Bend proved 28 of 146 corpus sources, with default math and with fast math alike** (it was 2 and 0 before multi-entry modules, thread guards, by-value sizes and dtype-blind float lowering). Every one of the 146 compiled modules now parses, and 144 lower completely in both modes. The proofs are 20 legacy saved CUDA tests (two of them two- and three-launch modules), both linear-readout proposals, the scalar dot product, and five dtype tests whose float conversions are read as the identity over the reals. Of the 19 shipped candidate/spec pairs, all 19 parse and lower, and 4 match their specs in a concrete CPU launch. None is proved yet: 8 stop at a shared-memory phase invariant, 6 at the typed memory contract for integer index buffers, 3 at intermediate buffers that are not spec tensors, and the two recurrences at a loop cutpoint invariant and a float comparison.
+**Bend proved 32 of 146 corpus sources, with default math and with fast math alike** (28 before this round, 2 and 0 before the previous one). Every one of the 146 compiled modules parses, and 144 lower completely in both modes. This round added two things. Integer index tensors are now read as bounded naturals and read back as `IRead`, and shared memory with no hand-written invariant now gets its contents derived across barriers. Two shipped pairs now prove: both `arrive` lookups, 9 derived claims each. Two other sources also prove: the saved test `tests/cuda/3ffb31ef8ce4ac63.cu` and the inline `LOOKUP[int]` test. Of the other 17 shipped pairs, none stops at the two blockers this round targeted, but each now stops at a later one:
 
-The shipped training step shows what moved. NVRTC emits four entries; the module now parses and lowers, and binding its launch plan stops because the buffer `partial` is neither a spec input nor a spec definition. The logits and attention pairs reach the verifier and stop at their first shared-memory load, which needs a phase invariant. The recurrences now bind their by-value `n`: `gated`, `cumsum_n` and `smooth_n` stop at the loop cutpoint invariant, `lif` at a float comparison, and the Astra cumulative sums at shared-memory invariants and integer operations (`div.s32`, `or.pred`, `not.b32`, signed immediates). The CPU replay of `tests/cuda/ed8adc930df8048a.cu` (six launches) differs from its reference because the reference itself is NaN where `sqrtf` meets a negative replay input, which CUDA's `fmaxf` then maps to 0. Three dtype tests prove over the reals and differ in the CPU replay by exactly their half or bfloat16 rounding.
+- **Index-tensor pairs.** `embed` x2 stop at nvcc's signed division by 896, a `mul.hi.s32` magic number that is negative as an immediate. `decode_at` stops at `fmaxf` (`max.f32`), and `experts-b59703eded86` at a loop with no cutpoint invariant.
+- **Shared-memory pairs.** `logits` x4, `attend`, `attend_decode` and `decode` now derive their shared contents and reach the flat gate. There each store claim is an unrolled reduction of 896 or 1,024 squares, 7,242 to 18,130 terms, against `sum[...]`. This is beyond the new budget of 4,096 terms per claim, since Lemma's ring normalizer ran for more than 15 minutes on one of them. `replay` stops at `fmaxf`.
+- **Unchanged pairs.** The scratch-buffer pairs `step`, `block` and `experts-cf23027df4a9` stop at `partial`, `pd` and `hd`, which are not spec tensors. Part 3 of this round, scratch buffers between launches, was deferred. The recurrences `gated` and `lif` still stop at a loop invariant and at a float comparison.
 
 The positive results are fixed-launch store proofs. Production admission still needs a candidate `Program` and launch plan for the complete module. [Source scorecard](#source-scorecard) · [Ranked blockers](#ranked-blockers) · [Retirement checklist](#checklist-for-retiring-the-cuda-readers)
 
 ## What changed in this round
 
-- **Multi-entry modules.** `ptx.read_module` splits a module at brace depth zero, refuses anything but `.visible` between entries and duplicate names, and reads each entry with the module prelude (also scalar `.shared` variables). `ptx.read(text)` still requires exactly one entry; `ptx.read(text, name)` selects one. Parse and Lower pass only if every entry does. [Reader](ptx.py)
-- **Launch sequences.** The harness binds the launches the source makes: `// lemma: launch` lines, or the legacy one-kernel-per-tensor order (256-thread blocks bounded by `if (i >= N) return;`). `vc.verify_launches` proves them in order: launch k is checked against a stage spec in which each buffer it writes is its spec definition, inlined (capture-free) down to spec inputs and the buffers earlier launches proved and wrote, which it reads as inputs. A buffer has one writing launch, nothing is read before it is written, and every output must be written. By composition the outputs hold the spec's values. The CPU replay runs the same sequence. [Launch proofs](vc.py) · [Harness](run_parity.py)
-- **By-value sizes and thread guards.** A by-value integer parameter is this launch's number, as grid and block are: it must fit its PTX type, is read at its declared width and enters the integer domain with its certificate tree. Path conditions over the thread indices are evaluated exactly over the whole launch. A path no thread takes is dropped; a path some threads take must end at `ret`, has every access checked at exactly its threads, and is split into boxes whose union is exactly those threads, so the float claims and the exactly-once coverage range over the storing threads only. [VCs](vc.py)
-- **Dtype-blind floats.** Lowering accepts the observed f16, bf16 and f64 arithmetic, float-to-float `cvt`, `.ftz` and `.approx` spellings, and unordered `setp`, keeping type and modifiers in the micro-op. Only the real-number domain reads them as the plain real operation (a constant bit pattern in an integer register is the finite float it encodes). Directed rounding, rounding to an integer, saturation, comparisons and base-2 exp/log still refuse there; the bit-exact word domain stays binary32-only, and the concrete runner rounds half and bfloat16 values to nearest even. [Lowerer](lower_ptx.py) · [Real domain](symbolic.py) · [Concrete domain](uop.py)
-- **Spec decoding.** The restricted `spec.lm` decoder also reads `sum`, `max`, `select`/`delta`, division, unary minus, index arithmetic and 0-d reads, still requiring the canonical printout to reproduce the whole file. [Reference binding](parity_cases.py)
+- **Typed integer index memory.** A launch may now bind a `const int*` parameter to a spec input `index[...] < bound`, and must: `run_parity.check_bend` and `vc.verify(types=...)` both require `int` memory for exactly the index inputs and `float` memory for everything else. A 32-bit load (`b32`, `s32` or `u32`) from such a buffer is a *data atom*: an integer variable over `[0, bound - 1]`, registered on `ints.Ranges` with the tensor and the element it reads. Its signed and unsigned readings agree because the bound is at most 2^31. The index arithmetic, its no-wrap range checks, the bit certificates (`bitproof.py`, Bend) and the bounds of every gather use that interval. On a guarded path the bounds are checked per box of threads by interval arithmetic. A substitution of thread variables moves each atom's element with it, so a box and a derived shared read stay correct. Before the flat gate each atom is read back as `IRead(tensor, idx)`, which `prove.check` already understands. Refused: a load as `f32`, a store or an index-tensor read at a data-dependent element (a scatter or a gather of a gather), a branch on loaded data, and a bound past the table it indexes. [Data atoms](ints.py) · [Memory](symbolic.py) · [VCs](vc.py)
+- **Shared memory derived across barriers.** For a launch with no loop invariants, a shared load in phase p that no invariant covers gets an opaque value, and exploration continues. `vc._derive` then reads the contents from the last phase q < p that stores the array, and the kernel is explored again until no opaque value is left. The writer's thread variables are solved from the element read, as a mixed-radix numbering, and the writer's stored value is substituted. The checks run over exactly the threads that take each path, by enumeration at this launch shape:
+  - Every thread passes the same barrier instructions in the same order.
+  - No array is both loaded and stored in one phase.
+  - In phase q every element of the array has at most one writer.
+  - At every reading thread, the element read is stored in phase q by the solved thread, on a path that thread takes.
+  - The stores of each phase are the same on the final exploration as when its contents were derived.
+
+  Hand-written `Loop.shared` invariants are unchanged and still required inside loops (`run_mm.py`). [Derivation](vc.py)
+- **Also changed.**
+  - A guarded path's stores and spec indices are put in normal form over the box's own variable ranges, so `(tx + 16) % 16` becomes `tx` there.
+  - An integer register stored to float memory must hold a constant bit pattern.
+  - A barrier records which instruction it is.
+  - There is one new trusted bit schema, `f_orhi`: the existing `f_or` with the operands of the `or` swapped. It is sanity-tested in `schemas.py` like the other 18, and nvcc's `position * 32 | i` needs it.
+  - Claims above 4,096 terms are refused as `Claim size budget`. Every claim proved before had at most 121.
+- **Deferred: scratch buffers between launches.** `partial`, `pd` and `hd` need launch k's stores carried into launch k + 1 as derived contents over a different thread grid. That is the shared derivation lifted to global memory and across launches. `step`, `block` and `experts` also have later blockers: loops, `max.f32` and unrolled reductions. So this round leaves them with their binding refusal.
+- **New tests.** `test_parity.py` has positive tests and negatives, each negative differing from its positive twin only in the defect:
+  - Index memory: a bounded gather proves; refused are a bound one past the table, a shifted gather column, `unsigned` and `float` memory, a type mismatch passed straight to `vc.verify_launches`, a missing bound, an `ld.global.f32` of an index tensor, and a scatter.
+  - Shared memory: a rotated read and a half-block writer prove; refused are a missing barrier, an unwritten element, a duplicate writer (two kinds), a wrong read, an array no phase stores, and a barrier under a thread-dependent branch.
+
+### The round before
+
+Multi-entry modules (`ptx.read_module`), ordered launch proofs (`vc.verify_launches`, spec intermediates inlined capture-free), by-value sizes and exact thread guards, dtype-blind f16/bf16/f64/`.ftz`/`.approx` lowering in the real-number domain, and a wider restricted `spec.lm` decoder. [Reader](ptx.py) · [Launch proofs](vc.py) · [Lowerer](lower_ptx.py) · [Reference binding](parity_cases.py)
 
 ## What was measured
 
@@ -44,12 +64,12 @@ CuPy 14.2.0, NVRTC 13.5, `compute_120`, C++14, 30 seconds per Bend invocation. P
 
 | Corpus | Sources | Emitted entries | Compile | Parse | Lower | CPU trials | CPU matches | Bend proofs |
 |---|---|---|---|---|---|---|---|---|
-| Shipped candidate/spec pairs | 19 | 63 | 19 | 19 | 19 | 4 | 4 | 0 |
+| Shipped candidate/spec pairs | 19 | 63 | 19 | 19 | 19 | 4 | 4 | 2 |
 | Other tracked CUDA files | 39 | 126 | 39 | 39 | 39 | 10 | 10 | 2 |
-| Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 20 |
-| Inline tests | 28 | 30 | 28 | 28 | 27 | 25 | 11 | 6 |
+| Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 21 |
+| Inline tests | 28 | 30 | 28 | 28 | 27 | 25 | 11 | 7 |
 | Runtime | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
-| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 74 | 59 | 28 |
+| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 74 | 59 | 32 |
 
 The instruction census decoded and lowered every instruction form in **3,876 of 3,878** entry bodies. Module parsing and proof have their own columns above.
 
@@ -64,21 +84,23 @@ Each unproved corpus source contributes once to the first-blocker table in each 
 | First blocker | Default sources | Fast sources |
 |---|---|---|
 | Reference unavailable | 29 | 29 |
-| Typed tensor memory | 20 | 20 |
-| Shared-memory phase invariant | 17 | 17 |
-| Signed integer certificates | 11 | 11 |
+| Loop cutpoint invariants | 13 | 13 |
+| Signed integer certificates | 13 | 13 |
 | Launch/spec binding | 10 | 10 |
+| Typed tensor memory | 10 | 10 |
+| Claim size budget | 7 | 7 |
+| Float maximum | 7 | 7 |
 | Integer range bounds | 7 | 7 |
-| Loop cutpoint invariants | 7 | 7 |
 | Float predicates | 3 | 3 |
-| Float maximum | 2 | 2 |
+| Disjoint bits in index arithmetic | 2 | 2 |
 | Tensor proof | 2 | 2 |
 | div.s32 | 2 | 2 |
 | or.pred | 2 | 2 |
-| Disjoint bits in index arithmetic | 1 | 1 |
+| Data-dependent branch | 1 | 1 |
 | Lower cvt.rni.f32.f32 | 1 | 1 |
 | Lower ld.global.b8 | 1 | 1 |
 | Vector memory | 1 | 1 |
+| and of [-1*(37*tx // 256) + tx, 254] | 1 | 1 |
 | not.b32 | 1 | 1 |
 | Base-2 exp/log (no real reading) | 0 | 1 |
 | launch 2 of 6 (_Z2t1PfPKf): cvt.sat.f32.f32 | 1 | 0 |
@@ -134,24 +156,24 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
-| `examples/.lemma/arrive-b67d714d63a6/candidate.cu` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for token (int)` |
-| `examples/.lemma/arrive-ff0e41a9200d/candidate.cu` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for token (int)` |
-| `examples/.lemma/attend-348c940e9d9b/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): a load of _ZZ5norm1PfPKfS1_E3sq1 in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/attend_decode-0dbb914bad07/candidate.cu` | 8 | pass | pass | pass | — | fail | `launch 1 of 8 (_Z5norm1PfPKfS1_): a load of _ZZ5norm1PfPKfS1_E3sq1 in phase 1, for which no invariant says what it holds` |
+| `examples/.lemma/arrive-b67d714d63a6/candidate.cu` | 1 | pass | pass | pass | pass | pass | 9 Bend claims |
+| `examples/.lemma/arrive-ff0e41a9200d/candidate.cu` | 1 | pass | pass | pass | pass | pass | 9 Bend claims |
+| `examples/.lemma/attend-348c940e9d9b/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/attend_decode-0dbb914bad07/candidate.cu` | 8 | pass | pass | pass | — | fail | `launch 1 of 8 (_Z5norm1PfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
 | `examples/.lemma/block-e4cda715085f/candidate.cu` | 10 | pass | pass | pass | — | fail | `buffer pd is neither a spec input nor a spec definition` |
-| `examples/.lemma/decode-58c47f2e7407/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): a load of _ZZ5norm1PfPKfS1_E3sq1 in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `VC memory has no typed tensor contract for position (int)` |
-| `examples/.lemma/embed-3572cf96a917/candidate.cu` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for tokens (int)` |
-| `examples/.lemma/embed-361c90cce049/candidate.cu` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for tokens (int)` |
-| `examples/.lemma/experts-b59703eded86/candidate.cu` | 3 | pass | pass | pass | — | fail | `VC memory has no typed tensor contract for chosen (int)` |
+| `examples/.lemma/decode-58c47f2e7407/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 1 of 9 (_Z5norm1PfPKfS1_): store_0: a claim of 7242 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
+| `examples/.lemma/embed-3572cf96a917/candidate.cu` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
+| `examples/.lemma/embed-361c90cce049/candidate.cu` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
+| `examples/.lemma/experts-b59703eded86/candidate.cu` | 3 | pass | pass | pass | — | fail | `launch 1 of 3 (_Z6hiddenPfPKfS1_PKi): cycle at $L__BB0_1 without a cutpoint invariant` |
 | `examples/.lemma/experts-cf23027df4a9/candidate.cu` | 4 | pass | pass | pass | — | fail | `buffer hd is neither a spec input nor a spec definition` |
 | `examples/.lemma/gated-58836fb00129/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_6 without a cutpoint invariant` |
 | `examples/.lemma/lif-2f31af185510/candidate.cu` | 1 | pass | pass | pass | — | fail | `a float comparison` |
-| `examples/.lemma/logits-13ec27d565d7/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): a load of _ZZ10final_normPfPKfS1_E3sqh in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/logits-1b1b12e3d439/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): a load of _ZZ10final_normPfPKfS1_E3sqh in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/logits-3195ab56515f/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): a load of _ZZ10final_normPfPKfS1_E3sqh in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/logits-697c4fe88c89/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): a load of _ZZ10final_normPfPKfS1_E3sqh in phase 1, for which no invariant says what it holds` |
-| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | `a load of _ZZ6replayPfPKfS1_S1_S1_S1_S1_S1_iE2wd in phase 7, for which no invariant says what it holds` |
+| `examples/.lemma/logits-13ec27d565d7/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 8274 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/logits-1b1b12e3d439/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 16122 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/logits-3195ab56515f/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 18130 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/logits-697c4fe88c89/candidate.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z10final_normPfPKfS1_): store_0: a claim of 7242 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
 | `examples/.lemma/step-df5c20d80fdb/candidate.cu` | 4 | pass | pass | pass | — | fail | `buffer partial is neither a spec input nor a spec definition` |
 
 ### Other tracked CUDA files
@@ -159,19 +181,19 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
 | `examples/attention_10k/attend.cu` | 1 | pass | pass | pass | — | fail | `max.f32 (a Max needs the reduction form)` |
-| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ14attention_poolPfPKfS1_E2t0 in phase 1, for which no invariant says what it holds` |
+| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `max.f32 (a Max needs the reduction form)` |
 | `examples/proposals/codex/image_resnet.cu` | 5 | pass | pass | pass | — | fail | `launch 1 of 5 (_Z9stem_reluPfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/codex/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/proposals/codex/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `buffer hidden_parts is neither a spec input nor a spec definition` |
 | `examples/proposals/codex/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `-7*(9363*tx // 65536) + tx may leave the u16 range [-14, 20]` |
 | `examples/proposals/codex/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
 | `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `buffer partial is neither a spec input nor a spec definition` |
-| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ14attention_poolPfPKfS1_E6weight in phase 2, for which no invariant says what it holds` |
+| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | `max.f32 (a Max needs the reduction form)` |
 | `examples/proposals/fused/image_resnet.cu` | 1 | pass | pass | pass | — | fail | `-14*((18725*(tx // 2) // 65536) // 2) + tx may leave the u16 range [-1022, 1023]` |
-| `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `a load of _ZZ11lenet_mnistPfPKfS1_S1_S1_S1_S1_S1_S1_S1_S1_S1_E2h4 in phase 4, for which no invariant says what it holds` |
+| `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_22 without a cutpoint invariant` |
 | `examples/proposals/fused/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/proposals/fused/mnist_mlp.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ12residual_mlpPfPKfS1_S1_S1_E3hid in phase 1, for which no invariant says what it holds` |
+| `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `and of [-1*(37*tx // 256) + tx, 254]` |
 | `examples/proposals/fused/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
 | `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
 | `examples/proposals/historical/image_resnet.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z2t1PfPKfS1_): negative immediate in a natural-number certificate` |
@@ -191,10 +213,10 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `examples/proposals/transformer_replay_3.cu` | 16 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/false_negatives/astra_cumsum/call13.cu` | 1 | pass | pass | pass | — | fail | `div.s32` |
 | `tests/false_negatives/astra_cumsum/call14.cu` | 1 | pass | pass | pass | — | fail | `div.s32` |
-| `tests/false_negatives/astra_cumsum/call16.cu` | 1 | pass | pass | pass | — | fail | `a load of _ZZ5cumulPfPKfiE4part in phase 1, for which no invariant says what it holds` |
+| `tests/false_negatives/astra_cumsum/call16.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_13 without a cutpoint invariant` |
 | `tests/false_negatives/astra_cumsum/call19.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
 | `tests/false_negatives/astra_cumsum/call23.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
-| `tests/false_negatives/astra_cumsum/call5.cu` | 1 | pass | pass | pass | — | fail | `a load of _ZZ5cumulPfPKfiE4part in phase 1, for which no invariant says what it holds` |
+| `tests/false_negatives/astra_cumsum/call5.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_13 without a cutpoint invariant` |
 | `tests/false_negatives/astra_cumsum/call6.cu` | 2 | pass | pass | pass | — | fail | `buffer chunks is neither a spec input nor a spec definition` |
 | `tests/false_negatives/astra_cumsum/call9.cu` | 1 | pass | pass | pass | — | fail | `negative immediate in a natural-number certificate` |
 
@@ -219,14 +241,14 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/3b68c15d4b68e02d.cu` | 2 | pass | pass | pass | pass | pass | 2 Bend claims |
 | `tests/cuda/3d36382bcdaa9557.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/3f3e6af88687ed3a.cu` | 3 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/3ffb31ef8ce4ac63.cu` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for y (int)` |
+| `tests/cuda/3ffb31ef8ce4ac63.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/46c2d5ccee3b52bd.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/48e26f2cfa92b89a.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/49f7a5ef9ac954f8.cu` | 30 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/4f0b5b3abf382e7c.cu` | 12 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for y (int)` |
+| `tests/cuda/4f0b5b3abf382e7c.cu` | 12 | pass | pass | pass | pass | fail | `launch 7 of 12 (_Z2t5PfPKiPKf): $y0 depends on loaded index data ($y0): a data-dependent condition` |
 | `tests/cuda/59b377aab1a41628.cu` | 21 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/5bc9e448f24b0296.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for y (int)` |
+| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail | `launch 1 of 10 (_Z2t0PfPKf): max.f32 (a Max needs the reduction form)` |
 | `tests/cuda/5f16ed5e0f88139f.cu` | 3 | pass | pass | pass | pass | pass | 3 Bend claims |
 | `tests/cuda/600a5fd7e60c20bb.cu` | 124 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/61c01950f02cddfe.cu` | 2 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
@@ -273,7 +295,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/test_dtypes.py::LOOKUP[unsigned char]` | 1 | pass | pass | fail | — | — | `%entry: unsupported operands ld.global.b8 %rs1, [%rd8]` |
 | `tests/test_dtypes.py::LOOKUP[short]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ids (short)`<br>CPU `access width in ld.global.b16 %rs1, [%rd8]` |
 | `tests/test_dtypes.py::LOOKUP[unsigned short]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ids (unsigned short)`<br>CPU `access width in ld.global.b16 %rs1, [%rd8]` |
-| `tests/test_dtypes.py::LOOKUP[int]` | 1 | pass | pass | pass | pass | fail | `VC memory has no typed tensor contract for ids (int)` |
+| `tests/test_dtypes.py::LOOKUP[int]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[0]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[1]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (__half)`<br>CPU `access width in ld.global.b16 %rs2, [%rd7]` |
 | `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[2]` | 1 | pass | pass | pass | fail | pass | 1 Bend claim<br>CPU `concrete output ret differs from its reference` |
@@ -286,12 +308,12 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[1]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (__half)`<br>CPU `access width in ld.global.b16 %rs1, [%rd7]` |
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[2]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (__nv_bfloat16)`<br>CPU `access width in ld.global.b16 %rs1, [%rd6]` |
 | `tests/test_kernels.py::MATVEC` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `tests/test_kernels.py::TILED` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ2mmPfPKfS1_E1a in phase 1, for which no invariant says what it holds` |
+| `tests/test_kernels.py::TILED` | 1 | pass | pass | pass | pass | fail | `or of Nat.mul(io(0n, tx, 4n), 12n) and io(1n, tx, 4n) that is not an addition` |
 | `tests/test_kernels.py::TILED_2D` | 1 | pass | pass | pass | pass | fail | `or of [(tx % 4) + 8*(tx // 4), 4*(bx % 2)] that is not an addition` |
 | `tests/test_kernels.py::TWO_COLUMNS` | 1 | pass | pass | pass | pass | fail | `store_1: bend rejected the proof of eq_store_1` |
-| `tests/test_kernels.py::REGISTERS` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ2mmPfPKfS1_E2zs in phase 1, for which no invariant says what it holds` |
+| `tests/test_kernels.py::REGISTERS` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
 | `tests/test_kernels.py::PARTS` | 2 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
-| `tests/test_kernels.py::PADDED` | 1 | pass | pass | pass | pass | fail | `a load of _ZZ2mmPfPKfS1_E2zs in phase 1, for which no invariant says what it holds` |
+| `tests/test_kernels.py::PADDED` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
 | `tests/test_kernels.py::WIDE` | 1 | pass | pass | pass | pass | fail | `negative immediate in a natural-number certificate` |
 | `tests/test_kernels.py::SIZED[n=5]` | 2 | pass | pass | pass | — | fail | `buffer part is neither a spec input nor a spec definition` |
 
@@ -371,11 +393,11 @@ All listed entries inherit their source's module verdict. Each cell below gives 
 
 ## Checklist for retiring the CUDA readers
 
-1. [ ] **Read and compose complete modules.** *Done this round: every module parses; ordered launches with spec-named intermediates compose (`vc.verify_launches`). Open: device functions and calls, intermediate buffers that are not spec tensors (`partial`, `pd`, `hd`), in-place updates.* Preserve module-scope declarations, each entry's symbol and parameter layout, shared allocations, device functions and calls. Bind the ordered launch plan, intermediate buffer lifetimes and in-place updates. Use the four-entry training step and the two-launch `PARTS` and `SIZED` tests as acceptance cases. A module pass should include every launch needed for the final outputs. [Reader](ptx.py) · [Current launch plan](../../lemma/kernels.py)
-2. [ ] **Prove the launch bounds and integer memory model.** *Done this round: by-value sizes and exact thread-dependent guards on loop-free paths. Open: guards before loops, signed and division rewrites.* Bind by-value sizes to named spec dimensions. Carry lane predicates through tail returns, model bounded index loads, and prove signed narrowing, masks and constant-division rewrites over the path's actual range. The guards and by-value sizes that were first refusals in 19 and 14 sources before this round now pass; the saved legacy tests they blocked prove, and the recurrences moved on to loop invariants. Check the legacy six-element reduction in its actual 256-thread block, both embedding shapes, and the same recurrence CUDA at multiple values of `n`. [Integer domain](symbolic.py) · [Bit certificates](bitproof.py)
-3. [ ] **Generate and check loop and shared-memory invariants.** Provide loop heads, trip counts, carried registers, and per-barrier tile contents from a checked proposal. Prove convergence, memory bounds, unique writers and complete output coverage, including guarded stores. Exercise the MATVEC backedge, padded and register-tiled products, and the Astra cumulative sums. Derive a reusable tensor program with intermediate definitions in scope for the store proof. Both linear-readout proposals now prove, with the intermediate `t0` inlined into the store claim. [VCs](vc.py) · [Tiled tests](../../tests/test_kernels.py) · [Cumulative-sum regressions](../../tests/false_negatives/test_astra_cumsum.py)
+1. [ ] **Read and compose complete modules.** *Done: every module parses; ordered launches with spec-named intermediates compose (`vc.verify_launches`). Open (scratch buffers deferred this round): device functions and calls, intermediate buffers that are not spec tensors (`partial`, `pd`, `hd`), in-place updates.* Preserve module-scope declarations, each entry's symbol and parameter layout, shared allocations, device functions and calls. Bind the ordered launch plan, intermediate buffer lifetimes and in-place updates. Use the four-entry training step and the two-launch `PARTS` and `SIZED` tests as acceptance cases. A module pass should include every launch needed for the final outputs. [Reader](ptx.py) · [Current launch plan](../../lemma/kernels.py)
+2. [ ] **Prove the launch bounds and integer memory model.** *Done: by-value sizes and exact thread-dependent guards on loop-free paths (previous round); bounded `int` index loads read as data atoms and back as `IRead`, with type, bound and scatter refusals (this round). Open: guards before loops, signed division magic (`embed`), branches on loaded data, gathers of gathers.* Bind by-value sizes to named spec dimensions. Carry lane predicates through tail returns, model bounded index loads, and prove signed narrowing, masks and constant-division rewrites over the path's actual range. The guards and by-value sizes that were first refusals in 19 and 14 sources before this round now pass; the saved legacy tests they blocked prove, and the recurrences moved on to loop invariants. Check the legacy six-element reduction in its actual 256-thread block, both embedding shapes, and the same recurrence CUDA at multiple values of `n`. [Integer domain](symbolic.py) · [Bit certificates](bitproof.py)
+3. [ ] **Generate and check loop and shared-memory invariants.** *Done this round: loop-free launches need no shared-memory invariant; each phase's contents are derived from the one writer of each element in the last phase that stores the array, checked by thread over the launch. Open: shared memory inside loops still needs `Loop.shared`; in-phase read/write of distinct elements (tree reductions) is refused; unrolled reductions above the claim budget.* Provide loop heads, trip counts, carried registers, and per-barrier tile contents from a checked proposal. Prove convergence, memory bounds, unique writers and complete output coverage, including guarded stores. Exercise the MATVEC backedge, padded and register-tiled products, and the Astra cumulative sums. Derive a reusable tensor program with intermediate definitions in scope for the store proof. Both linear-readout proposals now prove, with the intermediate `t0` inlined into the store claim. [VCs](vc.py) · [Tiled tests](../../tests/test_kernels.py) · [Cumulative-sum regressions](../../tests/false_negatives/test_astra_cumsum.py)
 4. [ ] **Give math instructions a checked interpretation for each compiler mode.** *Done this round: `.ftz`, `.approx`, f16/bf16/f64 and float conversions read as reals; 144 of 146 modules lower in both modes. Open: base-2 exp/log (`expf`, `logf`), float comparisons and `max`, the default `expf` bit tricks.* Default `expf` already contains a flush-to-zero approximate exponential in all 33 sources that call it. Fast math emitted `.ftz` arithmetic (`add.ftz.f32` in 106 sources), which now lowers and reads as reals. Model float predicates, rounding modes, saturation and libdevice sequences, and state the relationship between approximate operations and the spec. The default `sqrtf` probe proves a real square root. The fast `sqrtf` probe and both `rsqrtf` probes now prove as the real square root and its reciprocal. Check the intrinsic probes and the compiled attention/softmax modules under both flags. [Lowerer](lower_ptx.py) · [Operation domains](uop.py)
 5. [ ] **Preserve tensor element and vector semantics.** Connect scalar and vector widths to the actual buffer element type, alignment and bounds. Cover byte and halfword indices, float4, fp16, bf16 and fp64 arithmetic and conversions. Compare the scalar and vector dot products against the same spec, retain refusals for type punning and for unsupported device allocations, and rerun the stem and MMA mutation suites. [Float4 tests](../../tests/test_float4.py) · [Dtype tests](../../tests/test_dtypes.py) · [Stem](STEM_REPORT.md) · [MMA convolution](CONV3X3_REPORT.md)
 6. [ ] **Wire the proved artifact into admission and execution.** Return the candidate `Program`, launch plan, certificate and claim from the PTX route. Bind cache entries to the compiled artifact, target, flags, launch ABI and spec. Load the checked PTX in `GpuProgram` and test both the parameter-block and CuPy launch paths. Replace the two source-reader dispatches in verification and the agent workspace, and migrate the launch/size metadata, legacy signatures, element types, reserved names, shared exception types and availability checks. Run strict admission, CPU/GPU output, cache replay and negative/mutation tests before removing `clang.py`, `cuda.py`, `libclang_tree.py` and the libclang dependency. [Admission](../../lemma/verify.py) · [Agent checks](../../lemma/agent_workspace.py) · [GPU launcher](../../lemma/gpu.py) · [Package dependencies](../../pyproject.toml)
 
-The 26 tracked CUDA files under `prototypes/ptx_cfg/` are development fixtures for the PTX experiments, including deliberately incorrect kernels. The unified prototype has its own verification suite. All ten requested scripts and `test_parity.py` passed after this round, including the new negative tests for multi-entry composition, by-value sizes and thread guards. The six-CTA stem run checked 124,684 closed word equations, all 2,916 stencil coordinates and both traced outputs in Bend. The two-CTA convolution checked both residual modes under its bf16 MMA contract. These fixed-launch results use their existing proof evidence and are outside the 146-source denominator. [Stem verification](STEM_REPORT.md) · [Convolution verification](CONV3X3_REPORT.md)
+The 26 tracked CUDA files under `prototypes/ptx_cfg/` are development fixtures for the PTX experiments, including deliberately incorrect kernels. The unified prototype has its own verification suite. All ten requested scripts (`run_rowsum.py`, `run_all.py`, `run_mm.py`, `run_bits.py`, `test_bitproof.py`, `test_uop.py`, `run_stem.py`, `test_stem.py`, `run_conv3x3.py`, `test_conv3x3.py`) and `test_parity.py` (26 tests, 13 of them new for index memory and shared-memory derivation) passed after this round; `run_mm.py` still proves its tiled product with its hand-written shared invariants. The six-CTA stem run checked 124,684 closed word equations, all 2,916 stencil coordinates and both traced outputs in Bend. The two-CTA convolution checked both residual modes under its bf16 MMA contract. These fixed-launch results use their existing proof evidence and are outside the 146-source denominator. [Stem verification](STEM_REPORT.md) · [Convolution verification](CONV3X3_REPORT.md)

@@ -87,10 +87,49 @@ class Ranges:
 
     def __init__(self, ranges: dict[str, tuple[int, int]]):
         self.r = dict(ranges)        # inclusive bounds
+        # Data atoms: a variable that stands for one element of an integer index tensor,
+        # `name -> (tensor, element Poly)`. Its interval is the tensor's spec bound.
+        self.data = {}
+        self._data_names = {}
+        self._data_ranges = {}       # every data atom's interval, shared with narrowed copies
+
+    def narrowed(self, ranges: dict) -> "Ranges":
+        """These intervals with some replaced (a box of the threads), sharing the data atoms."""
+        out = Ranges({**self.r, **ranges})
+        out.data, out._data_names, out._data_ranges = self.data, self._data_names, self._data_ranges
+        return out
+
+    def data_var(self, tensor: str, element: "Poly", bound: int) -> "Poly":
+        """The value of `tensor` at linear `element`, a natural below `bound` (the spec's
+        `index[...] < bound`). One name per (tensor, element): the same load is the same
+        atom on every path."""
+        key = (tensor, element)
+        name = self._data_names.get(key)
+        if name is None:
+            name = f"${tensor}{len(self.data)}"
+            if name in self.r:
+                raise Unknown(f"data atom {name} collides with a variable")
+            self.data[name] = key
+            self._data_names[key] = name
+            self._data_ranges[name] = (0, bound - 1)
+        self.r.setdefault(name, self._data_ranges[name])
+        return var(name)
+
+    def data_atoms(self, p: "Poly") -> set:
+        """The data atoms `p` mentions, inside division and remainder atoms too."""
+        out = set()
+        for mono, _ in p.terms:
+            for a in mono:
+                if a.kind == "var":
+                    if a.name in self.data:
+                        out.add(a.name)
+                else:
+                    out |= self.data_atoms(a.arg)
+        return out
 
     def atom(self, a: Atom):
         if a.kind == "var":
-            return self.r[a.name]
+            return self.r[a.name] if a.name in self.r else self._data_ranges[a.name]
         lo, hi = self.of(a.arg)
         if a.kind == "div":
             return lo // a.c, hi // a.c
