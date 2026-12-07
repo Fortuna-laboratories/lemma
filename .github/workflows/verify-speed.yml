@@ -16,6 +16,10 @@ on:
       - lemma/sumproof.py
       - lemma/bend/**
       # The claim, the admission gate and the overlay prover that call them
+      - lemma/compiler.py
+      - lemma/loops.py
+      - lemma/lower_claim.py
+      - lemma/xla.py
       - lemma/prove.py
       - lemma/loop_claim.py
       - lemma/verify.py
@@ -23,6 +27,10 @@ on:
       # The benchmark itself
       - tests/verify_timing.py
       - scripts/verify_times.py
+      - scripts/benchmark_verifier.sh
+      - tests/test_small_architectures.py
+      - tests/test_stablehlo.py
+      - tests/test_shipped_candidate.py
       - .github/workflows/verify-speed.yml
       - .github/workflows/verify-speed-comment.yml
   workflow_dispatch:
@@ -39,7 +47,6 @@ jobs:
       LEMMA_DEVICE: cpu
       LEMMA_LLM: "0"
       JAX_PLATFORMS: cpu
-      TESTS: tests/test_small_architectures.py tests/test_xla_architectures.py tests/test_transformer.py
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,16 +91,16 @@ jobs:
         working-directory: ${{ runner.temp }}/base
         env:
           PYTHONPATH: ${{ runner.temp }}/base
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base1.json" || test "$?" -eq 1
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/base1.json" || test "$?" -eq 1
 
       - name: Time the PR
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/pr.json" || test "$?" -eq 1
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/pr.json" || test "$?" -eq 1
 
       - name: Time the base branch again
         working-directory: ${{ runner.temp }}/base
         env:
           PYTHONPATH: ${{ runner.temp }}/base
-        run: pytest $TESTS -q -p no:cacheprovider --verify-times="$RUNNER_TEMP/base2.json" || test "$?" -eq 1
+        run: bash "$GITHUB_WORKSPACE/scripts/benchmark_verifier.sh" --verify-times="$RUNNER_TEMP/base2.json" || test "$?" -eq 1
 
       - name: Compare
         run: |
