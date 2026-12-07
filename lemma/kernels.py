@@ -563,6 +563,12 @@ class _Kernel:
                 kind = "real" if "float" in prm.type else "index"
                 if buf is None or buf.kind != kind or buf.shared:
                     self.fail(f"parameter {name} is not a {kind} input or a buffer written by an earlier launch")
+                top = clang.top(prm.kids[0])
+                if kind == "index" and top is not None and prm.kids[0] != "int" and (self.L.bounds.get(target) is None
+                                                            or self.L.bounds[target] - 1 > top):
+                    # its elements must hold every index the spec allows, or they would wrap
+                    self.fail(f"parameter {name}: {prm.kids[0]} elements do not hold every index of {target} "
+                              f"(below {self.L.bounds.get(target)})")
             elif prm.type == "float*":
                 if target in {i.name for i in self.L.spec.inputs} and target not in self.L.updates:
                     self.fail(f"parameter {name}: an input is read through a const pointer, unless an "

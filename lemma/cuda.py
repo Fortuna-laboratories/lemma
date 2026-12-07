@@ -45,7 +45,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import core, ipoly
+from . import clang, core, ipoly
 from .clang import Reject
 from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Input, Mul, Neg,
                    Program, Read, Select, Sum)
@@ -55,7 +55,8 @@ from .core import (Add, Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, 
 
 # Names a buffer may not have: they mean something else inside a kernel.
 RESERVED = {"i", "out", "blockIdx", "blockDim", "threadIdx", "gridDim", "int", "float", "const", "void",
-            "for", "if", "return", "expf", "logf", "sqrtf", "fmaxf"}
+            "for", "if", "return", "expf", "logf", "sqrtf", "fmaxf", *clang.FLOATS, *clang.CONVERSIONS,
+            *clang.HALF_MATH}
 
 
 # --------------------------------------------------------------------------
@@ -66,7 +67,7 @@ RESERVED = {"i", "out", "blockIdx", "blockDim", "threadIdx", "gridDim", "int", "
 # nothing here reads `--s`, `010` or `1.0` differently from nvcc.  Every C
 # punctuator is a token; the parser then accepts only the few it knows.
 _TOKEN = re.compile(r"""
-    (?P<float>(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fF]|[0-9]+[eE][+-]?[0-9]+[fF])
+    (?P<float>(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fF]?|[0-9]+[eE][+-]?[0-9]+[fF]?)
   | (?P<int>0|[1-9][0-9]*)
   | (?P<id>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<op>\.\.\.|<<=|>>=|\+\+|--|->|<<|>>|<=|>=|==|!=|&&|\|\||\+=|-=|\*=|/=|%=|&=|\|=|\^=|::
@@ -97,6 +98,10 @@ def _tokens(src: str) -> list[tuple[str, str]]:
                 v = float(np.float32(exact))
                 if not np.isfinite(v) or (v == 0.0) != (exact == 0.0):
                     raise Reject(f"float literal {text} is outside the float32 range")
+                if text[-1] not in "fF" and v != exact:
+                    # a double literal is read as the number it is, which no float holds
+                    raise Reject(f"float literal {text}: a float does not hold this number; write {text}f, "
+                                 "which is the number read")
         if kind != "ws":
             out.append((kind, text))
     return out
@@ -106,6 +111,7 @@ class _Parser:
     def __init__(self, toks):
         self.t = toks
         self.p = 0
+        self.elements: dict[tuple[str, str], str] = {}   # (kernel, parameter) -> element type
 
     def peek(self, k=0):
         return self.t[self.p + k][1] if self.p + k < len(self.t) else None
@@ -206,8 +212,9 @@ class _Parser:
 
     def stmt(self):
         t = self.peek()
-        if t in ("int", "float"):
+        if t in ("int", *clang.FLOATS):
             self.take()
+            t = "int" if t == "int" else "float"
             name = self.take_kind("id")
             self.take("=")
             e = self.expr()
@@ -262,11 +269,13 @@ class _Parser:
             if const:
                 self.take()
             ty = self.take()
-            if ty not in ("float", "int"):
-                raise Reject(f"{name}: parameters are float* or int* buffers")
+            if ty != "int" and ty not in clang.FLOATS:
+                raise Reject(f"{name}: parameters are float* or int* buffers (or another floating type)")
             self.take("*")
             pname = self.take_kind("id")
-            params.append((const, ty, pname))
+            # every floating type holds reals; what its elements are stored as is kept apart
+            self.elements[(name, pname)] = "int" if ty == "int" else clang.FLOATS[ty]
+            params.append((const, "int" if ty == "int" else "float", pname))
             if self.peek() != ",":
                 break
             self.take()
@@ -379,6 +388,17 @@ class _Lifter:
             return Neg(self.fx(e[1]))
         if tag == "call":
             fn, args = e[1], e[2]
+            if fn in clang.CONVERSIONS and len(args) == 1:
+                return self.fx(args[0])         # the same real, in another floating type
+            op = clang.HALF_MATH.get(fn)
+            if op in ("+", "-", "*", "/") and len(args) == 2:
+                return self.fx((op, *args))
+            if op == "neg" and len(args) == 1:
+                return Neg(self.fx(args[0]))
+            if op in ("expf", "logf", "sqrtf") and len(args) == 1:
+                fn = op
+            if op == "fmaxf" and len(args) == 2:
+                fn = op
             if fn in ("expf", "logf", "sqrtf") and len(args) == 1:
                 return Fn(fn[:-1], self.fx(args[0]))
             if fn == "fmaxf" and len(args) == 2 and args[1] == ("float", 0.0):
@@ -623,7 +643,10 @@ def _strip(src: str) -> str:
     that could make a C compiler see other text than we do is refused."""
     if not src.isascii():
         raise Reject("non-ASCII character")
-    for bad, why in (("#", "no preprocessor"), ("\\", "no backslashes (line continuations)"),
+    # `#include <cuda_fp16.h>` or `<cuda_bf16.h>` alone on a line: NVRTC reads the header for
+    # its types; what is read of it here is named in clang.FLOATS and clang.CONVERSIONS
+    src = "\n".join("" if clang._INCLUDE.match(line) else line for line in src.split("\n"))
+    for bad, why in (("#", "no preprocessor (but for #include <cuda_fp16.h> or <cuda_bf16.h>)"), ("\\", "no backslashes (line continuations)"),
                      ("??", "no trigraphs"), ("%:", "no digraphs"), ("<%", "no digraphs"),
                      ("%>", "no digraphs"), ("<:", "no digraphs"), (":>", "no digraphs"),
                      ("\r", "no carriage returns"), ("\f", "no form feeds"), ("\v", "no vertical tabs")):
@@ -654,6 +677,20 @@ def signatures(src: str) -> list[tuple[str, list[str], int]]:
     while parser.peek() is not None:
         name, params, n, _ = parser.kernel()
         out.append((name, [p[2] for p in params[1:]], n))
+    return out
+
+
+def elements(src: str) -> dict[str, str]:
+    """Each buffer a kernel is passed -> the type its elements are stored as ("float", "half",
+    "bfloat16", "double" or "int"). Refuses a buffer that two kernels take as two types."""
+    parser = _Parser(_tokens(_strip(src)))
+    while parser.peek() is not None:
+        name, params, _, _ = parser.kernel()
+    out = {}
+    for (kernel, pname), t in parser.elements.items():
+        buffer = kernel if pname == "out" else pname
+        if out.setdefault(buffer, t) != t:
+            raise Reject(f"{kernel}: buffer {buffer} holds {out[buffer]} elements, and this kernel takes it as {t}")
     return out
 
 
@@ -712,5 +749,6 @@ def lift(src: str, spec: Program) -> Program:
     missing = [o for o in spec.outputs if o not in {d.name for d in defs}]
     if missing:
         raise Reject(f"no kernel computes {', '.join(missing)}")
+    elements(src)                       # one buffer, one element type
     prog = Program(list(spec.inputs), defs, list(spec.outputs))
     return core.normalize(prog)

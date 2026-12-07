@@ -57,8 +57,10 @@ class Proved:
     executable: object
 
 
-def lower(fn, spec: Program, params: list[str] | None = None):
-    """`fn` lowered by JAX at the shapes of the spec's inputs, and the input each argument is."""
+def lower(fn, spec: Program, params: list[str] | None = None, dtypes: dict[str, str] | None = None):
+    """`fn` lowered by JAX at the shapes of the spec's inputs, and the input each argument is.
+    Real inputs are float32 arrays, or the floating type `dtypes` names for them: the reader
+    reads every one as the same reals."""
     import jax
     import jax.numpy as jnp
 
@@ -71,10 +73,9 @@ def lower(fn, spec: Program, params: list[str] | None = None):
     if unknown:
         raise verify.Rejected(f"{fn.__name__} takes {', '.join(unknown)}, which the spec has no input for; "
                               f"its inputs are {', '.join(inputs)}")
-    if jax.config.jax_enable_x64:
-        raise verify.Rejected("jax_enable_x64 is on: its indices are 64 bit integers, and Lemma reads int32 indices")
-    structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.float32 if inputs[p].kind == "real" else jnp.int32)
-               for p in params]
+    dtypes = dtypes or {}
+    structs = [jax.ShapeDtypeStruct(inputs[p].shape, jnp.dtype(dtypes.get(p, "float32")) if inputs[p].kind == "real"
+                                    else jnp.int32) for p in params]
     with jax.default_matmul_precision("highest"):
         # keep_unused: every parameter stays an argument of @main, even one fn does not read
         return jax.jit(fn, keep_unused=True).lower(*structs), params
@@ -182,8 +183,10 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
     from .core import Const, Def
 
     given = Program(interface(inputs), [], [])
+    # a real input may name the floating type it is lowered at: (shape, "real", "bfloat16")
+    dtypes = {compiler._ident(n): v[2] for n, v in inputs.items() if v[1] == "real" and len(v) > 2}
     try:
-        lowered, params = lower(reference, given)
+        lowered, params = lower(reference, given, dtypes=dtypes)
         results = jax.tree_util.tree_leaves(lowered.out_info)
     except verify.Rejected as e:
         raise Unread(str(e)) from e
@@ -197,7 +200,7 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
         ref = stablehlo.reference(stablehlo.lift(text, Program(given.inputs, shapes, names), params))
     except stablehlo.Reject as e:
         raise Unread(f"the StableHLO of {reference.__name__} is not read: {e}") from e
-    lowered_c, params_c = lower(candidate, ref)
+    lowered_c, params_c = lower(candidate, ref, dtypes=dtypes)
     text_c = lowered_c.as_text()
     cand, result = _check_text(ref, text_c, params_c, candidate.__name__)
     return Pair(ref, cand, text, text_c, result)
@@ -206,7 +209,7 @@ def prove_pair(reference, candidate, inputs: dict[str, tuple]) -> Pair:
 def signature(text: str, bounds: dict[str, int] | None = None):
     """The interface of a lowered module, read from its @main: an IR input for each argument,
     named after the argument's location (JAX's pytree path, `params['w']` as `params_w`), and
-    the shape of each result. An int32 argument holds indices and needs its bound in `bounds`
+    the shape of each result. An integer argument holds indices and needs its bound in `bounds`
     (by name, or by position as `arg<k>`); any other element type is not read."""
     import re as _re
     from .core import Input
@@ -237,11 +240,11 @@ def signature(text: str, bounds: dict[str, int] | None = None):
             elif kind == "int":
                 bound = bounds.get(path, bounds.get(name, bounds.get(f"arg{k}")))
                 if bound is None:
-                    raise stablehlo.Reject(f"argument {k} ({path}) holds int32 indices: give the bound every "
+                    raise stablehlo.Reject(f"argument {k} ({path}) holds integer indices: give the bound every "
                                            f"value is below, --bound {name}=N")
                 inputs.append(Input(name, shape, "index", int(bound)))
             else:
-                raise stablehlo.Reject(f"argument {k} ({path}) is {a.type}: Lemma reads FP32 and int32 arguments")
+                raise stablehlo.Reject(f"argument {k} ({path}) is {a.type}: Lemma reads floating and integer arguments")
             params.append(name)
         ret = block.operations[len(block.operations) - 1]
         results = [stablehlo._type(v.type) for v in ret.operands]

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from lemma import clang, core, gpu, kernels, prove
-from lemma.core import Const, Def, IVar, Input, Mul, Program, Read
+from lemma.core import Const, Def, IRead, IVar, Input, Mul, Program, Read
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_float4 import SCALAR, dot_spec  # noqa: E402
@@ -194,14 +194,28 @@ def test_stablehlo_of_any_floating_type_is_the_f32_programs_reals():
     assert read(f, jnp.float32) == read(low, jnp.float32) == read(f, jnp.bfloat16) == read(f, jnp.float16)
 
 
-def test_stablehlo_integers_are_unchanged():
-    _, _, stablehlo, xla = _xla()
-    text = """func.func public @main(%arg0: tensor<4xi64>) -> tensor<4xf32> {
-  %0 = stablehlo.convert %arg0 : (tensor<4xi64>) -> tensor<4xf32>
-  return %0 : tensor<4xf32>
-}"""
-    with pytest.raises(stablehlo.Reject, match="32 bit integers"):
-        xla.read_reference(text, {"arg0": 4})
+def test_stablehlo_integers_of_any_width_are_indices():
+    jax, jnp, stablehlo, xla = _xla()
+
+    def lookup(table, ids):
+        return jnp.take(table, ids, axis=0) * 2.0
+
+    def read(dtype, bound):
+        s = [jax.ShapeDtypeStruct((10, 4), jnp.float32), jax.ShapeDtypeStruct((6,), dtype)]
+        return xla.read_reference(jax.jit(lookup).lower(*s).as_text(), {"arg1": bound})[0].text()
+
+    assert read(jnp.int8, 10) == read(jnp.uint8, 10) == read(jnp.int16, 10) == read(jnp.int32, 10)
+    with pytest.raises(stablehlo.Reject, match="does not hold every index below 200"):
+        read(jnp.int8, 200)
+    # an index that may pass its type's top wraps around to another element
+    s = [jax.ShapeDtypeStruct((300,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int8)]
+    with pytest.raises(stablehlo.Reject, match="wraps around"):
+        text = jax.jit(lambda table, ids: jnp.take(table, ids * 3)).lower(*s).as_text()
+        xla.read_reference(text, {"arg1": 100})
+    # integers are still not turned into numbers
+    s = [jax.ShapeDtypeStruct((4,), jnp.int8)]
+    with pytest.raises(stablehlo.Reject, match="indices into numbers"):
+        xla.read_reference(jax.jit(lambda i: i.astype(jnp.float32)).lower(*s).as_text(), {"arg0": 4})
 
 
 @needs_bend
@@ -263,3 +277,79 @@ def test_python_tensors_of_any_floating_type_are_reals():
         t = lm.tensor(np.array([1.5, -2.0], dtype=dtype))
         assert t.numpy().dtype == core.real_dtype()
         np.testing.assert_array_equal(t.numpy(), [1.5, -2.0])
+
+
+# -- integers of other widths, the older CUDA form, lemma equiv --------------------------------
+
+def lookup_spec(bound):
+    return Program([Input("t", (10, 4)), Input("ids", (6,), "index", bound)],
+                   [Def("ret", ("i", "j"), (6, 4), Read("t", (IRead("ids", (IVar("i"),)), IVar("j"))))], ["ret"])
+
+
+LOOKUP = ("// lemma: launch f grid 6 block 4\n__global__ void f(float* ret, const float* t, const T* ids) "
+          "{ int i = blockIdx.x; int j = threadIdx.x; ret[i * 4 + j] = t[ids[i] * 4 + j]; }")
+
+
+@needs_clang
+@pytest.mark.parametrize("ctype, element", [("signed char", "int8"), ("unsigned char", "uint8"),
+                                            ("short", "int16"), ("unsigned short", "uint16")])
+def test_an_index_buffer_of_another_integer_width_reads_the_same_indices(ctype, element):
+    prog, plan = kernels.lift(LOOKUP.replace("T*", ctype + "*"), lookup_spec(10))
+    same, _ = kernels.lift(LOOKUP.replace("T*", "int*"), lookup_spec(10))
+    assert prog.text() == same.text() and plan.elements["ids"] == element
+
+
+@needs_clang
+def test_narrow_integers_are_only_read_from_buffers_that_hold_every_index():
+    with pytest.raises(clang.Reject, match="int8 elements do not hold every index"):
+        kernels.lift(LOOKUP.replace("T*", "signed char*"), lookup_spec(200))
+    for body in ("signed char k = ids[i];", "int k = (signed char)i;"):
+        with pytest.raises(clang.Reject):
+            kernels.lift(LOOKUP.replace("T*", "int*").replace("int j = threadIdx.x;", "int j = threadIdx.x; " + body),
+                         lookup_spec(10))
+
+
+OLD = ("__global__ void ret(float* out, const float* x) {\n int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+       " if (i >= 8) return;\n out[i] = BODY;\n}\n")
+
+
+@pytest.mark.parametrize("src", [
+    OLD.replace("BODY", "x[i] * 0.5"),
+    "#include <cuda_fp16.h>\n" + OLD.replace("const float* x", "const __half* x").replace("float* out", "__half* out")
+    .replace("BODY", "__float2half(__half2float(x[i]) * 0.5f)"),
+    "#include <cuda_bf16.h>\n" + OLD.replace("const float* x", "const __nv_bfloat16* x")
+    .replace("BODY", "__bfloat162float(__hmul(x[i], __float2bfloat16(0.5f)))"),
+])
+def test_the_older_cuda_form_reads_every_floating_type_as_reals(src):
+    from lemma import cuda
+    assert cuda.lift(src, half_spec()).text() == half_spec().text()
+
+
+def test_the_older_cuda_form_keeps_literals_and_the_preprocessor_exact():
+    from lemma import cuda
+    with pytest.raises(cuda.Reject, match="write 0.1f"):
+        cuda.lift(OLD.replace("BODY", "x[i] * 0.1"), half_spec())
+    with pytest.raises(cuda.Reject, match="no preprocessor"):
+        cuda.lift("#include <stdio.h>\n" + OLD.replace("BODY", "x[i] * 0.5f"), half_spec())
+    two = OLD.replace("BODY", "x[i] * 0.5f") + OLD.replace("ret(", "r2(").replace("const float* x", "const __half* x")
+    with pytest.raises(cuda.Reject, match="holds float elements"):
+        cuda.elements("#include <cuda_fp16.h>\n" + two)
+
+
+def test_lemma_equiv_takes_inputs_of_any_floating_type():
+    from lemma import cli
+    assert cli._inputs(["x=bf16[2,3]", "y=f32[4]", "z=f8e4m3fn[1]", "w=float16[2]", "ids=i32[3]<7"]) == {
+        "x": ((2, 3), "real", "bfloat16"), "y": ((4,), "real"), "z": ((1,), "real", "float8_e4m3fn"),
+        "w": ((2,), "real", "float16"), "ids": ((3,), "index", 7)}
+    with pytest.raises(ValueError, match="not a floating type"):
+        cli._inputs(["x=q7[2]"])
+    with pytest.raises(ValueError, match="only an index"):
+        cli._inputs(["x=bf16[2]<4"])
+
+
+@needs_bend
+def test_two_functions_lowered_at_bfloat16_inputs_are_proved_equal():
+    jax, jnp, _, xla = _xla()
+    pair = xla.prove_pair(lambda x: x.sum(axis=-1) / 4.0, lambda x: x.sum(axis=-1) * 0.25,
+                          {"x": ((3, 4), "real", "bfloat16")})
+    assert "bf16" in pair.reference_text and pair.result.ok

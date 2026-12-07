@@ -264,23 +264,39 @@ def cmd_verify(a) -> int:
                 os.environ["LEMMA_PROVER_DIR"] = saved_env
 
 
-_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>f32|i32)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+_TYPE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<dtype>[a-z0-9_]+)\[(?P<shape>[0-9, ]*)\](?:<(?P<bound>[0-9]+))?\Z")
+
+
+_FLOATS = {"f32": "float32", "f16": "float16", "bf16": "bfloat16", "f8e4m3fn": "float8_e4m3fn",
+           "f8e5m2": "float8_e5m2"}
 
 
 def _inputs(specs: list[str]) -> dict[str, tuple]:
-    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs."""
+    """`x=f32[8,128]` and `ids=i32[16]<50000` as xla.prove_pair's inputs. A real input may be
+    any floating type (f32, bf16, f16, f8e4m3fn, f8e5m2, or a NumPy name such as bfloat16):
+    each is read as the same reals, and the functions are lowered at it."""
     out = {}
     for text in specs:
         m = _TYPE.match(text.replace(" ", ""))
         if m is None:
-            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] or NAME=i32[d0,...]<BOUND")
+            raise ValueError(f"--input {text!r}: write NAME=f32[d0,d1,...] (or bf16, f16, ...) or "
+                             "NAME=i32[d0,...]<BOUND")
         shape = tuple(int(n) for n in m["shape"].split(",") if n)
         if m["name"] in out:
             raise ValueError(f"--input {m['name']} is given twice")
-        if m["dtype"] == "f32":
+        if m["dtype"] != "i32":
             if m["bound"] is not None:
                 raise ValueError(f"--input {text!r}: only an index (i32) input takes a bound")
-            out[m["name"]] = (shape, "real")
+            dtype = _FLOATS.get(m["dtype"], m["dtype"])
+            try:
+                import ml_dtypes  # noqa: F401  (registers bfloat16 and the FP8 types with NumPy)
+                import numpy as np
+                ok = np.dtype(dtype).kind == "f" or np.dtype(dtype).name in _FLOATS.values()
+            except (ImportError, TypeError):
+                ok = False
+            if not ok:
+                raise ValueError(f"--input {text!r}: {m['dtype']} is not a floating type (or i32)")
+            out[m["name"]] = (shape, "real") if dtype == "float32" else (shape, "real", dtype)
         else:
             if m["bound"] is None:
                 raise ValueError(f"--input {text!r}: an i32 input needs <BOUND, every value below it")
@@ -407,8 +423,8 @@ def _equiv_files(a) -> int:
     except Exception as e:                                  # noqa: BLE001 (the user's files)
         print(f"lemma: {e}", file=sys.stderr)
         return ERROR
-    shown = ", ".join(f"{n} {'f32' if v[1] == 'real' else 'i32'}{list(v[0])}" + (f"<{v[2]}" if len(v) > 2 else "")
-                      for n, v in inputs.items())
+    shown = ", ".join(f"{n} {(v[2] if len(v) > 2 else 'f32') if v[1] == 'real' else 'i32'}{list(v[0])}"
+                      + (f"<{v[2]}" if v[1] == "index" else "") for n, v in inputs.items())
     try:
         pair = xla.prove_pair(reference, candidate, inputs)
     except xla.Unread as e:
@@ -563,7 +579,8 @@ def parser() -> argparse.ArgumentParser:
                    help="an int32 argument holds indices below N")
     e.add_argument("--timeout", type=float, help="seconds each command may run")
     e.add_argument("--input", action="append", default=[], metavar="NAME=f32[d0,...]",
-                   help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...], or "
+                   help="file form: one per argument, by parameter name: NAME=f32[d0,d1,...] (or bf16, f16, "
+                        "f8e4m3fn, ...), or "
                         "NAME=i32[d0,...]<BOUND for indices below BOUND")
     e.add_argument("--save", metavar="DIR", help="keep the dumps, and for each proved pair both StableHLO "
                    "texts, both programs as read, and CLAIM.bend, in DIR")

@@ -101,6 +101,13 @@ struct lemma_prelude_ends_here;
 # each rounded to the type's precision, which the proof does not look at.
 FLOATS = {"float": "float", "double": "double", "__half": "half", "half": "half",
           "__nv_bfloat16": "bfloat16", "nv_bfloat16": "bfloat16"}
+# Integer element types an index buffer may hold, by clang's spelling, with the largest number
+# each holds. A load is promoted to int before any arithmetic, so the reader reads it as an
+# int; a value of such a type is never declared, cast to or stored ("narrow" refuses it).
+INTEGERS = {"int": ("int", 2**31 - 1), "unsigned int": ("uint32", 2**32 - 1),
+            "signed char": ("int8", 127), "unsigned char": ("uint8", 255),
+            "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1),
+            "long long": ("int64", 2**63 - 1), "unsigned long long": ("uint64", 2**64 - 1)}
 # Conversions between floating types: the same real.
 CONVERSIONS = ("__half2float", "__float2half", "__float2half_rn", "__bfloat162float", "__float2bfloat16",
                "__float2bfloat16_rn")
@@ -115,7 +122,8 @@ THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", *CONVERSIONS, *HALF_MATH)
 _CUDA_WORDS = {"__global__", "__device__", "__shared__", "__forceinline__", "__syncthreads", "__half",
                "__nv_bfloat16", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
-_SCALARS = {"int": "int", "unsigned int": "uint", "bool": "bool", "void": "void", **{f: "float" for f in FLOATS}}
+_SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
+            **{f: "float" for f in FLOATS}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,9 +381,9 @@ def parse(src: str) -> Unit:
 def _ctype(qual: str, who: str) -> str:
     """One of the value types, from clang's spelling of a C type."""
     q = " ".join(qual.split())
-    m = re.fullmatch(r"(const )?(\w+) \*(?:const)?", q)
-    if m and (m[2] == "int" or m[2] in FLOATS):
-        return ("const " if m[1] else "") + ("int" if m[2] == "int" else "float") + "*"
+    m = re.fullmatch(r"(const )?(\w+(?: \w+)*) \*(?:const)?", q)
+    if m and (m[2] in INTEGERS or m[2] in FLOATS):
+        return ("const " if m[1] else "") + ("int" if m[2] in INTEGERS else "float") + "*"
     m = re.fullmatch(r"(?:const )?(\w+)\[(\d+)\]", q)
     if m and m[1] in FLOATS:
         return f"float[{int(m[2])}]"
@@ -387,10 +395,15 @@ def _ctype(qual: str, who: str) -> str:
 
 def element(qual: str) -> str:
     """The type of the elements a pointer parameter points to, as stored: "float", "half",
-    "bfloat16", "double" or "int"."""
+    "bfloat16", "double", "int", or an integer type of another width ("int8", "uint16", ...)."""
     q = " ".join(qual.split()).removeprefix("const ")
-    name = q.split(" ")[0]
-    return "int" if name == "int" else FLOATS[name]
+    name = q.rsplit(" *", 1)[0].strip()
+    return INTEGERS[name][0] if name in INTEGERS else FLOATS[name]
+
+
+def top(element_type: str) -> int | None:
+    """The largest number an integer element type holds (None for a floating type)."""
+    return next((t for e, t in INTEGERS.values() if e == element_type), None)
 
 
 class _Reader:
@@ -478,6 +491,8 @@ class _Reader:
         if d.get("variadic") or d.get("storageClass") not in (None, "static"):
             self.fail("unsupported function declaration")
         result = _ctype(d["type"]["qualType"].split("(")[0].strip(), self.who)
+        if result == "narrow":
+            self.fail("a function returns int, not an integer of another width")
         if kind == "global" and result != "void":
             self.fail("a kernel returns void")
         params, body = [], None
@@ -487,6 +502,9 @@ class _Reader:
                 if "name" not in k:
                     self.fail("unnamed parameter")
                 ctype = _ctype(k["type"]["qualType"], self.who)
+                if ctype == "narrow":
+                    self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
+                              "from a buffer")
                 # a buffer's element type, as stored, for the launcher and across kernels
                 held = (element(k["type"]["qualType"]),) if ctype.endswith("*") else ()
                 params.append(Node("param", ctype, self.name(k), held))
@@ -565,7 +583,7 @@ class _Reader:
         ctype = _ctype(d["type"]["qualType"], self.who)
         if shared and "[" not in ctype:
             self.fail("__shared__ declares a float array")
-        if ctype in ("void", "bool"):
+        if ctype in ("void", "bool", "narrow"):
             self.fail(f"unsupported type for {d['name']}")
         if len(inits) > 1 or (inits and d.get("init") != "c"):
             self.fail(f"unsupported initializer for {d['name']}")

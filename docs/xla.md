@@ -313,8 +313,9 @@ The body is read once, for an iteration that stands for all of them. Bend proves
   `dynamic_slice` makes such a promise.
 - Overwriting scatters at several indices.
 - Integers turned into numbers or numbers into integers, except one integer constant turned
-  into a number (`pmean` divides by the number of devices so). Integers other than int32 (so
-  `jax_enable_x64` is off).
+  into a number (`pmean` divides by the number of devices so). Integers of any width are
+  indices; index arithmetic that may pass the largest number its type holds is refused, since
+  it wraps around to another element.
 
 ## Same reals, or refused
 

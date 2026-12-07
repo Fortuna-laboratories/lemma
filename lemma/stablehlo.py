@@ -13,7 +13,7 @@ compiles, and XLA, which compiles them. The proof is about this StableHLO. XLA's
 Numbers are reals, as everywhere in Lemma. Every floating element type (f32, f16, bf16, the
 FP8 types, ...) holds reals, the same to the reader: a convert from one to another is the
 identity, and a product's precision (TF32 or not) is a rounding the proof does not look
-at. 32 bit integers are indices, and i1 are booleans. An integer is read as a natural number with an interval
+at. Integers of any width are indices, and i1 are booleans. An integer is read as a natural number with an interval
 that holds every element: an index input of the spec ranges over [0, bound), so the
 negative-index fix-up JAX writes before a lookup (`x < 0 ? x + n : x`) is decided here, and
 a lookup or a slice is read only where its start is in range, so that XLA's clamping never
@@ -92,7 +92,7 @@ class _Int:
     at: Callable[[tuple], IExpr]
     lo: int                             # every element is in [lo, hi]
     hi: int
-    wraps: bool = False                 # it may pass 2^31 - 1: refused wherever it is used
+    wraps: bool = False                 # it may pass its type's top: refused wherever it is used
     per: tuple | None = None            # (axis, [(lo, hi), ...]): the interval at each position of an axis
 
 
@@ -116,7 +116,8 @@ def _use(*values):
     """Refuse an index that may have wrapped around, where its value matters."""
     for v in values:
         if isinstance(v, _Int) and v.wraps:
-            raise Reject("arithmetic on indices that may pass 2^31 - 1, where a 32 bit integer wraps around")
+            raise Reject("arithmetic on indices that may pass the largest number their integer type holds, "
+                         "where it wraps around")
 
 
 def _interval(v: "_Int", axis: int, k: int) -> tuple[int, int]:
@@ -188,13 +189,22 @@ def _type(t) -> tuple[str, tuple[int, ...]]:
         kind = "real"                   # any floating type: a real
     elif isinstance(e, ir.IntegerType) and e.width == 1:
         kind = "bool"
-    elif isinstance(e, ir.IntegerType) and e.width == 32 and (e.is_signless or e.is_unsigned):
-        kind = "int"                    # (unsigned: the device number, partition_id)
+    elif isinstance(e, ir.IntegerType) and e.width >= 2:
+        kind = "int"                    # of any width (unsigned: the device number, partition_id)
     else:
-        raise Reject(f"type {t}: Lemma reads floating numbers, 32 bit integers and booleans only")
+        raise Reject(f"type {t}: Lemma reads floating numbers, integers and booleans only")
     if any(n < 1 for n in t.shape):
         raise Reject(f"type {t}: an empty tensor")
     return kind, tuple(int(n) for n in t.shape)
+
+
+def _limit(t) -> int:
+    """The largest number an integer tensor type holds. An index is a natural number, so only
+    the top of the range matters: an index that may pass it wraps around (to another element,
+    not to a nearby number), and is refused wherever it is used. Narrower types are read the
+    same way as int32, with their own top."""
+    e = t.element_type
+    return 2 ** e.width - 1 if e.is_unsigned else 2 ** (e.width - 1) - 1
 
 
 def _ints(attr) -> list[int]:
@@ -365,8 +375,6 @@ class _Reader:
             if spec_input is None:
                 raise Reject(f"argument {name}: the spec has no input of that name")
             kind, shape = _type(a.type)
-            if isinstance(a.type.element_type, ir.IntegerType) and a.type.element_type.is_unsigned:
-                raise Reject(f"argument {name} holds unsigned integers: index inputs are int32")
             if shape != tuple(spec_input.shape):
                 raise Reject(f"argument {name} has shape {list(shape)}, the spec's input {list(spec_input.shape)}")
             if spec_input.kind == "real":
@@ -376,7 +384,11 @@ class _Reader:
             else:
                 if kind != "int":
                     raise Reject(f"argument {name} is {a.type}; the spec's input holds indices")
-                hi = INT_MAX if spec_input.bound is None else spec_input.bound - 1
+                top = _limit(a.type)
+                hi = min(INT_MAX, top) if spec_input.bound is None else spec_input.bound - 1
+                if hi > top:
+                    raise Reject(f"argument {name} is {a.type}, which does not hold every index below "
+                                 f"{spec_input.bound}")
                 args.append(_Int(shape, lambda idx, n=name: IRead(n, tuple(idx)), 0, hi))
         ret = block.operations[len(block.operations) - 1]
         if ret.operation.name != "func.return":
@@ -513,7 +525,7 @@ class _Reader:
         if name == "stablehlo.scatter":
             return [self.scatter(op, args, shape)]
         if kind == "int":
-            return [self.integer(name, args, shape)]
+            return [self.integer(name, args, shape, _limit(op.results[0].type))]
         if kind != "real" or any(not isinstance(a, _Real) for a in args):
             raise Reject(f"{name} on {op.results[0].type}: only floating numbers are read there")
         return [self.arithmetic(op, name, args, shape)]
@@ -982,7 +994,12 @@ class _Reader:
         if isinstance(x, _Real) and kind == "real":
             return x
         if isinstance(x, _Int) and kind == "int":
-            return x                        # 32 bit integers to 32 bit integers
+            # integers to integers of another width: the same numbers, unless the new type's
+            # top is below the largest; then the value may have wrapped
+            limit = _limit(op.results[0].type)
+            if x.hi > limit:
+                return _Int(shape, _wrapped, x.lo, x.hi, True)
+            return x
         if isinstance(x, _Bool) and kind == "real":
             if x.known is not None:
                 return _real_splat(shape, 1.0 if x.known else 0.0)
@@ -1030,7 +1047,7 @@ class _Reader:
             return self.result(op, shape, lambda idx: Max(self.var(), 1, b.at(idx), a.at(idx)))
         raise Reject(f"{name} is not read")
 
-    def integer(self, name, args, shape) -> _Int:
+    def integer(self, name, args, shape, limit: int = INT_MAX) -> _Int:
         if any(not isinstance(a, _Int) for a in args):
             raise Reject(f"{name}: indices mixed with other values")
         a, b = args
@@ -1056,7 +1073,7 @@ class _Reader:
         else:
             raise Reject(f"{name} of indices: only add and multiply keep them natural numbers, and a division "
                          "or remainder by a positive constant")
-        wraps = a.wraps or b.wraps or hi > INT_MAX
+        wraps = a.wraps or b.wraps or hi > limit
         return _Int(shape, _wrapped if wraps else (lambda idx: f(a.at(idx), b.at(idx))), lo, hi, wraps)
 
     def compare(self, op, a, b, shape) -> _Bool:
@@ -1718,7 +1735,8 @@ def _mentions(e: Expr, var: str) -> bool:
 
 
 def _wrapped(idx):
-    raise Reject("arithmetic on indices that may pass 2^31 - 1, where a 32 bit integer wraps around")
+    raise Reject("arithmetic on indices that may pass the largest number their integer type holds, "
+                 "where it wraps around")
 
 
 def _key(value):
