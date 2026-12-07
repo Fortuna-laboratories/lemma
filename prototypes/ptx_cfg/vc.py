@@ -25,6 +25,7 @@ import numpy as np
 from lemma import core, prove
 from lemma.core import Def, IBin, IConst, IVar, Input, Program
 import bitproof
+import fold_sums
 import ints
 import literal
 from ints import Poly, Ranges, Unknown, const, var
@@ -913,8 +914,15 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # floats: one flat gate call ---------------------------------------------------------
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
-    for name, _, _, got, want in rep.float_vcs:
+    for i, (name, vars_, shape_, got, want) in enumerate(rep.float_vcs):
         n = max(_terms(got, {}), _terms(want, {}))
+        if n > MAX_CLAIM_TERMS:     # an unrolled reduction: fold each sum back, term by term
+            (got, gf), (want, wf) = fold_sums.fold(got, vars_), fold_sums.fold(want, vars_)
+            rep.float_vcs[i] = (name, vars_, shape_, got, want)
+            for k in gf + wf:
+                rep.int_checks.append((f"{name}: an unrolled sum of {k} terms is one sum[k:{k}], term by term",
+                                       "fold_sums.check", True))
+            n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:
             raise Unknown(f"{name}: a claim of {n} terms is beyond the flat gate's budget of {MAX_CLAIM_TERMS} "
                           "(an unrolled reduction)")
