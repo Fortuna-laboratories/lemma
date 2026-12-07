@@ -1,0 +1,136 @@
+"""Pure decoding of non-control instructions. Unknown spellings fail at lowering."""
+from functools import lru_cache
+
+from ptx import Mem, Vector
+from uop import Op, Refused, Statement, UOp, WIDTH
+
+_INTS = {f"{sign}{w}" for sign in "us" for w in (16, 32, 64)}
+_BITS = {"b16", "b32", "b64"}
+_ROUND = {("rn",), ("rz",), ("rm",), ("rp",)}
+_BINARY = {op.value: op for op in (Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.MOD, Op.MIN, Op.MAX,
+                                    Op.BITAND, Op.BITOR, Op.BITXOR, Op.SHL, Op.SHR)}
+_ALU_TYPES = {
+    **dict.fromkeys(("add", "sub", "div", "rem", "min", "max"), _INTS),
+    **dict.fromkeys(("and", "or", "xor"), _BITS | {"pred"}),
+    "shl": _BITS,
+    "shr": _BITS | _INTS,
+}
+_COMPARE = {("eq",), ("ne",), ("lt",), ("le",), ("gt",), ("ge",)}
+_ORDINARY = {()}
+_ARITH = _ORDINARY | _ROUND
+_APPROX = _ORDINARY | {("approx",)}
+_FLOAT_MODES = {
+    **dict.fromkeys(("add", "sub", "mul", "mad"), _ARITH),
+    **dict.fromkeys(("abs", "neg", "min", "max"), _ORDINARY),
+    **dict.fromkeys(("sqrt", "rcp", "div"), _ARITH | _APPROX),
+    **dict.fromkeys(("ex2", "lg2"), _APPROX),
+    "fma": _ROUND,
+}
+_PRIMITIVES = {
+    "bar.sync": (Op.BARRIER, 1),
+    "cp.async.cg.shared.global": (Op.ASYNC_COPY, 4),
+    "cp.async.commit_group": (Op.ASYNC_COMMIT, 0),
+    "cp.async.wait_group": (Op.ASYNC_WAIT, 1),
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16": (Op.LDMATRIX, 2),
+    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32": (Op.MMA, 4),
+}
+
+
+def _product(ty, src, mode):
+    if mode == "lo":
+        return UOp(Op.MUL, ty, src)
+    wide = ty[0] + str(2 * WIDTH[ty])
+    if wide not in WIDTH:
+        raise Refused(f"unsupported product width {wide}")
+    factors = tuple(UOp(Op.CAST, wide, (v,), (ty,)) for v in src)
+    product = UOp(Op.MUL, wide, factors)
+    if mode == "wide":
+        return product
+    high = UOp(Op.SHR, wide, (product, WIDTH[ty]))
+    return UOp(Op.CAST, ty, (high,), (wide,))
+
+
+@lru_cache(maxsize=8192)
+def lower(ins):
+    """Lower one parsed instruction. Branches and returns belong to the CFG."""
+    expr = _expression(ins)
+    dst = None if expr.dtype == "void" or expr.op == Op.STORE else ins.args[0]
+    return Statement(dst, expr, ins)
+
+
+def _expression(ins):
+    name, *suffix = ins.op
+    a = ins.args
+    if ins.guard:
+        raise Refused(f"guarded {ins}")
+    primitive = _PRIMITIVES.get(".".join(ins.op))
+    if primitive and len(a) == primitive[1]:
+        op = primitive[0]
+        if op == Op.BARRIER and a != (0,):
+            raise Refused(f"unsupported barrier {ins}")
+        if op == Op.ASYNC_COPY and not (all(isinstance(p, Mem) for p in a[:2]) and a[2] == 16):
+            raise Refused(f"async copy operands {ins}")
+        if op == Op.ASYNC_WAIT and a[0] not in range(8):
+            raise Refused(f"wait group {ins}")
+        if op == Op.LDMATRIX and isinstance(a[0], Vector) and len(a[0].regs) == 4 and isinstance(a[1], Mem):
+            return UOp(op, "b32", a[1:])
+        if op == Op.MMA and all(isinstance(v, Vector) and len(v.regs) == n for v, n in zip(a, (4, 4, 2, 4))):
+            return UOp(op, "f32", a[1:])
+        if op not in (Op.LDMATRIX, Op.MMA):
+            return UOp(op, "void", a)
+        raise Refused(f"warp operands {ins}")
+
+    ty = suffix[-1] if suffix else ""
+    mods = tuple(suffix[:-1])
+    src = a[1:]
+    if name in ("ld", "st") and len(a) == 2 and ty in WIDTH and mods:
+        space, *quals = mods
+        address, data = (a[1], a[0]) if name == "ld" else a
+        if not isinstance(address, Mem) or space not in ("global", "shared", "param"):
+            raise Refused(f"memory operands {ins}")
+        vector = isinstance(data, Vector)
+        layout = list(quals)
+        if name == "ld" and space == "global" and layout[:1] == ["nc"]:
+            layout = layout[1:]
+        if layout != ([f"v{len(data.regs)}"] if vector else []) or (vector and len(data.regs) not in (2, 4)):
+            raise Refused(f"memory qualifiers {ins}")
+        if space == "param" and (vector or name == "st"):
+            raise Refused(f"parameter access {ins}")
+        return UOp(Op.LOAD if name == "ld" else Op.STORE, ty, src if name == "ld" else a, mods)
+    if name == "mov" and len(a) == 2 and ty in WIDTH and not mods:
+        return UOp(Op.BITCAST, ty, src)
+    if any(isinstance(v, (Vector, Mem)) for v in a):
+        raise Refused(f"unsupported operands {ins}")
+    if ins.op == ("cvta", "to", "global", "u64") and len(src) == 1:
+        return UOp(Op.BITCAST, ty, src, ("global",))
+    if name == "cvt" and len(src) == 1 and mods:
+        to, rounding = mods[-1], mods[:-1]
+        if (to in WIDTH and ty in WIDTH and (not rounding or
+                (rounding in _ROUND and to in ("bf16", "f32")) or
+                (rounding == ("sat",) and to == ty == "f32"))):
+            return UOp(Op.CAST, to, src, (ty, *rounding))
+    if ins.op == ("cvt", "rn", "bf16x2", "f32") and len(src) == 2:
+        halves = tuple(UOp(Op.CAST, "bf16", (v,), ("f32", "rn")) for v in reversed(src))
+        return UOp(Op.BITCAST, "b32", halves, ("pack",))
+    if name == "setp" and len(src) == 2 and ty in WIDTH and mods in _COMPARE:
+        return UOp(Op.CMP, "pred", src, (ty, mods[0]))
+    if name == "selp" and len(src) == 3 and ty in WIDTH and not mods:
+        return UOp(Op.WHERE, ty, (src[2], src[0], src[1]))
+    if (name in ("mul", "mad") and ty in _INTS and mods in (("lo",), ("hi",), ("wide",))
+            and len(src) == (2 if name == "mul" else 3)):
+        product = _product(ty, src[:2], mods[0])
+        return product if name == "mul" else UOp(Op.ADD, product.dtype, (product, src[2]))
+    if name == "not" and ty in _BITS | {"pred"} and not mods and len(src) == 1:
+        return UOp(Op.NOT, ty, src)
+    if name == "neg" and ty in _INTS and not mods and len(src) == 1:
+        return UOp(Op.SUB, ty, (0, src[0]))
+    if ty in _ALU_TYPES.get(name, ()) and not mods and len(src) == 2:
+        return UOp(_BINARY[name], ty, src)
+    if ty == "f32" and mods in _FLOAT_MODES.get(name, ()):
+        if name in _BINARY and len(src) == 2:
+            return UOp(_BINARY[name], ty, src, mods)
+        if name in ("fma", "mad") and len(src) == 3:
+            return UOp(Op.FMA, ty, src, mods)
+        if name in ("abs", "neg", "sqrt", "rcp", "ex2", "lg2") and len(src) == 1:
+            return UOp(Op.UNARY, ty, src, (name, *mods))
+    raise Refused(f"unsupported instruction {ins}")

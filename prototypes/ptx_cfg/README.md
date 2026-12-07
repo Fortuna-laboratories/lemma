@@ -11,6 +11,11 @@ outputs against a freshly traced Lemma tensor program. The tensor claim assumes
 binary observations and real arithmetic. A separate word-level check retains
 every f32/bf16 operation and rounding site. [Launch contract, results and commands](STEM_REPORT.md)
 
+Both the stem and the tiled 3×3 convolution execute typed micro-ops from
+`lower_ptx.py`. The convolution checks asynchronous shared-memory staging,
+warp matrix loads and bf16 MMA for two CTAs with the residual on and off.
+[Convolution contract and mutation tests](CONV3X3_REPORT.md)
+
 ## Original cutpoint experiments
 
 It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.

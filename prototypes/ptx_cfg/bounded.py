@@ -136,10 +136,14 @@ _FORMS = {
 
 
 class Graph:
+    forms = _FORMS
+    collective = False
+
     def __init__(self, kernel):
         self.k = kernel
         self.params = dict(kernel.params)
         self.checked = set()
+        self.statements = {}
 
     def check(self, ins):
         op = ".".join(ins.op)
@@ -147,7 +151,7 @@ class Graph:
             raise Refused(f"unsupported guard in {ins}")
         if op in ("ret", "bra", "bra.uni") or (op == "bar.sync" and ins.args == (0,)):
             return  # the reader checks the jump/return operands
-        form = _FORMS.get(op)
+        form = self.forms.get(op)
         if form is None or len(form) != len(ins.args):
             raise Refused(f"unsupported instruction {ins}")
 
@@ -156,17 +160,24 @@ class Graph:
 
         for i, (kind, a) in enumerate(zip(form, ins.args)):
             if kind.startswith("P"):
-                ok = isinstance(a, ptx.Mem) and a.offset == 0 and sem.WIDTH.get(self.params.get(a.base)) == int(kind[1:])
+                size = int(kind[1:]) // 8
+                ok = isinstance(a, ptx.Mem) and a.offset == 0 and sem.WIDTH.get(self.params.get(a.base)) == size * 8
+                if self.collective and isinstance(a, ptx.Mem) and a.base in self.k.aggregates:
+                    length, align = self.k.aggregates[a.base]
+                    ok = 0 <= a.offset <= length - size and a.offset % size == align % size == 0
             elif kind.startswith("M"):
                 ok = isinstance(a, ptx.Mem) and width(a.base) == int(kind[1:])
-            elif kind.startswith("V") or isinstance(a, ptx.Vector):
-                n, w = (4, int(kind[1:])) if kind.startswith("V") else (2, int(kind) // 2)
-                ok = (isinstance(a, ptx.Vector) and (kind.startswith("V") or op in ("mov.b32", "mov.b64"))
+            elif kind.startswith(("V", "D")) or isinstance(a, ptx.Vector):
+                if kind.startswith(("V", "D")):
+                    n, w = (4 if kind.startswith("V") else 2), int(kind[1:])
+                else:
+                    n, w = 2, int(kind) // 2
+                ok = (isinstance(a, ptx.Vector) and (kind.startswith(("V", "D")) or op in ("mov.b32", "mov.b64"))
                       and len(a.regs) == n and all(width(r) == w for r in a.regs)
                       and (i != 0 or len(set(a.regs)) == n))
             elif isinstance(a, str):
                 ok = width(a) == int(kind) or (i == 1 and op in ("mov.u32", "mov.b32")
-                                               and (a in sem.SPECIAL or a in self.k.shared))
+                                               and (a in sem.SPECIAL or a in self.k.shared or (self.collective and a in self.k.extern_shared)))
             else:
                 ok = i > 0 and (isinstance(a, int) or (kind == "32" and isinstance(a, tuple) and a[0] == "f32"))
             if not ok:
@@ -177,6 +188,8 @@ class Graph:
         if label not in self.checked:
             for ins in block.instrs:
                 self.check(ins)
+            self.statements[label] = tuple(None if ins.op[0] in ("ret", "bra") else sem.lower(ins)
+                                           for ins in block.instrs)
             self.checked.add(label)
         return block
 
@@ -186,12 +199,12 @@ class Graph:
         if not isinstance(p, Term) or p.op != "byte-zero" or arm.succ != [target]:
             raise Refused(f"unresolved branch {ins}")
         other = dict(regs)
-        for item in arm.instrs:
+        for item, stmt in zip(arm.instrs, self.statements[fallthrough]):
             if item.op == ("mul", "hi", "u16"):
                 raise Refused("conditional high multiply without a certified quotient")
             if item.op[0] in ("st", "bar", "bra", "ret"):
                 raise Refused(f"side effect or jump in conditional arm: {item}")
-            sem.step(item, other, dom, mem)
+            sem.execute(stmt, other, dom, mem)
         # A register defined on only one arm remains undefined.
         for r, old in regs.items():
             new = other[r]
@@ -205,21 +218,31 @@ class Graph:
         for _ in range(4096):  # termination obligation at this shape, including on mutated graphs
             block = self.block(label)
             quotient = None
-            for pc, ins in enumerate(block.instrs):
+            for pc, stmt in enumerate(self.statements[label]):
+                ins = block.instrs[pc]
+                if self.collective and stmt and stmt.value.op in (sem.Op.BARRIER, sem.Op.LDMATRIX, sem.Op.MMA):
+                    yield label, pc, regs
+                    continue
                 if ins.op == ("ret",):
                     return
-                if ins.op == ("bar", "sync"):
+                if stmt and stmt.value.op == sem.Op.BARRIER:
                     yield label, pc
                 elif ins.op[0] == "bra":
                     label = block.succ[0]
                     if ins.guard is None:
                         break
                     p = regs[ins.guard]
+                    if self.collective and not self.scalar_skip(block):
+                        # Require uniform choice unless both paths reconverge before
+                        # the next collective (one straight-line scalar block).
+                        yield block.label, pc, p
                     if isinstance(p, int) and p in (0, 1):
                         if bool(p) == ins.negated:
                             label = block.succ[1]
                         dom.proofs.branches.add((p, int(ins.negated), int(label == block.succ[0])))
                     else:
+                        if self.collective:
+                            raise Refused(f"unresolved collective control flow {ins}")
                         self.join_byte_branch(block, ins, p, regs, dom, mem)
                     break
                 else:
@@ -233,10 +256,106 @@ class Graph:
                             raise Refused("divide-by-36 dividend outside u16")
                         dom.proofs.magic.add((ins.args[2] % 65536, shift.args[2]))
                         quotient = pc + 1, dividend
-                    sem.step(ins, regs, dom, mem)
+                    sem.execute(stmt, regs, dom, mem)
                     if quotient and pc == quotient[0]:
                         dom.proofs.quotients.add((quotient[1], regs[ins.args[0]]))
                         quotient = None
             else:
                 label = block.succ[0]
         raise Refused("lane exceeded the block visit limit")
+
+
+class CollectiveGraph(Graph):
+    collective = True
+    forms = dict(_FORMS)
+    for signature, ops in {
+        "32 32 32": "or.b32 mul.hi.u32 min.s32 mul.f32 cvt.rn.bf16x2.f32",
+        "64 64 64": "or.b64",
+        "32 32 32 1": "selp.b32",
+        "64 64 64 1": "selp.b64",
+        "1 32 32": "setp.gt.u32 setp.le.s32",
+        "1 1 1": "and.pred",
+        "1 1": "not.pred",
+        "32 M64": "ld.global.b32",
+        "V32 M64": "ld.global.v4.b32",
+        "M32 V32": "st.shared.v4.b32",
+        "D16 M32": "ld.shared.v2.b16",
+        "M32 M64 32 32": "cp.async.cg.shared.global",
+        "V32 M32": "ldmatrix.sync.aligned.m8n8.x4.shared.b16",
+        "V32 V32 D32 V32": "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+    }.items():
+        forms.update(dict.fromkeys(ops.split(), signature.split()))
+
+    def check(self, ins):
+        if ins.op[0] == "mov" and any(isinstance(v, ptx.Vector) for v in ins.args):
+            raise Refused(f"unsupported packed move {ins}")
+        if not ins.guard:
+            if ins.op == ("cp", "async", "commit_group") and not ins.args:
+                return
+            if ins.op == ("cp", "async", "wait_group") and ins.args in ((0,), (1,)):
+                return
+        super().check(ins)
+
+    def scalar_skip(self, block):
+        arm = self.k.blocks[block.succ[1]]
+        return (arm.succ == [block.succ[0]]
+                and all(i.op[0] not in ("bra", "bar", "cp", "mma", "ldmatrix", "ret")
+                        for i in arm.instrs))
+
+
+class AsyncShared:
+    """Halfword-addressed CTA storage. The caller checks whole-access bounds/alignment.
+
+    Reserve destinations at issue. A wait completes this lane's oldest groups;
+    only a full CTA barrier publishes them and orders conflicting lane accesses.
+    """
+    def __init__(self, threads):
+        self.data = {}
+        self.pending = set()
+        self.open = [[] for _ in range(threads)]
+        self.groups = [[] for _ in range(threads)]
+        self.completed = []
+        self.readers, self.writers = {}, {}
+
+    def copy(self, tid, start, halves):
+        for i, value in enumerate(halves):
+            addr = start + i * 2
+            if addr in self.pending or addr in self.readers or addr in self.writers:
+                raise Refused("async overwrite before completion or barrier")
+            self.pending.add(addr)
+            self.open[tid].append((addr, value))
+
+    def commit(self, tid):
+        self.groups[tid].append(self.open[tid])
+        self.open[tid] = []
+
+    def wait(self, tid, keep):
+        while len(self.groups[tid]) > keep:
+            self.completed.extend(self.groups[tid].pop(0))
+
+    def barrier(self):
+        for addr, value in self.completed:
+            self.pending.remove(addr)
+            self.data[addr] = value
+        self.completed.clear()
+        self.readers.clear()
+        self.writers.clear()
+
+    def read(self, addr, tid):
+        if addr in self.pending or self.writers.get(addr, tid) != tid:
+            raise Refused("shared read before completion or barrier")
+        if self.readers.setdefault(addr, tid) != tid:
+            self.readers[addr] = -1  # Multiple readers, no lane can overwrite.
+        if addr not in self.data:
+            raise Refused("uninitialized shared read")
+        return self.data[addr]
+
+    def write(self, addr, tid, value):
+        if addr in self.pending or self.readers.get(addr, tid) != tid or self.writers.get(addr, tid) != tid:
+            raise Refused("shared overwrite before barrier")
+        self.writers[addr] = tid
+        self.data[addr] = value
+
+    def finish(self):
+        if self.pending or any(self.groups) or any(self.open):
+            raise Refused("undrained async groups")

@@ -119,6 +119,8 @@ def _holds(p: P, R: Ranges, env: dict):
 
 
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600):
+    if kernel.aggregates or kernel.extern_shared:
+        raise Unknown("aggregate parameters and dynamic shared memory require a bounded launch ABI")
     kernel.check_block(block)
     rep = Report()
     thread_vars, ranges, ids = [], {}, {}
@@ -517,3 +519,37 @@ def stem_verdict(reached, words, div36, spec, stores, launch, digest, timeout):
     except (bitproof.NoProof, OSError) as exc:
         raise Refused(str(exc)) from exc
     return StemVerdict(reached, count, stencil, result, launch, digest, sha256(spec.text().encode()).hexdigest())
+
+
+def verify_collectives(kernel, block_x, mem):
+    """Conservative full-CTA convergence. Only bar.sync advances memory epochs."""
+    from bounded import CollectiveGraph
+    from sem import Refused
+
+    kernel.check_block((block_x,))
+    if block_x < 32 or block_x % 32:
+        raise Refused("collectives require whole warps")
+    graph = CollectiveGraph(kernel)
+    lanes = [graph.lane(mem.dom, mem) for _ in range(block_x)]
+    while True:
+        site = None
+        payload = []
+        for tid, lane in enumerate(lanes):
+            mem.tid = tid
+            event = next(lane, (None, None, None))
+            if tid and site != event[:2]:
+                raise Refused("divergent CTA collective or branch")
+            site = event[:2]
+            payload.append(event[2])
+        if site == (None, None):
+            mem.finish()
+            return graph.checked
+        ins = kernel.blocks[site[0]].instrs[site[1]]
+        if ins.op[0] == "bra":
+            if len(set(payload)) != 1:
+                raise Refused(f"divergence across {ins}")
+        elif ins.op[0] == "bar":
+            mem.barrier()
+        else:
+            for start in range(0, block_x, 32):
+                mem.warp(ins, start, payload[start:start + 32])
