@@ -49,6 +49,39 @@ class Report:
     result: object = None
 
 
+def verify_one_barrier(kernel, *, grid_x, block_x, make_mem):
+    """Finite 1-D launch. All lanes must meet at one common bar.sync 0 per CTA.
+
+    The memory contract supplies symbolic inputs, checks accesses/stores, and
+    establishes its shared invariant in seal(). Resume the same lane states.
+    """
+    from bounded import Graph
+    from sem import Refused
+
+    kernel.check_block((block_x,))
+    if min(grid_x, block_x) < 1:
+        raise Refused("empty launch")
+    graph = Graph(kernel)
+    for bx in range(grid_x):
+        mem = make_mem()
+        mem.ids = {f"%{reg}.{axis}": value for axis in "yz"
+                   for reg, value in (("tid", 0), ("ctaid", 0), ("ntid", 1), ("nctaid", 1))}
+        mem.ids.update({"%ctaid.x": bx, "%ntid.x": block_x, "%nctaid.x": grid_x})
+        lanes = [graph.lane(mem.dom, mem) for _ in range(block_x)]
+        barriers = set()
+        for tx, lane in enumerate(lanes):
+            mem.ids["%tid.x"] = tx
+            barriers.add(next(lane, None))
+        if None in barriers or len(barriers) != 1:
+            raise Refused("CTA lanes did not reach the same barrier")
+        mem.seal()
+        for tx, lane in enumerate(lanes):
+            mem.ids["%tid.x"] = tx
+            if next(lane, None) is not None:
+                raise Refused("unexpected second barrier")
+    return graph.checked
+
+
 def _sub_poly(p: Poly, m: dict, R) -> Poly:
     out = const(0)
     for mono, c in p.terms:
@@ -77,6 +110,7 @@ def _holds(p: P, R: Ranges, env: dict):
 
 
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600):
+    kernel.check_block(block)
     rep = Report()
     thread_vars, ranges, ids = [], {}, {}
     for axis, n in zip("xyz", grid):

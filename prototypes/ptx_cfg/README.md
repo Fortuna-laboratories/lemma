@@ -5,6 +5,12 @@ writes literally, as basic blocks and jumps, and prove the graph equal to the Le
 with invariants at the jump targets (Floyd-style; translation validation). The proposer
 (an LLM) gives the invariants; the checks go to Bend.
 
+Scacchi's compiled 9×9 bf16 stem now has a fixed-launch checker. It follows the
+PTX through the shared-memory transpose, the observation-byte branches and both
+packed output stores. The output claim preserves the order of every f32/bf16
+operation. The divide-by-36 staging lemma also checks in Bend. See the launch
+contract, instruction inventory and reproduction commands in the [stem report](STEM_REPORT.md).
+
 ## Verdict
 
 It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.

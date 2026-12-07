@@ -145,9 +145,10 @@ class Terms:
         raise Unknown(f"{name}.pred")
 
     def cvt(self, to, frm, a, mods=()):
-        if to == "f32" or frm == "f32":
+        if {to, frm} & {"f32", "bf16"}:
             raise Unknown(f"cvt.{to}.{frm}")
-        return I(self._fit(a.p, frm, sem.WIDTH[frm]), sem.WIDTH[to])
+        p = self._fit(a.p, frm, sem.WIDTH[frm])
+        return I(self._fit(p, to, sem.WIDTH[to]), sem.WIDTH[to])
 
     def fop(self, name, args, mods=()):
         if any(not isinstance(x, F) for x in args):

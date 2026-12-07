@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from math import prod
 
 
 class Unreadable(Exception):
@@ -19,6 +20,12 @@ class Mem:
     """`[base+offset]`: base is a register or a symbol (shared memory, a parameter)."""
     base: str
     offset: int
+
+
+@dataclass(frozen=True)
+class Vector:
+    """Registers in PTX vector order (low word first for mov)."""
+    regs: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -47,19 +54,43 @@ class Kernel:
     shared: dict[str, int]                 # symbol -> bytes
     blocks: dict[str, Block]               # in text order
     entry: str
+    maxntid: tuple[int, ...] = ()
+    shared_align: dict[str, int] = field(default_factory=dict)
+    reg_types: dict[str, str] = field(default_factory=dict)
+    ptr_align: dict[str, int] = field(default_factory=dict)
+
+    def check_block(self, block):
+        if not 1 <= len(block) <= 3 or min(block) < 1:
+            raise Unreadable(f"invalid block {block}")
+        if self.maxntid and prod(block) > prod(self.maxntid):
+            raise Unreadable(f"block {block} outside .maxntid {self.maxntid}")
 
 
-_ENTRY = re.compile(r"\.entry\s+(\w+)\s*\((.*?)\)\s*\{(.*)\}", re.S)
-_PARAM = re.compile(r"\.param\s+\.(\w+)(?:\s+\.ptr)?(?:\s+\.align\s+\d+)?\s+(\w+)")
-_SHARED = re.compile(r"\.shared\s+\.align\s+\d+\s+\.b8\s+(\w+)\[(\d+)\]")
-_INSTR = re.compile(r"(?:@(!?)(%\w+)\s+)?([\w.]+)\s*(.*)")
+_ENTRY = re.compile(r"\.entry\s+(\w+)\s*\(([^()]*)\)\s*"
+                    r"(?:\.maxntid\s+(\d+(?:\s*,\s*\d+){0,2})\s*)?\{(.*)\}\s*\Z", re.S)
+_PRELUDE = re.compile(r"\s*(?:\.version\s+\d+\.\d+\s+\.target\s+sm_\w+\s+\.address_size\s+64\s+)?"
+                      r"(?:\.visible\s+)?")
+_PARAM = re.compile(r"\.param\s+\.(\w+)(?:\s+(\.ptr))?(?:\s+\.align\s+(\d+))?\s+(\w+)")
+_SHARED = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.b8\s+(\w+)\[(\d+)\]")
+_REG = re.compile(r"\.reg\s+\.(\w+)\s+(%\w+)(?:<(\d+)>)?")
+_INSTR = re.compile(r"(?:@(!?)(%\w+)\s+)?([a-z]\w*(?:\.\w+)*)\s*(.*)")
+
+
+def _alignment(token):
+    n = int(token or 1)
+    if n < 1 or n & (n - 1):
+        raise Unreadable(f"invalid alignment {n}")
+    return n
 
 
 def _operand(s: str):
     s = s.strip()
+    if s.startswith("{"):
+        if not re.fullmatch(r"\{\s*%\w+(?:\s*,\s*%\w+)+\s*\}", s):
+            raise Unreadable(f"vector {s}")
+        return Vector(tuple(re.findall(r"%\w+", s)))
     if s.startswith("["):
-        inner = s[1:-1].replace(" ", "")
-        m = re.fullmatch(r"([%\w$]+)(?:\+(-?\d+))?", inner)
+        m = re.fullmatch(r"\[([%\w$]+)(?:\+(-?\d+))?\]", s.replace(" ", ""))
         if not m:
             raise Unreadable(f"address {s}")
         return Mem(m.group(1), int(m.group(2) or 0))
@@ -74,15 +105,33 @@ def _operand(s: str):
 
 def read(text: str) -> Kernel:
     text = re.sub(r"//[^\n]*", "", text)
-    entries = _ENTRY.findall(text)
-    if len(entries) != 1:
-        raise Unreadable("one .entry per module")
-    name, params, body = entries[0]
-    kernel = Kernel(name, [(p, t) for t, p in _PARAM.findall(params)], {}, {}, "")
+    entry = _ENTRY.search(text)
+    if len(re.findall(r"\.entry\b", text)) != 1 or not entry:
+        raise Unreadable("expected one supported .entry")
+    if not _PRELUDE.fullmatch(text[:entry.start()]):
+        raise Unreadable("unsupported module header")
+    name, params, maxntid, body = entry.groups()
+    kernel = Kernel(name, [], {}, {}, "")
+    if maxntid:
+        kernel.maxntid = tuple(map(int, maxntid.split(",")))
+    for decl in params.split(",") if params.strip() else ():
+        m = _PARAM.fullmatch(decl.strip())
+        if not m:
+            raise Unreadable(f"parameter {decl.strip()}")
+        ty, ptr, align, param = m.groups()
+        alignment = _alignment(align)
+        kernel.params.append((param, ty))
+        if ptr:
+            kernel.ptr_align[param] = alignment
+    # nvcc puts individual inline-asm instructions in private scopes. Unwrap only
+    # a single instruction without declarations, nested scopes or labels.
+    body = re.sub(r"(?m)^[ \t]*\{\s*([a-z][\w.]*[ \t]+[^{};:\n]+;)\s*\}[ \t]*$", r"\1", body)
     label, instrs, order = "%entry", [], []
 
     def close(next_label):
         nonlocal label, instrs
+        if label in kernel.blocks:
+            raise Unreadable(f"duplicate label {label}")
         if instrs or label == "%entry":
             kernel.blocks[label] = Block(label, instrs)
             order.append(label)
@@ -96,24 +145,35 @@ def read(text: str) -> Kernel:
         while (m := re.match(r"(\$\w+):\s*", stmt)):
             close(m.group(1))
             stmt = stmt[m.end():]
-        if not stmt or stmt.startswith(".pragma"):
+        if not stmt or stmt == '.pragma "nounroll"':
             continue
-        if stmt.startswith(".reg") or stmt.startswith(".local"):
-            if stmt.startswith(".local"):
-                raise Unreadable("local memory")
+        if m := _REG.fullmatch(stmt):
+            ty, prefix, count = m.groups()
+            names = (f"{prefix}{i}" for i in range(int(count))) if count else (prefix,)
+            for reg in names:
+                if reg in kernel.reg_types:
+                    raise Unreadable(f"duplicate register {reg}")
+                kernel.reg_types[reg] = ty
             continue
         if stmt.startswith(".shared"):
             m = _SHARED.fullmatch(stmt)
             if not m:
                 raise Unreadable(stmt)
-            kernel.shared[m.group(1)] = int(m.group(2))
+            if m[2] in kernel.shared:
+                raise Unreadable(stmt)
+            kernel.shared[m[2]] = int(m[3])
+            kernel.shared_align[m[2]] = _alignment(m[1])
             continue
         m = _INSTR.fullmatch(stmt)
         if not m:
             raise Unreadable(stmt)
         neg, guard, op, rest = m.groups()
-        args = tuple(_operand(a) for a in re.split(r",(?![^\[]*\])", rest) if a.strip()) if rest.strip() else ()
+        args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})", rest)) if rest else ()
         ins = Instr(tuple(op.split(".")), args, guard, neg == "!", stmt)
+        if ins.op[0] == "bra" and (op not in ("bra", "bra.uni") or len(args) != 1 or not isinstance(args[0], str)):
+            raise Unreadable(stmt)
+        if ins.op[0] in ("ret", "exit") and (guard or args or len(ins.op) != 1):
+            raise Unreadable(stmt)
         instrs.append(ins)
         if ins.op[0] in ("bra", "ret", "exit"):
             close(f"%after{len(order)}")

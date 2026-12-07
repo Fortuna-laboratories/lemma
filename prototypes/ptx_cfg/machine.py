@@ -102,6 +102,7 @@ def _thread(kernel, mem):
 
 def launch(kernel: ptx.Kernel, grid, block, buffers: dict):
     """buffers: parameter name -> float32 array (or an int for an integer parameter)."""
+    kernel.check_block(block)
     grid = tuple(grid) + (1,) * (3 - len(grid))
     block = tuple(block) + (1,) * (3 - len(block))
     for bz in range(grid[2]):

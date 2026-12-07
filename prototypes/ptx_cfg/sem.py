@@ -5,9 +5,9 @@
 symbolic domain (`symbolic.Terms`) builds terms. Both see the same instruction table, so
 the reading that runs on the CPU here is the reading the verifier reasons about.
 
-Supported: the integer and float arithmetic nvcc emits for Lemma's kernels (see the
-census), setp/selp, mov/cvt/cvta, ld/st on .param/.global/.shared (b32, v4.b32), bar.sync.
-Anything else is refused.
+Domains implement the arithmetic and memory formats they can represent. The
+bounded mode additionally validates exact opcode forms and register widths and
+supplies typed bf16 conversions, packed moves and vector memory accesses.
 """
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from fractions import Fraction
 
 import numpy as np
 
-from ptx import Instr, Mem
+from ptx import Instr, Mem, Vector
 
-WIDTH = {"b16": 16, "s16": 16, "u16": 16, "b32": 32, "s32": 32, "u32": 32, "f32": 32,
+WIDTH = {"b16": 16, "s16": 16, "u16": 16, "bf16": 16, "b32": 32, "s32": 32, "u32": 32, "f32": 32,
          "b64": 64, "s64": 64, "u64": 64, "pred": 1, "s8": 8, "u8": 8}
 SIGNED = {"s8", "s16", "s32", "s64"}
 
@@ -111,6 +111,8 @@ class Bits:
         return {"and": a & b, "or": a | b, "xor": a ^ b, "not": 1 - a}[name]
 
     def cvt(self, to, frm, a, mods=()):
+        if "bf16" in (to, frm):
+            raise Refused("bf16 conversion in the concrete runner")
         if to == "f32" and frm == "f32":
             x = self.f(a)
             return self.bits(np.clip(x, 0, 1)) if "sat" in mods else a
@@ -193,6 +195,17 @@ def step(ins: Instr, regs: dict, dom, mem):
     name = op[0]
     if ins.guard is not None and name not in ("bra",):
         raise Refused(f"guarded {ins.text}")          # nvcc emits guards on branches only, here
+    if any(isinstance(arg, Vector) for arg in a):
+        if name == "mov" and hasattr(dom, "vector_mov"):
+            dom.vector_mov(ins, regs)
+        elif name in ("ld", "st") and hasattr(mem, "vector_access"):
+            address = a[1] if name == "ld" else a[0]
+            mem.vector_access(ins, regs, _base(address, regs, mem), address.offset)
+        else:
+            raise Refused(f"vector operands in {ins}")
+        return
+    if "v2" in op or "v4" in op:
+        raise Refused(f"expected vector operands in {ins}")
     if name == "mov":
         ty = _ty(op)
         src = a[1]
@@ -206,14 +219,17 @@ def step(ins: Instr, regs: dict, dom, mem):
     if name == "ld":
         space = op[1]
         if space == "param":
+            if not isinstance(a[1], Mem) or a[1].offset:
+                raise Refused(f"parameter access {ins}")
             regs[a[0]] = mem.param(a[1].base)
             return
-        vec = "v4" in op
-        if vec:
-            raise Refused("vector loads are not in this prototype")
+        if _ty(op) not in getattr(mem, "scalar_types", ("b32", "f32", "s32", "u32")):
+            raise Refused(f"load width in {ins}")
         regs[a[0]] = mem.load(space, _base(a[1], regs, mem), a[1].offset, ins)
         return
     if name == "st":
+        if _ty(op) not in getattr(mem, "scalar_types", ("b32", "f32", "s32", "u32")):
+            raise Refused(f"store width in {ins}")
         mem.store(op[1], _base(a[0], regs, mem), a[0].offset, operand(a[1], regs, dom, _ty(op)), ins)
         return
     if name == "cvta":
@@ -234,6 +250,8 @@ def step(ins: Instr, regs: dict, dom, mem):
         return
     if name == "cvt":
         types = [p for p in op if p in WIDTH]
+        if len(types) != 2 or len(a) != 2:
+            raise Refused(f"conversion {ins}")
         to, frm = types[0], types[1]
         mods = tuple(p for p in op[1:] if p not in WIDTH)
         regs[a[0]] = dom.cvt(to, frm, operand(a[1], regs, dom, frm), mods)
