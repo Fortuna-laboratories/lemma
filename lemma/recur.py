@@ -86,6 +86,14 @@ def closed(d: Def, program: Program | None = None) -> Closed | None:
                 and not _mentions_prev(e) and not _mentions_prev(base)):
             body = core.Max(j, IVar(row), core.subst(e, {row: IVar(j)}), base)
             return Closed(body, e, core.Add(e, core.Fn("relu", core.Add(body, core.Neg(e)))))
+    # a running maximum written as the maximum of one term from the row before, as XLA
+    # writes max(prev, e): the same fold, by computation
+    if (isinstance(step, core.Max) and step.size == 1 and step.init == here
+            and not _mentions_prev(step.body) and step.var not in _free_vars(step.body)
+            and not _mentions_prev(base)):
+        e = step.body
+        body = core.Max(j, IVar(row), core.subst(e, {row: IVar(j)}), base)
+        return Closed(body, e, core.Add(e, core.Fn("relu", core.Add(body, core.Neg(e)))))
     rescaled = _rescaled(d, program, row, here) if program is not None else None
     if rescaled is not None:
         return rescaled
@@ -115,42 +123,154 @@ def _rescaled(d: Def, program: Program, row: str, here: Prev) -> Closed | None:
                 if not (isinstance(lower, core.Neg) and isinstance(top, core.Read)):
                     continue
                 r = program.get(top.tensor) if top.tensor in {x.name for x in program.defs} else None
-                if r is None or not isinstance(r.body, Scan) or top.idx != (IVar(row), *rest):
+                if r is None or not isinstance(r.body, Scan) or len(top.idx) != len(r.vars):
+                    continue
+                # the maximum is read at row t and at axes of this recurrence (it may have
+                # fewer: an output row has a column the maximum has not)
+                if top.idx[0] != IVar(row) or not all(isinstance(i, IVar) and i in rest for i in top.idx[1:]):
                     continue
                 grows = closed(r)
-                if grows is None or not isinstance(grows.body, core.Max) or len(r.vars) != len(d.vars):
+                if grows is None or not isinstance(grows.body, core.Max):
                     continue
                 # X: the maximum's step at row t, over its row t
-                renamed = {a: IVar(b) for a, b in zip(r.vars, d.vars)}
-                x = over_row(core.subst(r.body.step, renamed), lambda idx: core.Read(r.name, (IVar(row), *idx)))
-                if lower.a != x:
+                renamed = dict(zip(r.vars, top.idx))
+                try:
+                    x = over_row(_fresh_binders(core.subst(r.body.step, renamed), set(d.vars)),
+                                 lambda idx: core.Read(r.name, (IVar(row), *idx)))
+                except TypeError:
                     continue
+                if not _same(lower.a, x):
+                    continue
+                x = lower.a                      # as this recurrence spells it
                 g = _scaled_term(added, x)
                 if g is None or _mentions_prev(added):
                     continue
-                exponent, weight = g
+                exponent, weight, tile = g
                 j = f"{row}'"
                 at_j = {row: IVar(j)}
                 term = core.Fn("exp", Add(core.subst(exponent, at_j), core.Neg(top)))
                 if weight is not None:
                     term = core.Mul(term, core.subst(weight, at_j))
+                if tile is not None:
+                    # a tile of terms each step: the closed form sums, over the tiles before
+                    # row t, each tile's terms
+                    term = Sum(tile.var, core.map_size(tile.size, lambda n: core.subst_i(n, at_j)),
+                               term)
                 body = Sum(j, IVar(row), term)
-                # one row on: the maximum's row t + 1 is X by computation, and the sum has one
-                # term more, at t
-                grown = core.map_reads(body, lambda q: x if q == top else q, lambda q: q)
-                return Closed(body, added, Add(grown, added))
+                # one row on: the maximum's row t + 1 is its closed form one row on, X as Bend
+                # computes it (`e + relu(m - e)`, whichever way the step writes the maximum),
+                # and the sum has one term more, at t
+                e = _fresh_binders(core.subst(grows.term, renamed), set(d.vars))
+                x_next = Add(e, core.Fn("relu", Add(top, core.Neg(e))))
+                grown = core.map_reads(body, lambda q: x_next if q == top else q, lambda q: q)
+                return Closed(body, added, Add(grown, _replace(added, x, x_next)))
     return None
 
 
 def _scaled_term(e: Expr, x: Expr):
-    """(E, g) where e is exp(E - x) * g, or (E, None) where it is exp(E - x)."""
+    """(E, g, None) where e is exp(E - x) * g, or (E, None, None) where it is exp(E - x); and
+    (E, g, tile) where e is a sum from zero, `tile`, of such terms over a tile of positions
+    that x does not depend on, E and g then reading the tile's variable."""
+    if isinstance(e, Sum) and e.init == core.ZERO and e.var not in _free_vars(x):
+        inner = _scaled_term(e.body, x)
+        if inner is not None and inner[2] is None:
+            return inner[0], inner[1], e
+        return None
     candidates = [(e, None)] + [(a, b) for a, b in _swap(e, core.Mul)]
     for f, g in candidates:
         if isinstance(f, core.Fn) and f.name == "exp":
             for top, lower in _swap(f.a, Add):
-                if lower == core.Neg(x) and not isinstance(top, core.Neg):
-                    return top, g
+                if isinstance(lower, core.Neg) and _same(lower.a, x) and not isinstance(top, core.Neg):
+                    return top, g, None
     return None
+
+
+def _free_vars(e) -> set:
+    """The index variables an expression reads that it does not bind."""
+    out: set = set()
+
+    def iv(i, bound):
+        if isinstance(i, IVar):
+            if i.name not in bound:
+                out.add(i.name)
+        elif isinstance(i, core.IBin):
+            iv(i.a, bound), iv(i.b, bound)
+        elif isinstance(i, core.IRead):
+            for k in i.idx:
+                iv(k, bound)
+
+    def g(x, bound):
+        if isinstance(x, (core.Read, Prev)):
+            for k in x.idx:
+                iv(k, bound)
+        elif isinstance(x, (Add, core.Mul, core.Select)):
+            g(x.a, bound), g(x.b, bound)
+            if isinstance(x, core.Select):
+                iv(x.i, bound), iv(x.j, bound)
+        elif isinstance(x, (core.Neg, core.Fn)):
+            g(x.a, bound)
+        elif isinstance(x, core.Reduction):
+            if isinstance(x.size, core.IExpr):
+                iv(x.size, bound)
+            g(x.init, bound)
+            g(x.body, bound | {x.var})
+
+    g(e, frozenset())
+    return out
+
+
+def _fresh_binders(e: Expr, taken: set) -> Expr:
+    """`e` with every variable it binds renamed away from `taken`."""
+    counter = [0]
+
+    def fresh():
+        while True:
+            counter[0] += 1
+            v = f"b'{counter[0]}"
+            if v not in taken:
+                return v
+
+    def g(x, m):
+        if isinstance(x, core.Reduction):
+            v = fresh()
+            return type(x)(v, x.size, g(x.body, {**m, x.var: IVar(v)}), g(x.init, m))
+        if isinstance(x, core.Read):
+            return core.Read(x.tensor, tuple(core.subst_i(i, m) for i in x.idx))
+        if isinstance(x, Prev):
+            return Prev(tuple(core.subst_i(i, m) for i in x.idx))
+        if isinstance(x, (Add, core.Mul)):
+            return type(x)(g(x.a, m), g(x.b, m))
+        if isinstance(x, (core.Neg, core.Fn)):
+            return replace(x, a=g(x.a, m))
+        if isinstance(x, core.Const):
+            return x
+        raise TypeError(x)
+    return g(e, {})
+
+
+def _replace(e: Expr, old: Expr, new: Expr) -> Expr:
+    """`e` with each occurrence of `old` (up to the names of its binders) as `new`."""
+    if _same(e, old):
+        return new
+    if isinstance(e, (Add, core.Mul)):
+        return type(e)(_replace(e.a, old, new), _replace(e.b, old, new))
+    if isinstance(e, (core.Neg, core.Fn)):
+        return replace(e, a=_replace(e.a, old, new))
+    if isinstance(e, core.Reduction):
+        return replace(e, init=_replace(e.init, old, new), body=_replace(e.body, old, new))
+    if isinstance(e, core.Select):
+        return replace(e, a=_replace(e.a, old, new), b=_replace(e.b, old, new))
+    return e
+
+
+def _same(a: Expr, b: Expr, vars_=None) -> bool:
+    """`a` and `b` are the same expression up to the names of the variables they bind."""
+    if a == b:
+        return True
+    if vars_ is None:
+        vars_ = sorted(_free_vars(a) | _free_vars(b))
+    shape = tuple(1 for _ in vars_)
+    return core.canon(Def("_", tuple(vars_), shape, a)) == core.canon(Def("_", tuple(vars_), shape, b))
 
 
 def pair(spec: Program, cand: Program) -> dict[str, str]:

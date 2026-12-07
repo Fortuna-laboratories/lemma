@@ -291,7 +291,7 @@ identity. Rounding is not what the proof is about.
 | Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
 | Reductions | reduce with add or maximum, dot_general, convolution (VALID, one group, any layout, stride and kernel dilation), reduce_window with add or maximum (pooling, VALID) |
 | Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |
-| Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`) |
+| Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`); a value the loop carries may read another, one way (a running sum reading a running maximum) |
 
 Indices are natural numbers with an interval. An index input of the spec ranges over
 `[0, bound)`. That lets the reader decide JAX's negative-index fix-up, and check that XLA's

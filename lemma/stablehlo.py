@@ -1510,8 +1510,13 @@ class _Reader:
           whose row t is what iteration t wrote. There are n rows and each is written once,
           so the stack's initial value is never seen.
 
+        A recurrence may read another of the same loop at its own row t, one way only: a
+        running sum that reads the running maximum, as attention over tiles of keys keeps
+        them. The one it reads is defined first; two that read each other are refused.
+
         The body is read once, for an iteration t that stands for all of them: definition
-        variable v0 is t in every definition the loop makes."""
+        variable v0 is t in every definition the loop makes. A loop that runs once is its
+        body, read once with the counter at its first value."""
         if self.inline:
             raise Reject("a loop inside a loop")
         cond, body = op.regions[0].blocks[0], op.regions[1].blocks[0]
@@ -1554,6 +1559,22 @@ class _Reader:
         n = max(bound.lo - args[which[0]].lo, 0)
         if n == 0:
             return list(args)
+        if n == 1:
+            # One iteration carries nothing from one to the next: the body read once, with
+            # the counter at its first value and every other value as the loop starts with it
+            first = [_int_splat((), a.lo) if role == "counter" else a for a, role in zip(args, roles)]
+            out = self.block(body, first, env)
+            results = []
+            for p, (a, role) in enumerate(zip(args, roles)):
+                if role == "counter":
+                    results.append(_int_splat((), a.lo + 1))
+                elif role == "same":
+                    results.append(a)
+                elif op.results[p] in self.outputs:
+                    results.append(self.result_copy(op.results[p], out[p]))
+                else:
+                    results.append(out[p])
+            return results
         t = IVar("v0")
         # In a shard_map body every device runs the loop on its own values: a recurrence has
         # this device's coordinates as axes after the iteration, as a definition there does
@@ -1573,17 +1594,26 @@ class _Reader:
         dev = tuple(IVar(u) for u, _ in here)
         rows, steps, stacks = self.loop_body(op, args, roles, names, body, env, n, t, dev)
         stack_names = {names[p] for p in stacks}
-        results = []
-        for p, (a, role) in enumerate(zip(args, roles)):
+        # A recurrence may read another of the same loop at its own row t, one way only: the
+        # one it reads is defined first. Two that read each other are refused.
+        reads = {p: _reads(e) & {names[q] for q in steps if q != p} for p, e in steps.items()}
+        if here and any(reads.values()):
+            raise Reject("a loop in a shard_map body whose carried values read each other")
+        order = _one_way(reads, names)
+        results = [None] * len(args)
+        for p in sorted(range(len(args)), key=lambda p: (order.index(p) if p in order else -1, p)):
+            a, role = args[p], roles[p]
             if role == "same":
-                results.append(a)
+                results[p] = a
             elif role == "counter":
-                results.append(_int_splat((), a.lo + n))
+                results[p] = _int_splat((), a.lo + n)
             elif p in steps:
                 s = names[p]
                 vars_ = tuple(f"v{k}" for k in range(len(a.shape) + 1))
                 rest = tuple(IVar(v) for v in vars_[1:])
-                step = _previous(steps[p], s, {q: names[q] for q in steps}, stack_names)
+                before = {names[q] for q in order[:order.index(p)]}
+                step = _previous(steps[p], s, {q: names[q] for q in steps if names[q] not in before}, stack_names,
+                                 before)
                 base = a.at(rest)
                 if any(_mentions(e, f"u{k}") and f"u{k}" not in {u for u, _ in here}
                        for e in (base, step) for k in range(len(self.mesh or ()))):
@@ -1591,9 +1621,7 @@ class _Reader:
                                  "that is not read")
                 self.defs.append(Def(s, (vars_[0], *(u for u, _ in here), *vars_[1:]),
                                      (n + 1, *(m for _, m in here), *a.shape), Scan(base, step)))
-                results.append(_Real(a.shape, lambda idx, s=s: Read(s, (IConst(n), *dev, *idx))))
-            else:
-                results.append(None)
+                results[p] = _Real(a.shape, lambda idx, s=s: Read(s, (IConst(n), *dev, *idx)))
         for p in stacks:
             name = self.outputs.pop(op.results[p], None)
             results[p] = self.define(args[p].shape, rows[p], name)
@@ -1855,14 +1883,33 @@ def _no_padding(op, what: str) -> None:
         raise Reject(f"{what} with padding: only VALID windows are read")
 
 
-def _previous(e: Expr, name: str, carried: dict, stacks: set) -> Expr:
-    """The step of a recurrence: reads of its own row t are `prev`, and it reads no other
-    recurrence of the same loop and no stack the loop writes."""
+def _one_way(reads: dict, names: dict) -> list:
+    """The recurrences of a loop in an order where each comes after those its step reads;
+    refused when two read each other."""
+    order, left = [], dict(reads)
+    while left:
+        ready = sorted(p for p, r in left.items() if not (r - {names[q] for q in order}))
+        if not ready:
+            raise Reject("two values a loop carries depend on each other")
+        order += ready
+        for p in ready:
+            del left[p]
+    return order
+
+
+def _previous(e: Expr, name: str, carried: dict, stacks: set, before: set = frozenset()) -> Expr:
+    """The step of a recurrence: reads of its own row t are `prev`. It may read a recurrence
+    of the same loop defined before it (`before`), at the same row t and nowhere else; it
+    reads no other recurrence of the loop and no stack the loop writes."""
     def fr(r):
         if r.tensor == name:
             if not r.idx or r.idx[0] != IVar("v0"):
                 raise Reject("a loop reads its own value at another iteration")
             return Prev(r.idx[1:])
+        if r.tensor in before:
+            if not r.idx or r.idx[0] != IVar("v0"):
+                raise Reject("a loop reads another value it carries at another iteration")
+            return r
         if r.tensor in carried.values():
             raise Reject("two values a loop carries depend on each other")
         if r.tensor in stacks:

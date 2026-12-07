@@ -288,7 +288,7 @@ class _Normalizer:
             return x, None
         factors = _factors(x)
         exps = [f for f in factors if _is_exp(f)]
-        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _has_exp(f.body)]
+        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _holds_exp(f.body)]
         if exps and sums:
             return self.absorb(x, factors, exps, sums[0], axes)
         if len(exps) < 2:
@@ -1723,6 +1723,11 @@ def _has_exp(x) -> bool:
     return any(_is_exp(f) for f in _factors(x))
 
 
+def _holds_exp(x) -> bool:
+    """Its terms hold an exponential, or it is a sum from zero, as of tiles, whose terms do."""
+    return _has_exp(x) or (isinstance(x, core.Sum) and x.init == core.ZERO and _holds_exp(x.body))
+
+
 def _factors(x) -> list:
     """The factors of a product, left to right."""
     return _factors(x.a) + _factors(x.b) if isinstance(x, core.Mul) else [x]
@@ -1771,9 +1776,16 @@ def proof(left, right, axes, prover) -> str | None:
         checkpoint = len(prover.helpers)
         a, pa = normalizer.norm(left, list(axes))
         b, pb = normalizer.norm(right, list(axes))
-        if a == b:
+        # the same up to the names of the variables they bind: Bend reads them as one term
+        if a == b or _alpha(a, b):
             if pb is not None:
                 pb = f"Equal.sym(R, {prover.render(right)}, {prover.render(b)}, {pb})"
             return normalizer.trans(left, a, right, pa, pb) or "{==}"
         del prover.helpers[checkpoint:]
     return None
+
+
+def _alpha(a, b) -> bool:
+    """`a` and `b` differ at most in the names of the variables they bind."""
+    from . import recur
+    return recur._same(a, b)
