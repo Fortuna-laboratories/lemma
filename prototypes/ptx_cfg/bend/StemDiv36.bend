@@ -1,6 +1,6 @@
 # Unsigned high half of i * M, followed by logical right shift by five.
-# W = 2^16 and M = (-7281 mod W). test_stem.py checks the constant
-# premises against the operands of all five sites in the compiled entry.
+# The launch verifier instantiates this signature at every executed high-multiply/shift
+# pair. The U32 constant checks use W = 2^16 and M = (-7281 mod W).
 import Base
 import ./Magic.bend as Mg
 

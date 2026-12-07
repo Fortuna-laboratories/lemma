@@ -8,8 +8,6 @@ import sem
 import symbolic
 from symbolic import I
 
-SEEN: dict[str, tuple] = {}
-
 
 def name(v: str) -> str:
     return re.sub(r"\W", "_", {"@": "p", "&": "s"}.get(v[0], "") + v[1:] if v[0] in "@&" else v)
@@ -26,7 +24,7 @@ def of_poly(p) -> tuple:
                 at = ("div" if a.kind == "div" else "mod", of_poly(a.arg), a.c)
             t = at if t == ("c", 1) else ("mul", at, t)
         if c < 0:
-            raise ValueError("negative")
+            raise symbolic.Unknown("negative coefficient in a natural-number certificate")
         out = t if out is None else ("add", out, t)
     return out if out is not None else ("c", 0)
 
@@ -36,7 +34,13 @@ def tree(x: I):
 
 
 class LitTerms(symbolic.Terms):
+    def __init__(self, ranges):
+        super().__init__(ranges)
+        self.results = {}
+
     def iconst(self, v, w):
+        if v < 0:
+            raise symbolic.Unknown("negative immediate in a natural-number certificate")
         return I(super().iconst(v, w).p, w, ("c", v))
 
     def iop(self, name_, ty, args, mods=()):
@@ -75,5 +79,6 @@ class LitTerms(symbolic.Terms):
         return self._keep(I(out.p, out.w, t))
 
     def _keep(self, x):
-        SEEN.setdefault(repr(x.t), x.t)
+        if self.results.setdefault(x.t, x.p) != x.p:
+            raise symbolic.Unknown("one literal tree produced different index polynomials")
         return x

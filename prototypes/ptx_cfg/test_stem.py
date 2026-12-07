@@ -1,15 +1,24 @@
 """Exercise the actual entry, including PTX mutations, through the same proof driver."""
+import hashlib
+import re
 import subprocess
 import unittest
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from unittest.mock import patch
 
+import bitproof
 import ints
 import ptx
 import sem
 import symbolic
+import stem_claim
+import wordproof
+import run_stem
+import vc
+from lemma import core
 from bounded import Words
-from run_stem import PTX, verify
+from run_stem import PTX, verify, verify_claim
 
 
 class StemTest(unittest.TestCase):
@@ -23,7 +32,17 @@ class StemTest(unittest.TestCase):
         return ptx.read(self.text.replace(old, new))
 
     def test_bf16_launch(self):
-        reached = verify(self.kernel)
+        source = PTX.read_bytes()
+        verdict = verify_claim(source)
+        reached = verdict.reached
+        self.assertEqual(verdict.ptx_sha256, hashlib.sha256(source).hexdigest())
+        self.assertEqual(verdict.launch, (6, 256))
+        self.assertTrue(verdict.result.ok)
+        self.assertIn("law same0", verdict.result.claim)
+        self.assertIn("law same1", verdict.result.claim)
+        self.assertGreater(verdict.word_laws, 0)
+        self.assertEqual(verdict.stencil_laws, 81 * 36)
+        self.assertEqual(stem_claim.trace().input("obs").bound, 2)
         self.assertEqual(len(reached), 23)
         self.assertEqual(len(self.kernel.blocks), 52)
         self.assertFalse({"$L__BB9_22", "$L__BB9_36"} & reached)
@@ -72,6 +91,118 @@ class StemTest(unittest.TestCase):
             bad = subprocess.run([bend, wrong.name, "--check-only"], text=True, capture_output=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("SOME PROOFS FAIL", bad.stdout + bad.stderr)
+
+    def test_required_division_certificate(self):
+        text = wordproof.DIV36.read_text()
+        with TemporaryDirectory() as directory:
+            cert = Path(directory) / "StemDiv36.bend"
+            with self.assertRaisesRegex(sem.Refused, "missing division certificate"):
+                verify(self.kernel, div36=cert)
+            cert.write_text(text.replace("M, 35n, s", "M, 34n, s"))
+            with self.assertRaisesRegex(sem.Refused, "Bend rejected.*SOME PROOFS FAIL"):
+                verify(self.kernel, div36=cert)
+            # Valid reflexive theorem with the right name but the wrong conclusion.
+            # Only the independently typed consumer distinguishes it from the promised law.
+            head, definition = text.split("def stem_div36(")
+            lhs = "io(0n, io(0n, Nat.mul(i, M), W), 32n)"
+            head = head.replace(f"{lhs} == io(0n, i, 36n)", f"{lhs} == {lhs}")
+            cert.write_text(head + "def stem_div36(" + definition.split(":\n", 1)[0] + ":\n  {==}\n")
+            with self.assertRaisesRegex(sem.Refused, "Bend rejected.*SOME PROOFS FAIL"):
+                verify(self.kernel, div36=cert)
+            cert.write_text("import Base\n")
+            with self.assertRaisesRegex(sem.Refused, "missing or invalid division proof definition"):
+                verify(self.kernel, div36=cert)
+
+    def test_broken_fold_certificate(self):
+        read = bitproof.libraries
+        def broken(*names):
+            files = read(*names)
+            if "StemFold.bend" in files:
+                head, body = files["StemFold.bend"].split("def S.fold(")
+                files["StemFold.bend"] = head + "def S.fold(" + body.split(":\n", 1)[0] + ":\n  {==}\n"
+            return files
+        with patch.object(bitproof, "libraries", broken):
+            with self.assertRaisesRegex(sem.Refused, r"(?s)certificate.*SOME PROOFS FAIL"):
+                verify(self.kernel)
+
+    def test_wrong_traced_spec_reaches_bend(self):
+        def wrong_stem(obs, w, vec):
+            xo, zo = stem_claim.stem(obs, w, vec)
+            return xo, zo + 1
+        with self.assertRaisesRegex(sem.Refused, r"(?s)tensor claim: bend rejected.*SOME PROOFS FAIL"):
+            verify(self.kernel, tensor_spec=wrong_stem)
+
+    def test_wrong_ptx_and_matching_word_witness(self):
+        # Even a word-level witness that agrees with this wrong PTX cannot
+        # supply the candidate to the tensor gate. It must lift the stored value.
+        text, changes = re.subn(r"max\.f32\s+(%r\d+), (%r\d+), 0f00000000;",
+                                r"mov.b32 \1, \2;", self.text)
+        self.assertGreaterEqual(changes, 8)
+        ordered = run_stem.output
+        def unclamped(term, row, n):
+            xo, zo = ordered(term, row, n)
+            return xo, term("cvt.rn.bf16.f32", zo.args[0].args[0])
+        with patch.object(run_stem, "output", unclamped):
+            with self.assertRaisesRegex(sem.Refused, r"(?s)tensor claim: bend rejected.*SOME PROOFS FAIL"):
+                verify(ptx.read(text))
+
+    def test_wrong_stencil_refuses_even_when_both_irs_agree(self):
+        # Remove the right-edge zero guard from both tensor programs. Their
+        # equality still holds. The origin at the actual PTX store disproves it.
+        padded = stem_claim._padded
+        def wrong_padding(*args):
+            return padded(*args).b
+        with patch.object(stem_claim, "_padded", wrong_padding):
+            with self.assertRaisesRegex(sem.Refused, r"(?s)stencil certificate.*SOME PROOFS FAIL"):
+                verify(self.kernel)
+
+    def test_incorrect_word_certificate(self):
+        # Flip the proposed result of a widening of zero. Registers, addresses
+        # and both output DAGs still hold the correctly executed PTX values.
+        record = wordproof.Replay.word
+        def wrong(self, op, args, value):
+            recorded = 1 if op == ("cvt", "u32", "u16") and args == (0,) else value
+            record(self, op, args, recorded)
+            return value
+        with patch.object(wordproof.Replay, "word", wrong):
+            with self.assertRaisesRegex(sem.Refused, r"(?s)word certificate.*SOME PROOFS FAIL"):
+                verify(self.kernel)
+
+    def test_missing_symbolic_bit_proof(self):
+        # The normal Floyd VC driver must propagate failure before returning a report.
+        text = """
+.entry zeros(.param .u64 out) {
+.reg .b32 %r<4>;
+.reg .b64 %rd<3>;
+ld.param.b64 %rd0, [out];
+mov.u32 %r0, %tid.x;
+shl.b32 %r1, %r0, 2;
+cvt.u64.u32 %rd1, %r1;
+add.s64 %rd2, %rd0, %rd1;
+st.global.f32 [%rd2], 0f00000000;
+ret;
+}
+"""
+        kernel = ptx.read(text)
+        spec = core.Program([], [core.Def("z", ("i",), (4,), core.ZERO)], ["z"])
+        kwargs = dict(grid=(1,), block=(4,), names={"out": "z"}, loops=[])
+        self.assertTrue(vc.verify(kernel, spec, **kwargs).bit_laws)
+        generate = bitproof.law
+        def omit(name, term, bounds):
+            _, plain, writer = generate(name, term, bounds)
+            return "import Base", plain, writer
+        with patch.object(bitproof, "law", omit):
+            with self.assertRaisesRegex(ints.Unknown, "missing or mismatched bit certificate"):
+                vc.verify(kernel, spec, **kwargs)
+
+        def assume(name, term, bounds):
+            _, plain, writer = generate(name, term, bounds)
+            writer.fact("fake", "{0n == 1n : Nat}", True)
+            goal, params = bitproof._statement(name, term, plain, writer, bounds)
+            return goal + f"def {name}({', '.join(params)}):\n  {{==}}\n", plain, writer
+        with patch.object(bitproof, "law", assume):
+            with self.assertRaisesRegex(ints.Unknown, "unrecognized bit certificate premise"):
+                vc.verify(kernel, spec, **kwargs)
 
     def test_symbolic_narrowing(self):
         x = symbolic.I(ints.var("i"), 32)

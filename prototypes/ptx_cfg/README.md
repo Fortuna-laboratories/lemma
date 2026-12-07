@@ -5,13 +5,13 @@ writes literally, as basic blocks and jumps, and prove the graph equal to the Le
 with invariants at the jump targets (Floyd-style; translation validation). The proposer
 (an LLM) gives the invariants; the checks go to Bend.
 
-Scacchi's compiled 9×9 bf16 stem now has a fixed-launch checker. It follows the
-PTX through the shared-memory transpose, the observation-byte branches and both
-packed output stores. The output claim preserves the order of every f32/bf16
-operation. The divide-by-36 staging lemma also checks in Bend. See the launch
-contract, instruction inventory and reproduction commands in the [stem report](STEM_REPORT.md).
+Scacchi's compiled 9×9 bf16 stem now has a fixed-launch Bend verdict. The driver
+checks the integer execution, the sparse-to-dense convolution, and both packed
+outputs against a freshly traced Lemma tensor program. The tensor claim assumes
+binary observations and real arithmetic. A separate word-level check retains
+every f32/bf16 operation and rounding site. [Launch contract, results and commands](STEM_REPORT.md)
 
-## Verdict
+## Original cutpoint experiments
 
 It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.
 Every loop becomes the same thing, a jump back to a cutpoint, so no reader rule has to
@@ -20,7 +20,7 @@ and `+` as shifts, masks, `or` and magic multiplies, and inlines `expf` as a flo
 The verifier has to prove those, and that is the harder half of what Lemma's prover already
 finds hard.
 
-## What was run (CPU only, no GPU)
+### Initial measurements on CPU
 
 | kernel (nvcc 13.5 -O3, sm_120) | result | time |
 |---|---|---|
@@ -30,14 +30,12 @@ finds hard.
 | running sum: stores before adding / 992 rows / adds 2x each row / wrong invariant | refused | |
 | tiled product: one barrier (race) / tile of A read transposed | refused | |
 
-"Proved" means every float condition is a flat claim that Bend derived through
-`prove.check` under `LEMMA_STRICT=1`. The invariants were written by hand; no LLM proposed
-any. All sizes are constants; a run-time `n` was not attempted. The integer conditions are
-decided in Python
-(`ints.py`, `vc.py`): loop entry, step, exit after exactly T trips, in-bounds accesses,
-each output element written once, each shared array either loaded or stored in a phase, and
-the shared stores of a phase covering every array the next phase loads. Those would have to
-move into Bend, or stay as a small trusted checker, before this counts as a Lemma proof.
+"Proved" in this table means Bend derived every floating-point verification condition
+through `prove.check` under `LEMMA_STRICT=1`. The initial runs used hand-written
+invariants and constant sizes. Python checked loop entry, step and exit after exactly
+T trips, access bounds, single-writer output coverage, and the reads and writes in
+each shared-memory phase. The current cutpoint verifier also checks the integer
+rewrites in Bend. The stem uses the finite-launch verifier described above.
 
 Which PTX runs: these files come from nvcc 13.5. Lemma loads NVRTC's output today, so the
 PTX text that is proved must be the PTX text that is loaded (`cuModuleLoadData`), with ptxas
@@ -111,10 +109,12 @@ directory with `PYTHONPATH=<repo>:.` and the repo's `.venv`.
 
 ## Follow-up: the integer arithmetic in Bend
 
-The open risk above was nvcc's bit arithmetic: 32- and 64-bit operations, over Bend's
-unary naturals. This round shows that the pieces can be checked in Bend, in the trust model
-Lemma already uses. **They are not yet joined to the prototype**: the three kernels' verdicts
-above still rest on `ints.py`.
+`vc.verify` collects the literal terms during the normal cutpoint run. For each
+term with bit instructions or 32-bit wraps it checks a Bend law and joins the
+law's arithmetic result to the polynomial consumed by the VC. Missing proofs,
+checker failures and mismatched indices refuse the kernel. `run_bits.py` runs
+the same gates and writes the checked matrix and running-sum laws to `bend/`.
+The finite-launch stem uses a separate closed-word replay. [Stem verification](STEM_REPORT.md)
 
 **How.** Each bit instruction is one more code of Lemma's opaque index operator
 `io(code, a, b)`; `//` and `%` are already codes 0 and 1, so `Kernel.bend` would not change.
@@ -143,25 +143,18 @@ numbers, as the `sz_` facts are. Everything else is proved.
   (`bend/MagicUse.bend`). The constant premises are M·196 = 2^38 + 52 and 52·2^31 <= 2^38,
   checked in Python. A wrong divisor is refused.
 
-**What would be trusted once joined.**
+**Trust boundary for the cutpoint driver**
 
-* The 18 fact schemas in `schemas.py`, about the instructions. Division by 0 follows Base's
-  convention (0).
-* Python's check of the constant facts.
-* `literal.py` (about 60 lines), the instruction-to-term translation, with these assumptions:
-  * 64-bit adds and shifts are never wrapped.
-  * Global buffer bases are taken as 0, so only offsets are read.
-  * Shared bases are below 65537.
-  * The lane bounds in `run_bits.py` are typed by hand, separately from `vc.py`'s.
-  * A narrowing `cvt` (about 30 sites in the census) reads as the identity. None of the
-    three kernels has one; it must be fixed before any kernel that does.
+The proof uses the instruction schemas, Python's checks of large constant
+facts, and the instruction-to-term translation in `literal.py`. The lane, CTA,
+iteration and pointer bounds come from the current VC. Global bases remain
+variables in the laws. `symbolic.Terms` checks that the operands and result
+fit the integer widths before an ordinary arithmetic operation or a narrowing
+conversion can be used as an identity on its mathematical value.
+The canonical polynomial join, path bounds, coverage and phase checks remain
+part of this driver's trusted Python code.
 
-That would replace the reasoning about bits, ranges and wraps in `ints.py` and
-`symbolic.Terms`. The schemas could themselves be proved from Bend definitions with a
-bit-vector and division library. That library does not exist in Base (it has `Word` with
-add, and, or and shl, and one lemma), so it was not attempted.
-
-**The join, tested once (`join_test.py`).** The bit stage turns the A index into
+**Standalone index-algebra experiment (`join_test.py`).** The bit stage turns the A index into
 `(by*4096 + tx%16) + ((tx*16 // 256) % 64) * 256`. Lemma's existing index prover does not prove
 that, read at `// 256` and `% 256`, it is the spec's `(16 by + tx/16, tx%16)`: Bend refuses
 its proof. So the generator must also write the cancel and small-remainder steps, as
@@ -175,6 +168,6 @@ its proof. So the generator must also write the cancel and small-remainder steps
 * Masks above 2^14, such as `cumsum_n`'s `n & 2147483632`, which the generator refuses.
 * Negative values. Run-time-`n` loops count a negated counter up to 0 (`neg.s32`), which the
   natural-number model cannot hold; it needs two's-complement facts.
-* Python still decides loop exits (by enumerating m), coverage and shared-memory phases.
+* The cutpoint driver uses Python to decide loop exits (by enumerating m), coverage and shared-memory phases.
 * Bend overflows its stack on a file holding all 23 tiled-product laws, though each checks
   alone. The cause is not diagnosed; `SMALL = 16384` is close to where the checker breaks.

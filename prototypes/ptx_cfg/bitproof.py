@@ -16,6 +16,12 @@ Untrusted: a wrong step makes Bend refuse the law.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import re
+import subprocess
+
+from lemma import prove
 
 SMALL = 16384                # constants up to this are Bend literals; above, opaque names
 W32 = (1 << 32) - 1          # f_wrap: a 32-bit result below this is not wrapped
@@ -296,9 +302,16 @@ def law(name: str, t, bounds: dict[str, int]):
     """A Bend law `t == eliminate(t)`, with its proof, or NoProof."""
     w = Writer(bounds)
     out, proof = w.eliminate(t)
-    proof = proof or "{==}"
+    statement, params = _statement(name, t, out, w, bounds)
+    text = statement + f"def {name}({', '.join(params)}):\n  {proof or '{==}'}\n"
+    return text, out, w
+
+
+def _statement(name, t, out, w, bounds):
     lhs, rhs = w.r(t), w.r(out)
     w.k(W32), w.k(S31)
+    for limit in bounds.values():
+        w.k(limit)
     params, clauses = ["io"], ["  for ~io: Nat -> Nat -> Nat -> Nat"]
     for v, n in sorted(w.consts.items()):          # opaque constants first: facts mention them
         clauses.append(f"  for ~{n}: Nat")
@@ -313,9 +326,7 @@ def law(name: str, t, bounds: dict[str, int]):
         clauses.append(f"  for +{v}: Nat")
         clauses.append(f"  for +h_{v}: {{Nat.is_lt({v}, {w.k(bounds[v])}) == True{{}} : Bool}}")
         params += [v, f"h_{v}"]
-    text = (f"law {name}:\n" + "\n".join(clauses) + f"\n  {{{lhs} == {rhs} : Nat}}\n\n"
-            f"def {name}({', '.join(params)}):\n  {proof}\n")
-    return text, out, w
+    return f"law {name}:\n" + "\n".join(clauses) + f"\n  {{{lhs} == {rhs} : Nat}}\n\n", params
 
 
 def render_arith(t) -> str:
@@ -346,3 +357,131 @@ def evaluate(t, env):
     if op == "wrap": return a & 0xFFFFFFFF
     if op == "sext": return a if a < 2 ** 31 else a - 2 ** 32
     raise ValueError(op)
+
+
+def check_bend(source, dependencies, timeout):
+    """Replay generated laws and their proof bodies in an isolated Bend module."""
+    bend = prove.bend_binary()
+    if not bend:
+        raise NoProof("Bend is not installed")
+    with TemporaryDirectory(prefix="lemma-ptx-") as directory:
+        path = Path(directory)
+        for name, body in dependencies.items():
+            (path / name).write_text(body)
+        (path / "Check.bend").write_text(source)
+        try:
+            ok, log = prove._bend(directory, "Check.bend", timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise NoProof(f"Bend unavailable: {exc}") from exc
+        if not ok:
+            raise NoProof(f"Bend rejected the integer certificate: {log[:400]}")
+
+
+def libraries(*names):
+    """Snapshot the permitted local libraries, with imports relative to the replay directory."""
+    folder = Path(__file__).parent / "bend"
+    aliases = {"NatLt": "Lt", "NatLe": "Le", "NatRing": "Ring", "Magic": "Mg", "Prelude": "P",
+               "Lemmas": "Lem", "StemModel": "S"}
+    imports = {"import Base"} | {f"import ./{n}.bend as {a}" for n, a in aliases.items()}
+    files = {}
+    for name in names:
+        root = Path(prove.HERE) / "bend" if name in ("Lemmas", "Prelude") else folder
+        try:
+            body = (root / f"{name}.bend").read_text().replace("../../../lemma/bend/", "./")
+        except OSError as exc:
+            raise NoProof(f"missing Bend library: {exc}") from exc
+        problem = prove.screen(body, imports, needs=None)
+        if problem:
+            raise NoProof(f"{name}: {problem}")
+        files[f"{name}.bend"] = body
+    return files
+
+
+BIT_IMPORTS = "import Base\nimport ./NatLt.bend as Lt\nimport ./NatLe.bend as Le\n"
+
+
+@dataclass
+class CheckedLaw:
+    term: tuple
+    plain: tuple
+    bounds: dict
+    source: str
+
+
+def _checked_statement(name, tree, plain, bounds, proposal):
+    """The proposer can select true instances of the bit schemas, never add a premise."""
+    w = Writer(bounds)
+    for n in proposal.consts:
+        w.k(n)
+    for fact, _ in proposal.facts:
+        arithmetic = re.fullmatch(r"c_(add|mul|lt)_(\d+)_(\d+)", fact)
+        bits = re.fullmatch(r"f_(or|shl)(\d+)", fact)
+        if arithmetic:
+            op, a, b = arithmetic.groups()
+            rule = {"add": w.k_add, "mul": w.k_mul, "lt": w.k_lt}[op]
+            rule(int(a), int(b))
+        elif bits and bits[1] == "or":
+            w._or_fact(1 << int(bits[2]))
+        elif bits:
+            k = int(bits[2])
+            w.fact(f"f_shl{k}", f"@a: Nat -> {{io(4n, a, {k}n) == Nat.mul(a, {w.k(1 << k)}) : Nat}}", True)
+        else:
+            raise NoProof(f"unrecognized bit certificate premise {fact}")
+    return _statement(name, tree, plain, w, bounds)
+
+
+def check_symbolic(dom, timeout):
+    """Check the literal trees against the very polynomials used at loads, jumps and stores."""
+    import ints
+    import literal
+
+    aliases = {literal.name(v): v for v in dom.R.r}
+    if len(aliases) != len(dom.R.r):
+        raise NoProof("integer variable name collision")
+
+    def poly(t):
+        op, *a = t
+        if op == "var":
+            return ints.var(aliases[a[0]])
+        if op == "c":
+            return ints.const(a[0])
+        x = poly(a[0])
+        if op == "add":
+            return x + poly(a[1])
+        if op == "mul":
+            return x * poly(a[1])
+        if op == "div":
+            return ints.div(x, a[1], dom.R)
+        if op == "mod":
+            return ints.mod(x, a[1], dom.R)
+        raise NoProof(f"untranslated integer operator {op}")
+
+    def nodes(t):
+        yield t
+        for arg in t[1:]:
+            if isinstance(arg, tuple):
+                yield from nodes(arg)
+
+    deps = libraries("NatLt", "NatLe")
+    checked = []
+    for t, want in dom.results.items():
+        terms = list(nodes(t))
+        bounds = {v: dom.R.r[aliases[v]][1] + 1 for op, v, *rest in terms if op == "var"}
+        if any(dom.R.r[aliases[v]][0] < 0 for v in bounds):
+            raise NoProof("negative variable in a natural-number certificate")
+        if all(n[0] in ("c", "var", "add", "mul", "div", "mod") for n in terms):
+            plain = t
+        else:
+            name = f"t{len(checked)}"
+            body, plain, writer = law(name, t, bounds)
+            goal, params = _checked_statement(name, t, plain, bounds, writer)
+            header = goal + f"def {name}({', '.join(params)}):\n"
+            if (not body.startswith(header) or not body[len(header):].strip()
+                    or re.search(r"^(def|law|type|import)\b", body[len(header):], re.M)
+                    or prove.screen(body, allowed=set(), needs=None)):
+                raise NoProof(f"missing or mismatched bit certificate for {name}")
+            check_bend(BIT_IMPORTS + body, deps, timeout)
+            checked.append(CheckedLaw(t, plain, bounds, body))
+        if poly(plain) != want:
+            raise NoProof("Bend's arithmetic index differs from the VC index")
+    return checked

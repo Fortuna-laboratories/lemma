@@ -1,5 +1,5 @@
 """The two index terms written by hand in bend/TileA.bend, now generated."""
-import subprocess, os, itertools
+import itertools
 import bitproof as bp
 V = lambda n: ("var", n); C = lambda v: ("c", v)
 tx, by = V("tx"), V("by")
@@ -13,5 +13,6 @@ for name, (t, b) in cases.items():
     # the arithmetic computes what the instructions do, at every lane (a reader test, not the proof)
     for env in (dict(zip(b, v)) for v in itertools.product(*[range(n) for n in b.values()])):
         assert bp.evaluate(t, env) == bp.evaluate(arith, env)
+    bp.check_bend(bp.BIT_IMPORTS + text, bp.libraries("NatLt", "NatLe"), 30)
     out.append(text)
 open("bend/Generated.bend", "w").write("\n".join(out))

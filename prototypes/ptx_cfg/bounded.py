@@ -9,6 +9,7 @@ from functools import cache
 
 import ptx
 import sem
+from wordproof import Replay
 from sem import Bits, Refused
 
 
@@ -28,18 +29,22 @@ class Term:
 
 
 class Words(Bits):
-    def __init__(self):
+    def __init__(self, proofs=None):
+        self.proofs = proofs if proofs is not None else Replay()
         self.term = cache(lambda op, *args: Term(op, args))
 
     def iop(self, name, ty, args, mods=()):
         if all(isinstance(a, int) for a in args):
             if name in ("div", "rem") and ty in sem.SIGNED and any(self.num(a, ty) < 0 for a in args):
                 raise Refused(f"negative operand of {name}.{ty}")
-            return super().iop(name, ty, args, mods)
+            result = super().iop(name, ty, args, mods)
+            return self.proofs.word((name, *mods, ty), args, result)
         if name == "add" and ty in ("s32", "s64"):
             for ptr, delta in (args, args[::-1]):
                 if isinstance(ptr, Address) and isinstance(delta, int):
-                    return Address(ptr.space, ptr.buf, ptr.offset + self.signed(delta, sem.WIDTH[ty]))
+                    offset = ptr.offset + self.signed(delta, sem.WIDTH[ty])
+                    self.proofs.word(("add", ty), (ptr.offset, delta), offset)
+                    return Address(ptr.space, ptr.buf, offset)
         if name == "and" and ty == "b32":
             word, mask = args
             if isinstance(word, Term) and word.op == "bytes" and mask in (255, 65280, 16711680, 4278190080):
@@ -48,21 +53,24 @@ class Words(Bits):
 
     def setp(self, cmp, ty, a, b):
         if isinstance(a, int) and isinstance(b, int):
-            return super().setp(cmp, ty, a, b)
+            return self.proofs.word(("setp", cmp, ty), (a, b), super().setp(cmp, ty, a, b))
         if isinstance(a, Term):
             if a.op == "masked-byte" and (cmp, ty, b) == ("eq", "b32", 0):
                 word, mask = a.args
                 buf, offset = word.args
-                return self.term("byte-zero", buf, offset + mask.bit_length() // 8 - 1)
+                byte = mask.bit_length() // 8 - 1
+                self.proofs.guards.add(("mask", mask, byte))
+                return self.term("byte-zero", buf, offset + byte)
             if a.op == "bytes" and (cmp, ty, b) == ("lt", "u32", 1 << 24):
                 buf, offset = a.args
+                self.proofs.guards.add(("lt", b, 3))
                 return self.term("byte-zero", buf, offset + 3)
         raise Refused(f"symbolic comparison setp.{cmp}.{ty}")
 
     def pred(self, name, a, b):
         if not (isinstance(a, int) and isinstance(b, int)):
             raise Refused(f"symbolic operands of {name}.pred")
-        return super().pred(name, a, b)
+        return self.proofs.word((name, "pred"), (a, b), super().pred(name, a, b))
 
     def fop(self, name, args, mods=()):
         if not all(isinstance(a, (int, Term)) for a in args):
@@ -76,7 +84,7 @@ class Words(Bits):
             return self.term(".".join(("cvt", *mods, to, frm)), a)
         if not isinstance(a, int):
             raise Refused(f"symbolic operand of cvt.{to}.{frm}")
-        return super().cvt(to, frm, a, mods)
+        return self.proofs.word(("cvt", to, frm), (a,), super().cvt(to, frm, a, mods))
 
     def vector_mov(self, ins, regs):
         dst, src = ins.args
@@ -179,6 +187,8 @@ class Graph:
             raise Refused(f"unresolved branch {ins}")
         other = dict(regs)
         for item in arm.instrs:
+            if item.op == ("mul", "hi", "u16"):
+                raise Refused("conditional high multiply without a certified quotient")
             if item.op[0] in ("st", "bar", "bra", "ret"):
                 raise Refused(f"side effect or jump in conditional arm: {item}")
             sem.step(item, other, dom, mem)
@@ -194,6 +204,7 @@ class Graph:
         regs, label = {}, self.k.entry
         for _ in range(4096):  # termination obligation at this shape, including on mutated graphs
             block = self.block(label)
+            quotient = None
             for pc, ins in enumerate(block.instrs):
                 if ins.op == ("ret",):
                     return
@@ -207,11 +218,25 @@ class Graph:
                     if isinstance(p, int) and p in (0, 1):
                         if bool(p) == ins.negated:
                             label = block.succ[1]
+                        dom.proofs.branches.add((p, int(ins.negated), int(label == block.succ[0])))
                     else:
                         self.join_byte_branch(block, ins, p, regs, dom, mem)
                     break
                 else:
+                    if ins.op == ("mul", "hi", "u16"):
+                        shift = block.instrs[pc + 1] if pc + 1 < len(block.instrs) else None
+                        if (shift is None or shift.op != ("shr", "u16") or shift.args[1] != ins.args[0]
+                                or not isinstance(shift.args[2], int) or not isinstance(ins.args[2], int)):
+                            raise Refused("unpaired high multiply in the division certificate")
+                        dividend = sem.operand(ins.args[1], regs, dom, "u16")
+                        if not isinstance(dividend, int) or not 0 <= dividend < 65536:
+                            raise Refused("divide-by-36 dividend outside u16")
+                        dom.proofs.magic.add((ins.args[2] % 65536, shift.args[2]))
+                        quotient = pc + 1, dividend
                     sem.step(ins, regs, dom, mem)
+                    if quotient and pc == quotient[0]:
+                        dom.proofs.quotients.add((quotient[1], regs[ins.args[0]]))
+                        quotient = None
             else:
                 label = block.succ[0]
         raise Refused("lane exceeded the block visit limit")

@@ -11,9 +11,9 @@ The verifier then checks, path by path between cutpoints:
           stores of all threads and iterations write each output element exactly once
   exit    what runs after the loop, from the invariant at m = T - 1
 
-Integer conditions are decided here (polynomials over bounded atoms, `ints.py`); every
-float condition is one flat equation, and all of them go to Lemma's flat gate together,
-which accepts only when Bend derives the claim.
+The symbolic integer domain checks path ranges and joins each bitproof rewrite to the
+polynomial consumed by the VC. Bend checks the bit laws and derives each float claim.
+The finite-launch stem route additionally checks the observed word results in Bend.
 """
 from __future__ import annotations
 
@@ -24,7 +24,9 @@ import numpy as np
 
 from lemma import core, prove
 from lemma.core import Def, IBin, IConst, IVar, Input, Program
+import bitproof
 import ints
+import literal
 from ints import Poly, Ranges, Unknown, const, var
 import symbolic
 from symbolic import F, I, P
@@ -43,6 +45,7 @@ class Loop:
 
 @dataclass
 class Report:
+    bit_laws: list = field(default_factory=list)
     int_checks: list = field(default_factory=list)
     float_vcs: list = field(default_factory=list)     # (name, vars, shape, from the PTX, wanted)
     stores: list = field(default_factory=list)        # (buffer, Poly element, var ranges, site)
@@ -68,12 +71,18 @@ def verify_one_barrier(kernel, *, grid_x, block_x, make_mem):
                    for reg, value in (("tid", 0), ("ctaid", 0), ("ntid", 1), ("nctaid", 1))}
         mem.ids.update({"%ctaid.x": bx, "%ntid.x": block_x, "%nctaid.x": grid_x})
         lanes = [graph.lane(mem.dom, mem) for _ in range(block_x)]
-        barriers = set()
+        barriers = []
         for tx, lane in enumerate(lanes):
             mem.ids["%tid.x"] = tx
-            barriers.add(next(lane, None))
-        if None in barriers or len(barriers) != 1:
+            barriers.append(next(lane, None))
+        if None in barriers or len(set(barriers)) != 1:
             raise Refused("CTA lanes did not reach the same barrier")
+        # Number sites from the actual CFG. This certificate binds each lane to
+        # its common barrier, independent of how blocks happen to be named.
+        labels = list(kernel.blocks)
+        mem.dom.proofs.sequence([labels.index(label) for label, _ in barriers],
+                                [labels.index(barriers[0][0])] * block_x)
+        mem.dom.proofs.sequence([pc for _, pc in barriers], [barriers[0][1]] * block_x)
         mem.seal()
         for tx, lane in enumerate(lanes):
             mem.ids["%tid.x"] = tx
@@ -142,7 +151,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for lp in loops:
         ranges[lp.var] = (0, lp.trips - 1)
     R = Ranges(ranges)
-    dom = symbolic.Terms(R)
+    dom = literal.LitTerms(R)
     heads = {lp.head: lp for lp in loops}
     outputs = set(spec.outputs)
 
@@ -350,6 +359,11 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         if not ok:
             raise Unknown(f"{out}: {why}")
 
+    try:
+        rep.bit_laws = bitproof.check_symbolic(dom, timeout)
+    except bitproof.NoProof as exc:
+        raise Unknown(str(exc)) from exc
+
     # floats: one flat gate call ---------------------------------------------------------
     rep.result = [(v[0],) + _flat(spec, [v], timeout) for v in rep.float_vcs]    # one claim per condition
     return rep
@@ -465,3 +479,41 @@ def _flat(spec, vcs, timeout, share=False):
     b = Program(list(spec.inputs), defs_b, [d.name for d in defs_b])
     os.environ["LEMMA_STRICT"] = "1"
     return prove.check(a, b, timeout=timeout), a, b
+
+
+@dataclass
+class StemVerdict:
+    reached: set
+    word_laws: int
+    stencil_laws: int
+    result: prove.Result
+    launch: tuple
+    ptx_sha256: str | None
+    spec_sha256: str
+
+
+def stem_verdict(reached, words, div36, spec, stores, launch, digest, timeout):
+    """Both the integer evidence from this execution and its own tensor claim are mandatory."""
+    from hashlib import sha256
+    from sem import Refused
+    from stem_claim import check_fold
+    try:
+        check_fold(timeout)
+    except (bitproof.NoProof, OSError) as exc:
+        raise Refused(str(exc)) from exc
+    # The PTX fold and epilogue expand to the traced equations. Try reflexivity at each
+    # regenerated obligation; Bend must also derive both output laws of this pair.
+    candidate = stores.program()
+    try:
+        certificate = prove.skeleton(prove.laws(spec, candidate)).replace("?TODO", "{==}")
+        result = prove.check(spec, candidate, proof=certificate, timeout=timeout)
+    except prove.Unsupported as exc:
+        raise Refused(f"unsupported tensor claim: {exc}") from exc
+    if not result.ok or not result.claim:
+        raise Refused(f"stem tensor claim: {result.reason}\n{result.output[:240]}")
+    try:
+        stencil = stores.check_stencil(timeout)
+        count = words.check(div36, timeout)
+    except (bitproof.NoProof, OSError) as exc:
+        raise Refused(str(exc)) from exc
+    return StemVerdict(reached, count, stencil, result, launch, digest, sha256(spec.text().encode()).hexdigest())
