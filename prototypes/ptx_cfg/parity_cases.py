@@ -38,6 +38,31 @@ def saved_program(path):
     def expr(node, index=False):
         if isinstance(node, ast.Name) and index:
             return core.IVar(node.id)
+        if index and isinstance(node, ast.BinOp):
+            ops = {ast.Add: "+", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%"}
+            if type(node.op) in ops:
+                return core.IBin(ops[type(node.op)], expr(node.left, True), expr(node.right, True))
+        # sum[v:N](body) and max[v:N](init=x, body): reductions over v in 0 .. N - 1
+        if (not index and isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in ("sum", "max")
+                and isinstance(node.func.slice, ast.Slice) and isinstance(node.func.slice.lower, ast.Name)
+                and node.func.slice.step is None):
+            size = expr(node.func.slice.upper, True)
+            size = size.value if isinstance(size, core.IConst) else size
+            var = node.func.slice.lower.id
+            if node.func.value.id == "sum" and not node.keywords and len(node.args) == 1:
+                return core.Sum(var, size, expr(node.args[0]))
+            if node.func.value.id == "max" and not node.keywords and len(node.args) == 2:
+                return core.Max(var, size, expr(node.args[1]), expr(node.args[0]))   # read_expr dropped `init=`
+        # select(i == j, a, b) and delta(i, j)
+        if not index and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            if (node.func.id == "select" and len(node.args) == 3 and isinstance(node.args[0], ast.Compare)
+                    and [type(o) for o in node.args[0].ops] == [ast.Eq]):
+                test = node.args[0]
+                return core.Select(expr(test.left, True), expr(test.comparators[0], True),
+                                   expr(node.args[1]), expr(node.args[2]))
+            if node.func.id == "delta" and len(node.args) == 2:
+                return core.Select(expr(node.args[0], True), expr(node.args[1], True), core.Const(1.0), core.Const(0.0))
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return core.IConst(node.value) if index else core.Const(node.value)
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
@@ -55,8 +80,12 @@ def saved_program(path):
                     return core.Add(a, core.Neg(b))
                 if isinstance(node.op, ast.Mult):
                     return core.Mul(a, b)
+                if isinstance(node.op, ast.Div):
+                    return core.Mul(a, core.Fn("recip", b))
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
                 return core.Const(-node.operand.value)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                return core.Neg(expr(node.operand))
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in core.FNS:
                 arg, = node.args
                 return core.Fn(node.func.id, expr(arg))
@@ -64,7 +93,9 @@ def saved_program(path):
 
     def read_expr(text):
         try:
-            return expr(ast.parse(text, mode="eval").body)
+            # `max[v:N](init=x, body)` is not Python; read it as max[v:N](x, body)
+            # `t[]` (a 0-d read) is not Python either; read it as t[()]
+            return expr(ast.parse(text.replace("](init=", "](").replace("[]", "[()]"), mode="eval").body)
         except SyntaxError as exc:
             raise ParityError(f"unsupported spec.lm expression {text}") from exc
 

@@ -106,84 +106,129 @@ def census(text, symbols, result):
 
 @dataclass
 class Launch:
+    entry: str             # PTX entry (linked name)
     grid: int
     block: int
     args: dict             # PTX parameter -> tensor name or scalar value
     types: dict            # tensor name -> CUDA element type
 
 
-def bind(source, kernel, name, declarations, spec):
+# Launches beyond this many in one source are not proved or replayed (a budget, reported
+# as a refusal, never as a pass).
+MAX_LAUNCHES = 64
+
+
+def kernel_texts(source):
+    """Each `__global__` function's text, by source name, in source order."""
+    text = clang.strip_comments(source)
+    starts = list(SIGNATURE.finditer(text))
+    return {m[1]: text[m.start():(starts[k + 1].start() if k + 1 < len(starts) else len(text))]
+            for k, m in enumerate(starts)}
+
+
+def bind(source, kernels, symbols, declarations, spec):
+    """The launches Lemma's launcher would run, in order, each bound to its PTX entry.
+
+    With `// lemma: launch` lines: those launches, parameters bound to buffers by name and
+    to sizes by `// lemma: size`. Without: the legacy form, one kernel per tensor named
+    after it, in source order, 256 threads per block and `if (i >= N) return;` bounding
+    the tensor's N elements; its `out` parameter is that tensor."""
     sizes = {n: spec.shape_of(buf)[int(axis)] for n, buf, axis in clang._SIZE.findall(source)}
-    launches = clang._LAUNCH.findall(source)
-    if launches:
-        if len(launches) != 1 or launches[0][0] != name:
-            raise ParityError("ordered multi-launch composition required")
-        _, grid, block = launches[0]
-        grid, block = (clang.size_value(v, sizes, f"launch of {name}") for v in (grid, block))
-    else:
-        guard = re.search(r"if\s*\(\s*i\s*>=\s*(\d+)\s*\)\s*return\s*;", source)
-        if not guard or name not in spec.outputs or int(guard[1]) != prod(spec.shape_of(name)):
-            raise ParityError("no matching legacy launch bound and spec output")
-        block = gpu.BLOCK
-        grid = (int(guard[1]) + block - 1) // block
     if clang._UPDATE.search(source):
         raise ParityError("in-place update binding required")
-    args, types = {}, {}
-    for (param, ty), decl in zip(kernel.params, declarations.split(","), strict=True):
-        m = re.search(r"(\w+)\s*$", decl)
-        if not m:
-            raise ParityError(f"cannot bind CUDA parameter {decl}")
-        buf = m[1]
-        if "*" in decl:
-            if ty != "u64":
-                raise ParityError(f"pointer {buf} has PTX type {ty}")
-            if not launches and buf == "out":
-                buf = name
-            if not spec.input(buf) and not spec.get(buf):
-                raise ParityError(f"no buffer shape for {buf}")
-            args[param] = buf
-            types[buf] = " ".join(re.sub(r"\b(?:const|__restrict__)\b|\*", "", decl[:m.start()]).split())
-        elif buf in sizes and ty in ("s32", "u32", "b32"):
-            args[param] = sizes[buf]
-        else:
-            raise ParityError(f"no concrete value for scalar {buf} ({ty})")
-    return Launch(grid, block, args, types)
+    entry_of = {name: entry for entry, name in symbols.items()}
+    launches = clang._LAUNCH.findall(source)
+    plan = []
+    if launches:
+        for name, grid, block in launches:
+            grid, block = (clang.size_value(v, sizes, f"launch of {name}") for v in (grid, block))
+            plan.append((name, grid, block, False))
+    else:
+        for name, body in kernel_texts(source).items():
+            guard = re.search(r"if\s*\(\s*i\s*>=\s*(\d+)\s*\)\s*return\s*;", body)
+            if not guard or not spec.get(name) or int(guard[1]) != prod(spec.shape_of(name)):
+                raise ParityError(f"no matching legacy launch bound and spec tensor for {name}")
+            plan.append((name, (int(guard[1]) + gpu.BLOCK - 1) // gpu.BLOCK, gpu.BLOCK, True))
+    if len(plan) > MAX_LAUNCHES:
+        raise ParityError(f"{len(plan)} launches exceed the per-source budget of {MAX_LAUNCHES}")
+    out = []
+    for name, grid, block, legacy in plan:
+        if name not in declarations or name not in entry_of or entry_of[name] not in kernels:
+            raise ParityError(f"no PTX entry for the launch of {name}")
+        kernel = kernels[entry_of[name]]
+        args, types = {}, {}
+        for (param, ty), decl in zip(kernel.params, declarations[name].split(","), strict=True):
+            m = re.search(r"(\w+)\s*$", decl)
+            if not m:
+                raise ParityError(f"cannot bind CUDA parameter {decl}")
+            buf = m[1]
+            if "*" in decl:
+                if ty != "u64":
+                    raise ParityError(f"pointer {buf} has PTX type {ty}")
+                if legacy and buf == "out":
+                    buf = name
+                if not spec.input(buf) and not spec.get(buf):
+                    raise ParityError(f"buffer {buf} is neither a spec input nor a spec definition")
+                args[param] = buf
+                elem = " ".join(re.sub(r"\b(?:const|__restrict__)\b|\*", "", decl[:m.start()]).split())
+                if types.setdefault(buf, elem) != elem:
+                    raise ParityError(f"{buf} is passed as two element types")
+            elif buf in sizes and ty in ("s32", "u32", "b32"):
+                args[param] = sizes[buf]
+            else:
+                raise ParityError(f"no concrete value for scalar {buf} ({ty})")
+        out.append(Launch(entry_of[name], grid, block, args, types))
+    return out
 
 
-def check_bend(kernel, spec, launch, timeout):
-    report = vc.verify(kernel, spec, grid=(launch.grid,), block=(launch.block,),
-                       names=launch.args, loops=[], timeout=timeout)
-    if not report.result or not report.stores:
-        raise ParityError("VC returned no store claims")
-    for name, result, _, _ in report.result:
-        if not result.ok:
-            raise ParityError(f"{name}: {result.reason}")
-        if not result.claim:
-            raise ParityError(f"{name}: Bend returned no derived claim")
-    for name, _, ok in report.int_checks:
-        if not ok:
-            raise ParityError(f"failed integer check: {name}")
+def buffer_types(launches):
+    types = {}
+    for launch in launches:
+        for buf, ty in launch.types.items():
+            if types.setdefault(buf, ty) != ty:
+                raise ParityError(f"{buf} is passed as {types[buf]} and as {ty}")
+    return types
+
+
+def check_bend(kernels, spec, launches, timeout):
     # The generic VC memory currently reads every global word as a real. It
     # cannot certify another element representation even if the equations match.
-    for buf, ty in launch.types.items():
+    for buf, ty in buffer_types(launches).items():
         if ty != "float" or (spec.input(buf) and spec.input(buf).kind != "real"):
             raise ParityError(f"VC memory has no typed tensor contract for {buf} ({ty})")
-    return len(report.result)
+    reports = vc.verify_launches(spec, [(kernels[l.entry], (l.grid,), (l.block,), l.args) for l in launches],
+                                 timeout=timeout)
+    claims = 0
+    for report in reports:
+        if not report.result or not report.stores:
+            raise ParityError("VC returned no store claims")
+        for name, result, _, _ in report.result:
+            if not result.ok:
+                raise ParityError(f"{name}: {result.reason}")
+            if not result.claim:
+                raise ParityError(f"{name}: Bend returned no derived claim")
+        for name, _, ok in report.int_checks:
+            if not ok:
+                raise ParityError(f"failed integer check: {name}")
+        claims += len(report.result)
+    return claims
 
 
-def replay(kernel, spec, launch):
-    """One deterministic CPU launch. Compare every output of the independent reference."""
+def replay(kernels, spec, launches):
+    """The launches, in order, on the CPU with one seeded input. Compare every output of
+    the independent reference."""
+    types = buffer_types(launches)
     dtypes = {"int": np.int32, "signed char": np.int8, "unsigned char": np.uint8, "short": np.int16,
               "unsigned short": np.uint16, "float": np.float32, "half": np.float16, "__half": np.float16,
               "__nv_bfloat16": np.uint16, "double": np.float64}
-    for ty in launch.types.values():
+    for ty in types.values():
         if ty not in dtypes:
             raise ParityError(f"unknown concrete buffer element type {ty}")
     rng = np.random.default_rng(42)
     data = {}
     for inp in spec.inputs:
-        if inp.kind == "index" and inp.name in launch.types:
-            data[inp.name] = rng.integers(0, inp.bound, inp.shape, dtype=dtypes[launch.types[inp.name]])
+        if inp.kind == "index" and inp.name in types:
+            data[inp.name] = rng.integers(0, inp.bound, inp.shape, dtype=dtypes[types[inp.name]])
     for inp in spec.inputs:
         if inp.kind != "real":
             continue
@@ -194,7 +239,7 @@ def replay(kernel, spec, launch):
             rows = np.unique(data["token"] if "token" in data else data["tokens"])
             table[rows] = rng.standard_normal((len(rows), inp.shape[1]), dtype=np.float32)
             data[inp.name] = table
-        elif launch.types.get(inp.name) in ("half", "__half", "__nv_bfloat16"):
+        elif types.get(inp.name) in ("half", "__half", "__nv_bfloat16"):
             # Dyadic inputs keep the reference and the narrow buffer exactly equal.
             data[inp.name] = rng.integers(-16, 17, inp.shape).astype(np.float32) / 8
         else:
@@ -202,17 +247,21 @@ def replay(kernel, spec, launch):
     expected = dict(data)
     for d in spec.defs:
         expected[d.name] = core.evaluate(d, expected)
-    for name, ty in launch.types.items():
-        if name in spec.outputs:
+    for name, ty in types.items():
+        if not spec.input(name):
+            # every buffer a launch writes starts as NaN: an unwritten element shows
             data[name] = np.full(spec.shape_of(name), np.nan, np.float32)
         if ty == "__nv_bfloat16":
             data[name] = (data[name].view(np.uint32) >> 16).astype(np.uint16)
         else:
             data[name] = data[name].astype(dtypes[ty], copy=False)
-    buffers = {p: data[a] if isinstance(a, str) else a for p, a in launch.args.items()}
-    machine.launch(kernel, (launch.grid,), (launch.block,), buffers)
+    for launch in launches:
+        buffers = {p: data[a] if isinstance(a, str) else a for p, a in launch.args.items()}
+        machine.launch(kernels[launch.entry], (launch.grid,), (launch.block,), buffers)
     for name in spec.outputs:
-        if launch.types[name] == "__nv_bfloat16":
+        if name not in types:
+            raise ParityError(f"no launch is passed output {name}")
+        if types[name] == "__nv_bfloat16":
             data[name] = (data[name].astype(np.uint32) << 16).view(np.float32)
         if not np.allclose(data[name], expected[name], rtol=2e-5, atol=2e-6, equal_nan=False):
             raise ParityError(f"concrete output {name} differs from its reference")
@@ -229,47 +278,47 @@ def measure(case, options, timeout):
     r.passed = 1
     r.digest = sha256(text.encode()).hexdigest()
     r.entries = {symbols.get(e, e): "" for e in ENTRY.findall(text)}
-    kernel = None
+    kernels = None
     try:
-        kernel = ptx.read(text)
+        kernels = ptx.read_module(text)
     except ptx.Unreadable as exc:
-        r.kind = "Multi-entry module" if len(r.entries) > 1 else "PTX reader"
-        r.reason = str(exc)
+        r.kind, r.reason = "PTX reader", str(exc)
     else:
         r.passed = 2
-        score_kernel(case, kernel, symbols, decls, timeout, r)
+        score_module(case, kernels, symbols, decls, timeout, r)
     census(text, symbols, r)
-    if kernel:
-        parsed = Counter(".".join(ins.op) for block in kernel.blocks.values() for ins in block.instrs)
+    if kernels:
+        parsed = Counter(".".join(ins.op) for kernel in kernels.values()
+                         for block in kernel.blocks.values() for ins in block.instrs)
         if parsed != r.ops:
             raise ValueError(f"{case.name}: opcode census differs from the parsed CFG")
     return r
 
 
-def score_kernel(case, kernel, symbols, decls, timeout, r):
-    for block in kernel.blocks.values():
-        for ins in block.instrs:
-            try:
-                lower(ins)
-            except lower_ptx.Refused as exc:
-                r.kind = "Lower " + ("@pred " if ins.guard else "") + ".".join(ins.op)
-                r.reason = f"{block.label}: {exc}"
-                return
+def score_module(case, kernels, symbols, decls, timeout, r):
+    """Lower every entry; then prove and replay the launches the source makes."""
+    for kernel in kernels.values():
+        for block in kernel.blocks.values():
+            for ins in block.instrs:
+                try:
+                    lower(ins)
+                except lower_ptx.Refused as exc:
+                    r.kind = "Lower " + ("@pred " if ins.guard else "") + ".".join(ins.op)
+                    where = f"{symbols.get(kernel.name, kernel.name)}: " if len(kernels) > 1 else ""
+                    r.reason = f"{where}{block.label}: {exc}"
+                    return
     r.passed = 3
     if case.reference is None:
         r.kind, r.reason = "Reference unavailable", "no independent tensor spec bound to this source"
         return
     try:
         spec = case.reference()
-        if kernel.name not in symbols:
-            raise ParityError(f"no CUDA parameter declaration bound to PTX entry {kernel.name}")
-        name = symbols[kernel.name]
-        launch = bind(case.source, kernel, name, decls[name], spec)
+        launches = bind(case.source, kernels, symbols, decls, spec)
     except (ParityError, clang.Reject) as exc:
         r.kind, r.reason = "Launch/spec binding", str(exc)
         return
     try:
-        r.claims = check_bend(kernel, spec, launch, timeout)
+        r.claims = check_bend(kernels, spec, launches, timeout)
         r.passed = 4
     except (ParityError, ints.Unknown, lower_ptx.Refused, ptx.Unreadable, prove.Unsupported) as exc:
         r.reason = str(exc)
@@ -279,7 +328,7 @@ def score_kernel(case, kernel, symbols, decls, timeout, r):
         r.kind, r.reason = "VC error", f"{type(exc).__name__}: {exc}"
     if case.replay:
         try:
-            replay(kernel, spec, launch)
+            replay(kernels, spec, launches)
             r.cpu = "pass"
         except (ParityError, lower_ptx.Refused, ptx.Unreadable) as exc:
             r.cpu, r.cpu_reason = "fail", str(exc)
@@ -293,6 +342,22 @@ def proof_category(reason):
         ("cutpoint invariant", "Loop cutpoint invariants"),
         ("no invariant", "Shared-memory phase invariant"),
         ("approximate instruction", "Approximate math semantics"),
+        ("neither a spec input nor a spec definition", "Intermediate buffer outside the spec"),
+        ("unsupported spec.lm", "Spec notation outside the restricted decoder"),
+        ("no typed tensor contract", "Typed tensor memory"),
+        ("negative coefficient", "Signed integer certificates"),
+        ("may be negative", "Integer range bounds"),
+        ("not well-formed", "Tensor proof"),
+        ("no base-2 exp or log", "Base-2 exp/log (no real reading)"),
+        ("has no definition in the spec", "Intermediate buffer outside the spec"),
+        ("is a recurrence, which cannot be inlined", "Recurrence intermediate"),
+        ("is read and written", "Buffer read before it is written"),
+        ("writes no buffer", "Buffer written by two launches"),
+        ("per-source budget", "Launch budget"),
+        ("thread-dependent condition before a loop", "Thread-dependent branch before a loop"),
+        ("boxes (more than", "Thread-dependent branch"),
+        ("directed rounding", "Directed rounding"),
+        ("on the bits of an integer", "Float bit tricks"),
         ("float comparison", "Float predicates"),
         ("negative immediate", "Signed integer certificates"),
         ("may leave the", "Integer range bounds"),

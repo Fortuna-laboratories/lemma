@@ -1,8 +1,11 @@
 """Instruction-level contracts at the PTX / canonical IR boundary."""
 import unittest
 
+from lemma.core import Add, Const, Fn, Mul, Read
+import ints
 import ptx
 import sem
+import symbolic
 from lower_ptx import lower
 from uop import Bits, Op, Refused, UOp
 
@@ -53,6 +56,101 @@ class LoweringTest(unittest.TestCase):
                 decode(spelling, "%d", *("%a", "%b", "%c")[:arity])
         with self.assertRaises(Refused):
             decode("ld.global.volatile.b32", "%r", ptx.Mem("%rd", 0))
+
+
+    def test_float_modifiers_stay_in_the_micro_op(self):
+        # .ftz and .approx are not erased by lowering: bit-exact domains still see them
+        self.assertEqual(decode("add.ftz.f32", "%d", "%a", "%b").value,
+                         UOp(Op.ADD, "f32", ("%a", "%b"), ("ftz",)))
+        self.assertEqual(decode("ex2.approx.ftz.f32", "%d", "%a").value,
+                         UOp(Op.UNARY, "f32", ("%a",), ("ex2", "approx", "ftz")))
+        self.assertEqual(decode("mul.f16", "%d", "%a", "%b").value, UOp(Op.MUL, "f16", ("%a", "%b")))
+        self.assertEqual(decode("cvt.rn.f16.f32", "%h", "%a").value, UOp(Op.CAST, "f16", ("%a",), ("f32", "rn")))
+        self.assertEqual(decode("setp.leu.ftz.f32", "%p", "%a", "%b").value,
+                         UOp(Op.CMP, "pred", ("%a", "%b"), ("f32", "leu", "ftz")))
+        for spelling, arity in (("add.ftz.rn.f32", 2), ("add.ftz.f16", 2), ("ex2.approx.f16", 1),
+                                ("div.rn.f16", 2), ("cvt.rni.f32.f32", 1), ("cvt.rzi.ftz.s32.f32", 1),
+                                ("setp.leu.s32", 2), ("setp.lt.f16", 2), ("tanh.approx.f32", 1)):
+            with self.subTest(spelling=spelling), self.assertRaises(Refused):
+                decode(spelling, "%d", *("%a", "%b", "%c")[:arity])
+
+    def test_concrete_ftz_and_unordered_comparisons(self):
+        tiny = 0x00000001                      # the smallest subnormal
+        regs = {"%a": tiny, "%b": 0}
+        sem.execute(decode("add.ftz.f32", "%d", "%a", "%b"), regs, Bits(), None)
+        self.assertEqual(regs["%d"], 0)
+        sem.execute(decode("add.f32", "%d", "%a", "%b"), regs, Bits(), None)
+        self.assertEqual(regs["%d"], tiny)
+        nan = 0x7FC00000
+        for spelling, a, b, want in (("setp.leu.f32", nan, 0, 1), ("setp.le.f32", nan, 0, 0),
+                                     ("setp.gtu.f32", Bits.bits(1.0), Bits.bits(2.0), 0),
+                                     ("setp.lt.ftz.f32", tiny, 0, 0)):
+            regs = {"%a": a, "%b": b}
+            sem.execute(decode(spelling, "%p", "%a", "%b"), regs, Bits(), None)
+            self.assertEqual(regs["%p"], want, spelling)
+        # half and bfloat16: round to nearest even, ties to the even pattern
+        for spelling, a, want in (("cvt.rn.f16.f32", Bits.bits(1 + 2 ** -11), 0x3C00),       # tie: down to even
+                                  ("cvt.rn.f16.f32", Bits.bits(1 + 3 * 2 ** -11), 0x3C02),   # tie: up to even
+                                  ("cvt.rn.bf16.f32", 0x3F808000, 0x3F80),
+                                  ("cvt.rn.bf16.f32", 0x3F818000, 0x3F82),
+                                  ("cvt.f32.f16", 0x3C01, Bits.bits(1 + 2 ** -10)),
+                                  ("cvt.f32.bf16", 0x3F81, 0x3F810000)):
+            regs = {"%a": a}
+            sem.execute(decode(spelling, "%d", "%a"), regs, Bits(), None)
+            self.assertEqual(regs["%d"], want, spelling)
+        regs = {"%a": 0x3C00, "%b": 0x3C01}                    # 1 + (1 + 2^-10) in f16
+        sem.execute(decode("add.f16", "%d", "%a", "%b"), regs, Bits(), None)
+        self.assertEqual(regs["%d"], 0x4000)                   # 2 + 2^-10 is a tie: even is 2
+        for spelling, arity in (("mul.f64", 2), ("fma.rn.f16", 3), ("cvt.rz.f16.f32", 1)):
+            with self.subTest(spelling=spelling), self.assertRaises(Refused):
+                sem.execute(decode(spelling, "%d", *("%a", "%b", "%c")[:arity]), {"%a": 0, "%b": 0, "%c": 0},
+                            Bits(), None)
+
+
+class RealReadingTest(unittest.TestCase):
+    """The symbolic domain reads every floating type and modifier as the real operation."""
+
+    def run_one(self, spelling, *args, regs=None):
+        dom = symbolic.Terms(ints.Ranges({}))
+        x, y, z = (symbolic.F(Read(n, ())) for n in "xyz")
+        regs = {"%a": x, "%b": y, "%c": z, **(regs or {})}
+        sem.execute(decode(spelling, "%d", *args), regs, dom, None)
+        return regs["%d"].e
+
+    def test_types_and_modifiers_are_reals(self):
+        x, y, z = (Read(n, ()) for n in "xyz")
+        for spelling in ("add.f32", "add.ftz.f32", "add.f16", "add.rn.bf16", "add.f64"):
+            self.assertEqual(self.run_one(spelling, "%a", "%b"), Add(x, y))
+        self.assertEqual(self.run_one("fma.rn.ftz.f32", "%a", "%b", "%c"), Add(Mul(x, y), z))
+        self.assertEqual(self.run_one("sqrt.approx.ftz.f32", "%a"), Fn("sqrt", x))
+        self.assertEqual(self.run_one("rsqrt.approx.ftz.f32", "%a"), Fn("recip", Fn("sqrt", x)))
+        self.assertEqual(self.run_one("div.approx.ftz.f32", "%a", "%b"), Mul(x, Fn("recip", y)))
+        self.assertEqual(self.run_one("cvt.rn.f16.f32", "%a"), x)
+        self.assertEqual(self.run_one("cvt.f32.bf16", "%a"), x)
+        self.assertEqual(self.run_one("mul.f32", "%a", ("f32", 0x3F000000)), Mul(x, Const(0.5)))
+        # a constant bit pattern moved through an integer register is the float it encodes
+        half_bits = {"%k": symbolic.I(ints.const(0x3F000000), 32)}
+        self.assertEqual(self.run_one("cvt.rn.bf16.f32", "%k", regs=half_bits), Const(0.5))
+        self.assertEqual(self.run_one("mul.f32", "%a", "%k", regs=half_bits), Mul(x, Const(0.5)))
+
+    def test_what_has_no_real_reading_refuses(self):
+        integer = symbolic.I(ints.const(3), 32)
+        for spelling, args, regs in (
+            ("ex2.approx.ftz.f32", ("%a",), None),            # no base-2 exponential in Lemma
+            ("lg2.approx.ftz.f32", ("%a",), None),
+            ("add.rz.f32", ("%a", "%b"), None),               # directed rounding
+            ("cvt.rz.f32.f32", ("%a",), None),
+            ("cvt.sat.f32.f32", ("%a",), None),               # a clamp, not the identity
+            ("cvt.rn.f32.s32", ("%a",), {"%a": integer}),     # integer to real
+            ("cvt.rn.f16.f32", ("%a",), {"%a": symbolic.I(ints.var("tx"), 32)}),  # computed integer bits
+            ("add.ftz.f32", ("%a", "%b"), {"%b": symbolic.I(ints.var("tx"), 32)}),   # a float bit trick
+            ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(0x7F800000), 32)}),  # infinity
+            ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(1), 64)}),           # wrong width
+            ("setp.gt.ftz.f32", ("%a", "%b"), None),
+            ("max.ftz.f32", ("%a", "%b"), None),
+        ):
+            with self.subTest(spelling=spelling), self.assertRaises((ints.Unknown, Refused)):
+                self.run_one(spelling, *args, regs=regs)
 
 
 if __name__ == "__main__":

@@ -10,9 +10,16 @@ from fractions import Fraction
 import numpy as np
 
 
-WIDTH = {"b16": 16, "s16": 16, "u16": 16, "bf16": 16, "b32": 32, "s32": 32, "u32": 32, "f32": 32,
-         "b64": 64, "s64": 64, "u64": 64, "pred": 1, "s8": 8, "u8": 8}
+WIDTH = {"b16": 16, "s16": 16, "u16": 16, "bf16": 16, "f16": 16, "b32": 32, "s32": 32, "u32": 32, "f32": 32,
+         "b64": 64, "s64": 64, "u64": 64, "f64": 64, "pred": 1, "s8": 8, "u8": 8}
 SIGNED = {"s8", "s16", "s32", "s64"}
+# Floating register types. Lowering keeps the type and every modifier (.rn, .ftz,
+# .approx) in the micro-op; each domain decides what they mean. The real-number domain
+# (symbolic.Terms) reads all of them as the same real operation, as Lemma's source
+# readers do. Bit-exact domains accept only the types listed in their `float_types`.
+FLOATS = ("f16", "bf16", "f32", "f64")
+# Comparisons that are also true when either operand is NaN (floats only).
+UNORDERED = {"equ": "eq", "neu": "ne", "ltu": "lt", "leu": "le", "gtu": "gt", "geu": "ge"}
 
 
 class Refused(Exception):
@@ -68,7 +75,16 @@ class Statement:
 
 
 class Bits:
-    """Concrete values: registers are unsigned bit patterns, floats are IEEE binary32."""
+    """Concrete values: registers are unsigned bit patterns, floats are IEEE binary32.
+
+    `.ftz` flushes subnormal operands and results to zero as the GPU does; `.approx`
+    functions are computed exactly (replay evidence compares with a tolerance, it is not
+    a bit-exact model of the hardware tables). Half and bfloat16 registers hold their
+    16-bit patterns. Their add, sub, mul, min, max, neg and abs are computed in binary32
+    and rounded once to nearest even: binary32 has 24 >= 2p + 2 bits for p = 11 and 8,
+    so that double rounding equals one correct rounding for these single operations."""
+
+    float_types = ("f32", "f16", "bf16")
 
     @staticmethod
     def wrap(v, w):
@@ -127,9 +143,27 @@ class Bits:
     def setp(self, cmp, ty, a, b):
         if ty == "f32":
             x, y = self.f(a), self.f(b)
+        elif ty in FLOATS:
+            raise Refused(f"{ty} comparison in the concrete runner")
         else:
+            if cmp in UNORDERED:
+                raise Refused(f"unordered comparison {cmp}.{ty}")
             x, y = self.num(a, ty), self.num(b, ty)
+        if cmp in UNORDERED:
+            if np.isnan(x) or np.isnan(y):
+                return 1
+            cmp = UNORDERED[cmp]
         return int({"eq": x == y, "ne": x != y, "lt": x < y, "le": x <= y, "gt": x > y, "ge": x >= y}[cmp])
+
+    def setp_flags(self, cmp, ty, a, b, flags):
+        if ty != "f32" or tuple(flags) != ("ftz",):
+            raise Refused(f"comparison modifiers {flags} on {ty}")
+        return self.setp(cmp, ty, self._flush(a), self._flush(b))
+
+    @classmethod
+    def _flush(cls, bits):
+        """.ftz: a subnormal binary32 value becomes a zero of the same sign."""
+        return bits & 0x80000000 if not bits & 0x7F800000 else bits
 
     def select(self, p, a, b):
         return a if p else b
@@ -139,9 +173,34 @@ class Bits:
             return 1 - a
         return {"and": a & b, "or": a | b, "xor": a ^ b}[name]
 
+    @staticmethod
+    def narrow(x, ty):
+        """binary32 value x rounded to nearest even in f16 or bf16: the 16-bit pattern."""
+        x = np.float32(x)
+        if ty == "f16":
+            return int(np.float16(x).view(np.uint16))
+        bits = int(x.view(np.uint32))
+        if np.isnan(x):
+            return (bits >> 16) | 0x40
+        return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) & 0xFFFF
+
+    @staticmethod
+    def widen(h, ty):
+        """The f16 or bf16 pattern h as a binary32 value (exact)."""
+        if ty == "f16":
+            return np.float32(np.uint16(h & 0xFFFF).view(np.float16))
+        return np.uint32((h & 0xFFFF) << 16).view(np.float32)
+
     def cvt(self, to, frm, a, mods=()):
-        if "bf16" in (to, frm):
-            raise Refused("bf16 conversion in the concrete runner")
+        if "f64" in (to, frm):
+            raise Refused("f64 conversion in the concrete runner")
+        narrow = {"f16", "bf16"}
+        if to in narrow or frm in narrow:
+            if to in narrow and frm == "f32" and tuple(mods) == ("rn",):
+                return self.narrow(self.f(a), to)
+            if to == "f32" and frm in narrow and not mods:
+                return self.bits(self.widen(a, frm))
+            raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the concrete runner")
         if to == "f32" and frm == "f32":
             x = self.f(a)
             return self.bits(np.clip(x, 0, 1)) if "sat" in mods else a
@@ -171,7 +230,16 @@ class Bits:
         else: up = frac > 0 and sign > 0
         return np.float32(sign * np.ldexp(np.float32(lo + up), e))
 
-    def fop(self, name, args, mods=()):
+    def fop(self, name, args, mods=(), ty="f32"):
+        if ty in ("f16", "bf16"):
+            if name not in ("add", "sub", "mul", "min", "max", "neg", "abs") or tuple(mods) not in ((), ("rn",)):
+                raise Refused(f"{name}.{'.'.join(mods)}.{ty} in the concrete runner")
+            wide = [self.bits(self.widen(a, ty)) for a in args]
+            return self.narrow(self.f(self.fop(name, wide, ("rn",))), ty)
+        if ty != "f32":
+            raise Refused(f"{ty} arithmetic in the concrete runner")
+        if "ftz" in mods:
+            args = [self._flush(a) for a in args]
         x = [self.f(a) for a in args]
         mode = next((m for m in mods if m in ("rn", "rz", "rm", "rp")), "rn")
         with np.errstate(all="ignore"):
@@ -188,7 +256,9 @@ class Bits:
             elif name == "min": r = np.fmin(x[0], x[1])
             elif name == "sqrt": r = np.sqrt(x[0])
             elif name == "rcp": r = np.float32(1) / x[0]
+            elif name == "rsqrt": r = np.float32(1) / np.sqrt(x[0])
             elif name == "ex2": r = np.exp2(x[0])
             elif name == "lg2": r = np.log2(x[0])
             else: raise Refused(f"float {name}")
-        return self.bits(r)
+        r = self.bits(r)
+        return self._flush(r) if "ftz" in mods else r

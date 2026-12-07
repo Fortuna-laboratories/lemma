@@ -106,8 +106,117 @@ def _sub_poly(p: Poly, m: dict, R) -> Poly:
     return out
 
 
+MAX_THREADS = 1 << 24
+MAX_BOXES = 64
+
+
+def _scalar(p, ty, value):
+    """A by-value integer parameter: its type holds the value, and it is a natural number
+    (the integer certificates are over the naturals)."""
+    if ty not in ("s32", "u32", "b32", "s64", "u64", "b64"):
+        raise Unknown(f"by-value parameter {p} of type {ty}")
+    w = int(ty[1:])
+    hi = (1 << (w - 1)) - 1 if ty.startswith("s") else (1 << w) - 1
+    if not 0 <= value <= hi:
+        raise Unknown(f"by-value parameter {p} = {value} outside [0, {hi}] for {ty}")
+    return value, w
+
+
+def _thread_grid(thread_vars):
+    n = int(np.prod([k for _, k in thread_vars])) if thread_vars else 1
+    if n > MAX_THREADS:
+        raise Unknown(f"{n} threads: too many to enumerate a thread-dependent condition")
+    axes = np.meshgrid(*[np.arange(k, dtype=np.int64) for _, k in thread_vars], indexing="ij")
+    return {v: a for (v, _), a in zip(thread_vars, axes)}
+
+
+def _eval_poly(p: Poly, env: dict, shape=()):
+    """The polynomial's exact value at every point of `env` (numpy int64; floor division
+    and remainder, which the atoms denote for the non-negative values they are made of)."""
+    def big(x):                                   # exact Python integer bound of |x|
+        return int(np.abs(x).max(initial=0))
+
+    out = np.zeros(shape, np.int64)
+    for mono, c in p.terms:
+        t = np.full(shape, c, np.int64)
+        for a in mono:
+            if a.kind == "var":
+                if a.name not in env:
+                    raise Unknown(f"{p} depends on {a.name}, which is not a thread or loop variable here")
+                x = env[a.name]
+            else:
+                x = _eval_poly(a.arg, env, shape)
+                if (x < 0).any():
+                    raise Unknown(f"{a} of a negative value")
+                x = x // a.c if a.kind == "div" else x % a.c
+            if big(t) * big(x) >= 1 << 62:          # no int64 product may wrap
+                raise Unknown(f"{p} is too large to enumerate")
+            t = t * x
+        if big(out) + big(t) >= 1 << 62:
+            raise Unknown(f"{p} is too large to enumerate")
+        out = out + t
+    return out
+
+
+def _taken(conds, env, shape):
+    """Which threads of the launch satisfy every condition of a path."""
+    mask = np.ones(shape, bool)
+    for p, taken in conds:
+        if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
+            raise Unknown(f"condition {p} is not a comparison of exact integers")
+        a, b = _eval_poly(p.a.p, env, shape), _eval_poly(p.b.p, env, shape)
+        r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[p.cmp]
+        mask &= (r != p.neg) == taken
+    return mask
+
+
+def _in_bounds_where(buf, e, size, env, mask, shape):
+    vals = _eval_poly(e, env, shape)[mask]
+    if vals.size and (vals.min() < 0 or vals.max() >= size):
+        raise Unknown(f"{buf}: element {e} is outside [0, {size}) for threads that take this path "
+                      f"(values [{vals.min()}, {vals.max()}])")
+
+
+def _boxes(mask):
+    """Disjoint boxes, as (lo, hi) per axis, whose union is exactly the true cells."""
+    if mask.ndim == 0:
+        return [()] if mask else []
+    out, i = [], 0
+    while i < mask.shape[0]:
+        j = i
+        while j + 1 < mask.shape[0] and np.array_equal(mask[j + 1], mask[i]):
+            j += 1
+        out.extend(((i, j),) + sub for sub in _boxes(mask[i]))
+        i = j + 1
+    return out
+
+
+def _boxes_of(mask, thread_vars):
+    """Each box as (variables, extents, substitution): a variable fixed in the box becomes
+    its number, a variable over lo..hi becomes v + lo with v in 0..hi - lo."""
+    boxes = _boxes(mask)
+    if len(boxes) > MAX_BOXES:
+        raise Unknown(f"the threads that take a path form {len(boxes)} boxes (more than {MAX_BOXES})")
+    out = []
+    for box in boxes:
+        vars_, shape_, sub = [], [], {}
+        for (v, _), (lo, hi) in zip(thread_vars, box):
+            if lo == hi:
+                sub[v] = const(lo)
+                continue
+            vars_.append(v)
+            shape_.append(hi - lo + 1)
+            if lo:
+                sub[v] = var(v) + const(lo)
+        out.append((tuple(vars_), tuple(shape_), sub))
+    return out
+
+
 def _holds(p: P, R: Ranges, env: dict):
     """Evaluate a comparison at concrete values of its variables."""
+    if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
+        raise Unknown(f"condition {p} is not a comparison of exact integers")
+
     def ev(x):
         q = _sub_poly(x.p, {k: const(v) for k, v in env.items()}, R)
         if q.const() is None:
@@ -116,6 +225,98 @@ def _holds(p: P, R: Ranges, env: dict):
     a, b = ev(p.a), ev(p.b)
     r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[p.cmp]
     return r != p.neg
+
+
+def _fresh(e, counter):
+    """`e` with every reduction variable renamed to a fresh name (`_r0`, `_r1`, ...), so a
+    substitution into it cannot capture."""
+    if isinstance(e, (core.Const, core.Read, core.Rand, core.Prev)):
+        return e
+    if isinstance(e, (core.Add, core.Mul)):
+        return type(e)(_fresh(e.a, counter), _fresh(e.b, counter))
+    if isinstance(e, core.Neg):
+        return core.Neg(_fresh(e.a, counter))
+    if isinstance(e, core.Fn):
+        return core.Fn(e.name, _fresh(e.a, counter))
+    if isinstance(e, core.Select):
+        return core.Select(e.i, e.j, _fresh(e.a, counter), _fresh(e.b, counter))
+    if isinstance(e, core.Reduction):
+        name = f"_r{next(counter)}"
+        body = core.subst(e.body, {e.var: IVar(name)})
+        return type(e)(name, e.size, _fresh(body, counter), _fresh(e.init, counter))
+    raise Unknown(f"cannot inline {type(e).__name__}")
+
+
+def inline(spec: Program, e, held, counter=None, depth=0):
+    """`e` with every read of a spec definition not in `held` replaced by that definition's
+    body at the indices read: an expression over the spec's inputs and `held` only."""
+    import itertools
+    counter = counter if counter is not None else itertools.count()
+    if depth > 256:
+        raise Unknown("definitions nest too deeply to inline")
+
+    def read(r):
+        d = spec.get(r.tensor)
+        if r.tensor in held or d is None:
+            return r
+        if isinstance(d.body, core.Scan):
+            # not inlined: the read stays, and a claim that needs it is refused by the gate
+            # (the tensor is not defined there), after the VC reports any earlier blocker
+            return r
+        body = core.subst(_fresh(d.body, counter), dict(zip(d.vars, r.idx)))
+        return inline(spec, body, held, counter, depth + 1)
+
+    return core.map_reads(e, read, lambda x: x)
+
+
+def stage_spec(spec: Program, outs, held) -> Program:
+    """The claim of one launch in an ordered sequence: each buffer it writes (`outs`, spec
+    definitions) as a function of the spec's inputs and the tensors earlier launches proved
+    and wrote (`held`), which it reads as inputs."""
+    inputs = list(spec.inputs)
+    names = {i.name for i in inputs}
+    for name in held:
+        if name not in names:
+            d = spec.get(name)
+            if d is None:
+                raise Unknown(f"{name} is neither a spec input nor a spec definition")
+            inputs.append(Input(name, d.shape))
+    defs = []
+    for out in outs:
+        d = spec.get(out)
+        if d is None:
+            raise Unknown(f"intermediate buffer {out} has no definition in the spec")
+        body = d.body if isinstance(d.body, core.Scan) else inline(spec, d.body, set(held))
+        defs.append(Def(out, d.vars, d.shape, body))
+    return Program(inputs, defs, list(outs))
+
+
+def verify_launches(spec: Program, launches, *, timeout=600):
+    """An ordered sequence of launches, each `(kernel, grid, block, names)`, against one
+    spec. Launch k is verified against `stage_spec`: it may read the spec's inputs and the
+    buffers launches before it wrote (each proved to hold its spec definition in full),
+    and must write each other buffer it is passed, exactly once per element. A buffer is
+    written by one launch only; every spec output must be written. By composition the
+    outputs then hold the spec's values."""
+    held = [i.name for i in spec.inputs]
+    reports = []
+    for kernel, grid, block, names in launches:
+        bufs = list(dict.fromkeys(b for b in names.values() if isinstance(b, str)))
+        outs = [b for b in bufs if b not in held]
+        if not outs:
+            raise Unknown(f"launch of {kernel.name} writes no buffer")
+        try:
+            stage = stage_spec(spec, outs, [h for h in held if h in bufs])
+            reports.append(verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout))
+        except Unknown as exc:
+            if len(launches) == 1:
+                raise
+            raise Unknown(f"launch {len(reports) + 1} of {len(launches)} ({kernel.name}): {exc}") from exc
+        held.extend(outs)
+    missing = [o for o in spec.outputs if o not in held]
+    if missing:
+        raise Unknown(f"no launch writes {', '.join(missing)}")
+    return reports
 
 
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600):
@@ -141,11 +342,17 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for axis in "xyz":
         ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
         ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
-    params, shapes = {}, {}
+    params, shapes, scalars = {}, {}, {}
     for p, ty in kernel.params:
         buf = names[p]
+        if isinstance(buf, bool):
+            raise Unknown(f"parameter {p} bound to {buf}")
         if isinstance(buf, int):
-            raise Unknown(f"by-value parameter {p} = {buf} requires a scalar VC binding")
+            # A by-value size: this launch's number, exactly as grid and block are.
+            scalars[p] = _scalar(p, ty, buf)
+            continue
+        if ty not in ("u64", "b64", "s64") or p in kernel.aggregates:
+            raise Unknown(f"buffer {buf} bound to parameter {p} of type {ty}")
         ranges["@" + buf] = (1 << 32, 1 << 44)
         params[p] = I(var("@" + buf), 64)
         shapes[buf] = spec.shape_of(buf)
@@ -156,6 +363,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ranges[lp.var] = (0, lp.trips - 1)
     R = Ranges(ranges)
     dom = literal.LitTerms(R)
+    for p, (value, w) in scalars.items():
+        params[p] = dom.iconst(value, w)          # with its certificate tree
     heads = {lp.head: lp for lp in loops}
     outputs = set(spec.outputs)
 
@@ -184,17 +393,32 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 continue
             if sub:
                 e = _sub_poly(e, sub, R)
-                val = F(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}))
+                val = F(ints.canonical(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}), R))
             sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}"))
 
     # entry ------------------------------------------------------------------------------
+    # The threads that take each path are computed exactly, over the whole launch. A path
+    # no thread takes is dropped; a path some threads take is split into boxes of threads
+    # whose union is exactly those threads, and its accesses and stores range over them.
+    grid_env = _thread_grid(thread_vars)
     pre = None
     for path in symbolic.explore(kernel, kernel.entry, {}, set(heads), mem):
-        for p, taken in path.conds:
-            if _holds(p, R, {}) != taken:
-                raise Unknown("a condition before the loop depends on the thread (not in this driver)")
-        for buf, e, size in path.bounds:
-            symbolic.in_bounds(R, buf, e, size)
+        mask = _taken(path.conds, grid_env, tshape)
+        if not mask.any():
+            continue
+        if mask.all():
+            for buf, e, size in path.bounds:
+                symbolic.in_bounds(R, buf, e, size)
+        else:
+            if path.end != "ret":
+                raise Unknown("a thread-dependent condition before a loop (not in this driver)")
+            for buf, e, size in path.bounds:
+                _in_bounds_where(buf, e, size, grid_env, mask, tshape)
+            for vars_, shape_, sub in _boxes_of(mask, thread_vars):
+                rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
+                                       path.conds, True))
+                store_events(path, vars_, shape_, sub=sub or None)
+            continue
         if path.end == "ret":
             store_events(path, tv, tshape)
             continue
@@ -403,6 +627,8 @@ def _one_writer(stores, size, R):
                 return False, f"element {e} is not linear in the thread and loop variables and their digits"
         for v in vars_:                                  # each variable: itself, or both its digits by one base
             ds = digits_of.get(v, [])
+            if not ds:
+                return False, f"element {e} does not use {v}: several threads store one element"
             if ds != [("all", None)] and sorted(ds) != [("div", ds[0][1]), ("mod", ds[0][1])]:
                 return False, f"element {e} does not number {v} one to one"
         if set(digits_of) != set(vars_):
@@ -454,17 +680,17 @@ def _enumerated(stores, size, R, why):
     each output element must be written exactly once. Exhaustive at this shape."""
     count = np.zeros(size, np.int64)
     for buf, e, vars_, shape_, site in stores:
-        grids = np.meshgrid(*[np.arange(n) for n in shape_], indexing="ij")
+        if int(np.prod(shape_)) > MAX_THREADS:
+            return False, f"{why}; {int(np.prod(shape_))} stores are too many to enumerate"
+        grids = np.meshgrid(*[np.arange(n, dtype=np.int64) for n in shape_], indexing="ij")
         env = dict(zip(vars_, grids))
-        vals = np.zeros(grids[0].shape if grids else (), np.int64)
-        for mono, c in e.terms:
-            t = np.full(vals.shape, c, np.int64)
-            for a in mono:
-                if a.kind != "var":
-                    return False, f"{why}; element {e} has a division (no enumeration here)"
-                t = t * env[a.name]
-            vals = vals + t
-        np.add.at(count, vals.reshape(-1), 1)
+        try:
+            vals = _eval_poly(e, env, grids[0].shape if grids else ()).reshape(-1)
+        except Unknown as exc:
+            return False, f"{why}; {exc}"
+        if vals.size and (vals.min() < 0 or vals.max() >= size):
+            return False, f"{why}; element {e} leaves [0, {size})"
+        np.add.at(count, vals, 1)
     if (count != 1).any():
         return False, f"{why}; enumerated: {int((count == 0).sum())} elements unwritten, {int((count > 1).sum())} written twice"
     return True, f"enumerated at this shape ({why})"

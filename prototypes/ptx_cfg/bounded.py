@@ -29,6 +29,9 @@ class Term:
 
 
 class Words(Bits):
+    # Bit-exact words: binary32 arithmetic only (narrow formats appear as named terms).
+    float_types = ("f32",)
+
     def __init__(self, proofs=None):
         self.proofs = proofs if proofs is not None else Replay()
         self.term = cache(lambda op, *args: Term(op, args))

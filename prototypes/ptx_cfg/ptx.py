@@ -77,7 +77,9 @@ _PRELUDE = re.compile(r"\s*(?:\.version\s+(?P<version>\d+\.\d+)\s+\.target\s+(?P
                       r"(?:\.extern\s+\.shared\s+\.align\s+(?P<align>\d+)\s+\.b8\s+(?P<extern>\w+)\[\];\s*)?"
                       r"(?:\.visible\s+)?")
 _PARAM = re.compile(r"\.param\s+\.(\w+)(?:\s+(\.ptr))?(?:\s+\.align\s+(\d+))?\s+(\w+)")
-_SHARED = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.b8\s+(\w+)\[(\d+)\]")
+_SHARED = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.b8\s+([\w$]+)\[(\d+)\]")
+# A scalar in shared memory: one element of a 32-bit type, read as a one-element array.
+_SHARED_SCALAR = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.(?:f32|b32|u32|s32)\s+([\w$]+)")
 _REG = re.compile(r"\.reg\s+\.(\w+)\s+(%\w+)(?:<(\d+)>)?")
 _INSTR = re.compile(r"(?:@(!?)(%\w+)\s+)?([a-z]\w*(?:\.\w+)*)\s*(.*)")
 
@@ -104,6 +106,8 @@ def _operand(s: str):
         return int(s)
     if re.fullmatch(r"0[fF][0-9a-fA-F]{8}", s):
         return ("f32", int(s[2:], 16))
+    if re.fullmatch(r"0[dD][0-9a-fA-F]{16}", s):
+        return ("f64", int(s[2:], 16))
     if re.fullmatch(r"[%$]?[\w.]+", s):
         return s
     raise Unreadable(f"operand {s}")
@@ -123,8 +127,65 @@ def read_instruction(stmt: str) -> Instr:
     return ins
 
 
-def read(text: str) -> Kernel:
+_ENTRY_START = re.compile(r"(?:\.visible\s+)?\.entry\b")
+
+
+def _entries(text: str):
+    """The module prelude and each `.entry` as its own text, split at brace depth zero.
+    Only whitespace and `.visible` may stand between entries."""
+    starts = [m.start() for m in _ENTRY_START.finditer(text)]
+    if not starts:
+        raise Unreadable("expected one supported .entry")
+    chunks, pos = [], starts[0]
+    prelude = text[:pos]
+    while pos < len(text):
+        m = _ENTRY_START.match(text, pos)
+        if not m:
+            raise Unreadable(f"unsupported module text {text[pos:pos + 40]!r}")
+        brace = text.find("{", m.end())
+        if brace < 0:
+            raise Unreadable("entry without a body")
+        depth, i = 0, brace
+        for i in range(brace, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            if depth == 0:
+                break
+        else:
+            raise Unreadable("unterminated entry")
+        chunks.append(text[m.end() - len(".entry"):i + 1])
+        pos = i + 1
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return prelude, chunks
+
+
+def read_module(text: str) -> dict[str, Kernel]:
+    """Every `.entry` of a module, by name, in text order. Each kernel is read exactly as
+    `read` reads a single-entry module, with the module's shared prelude."""
     text = re.sub(r"//[^\n]*", "", text)
+    prelude, chunks = _entries(text)
+    out = {}
+    for chunk in chunks:
+        kernel = _read_entry(prelude + ".visible " + chunk)
+        if kernel.name in out:
+            raise Unreadable(f"duplicate entry {kernel.name}")
+        out[kernel.name] = kernel
+    return out
+
+
+def read(text: str, entry: str | None = None) -> Kernel:
+    """One kernel. Without `entry` the module must have exactly one."""
+    kernels = read_module(text)
+    if entry is None:
+        if len(kernels) != 1:
+            raise Unreadable("expected one supported .entry")
+        return next(iter(kernels.values()))
+    if entry not in kernels:
+        raise Unreadable(f"no .entry {entry}")
+    return kernels[entry]
+
+
+def _read_entry(text: str) -> Kernel:
     entry = _ENTRY.search(text)
     if len(re.findall(r"\.entry\b", text)) != 1 or not entry:
         raise Unreadable("expected one supported .entry")
@@ -189,11 +250,13 @@ def read(text: str) -> Kernel:
             continue
         if stmt.startswith(".shared"):
             m = _SHARED.fullmatch(stmt)
-            if not m:
+            scalar = _SHARED_SCALAR.fullmatch(stmt)
+            if not (m or scalar):
                 raise Unreadable(stmt)
+            m = m or scalar
             if m[2] in kernel.shared or m[2] in kernel.extern_shared:
                 raise Unreadable(stmt)
-            kernel.shared[m[2]] = int(m[3])
+            kernel.shared[m[2]] = int(m[3]) if m is not scalar else 4
             kernel.shared_align[m[2]] = _alignment(m[1])
             continue
         ins = read_instruction(stmt)

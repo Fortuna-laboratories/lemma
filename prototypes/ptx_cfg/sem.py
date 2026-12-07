@@ -5,7 +5,7 @@ original instruction as site metadata for the existing per-launch checks.
 """
 from lower_ptx import lower
 from ptx import Vector
-from uop import Bits, Op, Refused, SIGNED, UOp, WIDTH
+from uop import Bits, FLOATS, Op, Refused, SIGNED, UOp, WIDTH
 
 
 SPECIAL = {"%tid.x", "%tid.y", "%tid.z", "%ntid.x", "%ntid.y", "%ntid.z",
@@ -18,7 +18,10 @@ def operand(a, regs, dom, ty):
             return regs[a]
         raise Refused(f"{a} read before it is written")
     if isinstance(a, tuple):
-        return dom.fconst(a[1]) if hasattr(dom, "fconst") else a[1]
+        kind, bits = a
+        if not hasattr(dom, "fconst"):
+            return bits
+        return dom.fconst(bits) if kind == "f32" else dom.fconst(bits, kind)
     if isinstance(a, int):
         return dom.iconst(a, WIDTH[ty]) if hasattr(dom, "iconst") else Bits.wrap(a, WIDTH[ty])
     raise Refused(f"operand {a}")
@@ -56,17 +59,25 @@ def _value(node, regs, dom, mem):
         frm, *rounding = node.arg
         return dom.cvt(ty, frm, read(src[0], frm), tuple(rounding))
     if op == Op.CMP:
-        frm, relation = node.arg
-        return dom.setp(relation, frm, read(src[0], frm), read(src[1], frm))
+        frm, relation, *flags = node.arg
+        a, b = read(src[0], frm), read(src[1], frm)
+        if flags:
+            if not hasattr(dom, "setp_flags"):
+                raise Refused(f"{'.'.join(flags)} comparison in {type(dom).__name__}")
+            return dom.setp_flags(relation, frm, a, b, tuple(flags))
+        return dom.setp(relation, frm, a, b)
     if op == Op.WHERE:
         return dom.select(read(src[0], "pred"), read(src[1], ty), read(src[2], ty))
     if ty == "pred":
         return dom.pred(op.value, *(read(v, ty) for v in src))
     args = [read(v, "u32" if i == 1 and op in (Op.SHL, Op.SHR) else ty) for i, v in enumerate(src)]
-    if ty == "f32":
-        if op == Op.UNARY:
-            return dom.fop(node.arg[0], args, node.arg[1:])
-        return dom.fop(op.value, args, node.arg)
+    if ty in FLOATS:
+        name, mods = (node.arg[0], node.arg[1:]) if op == Op.UNARY else (op.value, node.arg)
+        if ty == "f32":
+            return dom.fop(name, args, mods)
+        if ty not in getattr(dom, "float_types", ()):
+            raise Refused(f"{ty} arithmetic in {type(dom).__name__}")
+        return dom.fop(name, args, mods, ty)
     return dom.iop(op.value, ty, args)
 
 

@@ -2,7 +2,7 @@
 from functools import lru_cache
 
 from ptx import Mem, Vector
-from uop import Op, Refused, Statement, UOp, WIDTH
+from uop import FLOATS, Op, Refused, Statement, UOp, UNORDERED, WIDTH
 
 _INTS = {f"{sign}{w}" for sign in "us" for w in (16, 32, 64)}
 _BITS = {"b16", "b32", "b64"}
@@ -19,13 +19,30 @@ _COMPARE = {("eq",), ("ne",), ("lt",), ("le",), ("gt",), ("ge",)}
 _ORDINARY = {()}
 _ARITH = _ORDINARY | _ROUND
 _APPROX = _ORDINARY | {("approx",)}
+# Exact modifier spellings, in PTX order. `.ftz` (flush subnormals) and `.approx`
+# (the hardware approximation) are kept in the micro-op: the real-number domain reads
+# them as the plain real operation, bit-exact domains must model or refuse them.
+_FTZ = {("ftz",)}
+_APPROX_FTZ = {("approx", "ftz")}
 _FLOAT_MODES = {
-    **dict.fromkeys(("add", "sub", "mul", "mad"), _ARITH),
-    **dict.fromkeys(("abs", "neg", "min", "max"), _ORDINARY),
-    **dict.fromkeys(("sqrt", "rcp", "div"), _ARITH | _APPROX),
-    **dict.fromkeys(("ex2", "lg2"), _APPROX),
-    "fma": _ROUND,
+    **dict.fromkeys(("add", "sub", "mul"), _ARITH | _FTZ),
+    "mad": _ARITH,
+    **dict.fromkeys(("abs", "neg", "min", "max"), _ORDINARY | _FTZ),
+    **dict.fromkeys(("sqrt", "rcp", "div"), _ARITH | _APPROX | _APPROX_FTZ),
+    "rsqrt": {("approx",)} | _APPROX_FTZ,
+    **dict.fromkeys(("ex2", "lg2"), _APPROX | _APPROX_FTZ),
+    "fma": _ROUND | {("rn", "ftz")},
 }
+# Half, bfloat16 and double arithmetic: the same operations over the reals. No .ftz or
+# .approx forms; division exists for f64 only.
+_OTHER_FLOAT_MODES = {
+    **dict.fromkeys(("add", "sub", "mul"), _ORDINARY | {("rn",)}),
+    **dict.fromkeys(("abs", "neg", "min", "max"), _ORDINARY),
+    "fma": {("rn",)},
+}
+_FLOAT_MODES_BY_TYPE = {"f32": _FLOAT_MODES, "f16": _OTHER_FLOAT_MODES, "bf16": _OTHER_FLOAT_MODES,
+                        "f64": {**_OTHER_FLOAT_MODES, "div": {("rn",)}}}
+_UNARY = ("abs", "neg", "sqrt", "rcp", "rsqrt", "ex2", "lg2")
 _PRIMITIVES = {
     "bar.sync": (Op.BARRIER, 1),
     "cp.async.cg.shared.global": (Op.ASYNC_COPY, 4),
@@ -106,13 +123,16 @@ def _expression(ins):
     if name == "cvt" and len(src) == 1 and mods:
         to, rounding = mods[-1], mods[:-1]
         if (to in WIDTH and ty in WIDTH and (not rounding or
-                (rounding in _ROUND and to in ("bf16", "f32")) or
+                (rounding in _ROUND and to in FLOATS) or
                 (rounding == ("sat",) and to == ty == "f32"))):
             return UOp(Op.CAST, to, src, (ty, *rounding))
     if ins.op == ("cvt", "rn", "bf16x2", "f32") and len(src) == 2:
         halves = tuple(UOp(Op.CAST, "bf16", (v,), ("f32", "rn")) for v in reversed(src))
         return UOp(Op.BITCAST, "b32", halves, ("pack",))
-    if name == "setp" and len(src) == 2 and ty in WIDTH and mods in _COMPARE:
+    if name == "setp" and len(src) == 2 and ty == "f32" and mods and (
+            ((mods[0],) in _COMPARE or mods[0] in UNORDERED) and mods[1:] in ((), ("ftz",))):
+        return UOp(Op.CMP, "pred", src, (ty, *mods))
+    if name == "setp" and len(src) == 2 and ty in WIDTH and ty not in FLOATS and mods in _COMPARE:
         return UOp(Op.CMP, "pred", src, (ty, mods[0]))
     if name == "selp" and len(src) == 3 and ty in WIDTH and not mods:
         return UOp(Op.WHERE, ty, (src[2], src[0], src[1]))
@@ -126,11 +146,11 @@ def _expression(ins):
         return UOp(Op.SUB, ty, (0, src[0]))
     if ty in _ALU_TYPES.get(name, ()) and not mods and len(src) == 2:
         return UOp(_BINARY[name], ty, src)
-    if ty == "f32" and mods in _FLOAT_MODES.get(name, ()):
+    if mods in _FLOAT_MODES_BY_TYPE.get(ty, {}).get(name, ()):
         if name in _BINARY and len(src) == 2:
             return UOp(_BINARY[name], ty, src, mods)
         if name in ("fma", "mad") and len(src) == 3:
             return UOp(Op.FMA, ty, src, mods)
-        if name in ("abs", "neg", "sqrt", "rcp", "ex2", "lg2") and len(src) == 1:
+        if name in _UNARY and len(src) == 1:
             return UOp(Op.UNARY, ty, src, (name, *mods))
     raise Refused(f"unsupported instruction {ins}")

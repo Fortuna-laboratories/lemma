@@ -42,14 +42,51 @@ def _f32(bits):
 
 
 class Terms:
+    """Integers exactly, floats over the reals (dtype-blind, as Lemma's source readers).
+
+    Every floating type is read as the reals: f16, bf16, f32 and f64 arithmetic, the
+    `.rn` rounding, `.ftz` subnormal flushing and the `.approx` hardware approximations
+    all denote the exact real operation, and a float-to-float conversion is the
+    identity. What has no real reading refuses: directed rounding (a bit-trick signal),
+    rounding to an integer, saturation, comparisons, and base-2 exp/log (Lemma has no
+    exp2, and 2^x = exp(x ln 2) needs ln 2, which no binary constant is)."""
+
+    float_types = sem.FLOATS
+
     def __init__(self, R: Ranges):
         self.R = R
 
     def iconst(self, v, w):
         return I(const(v), w)
 
-    def fconst(self, bits):
-        return F(Const(_f32(bits)))
+    def as_float(self, x, ty):
+        """A float operand. An integer register may stand there only when it holds a
+        constant bit pattern (`mov.b32 %r, 1056964608` before a conversion): then it is the
+        finite value those bits encode. A computed integer read as a float is a bit trick."""
+        if isinstance(x, F):
+            return x
+        c = x.p.const() if isinstance(x, I) else None
+        w = sem.WIDTH.get(ty)
+        if c is None or w is None or x.w != w or not 0 <= c < 1 << w:
+            raise Unknown(f"{ty} operand that is the bits of a computed integer (a float bit trick)")
+        if ty == "f32":
+            v = np.uint32(c).view(np.float32)
+        elif ty == "f16":
+            v = np.uint16(c).view(np.float16)
+        elif ty == "bf16":
+            v = np.uint32(c << 16).view(np.float32)
+        else:
+            v = np.uint64(c).view(np.float64)
+        if not np.isfinite(v):
+            raise Unknown(f"{ty} constant {c:#x} is not a finite real")
+        return F(Const(float(v)))
+
+    def fconst(self, bits, kind="f32"):
+        if kind == "f32":
+            return F(Const(_f32(bits)))
+        if kind == "f64":
+            return F(Const(float(np.uint64(bits).view(np.float64))))
+        raise Unknown(f"{kind} immediate")
 
     def _fit(self, p, ty, w):
         lo, hi = self.R.of(p)
@@ -117,9 +154,14 @@ class Terms:
             raise Unknown(f"{name}.{ty}")
         return I(self._fit(r, ty, w), w)
 
+    def setp_flags(self, cmp, ty, a, b, flags):
+        return self.setp(cmp, ty, a, b)
+
     def setp(self, cmp, ty, a, b):
-        if ty == "f32":
+        if ty in sem.FLOATS:
             raise Unknown("a float comparison")
+        if cmp not in ("eq", "ne", "lt", "le", "gt", "ge") or not all(isinstance(x, I) for x in (a, b)):
+            raise Unknown(f"setp.{cmp}.{ty} of a value that is not an exact integer")
         w = sem.WIDTH[ty]
         signed = (-(1 << (w - 1)), (1 << (w - 1)) - 1)
         unsigned = (0, (1 << w) - 1)
@@ -138,18 +180,31 @@ class Terms:
         raise Unknown(f"{name}.pred")
 
     def cvt(self, to, frm, a, mods=()):
-        if {to, frm} & {"f32", "bf16"}:
+        if to in sem.FLOATS and frm in sem.FLOATS:
+            # the same real in another format; only round-to-nearest or a widening
+            if tuple(mods) not in ((), ("rn",)):
+                raise Unknown(f"cvt.{'.'.join((*mods, to, frm))}")
+            return self.as_float(a, frm)
+        if to in sem.FLOATS or frm in sem.FLOATS:
             raise Unknown(f"cvt.{to}.{frm}")
+        if not isinstance(a, I):
+            raise Unknown(f"cvt.{to}.{frm} of a value that is not an exact integer")
         p = self._fit(a.p, frm, sem.WIDTH[frm])
         return I(self._fit(p, to, sem.WIDTH[to]), sem.WIDTH[to])
 
-    def fop(self, name, args, mods=()):
-        if any(not isinstance(x, F) for x in args):
-            raise Unknown(f"{name}.f32 on the bits of an integer (a float bit trick)")
-        if any(m in ("approx",) for m in mods) or name in ("ex2", "lg2", "rcp"):
-            raise Unknown(f"{name}.{'.'.join(mods)}: approximate instruction")
+    def fop(self, name, args, mods=(), ty="f32"):
+        if not all(isinstance(x, (F, I)) for x in args):
+            raise Unknown(f"{name}.{ty} on a predicate")
+        try:
+            args = [self.as_float(x, ty) for x in args]
+        except Unknown as exc:
+            raise Unknown(f"{name}.{ty} on the bits of an integer (a float bit trick): {exc}") from exc
         if any(m in ("rm", "rp", "rz") for m in mods):
             raise Unknown(f"{name} with directed rounding")
+        if not set(mods) <= {"rn", "ftz", "approx"}:
+            raise Unknown(f"{name}.{'.'.join(mods)}.{ty}")
+        if name in ("ex2", "lg2"):
+            raise Unknown(f"{name}.{ty}: no exact real reading (Lemma has no base-2 exp or log)")
         e = [x.e for x in args]
         if name == "add": return F(Add(e[0], e[1]))
         if name == "sub": return F(Add(e[0], Neg(e[1])))
@@ -158,8 +213,10 @@ class Terms:
         if name == "neg": return F(Neg(e[0]))
         if name == "div": return F(Mul(e[0], Fn("recip", e[1])))
         if name == "sqrt": return F(Fn("sqrt", e[0]))
-        if name == "max": raise Unknown("max.f32 (a Max needs the reduction form)")
-        raise Unknown(f"{name}.f32")
+        if name == "rcp": return F(Fn("recip", e[0]))
+        if name == "rsqrt": return F(Fn("recip", Fn("sqrt", e[0])))
+        if name == "max": raise Unknown(f"max.{ty} (a Max needs the reduction form)")
+        raise Unknown(f"{name}.{ty}")
 
 
 def divides(c, p):
@@ -214,6 +271,15 @@ class _Mem:
     def param(self, name):
         return self.params[name]
 
+    def param_load(self, addr, nbytes):
+        """`ld.param`: a whole parameter, read at its declared width."""
+        types = dict(self.k.params)
+        if addr.offset or addr.base not in types or addr.base not in self.params:
+            raise Unknown(f"parameter access {addr}")
+        if types[addr.base] not in sem.WIDTH or sem.WIDTH[types[addr.base]] != 8 * nbytes:
+            raise Unknown(f"{addr.base} ({types[addr.base]}) read as {nbytes} bytes")
+        return self.params[addr.base]
+
     def cvta(self, op, a):
         return a
 
@@ -235,6 +301,8 @@ class _Mem:
             self.bounds.append((buf, e, size))      # checked once the path's conditions are known
         else:
             in_bounds(self.R, buf, e, size)
+        if not shape:                               # a 0-d tensor: its one element, e = 0
+            return ()
         idx = []
         for d in reversed(shape[1:]):
             idx.append(ints.mod(e, d, self.R))

@@ -73,6 +73,8 @@ class LitTerms(symbolic.Terms):
 
     def cvt(self, to, frm, a, mods=()):
         out = super().cvt(to, frm, a, mods)
+        if not isinstance(out, I):          # a float conversion: a real, no integer tree
+            return out
         t = tree(a)
         if frm in sem.SIGNED and sem.WIDTH[to] > sem.WIDTH[frm]:
             t = ("sext", t)
