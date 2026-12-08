@@ -19,8 +19,9 @@ class Pending:
     32). Only the shapes in LitTerms consume one. It is not an `I`, so every other consumer
     (comparisons, floats, stores) refuses it, and its `p` raises."""
 
-    def __init__(self, kind, w, word=None, a=None):
+    def __init__(self, kind, w, word=None, a=None, t=None):
         self.kind, self.w, self.word, self.a = kind, w, word, a      # a: the dividend, an I
+        self.t = t                   # negmul: the tree of the product q m (m the word)
 
     @property
     def p(self):
@@ -93,6 +94,10 @@ class LitTerms(symbolic.Terms):
 
     def iconst(self, v, w):
         if v < 0:
+            if w == 1 and v == -1:
+                # `mov.pred %p, -1`: nvcc's true, the 1-bit word of -1 (Bits.wrap reads it so).
+                # A predicate, not an integer certificate: trusted, as the 0 and 1 it stands for
+                return I(super().iconst(1, w).p, w, ("c", 1))
             if w != 32 or v < -T31:          # a 32-bit word: a mask or a mul.hi.s32 multiplier
                 raise symbolic.Unknown(NEGATIVE)
             return Pending("imm", w, v + WORD)
@@ -128,7 +133,40 @@ class LitTerms(symbolic.Terms):
                 if 0 <= lo and hi < T31:       # a & -2^k on a non-negative int: its multiple of 2^k
                     p = ints.div(x.p, 1 << low, self.R) * ints.const(1 << low)
                     return self._keep(I(self._fit(p, ty, 32), 32, ("and", tree(x), m.word)))
+        if name_ in ("add", "mul") and ty in ("s32", "u32", "b32") and n == 2:
+            out = self._negative_word(name_, ty, args)
+            if out is not None:
+                return out
         raise symbolic.Unknown(NEGATIVE)
+
+    def _negative_word(self, name_, ty, args):
+        """`mul.lo q, -k` (kept, a Pending, for the add after it: lower_ptx splits mad so)
+        and `add x, -k` or `add x, q (-k)`: x plus the word m = 2^32 - k (times q), which
+        in 32 bits is x - k q wherever that is a natural number in the type's range. Kept
+        as the non-negative polynomial ints.split_negative makes of it (codex mnist_mlp's
+        `3584 c + j - 3456 c` is 128 c + j, fa1330's `4 i - 23 (i // 6)` is
+        `i // 6 + 4 (i % 6)`); bitproof proves the tree equal to it (f_aneg or f_mneg,
+        then f_sub). None for another shape."""
+        i = 0 if isinstance(args[0], Pending) else 1
+        m, x = args[i], args[1 - i]
+        if not isinstance(x, I):
+            return None
+        if name_ == "mul":
+            if m.kind != "imm":
+                return None
+            t = ("wrap", ("mul", ("c", m.word), tree(x)) if i == 0 else ("mul", tree(x), ("c", m.word)))
+            return Pending("negmul", 32, m.word, x, t)
+        if m.kind == "imm":
+            q, tm = ints.const(1), ("c", m.word)
+        elif m.kind == "negmul":
+            q, tm = m.a.p, m.t
+        else:
+            return None
+        t = ("wrap", ("add", tm, tree(x)) if i == 0 else ("add", tree(x), tm))
+        p = ints.split_negative(x.p - q * ints.const(WORD - m.word), self.R)
+        if p is None or self.R.of(p)[0] < 0:
+            return None
+        return self._keep(I(self._fit(p, ty, 32), 32, t))
 
     def _high(self, a, m, t):
         """The high word (a m) // 2^32, which is a // d where Magic.bend's premises hold
@@ -159,6 +197,14 @@ class LitTerms(symbolic.Terms):
             if rem is not None:
                 w = sem.WIDTH[ty]
                 return self._keep(I(self._fit(rem, ty, w), w, ("sub", tree(args[0]), tree(args[1]))))
+            if all(isinstance(x, I) for x in args) and any(c < 0 for _, c in (args[0].p - args[1].p).terms):
+                # x - y with a negative quotient term, a natural number: the add-back of
+                # nvcc's unsigned magic division (`tx - tx // 7` is 6 (tx // 7) + tx % 7);
+                # bitproof._difference proves the tree equal to the same polynomial
+                p = ints.split_negative(args[0].p - args[1].p, self.R)
+                if p is not None and self.R.of(p)[0] >= 0:
+                    w = sem.WIDTH[ty]
+                    return self._keep(I(self._fit(p, ty, w), w, ("sub", tree(args[0]), tree(args[1]))))
         out = super().iop(name_, ty, args, mods)
         if name_ == "or" and isinstance(out, symbolic.IOr) and all(isinstance(x, I) for x in args):
             r = self._inserted(*(x.p for x in args))

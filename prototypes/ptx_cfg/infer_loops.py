@@ -13,13 +13,27 @@ How a loop is read, for one launch (every size is a number here):
      integer registers as polynomials in the thread variables, every float register the
      loop carries as an opaque placeholder. Each trip must be taken by every thread of
      the launch, or by none. The trip on which the loop leaves gives the trip count T.
+     A loop still going round after FAST_PREFIX trips is not run one trip at a time:
+     its integer registers, linear over those trips, give the registers at any trip k
+     directly. T is solved from one trip read at a symbolic k: the first k at which
+     the way out is taken, decided over k as `vc.verify` decides iterations
+     (`threads.decompose`; `!=`, `<`, ... alike). Where that is undecided, T is searched
+     for by reading single trips k (doubling k, then bisecting; not for `!=`). The
+     trips then read are the prefix, one in the middle and the last two, each checked
+     to give the integer registers predicted for the next. Where that fails, or the
+     terms do not fit over those trips, the loop is run one trip at a time again, up to
+     MAX_TRIPS. `vc.verify` checks entry, step and exit as for any proposal.
   3. Every integer register the loop changes must be linear in the trip m:
      v_k = v_0 + k (v_1 - v_0) at every trip seen. That is the integer invariant.
   4. A float register adds the same number of terms on every trip (an `Add` tree with
-     the placeholder as one leaf), or takes the maximum with them (`max.f32`). The terms
-     of all trips are fitted to one body f(j) (`fold_sums.fit`) and checked against it,
-     and the invariant is `init + sum[j: U m](f(j))` or `max[j: U m](f(j), init)`. The
-     maximum is proposed but Bend does not derive its entry or step claims yet (a
+     the placeholder as one leaf, 0.0 dropped), or takes the maximum with them
+     (`max.f32`). The terms of the prefix are fitted to one body f(j) (`fold_sums.fit`:
+     index constants affine in j, or digits of it such as j // 28 and j % 28), and each
+     trip k read must add exactly the instances U k .. U k + U - 1 of it, U the terms
+     per trip. Terms whose index chains differ only in form (`tx` and `tx + 1 + 1`) are
+     fitted again in one normal form (`fold_sums.norm_index`) when they do not fit as
+     they are. The invariant is `init + sum[j: U m](f(j))` or `max[j: U m](f(j), init)`.
+     The maximum is proposed but Bend does not derive its entry or step claims yet (a
      false negative pinned in test_loop_infer.py).
   5. Shared memory a loop stores in one phase and loads in the next gets, as its phase
      invariant, the value the one storing thread stored: the thread is solved from the
@@ -51,7 +65,9 @@ import vc
 from ints import Poly, Ranges, Unknown, const, var
 from symbolic import F, I
 
-MAX_TRIPS = 4096          # trips simulated one at a time to find T
+MAX_TRIPS = 4096          # trips simulated one at a time to find T, when T is not solved
+FAST_PREFIX = 64          # trips simulated one at a time before T is solved from them
+MAX_FAST_TRIPS = 1 << 31  # the largest T searched for
 MAX_SECONDS = 60          # per loop
 _PLACE = "\0carried "      # a placeholder tensor: the value a float register held on entry to the trip
 
@@ -221,7 +237,7 @@ def _sum_terms(e, r):
     """`e` as the placeholder of r plus terms that do not mention any placeholder."""
     leaves = fold_sums.leaves(e)
     mine = [x for x in leaves if isinstance(x, Read) and x.tensor == _PLACE + r]
-    rest = [x for x in leaves if not (isinstance(x, Read) and x.tensor == _PLACE + r)]
+    rest = [x for x in leaves if not (isinstance(x, Read) and x.tensor == _PLACE + r) and x != Const(0.0)]
     if len(mine) != 1 or any(_placeholders(x) for x in rest):
         return None
     return rest
@@ -290,30 +306,178 @@ def _reachable(kernel, start, stop=()):
     return seen
 
 
-def _simulate(L, head, post, pre, carried_f, cuts, shared_at=None, trips_known=None, ctx=()):
+def _simulate(L, head, post, pre, carried_f, cuts, shared_at=None, ks=None, ctx=(), fast=None):
     """Run the loop one trip at a time from `pre`. Returns T, the registers on reaching
-    the head at trips 0 .. T - 1, and each trip's path (the last one leaves). Shared
-    loads read `shared_at(k)` on trip k, or an opaque value when it is None."""
+    the head at the trips read, each such trip's path (the last one leaves), and the trip
+    numbers read: 0 .. T - 1, or (T solved, see `_fast`) a prefix 0 .. K - 1 and a few
+    later trips. Shared loads read `shared_at(k)` on trip k, or an opaque value when it
+    is None. `ks`: read exactly these trips (the numbers an earlier call returned; T is
+    then ks[-1] + 1 if the last one leaves, else None). `fast`: (the integer registers
+    carried, the registers the loop writes), which allows T to be solved for."""
     t0 = time.time()
     regs = dict(pre)
     for r in carried_f:
         regs[r] = _place(r)
     states, trips = [], []
-    for k in range(MAX_TRIPS if trips_known is None else trips_known):
+    prefix = MAX_TRIPS if ks is None else _prefix(ks)
+    k = 0
+    while k < prefix:
         if time.time() - t0 > MAX_SECONDS:
             raise NoProposal(f"loop at {head}: more than {MAX_SECONDS} s to simulate")
+        if ks is None and fast is not None and k == FAST_PREFIX:
+            got = _fast(L, head, post, pre, carried_f, cuts, shared_at, ctx, states, regs, fast, t0)
+            if got is not None:
+                return got[0], states + got[1], trips + got[2], list(range(k)) + got[3]
         states.append(regs)
         inv = shared_at(k) if shared_at else None
         path = _taken_path(L, _explore(L, head, regs, cuts, inv), ctx)
         trips.append(path)
         if path.end == post:
-            return k + 1, states, trips
+            return k + 1, states, trips, list(range(k + 1))
         if path.end != head:
             raise NoProposal(f"loop at {head}: a trip ends at {path.end}")
         regs = dict(path.regs)
         for r in carried_f:
             regs[r] = _place(r)
-    raise NoProposal(f"loop at {head}: more than {MAX_TRIPS} trips")
+        k += 1
+    if ks is None:
+        raise NoProposal(f"loop at {head}: more than {MAX_TRIPS} trips")
+    if prefix == len(ks):
+        return None, states, trips, list(ks)
+    at = _extrapolate(pre, carried_f, states, fast)
+    if at is None:
+        raise NoProposal(f"loop at {head}: the integer registers are not linear over the first trips")
+    for k in ks[prefix:]:
+        regs = at(k)
+        path = _taken_path(L, _explore(L, head, regs, cuts, shared_at(k) if shared_at else None), ctx)
+        states.append(regs)
+        trips.append(path)
+    T = ks[-1] + 1 if trips[-1].end == post else None
+    return T, states, trips, list(ks)
+
+
+def _prefix(ks):
+    """How many trip numbers lead `ks` as 0, 1, 2, ..."""
+    return next((i for i, k in enumerate(ks) if k != i), len(ks))
+
+
+def _lines(states, ints_c):
+    """Each carried integer register as (v_0, v_1 - v_0) over `states` (trips 0, 1, ...),
+    or None if one is not linear over them."""
+    lines = {}
+    for r in ints_c:
+        vals = [s[r].p for s in states]
+        if _linear(vals, var("\0k")) is None:
+            return None
+        lines[r] = (vals[0], vals[1] - vals[0])
+    return lines
+
+
+def _extrapolate(pre, carried_f, states, fast):
+    """The registers on reaching the head at trip k, as `vc.verify` builds them from an
+    invariant: each integer register carried at v_0 + k (v_1 - v_0), fitted to `states`
+    (trips 0, 1, ...), each float carried a placeholder, any other register the loop
+    writes left out, the rest as on entry. None if a carried integer is not linear."""
+    if fast is None or len(states) < 2:
+        return None
+    ints_c, changed = fast
+    lines = _lines(states, ints_c)
+    if lines is None:
+        return None
+    base = {r: v for r, v in pre.items() if r not in changed}
+
+    def at(k):
+        """At trip k: a number, or a polynomial (a symbolic trip)."""
+        regs = dict(base)
+        for r, (v0, d) in lines.items():
+            regs[r] = I(v0 + d * (const(k) if isinstance(k, int) else k), pre[r].w)
+        for r in carried_f:
+            regs[r] = _place(r)
+        return regs
+    return at
+
+
+_TRIP = "\0trip"           # the trip, symbolic, while T is solved for
+
+
+def _solve(L, head, post, at, cuts, K):
+    """T from one trip read at a symbolic trip k in [0, N) (N growing up to MAX_FAST_TRIPS):
+    the first k >= K at which the path that leaves is taken, decided over k as `vc.verify`
+    decides a loop's iterations (`threads.decompose`). Its conditions must not depend on
+    the thread. None when that cannot be decided (the caller then searches)."""
+    saved = dict(L.loop_ranges)
+    try:
+        for N in (1 << 12, 1 << 16, 1 << 20, 1 << 24, MAX_FAST_TRIPS):
+            if N <= K:
+                continue
+            L.with_loops({**saved, _TRIP: (0, N - 1)})
+            first = []
+            for p in _explore(L, head, at(var(_TRIP)), cuts):
+                if p.end != post:
+                    continue
+                if not p.conds:
+                    return None
+                threads.check_vars(p.conds, {_TRIP}, "the trip")
+                first += [max(lo, K) for (lo, hi), in threads.decompose(p.conds, [(_TRIP, N)], L.R) if hi >= K]
+            if first:
+                return min(first) + 1
+    except (Unknown, NoProposal, uop.Refused):
+        return None
+    finally:
+        L.with_loops(saved)
+    return None
+
+
+def _fast(L, head, post, pre, carried_f, cuts, shared_at, ctx, states, nxt, fast, t0):
+    """T for a loop still going round after the trips in `states` (`nxt` the registers
+    the last of them left), without running the trips between: the registers at trip k
+    from the linear integer registers (`_extrapolate`), and the trip it leaves on solved
+    for (`_solve`) or else searched for by reading single trips (doubling, then
+    bisecting). Returns T, and the trips read
+    after the prefix (one in the middle and the last two): their registers, paths and
+    numbers; or None (run it one trip at a time instead). Each trip read is checked to
+    give the integer registers predicted for the next. The search takes the loop to go
+    round until it leaves; `vc.verify` checks that it does."""
+    ints_c, _ = fast
+    at = _extrapolate(pre, carried_f, states, fast)
+    K = len(states)
+    if at is None or any(nxt[r].p != at(K)[r].p for r in ints_c):
+        return None
+
+    def trip(k):
+        if time.time() - t0 > MAX_SECONDS:
+            raise NoProposal(f"loop at {head}: more than {MAX_SECONDS} s to simulate")
+        path = _taken_path(L, _explore(L, head, at(k), cuts, shared_at(k) if shared_at else None), ctx)
+        if path.end not in (head, post):
+            raise NoProposal(f"loop at {head}: a trip ends at {path.end}")
+        return path
+
+    try:
+        T = _solve(L, head, post, at, cuts, K)
+        if T is None:                     # search: trip lo goes round; is hi the last trip?
+            lo, hi = K - 1, K
+            while trip(hi).end == head:
+                lo, hi = hi, 2 * hi
+                if hi >= MAX_FAST_TRIPS:
+                    return None
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if trip(mid).end == head:
+                    lo = mid
+                else:
+                    hi = mid
+            T = hi + 1
+        tail = sorted({k for k in (T // 2, T - 2, T - 1) if k >= K})
+        paths = [trip(k) for k in tail]
+    except (NoProposal, Unknown):
+        return None
+    for k, path in zip(tail, paths):
+        if k == T - 1:
+            if path.end != post:
+                return None
+        elif path.end != head or any(path.regs[r].p != at(k + 1)[r].p for r in ints_c):
+            return None
+    return T, [at(k) for k in tail], paths, tail
 
 
 def _shared_invariants(L, head, post, regs, cuts, mvar):
@@ -360,51 +524,93 @@ def _at_trip(L, shared, mvar, k):
     return vc.phase_contents(at, {v for v in L.tv if v.startswith("b")})
 
 
-def _linear(values: list[Poly], m: Poly) -> Poly | None:
+def _linear(values: list[Poly], m: Poly, ks=None) -> Poly | None:
+    """v_0 + k (v_1 - v_0) at each trip k read (`ks`, a prefix from 0; default 0, 1, ...)."""
+    ks = range(len(values)) if ks is None else ks
     v0 = values[0]
     d = values[1] - v0 if len(values) > 1 else const(0)
-    for k, v in enumerate(values):
+    for k, v in zip(ks, values):
         if v != v0 + d * const(k):
             return None
     return v0 + d * m
 
 
-def _fit_reduction(kind, terms_per_trip, j):
-    """The body f(j) whose instances U k + u are the trips' terms, U the terms per trip."""
+def _norms():
+    """The forms terms are compared in: closed as they are; then also with their index
+    chains in one normal form (`fold_sums.norm_index`)."""
+    return (fold_sums.close, lambda t: fold_sums.norm_index(fold_sums.close(t)))
+
+
+def _strip0(e):
+    """`e` with each `x + 0` in an index written `x`."""
+    def f(x):
+        if isinstance(x, IBin):
+            a, b = f(x.a), f(x.b)
+            if x.op == "+" and b == IConst(0):
+                return a
+            return IBin(x.op, a, b)
+        return x
+    return core.map_index(e, f)
+
+
+def _adds(body, j, start, terms, norm) -> bool:
+    """The instances start .. start + len(terms) - 1 of body are `terms` (in form `norm`),
+    as multisets."""
+    got = Counter(norm(core.subst(body, {j: IConst(start + i)})) for i in range(len(terms)))
+    return got == Counter(terms)
+
+
+def _fit_reduction(kind, terms_per_trip, j, ks=None):
+    """The body f(j) whose instances U k .. U k + U - 1 are the terms of trip k, U the terms
+    per trip, `ks` the trip numbers read (a prefix 0 .. K - 1, maybe later trips). Fitted
+    on the prefix, checked on every trip read. Returns (body, U, the form the terms are
+    compared in), or (None, 0, None)."""
+    ks = list(range(len(terms_per_trip))) if ks is None else ks
     U = len(terms_per_trip[0])
     if U == 0 or any(len(t) != U for t in terms_per_trip):
-        return None, 0
-    terms = [fold_sums.close(t) for trip in terms_per_trip for t in trip]
-    if len(terms) == 1:
-        body = terms[0]
-        if _mentions(body, j):
-            return None, 0
-        return body, U
-    body = fold_sums.fit(terms, j)
-    if body is None or not fold_sums.check(terms, j, len(terms), body):
-        return None, 0
-    return body, U
+        return None, 0, None
+    K = _prefix(ks)
+    for norm in _norms():
+        per = [[norm(t) for t in trip] for trip in terms_per_trip]
+        terms = [t for trip in per[:K] for t in trip]
+        if len(terms) == 1 and len(per) == 1:
+            if _mentions(terms[0], j):
+                return None, 0, None
+            return terms[0], U, norm
+        body = fold_sums.fit(terms, j)
+        if body is None:
+            continue
+        body = _strip0(body)
+        if j in fold_sums._names(body, inner_only=True):
+            return None, 0, None
+        if all(_adds(body, j, U * k, trip, norm) for k, trip in zip(ks, per)):
+            return body, U, norm
+    return None, 0, None
 
 
-def _fold_init(init, terms_per_trip, j):
+def _fold_init(init, terms_per_trip, j, norm=fold_sums.close):
     """When the value on entry is the first instances of the loop's own body: a sum of
     terms (nvcc's straight-line head before a remainder loop), or a sum over its first n0
-    instances (an earlier loop's, which this one continues). That body and n0, else None."""
-    flat = [fold_sums.close(t) for trip in terms_per_trip for t in trip]
+    instances (an earlier loop's, which this one continues). That body and n0, else None.
+    `terms_per_trip` are the terms of trips 0, 1, ..., compared in form `norm`."""
+    flat = [norm(t) for trip in terms_per_trip for t in trip]
     size = None
     if isinstance(init, Sum):
         size = init.size if isinstance(init.size, int) else fold_sums.close_i(init.size)
     if isinstance(init, Sum) and init.init == Const(0.0) and isinstance(size, (int, IConst)):
         n0 = size if isinstance(size, int) else size.value
         body = core.subst(init.body, {init.var: IVar(j)}) if init.var != j else init.body
-        got = Counter(fold_sums.close(core.subst(body, {j: IConst(n0 + i)})) for i in range(len(flat)))
-        return (body, n0) if flat and got == Counter(flat) and not _placeholders(init) else None
+        ok = bool(flat) and not _placeholders(init) and _adds(body, j, n0, flat, norm)
+        return (body, n0) if ok else None
     lead = [x for x in fold_sums.leaves(init) if x != Const(0.0)]
     if not lead or _placeholders(init):
         return None
-    terms = [fold_sums.close(t) for t in lead] + [fold_sums.close(t) for trip in terms_per_trip for t in trip]
+    terms = [norm(t) for t in lead] + flat
     body = fold_sums.fit(terms, j)
-    if body is None or not fold_sums.check(terms, j, len(terms), body):
+    if body is None:
+        return None
+    body = _strip0(body)
+    if not _adds(body, j, 0, terms, norm):
         return None
     return body, len(lead)
 
@@ -420,6 +626,18 @@ def _fresh(spec, base="j"):
 
 
 def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
+    """The invariant of one loop: first with T solved after FAST_PREFIX trips; when that
+    proposal is not found and the loop is short enough, again one trip at a time."""
+    try:
+        return _infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx, fast=True)
+    except NoProposal as exc:
+        T = getattr(exc, "sampled", None)
+        if T is None or T > MAX_TRIPS:
+            raise
+    return _infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx, fast=False)
+
+
+def _infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx, fast):
     kernel = L.kernel
     post = _post(kernel, body)
     after = _reachable(kernel, head)
@@ -428,7 +646,19 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
     # a predicate the loop writes holds no invariant: vc refuses a read of it before its write
     carried = [r for r in sorted(pre) if r in written and isinstance(pre[r], (I, F))]
     carried_f = [r for r in carried if isinstance(pre[r], F) and r in changed]
-    T, states, trips = _simulate(L, head, post, pre, carried_f, cuts | {post}, ctx=ctx)
+    ints_c = [r for r in carried if isinstance(pre[r], I)]
+    hint = (ints_c, changed) if fast else None
+    T, states, trips, ks = _simulate(L, head, post, pre, carried_f, cuts | {post}, ctx=ctx, fast=hint)
+    try:
+        return _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, changed,
+                          T, states, trips, ks, hint)
+    except NoProposal as exc:
+        if len(ks) < T:               # read only some trips: the caller may read them all
+            exc.sampled = T
+        raise
+
+
+def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, changed, T, states, trips, ks, hint):
     M = var(mvar)
     m = IVar(mvar)
     ints_inv, floats_inv = {}, {}
@@ -442,7 +672,7 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
         vals = [s[r].p for s in states]
         if len(vals) < 2:
             vals.append(exit_path.regs[r].p)
-        inv = _linear(vals, M)
+        inv = _linear(vals, M, ks if len(ks) == len(vals) else None)
         if inv is None:
             raise NoProposal(f"loop at {head}: {r} is not linear in the trip ({vals[:3]} ...)")
         ints_inv[r] = inv
@@ -459,9 +689,10 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
         for r in carried_f:
             regs[r] = _place(r)
         shared = _shared_invariants(L, head, post, regs, cuts | {post}, mvar)
-        T2, states, trips = _simulate(L, head, post, pre, carried_f, cuts | {post},
-                                      lambda k: _at_trip(L, shared, mvar, k), T)
-        if T2 != T or trips[-1].end != exit_path.end:
+        T2, states, trips, ks2 = _simulate(L, head, post, pre, carried_f, cuts | {post},
+                                           lambda k: _at_trip(L, shared, mvar, k), ks, ctx, hint)
+        if T2 != T or ks2 != ks or trips[-1].end != exit_path.end or any(
+                p.end != head for p in trips[:-1]):
             raise NoProposal(f"loop at {head}: the trips differ once shared memory is read")
     for r in carried:
         if not isinstance(pre[r], F):
@@ -471,6 +702,7 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
             floats_inv[r] = init
             continue
         outs = [p.regs[r] for p in (trips if through else trips[:-1])]
+        kss = ks if through else ks[:-1]
         if not outs or not all(isinstance(o, F) for o in outs):
             raise NoProposal(f"loop at {head}: {r} is not a float on every trip")
         for kind, split in (("sum", _sum_terms), ("max", _max_terms)):
@@ -479,24 +711,47 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
                 break
         else:
             raise NoProposal(f"loop at {head}: {r} is neither a running sum nor a running maximum")
-        f, U = _fit_reduction(kind, per, jvar)
+        jv, taken, i = jvar, set().union(*(fold_sums._names(t) for trip in per for t in trip)), 0
+        while jv in taken:            # the sum's variable is named by none of its terms
+            i += 1
+            jv = f"{jvar}_{i}"
+        f, U, norm = _fit_reduction(kind, per, jv, kss)
         if f is None:
             raise NoProposal(f"loop at {head}: the terms of {r} are not one body over the trips")
         n = IBin("*", IConst(U), m) if U != 1 else m
         if kind == "sum":
-            s = Sum(jvar, n, f)
-            whole = _fold_init(init, per, jvar) if init != Const(0.0) else None
+            s = Sum(jv, n, f)
+            K = _prefix(kss)
+            whole = _fold_init(init, per[:K], jv, norm) if init != Const(0.0) else None
+            if whole is not None and not all(   # each trip read adds the next instances of it
+                    _adds(whole[0], jv, whole[1] + U * k, [norm(t) for t in trip], norm)
+                    for k, trip in zip(kss, per)):
+                whole = None
             if whole is not None:     # the terms added before the loop are its first instances
                 g, n0 = whole
-                s = Sum(jvar, IBin("+", IConst(n0), n), g)
+                s = Sum(jv, IBin("+", IConst(n0), n), g)
             floats_inv[r] = s if init == Const(0.0) or whole is not None else Add(init, s)
         else:
-            floats_inv[r] = Max(jvar, n, f, init)
+            floats_inv[r] = Max(jv, n, f, init)
     if not through:
         if T < 2:
             raise NoProposal(f"loop at {head}: one trip, left mid-trip")
         post = None
     return vc.Loop(head, mvar, T, ints_inv, floats_inv, post=post, shared=shared), states, trips
+
+
+def _readable(lp, R):
+    """Refuse, as no proposal, a float invariant `vc.verify` cannot put in normal form: an
+    index such as j // 28 of a reduction's own variable j has no range in `ints.canonical`
+    (it ranges the launch's and the loops' variables only), and vc.verify would stop
+    there with a KeyError instead of a refusal. Lifts itself once ints.canonical gives a
+    reduction's variable its range [0, size - 1] in its body."""
+    for r, e in lp.floats.items():
+        try:
+            ints.canonical(e, R)
+        except KeyError as exc:
+            raise NoProposal(f"loop at {lp.head}: the invariant of {r} indexes by {exc} (a reduction's "
+                             "own variable), which ints.canonical gives no range") from exc
 
 
 def propose(kernel, spec, *, grid, block, names, scratch_in=None) -> list:
@@ -545,6 +800,7 @@ def _propose(kernel, spec, grid, block, names, scratch_in):
         mvar = f"m{len(proposed)}" if len(loops_cfg) > 1 else "m"
         lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
         L.with_loops({**L.loop_ranges, mvar: (0, lp.trips - 1)})
+        _readable(lp, L.R)
         proposed.append(lp)
         if lp.post is None:            # left mid-trip: on to ret, nothing to propose after it
             rest = _explore(L, trips[-1].end, dict(trips[-1].regs), heads)

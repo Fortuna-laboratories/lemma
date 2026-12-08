@@ -52,6 +52,12 @@ SCHEMAS = {
     "f_mulhis a < 2^31 <= m < 2^32 -> wrap(mulhi(a, m) + a) = (a m) // 2^32":
         lambda a, m: a >= T31 or not T31 <= m < W32 or wrap(mulhi(a, m) + a) == (a * m) // W32,
     "f_sub    b + r < 2^32 -> sub(b + r, b) = r": lambda b, r: b + r >= W32 or sub(b + r, b) == r,
+    # x plus the word m = 2^32 - k of a negative immediate -k (times q, the product wrapped
+    # first, as mad's lowering computes it), where x - k or x - q k is a natural number
+    "f_aneg   k <= x < 2^32, m + k = 2^32 -> wrap(x + m) = sub(x, k)":
+        lambda x, k: not k <= x < W32 or wrap(x + (W32 - k)) == sub(x, k),
+    "f_mneg   q k <= x < 2^32, m + k = 2^32 -> wrap(wrap(q m) + x) = sub(x, q k)":
+        lambda q, x, k: not (q * k <= x < W32 and k <= W32) or wrap(wrap(q * (W32 - k)) + x) == sub(x, q * k),
     # a bit field b 2^i inserted between the parts of x 2^(i+j) + y (y < 2^i, b < 2^j), at
     # every i < 5, j < 4 of the grid (bitproof states one instance per i, j; and swapped)
     "f_orins  y < 2^i, b < 2^j -> (x 2^(i+j) + y) | b 2^i = x 2^(i+j) + (b 2^i + y)":
@@ -75,6 +81,13 @@ MULTS = [T31, T31 + 1, 2454267027, 2290649225, W32 - 2, W32 - 1]   # 2454267027:
 PREMISE = {
     "f_mulhis": (lambda a, m: a < T31 and T31 <= m < W32,
                  lambda: itertools.product([*range(0, 3000), T31 - 2, T31 - 1, 12345678 * 64], MULTS)),
+    # the words of -1, -23, -3456 (fa1330's and mnist_mlp's immediates) and of -2^31,
+    # against dividends near 2^32
+    "f_aneg": (lambda x, k: k <= x < W32,
+               lambda: itertools.product([0, 1, 23, 3455, 3456, T31, W32 - 2, W32 - 1], [1, 23, 3456, T31, W32 - 1])),
+    "f_mneg": (lambda q, x, k: q * k <= x < W32,
+               lambda: itertools.product([0, 1, 2, 27, 1 << 20], [0, 23, 3456, 3456 * 27 + 127, T31, W32 - 1],
+                                         [1, 23, 3456, T31])),
     "f_sub": (lambda b, r: b + r < W32,
               lambda: itertools.product([0, 1, 895, 896, T31, W32 - 897, W32 - 2], [0, 1, 895, 896])),
 }

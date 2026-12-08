@@ -19,6 +19,7 @@ os.environ.setdefault("LEMMA_LLM", "0")
 
 from lemma import core
 from lemma.core import Def, IBin, IConst, IVar, Input, Max, Mul, Program, Read, Sum
+import fold_sums
 import infer_loops
 import ptx
 import uop
@@ -26,7 +27,7 @@ import vc
 from ints import Unknown, const, var
 
 HERE = Path(__file__).resolve().parent
-J, T, C = IVar("j"), IVar("t"), IVar("c")
+J, T, C, TX = IVar("j"), IVar("t"), IVar("c"), IVar("tx")
 
 ROWSUM = Program([Input("x", (8, 784))],
                  [Def("ret", ("b",), (8,), Sum("j", 784, Read("x", (IVar("b"), J))))], ["ret"])
@@ -258,8 +259,9 @@ class KnownGaps(unittest.TestCase):
         spec = Program([Input("x", (8, 784))],
                        [Def("ret", ("b",), (8,), Max("j", 784, Read("x", (b, J)), core.Const(0.0)))], ["ret"])
         (lp,) = proposed(k, spec, launch)
-        # false negative: the store derives, the entry (an empty max) and the step do not
-        self.assertEqual(check(k, spec, launch, [lp]), "bend: ['entry_r38', 'step_r38']")
+        # false negative: the store derives, the entry (an empty max) does not (the step
+        # derives only with newer Bend lemmas, so it is not pinned either way)
+        self.assertIn(check(k, spec, launch, [lp]), ("bend: ['entry_r38', 'step_r38']", "bend: ['entry_r38']"))
 
     def test_a_sum_split_across_two_loops_is_not_derived(self):
         # the first loop sums columns 0 .. 383, the second continues to 784: vc checks both
@@ -289,7 +291,8 @@ class SharedMemory(unittest.TestCase):
             captured.update(real(*a, **kw))
             return captured
         with unittest.mock.patch.object(infer_loops, "_shared_invariants", spy), \
-                unittest.mock.patch.object(infer_loops, "_fit_reduction", lambda kind, per, j: (acc.body, 16)):
+                unittest.mock.patch.object(infer_loops, "_fit_reduction",
+                                           lambda kind, per, j, ks=None: (acc.body, 16, fold_sums.close)):
             (own,) = proposed(k, spec, launch)
         return k, spec, launch, good, own, captured
 
@@ -510,6 +513,171 @@ class Parity(unittest.TestCase):
                    "-I" + str(Path(cupy.cuda.get_cuda_path()) / "include")]
         r = parity.measure(case, options, 60)
         self.assertEqual((r.passed, r.claims, r.reason), (4, 7, ""))
+
+
+def long_rowsum(n=160000, bound=None, compare=None):
+    """The row sum over rows of n (T = n / 16 trips); `bound` what the loop counts to in
+    place of n, `compare` its test in place of setp.ne."""
+    text = (HERE / "k/rowsum.ptx").read_text()
+    text = text.replace("%r37, 784;", f"%r37, {bound or n};").replace("784", str(n))
+    if compare:
+        text = text.replace("setp.ne.b32 \t%p1", compare)
+    spec = Program([Input("x", (8, n))], [Def("ret", ("b",), (8,), Sum("j", n, Read("x", (IVar("b"), J))))], ["ret"])
+    return ptx.read(text), spec, dict(grid=(2,), block=(4,), names=ROWSUM_NAMES)
+
+
+class LargeTripCounts(unittest.TestCase):
+    """T is solved after FAST_PREFIX trips, not simulated: 10,000 trips cost a few
+    explorations. vc.verify still checks entry, step and exit, so a wrong T is refused."""
+
+    def explorations(self, k, spec, launch):
+        calls = []
+        real = infer_loops._explore
+
+        def counted(*a, **kw):
+            calls.append(1)
+            return real(*a, **kw)
+        with unittest.mock.patch.object(infer_loops, "_explore", counted):
+            (lp,) = proposed(k, spec, launch)
+        return lp, len(calls)
+
+    def test_ten_thousand_trips_are_solved_and_proved(self):
+        k, spec, launch = long_rowsum()
+        lp, n = self.explorations(k, spec, launch)
+        self.assertEqual((lp.trips, lp.post), (10000, "%after1"))
+        self.assertEqual(lp.ints["%r37"], const(16) * var("m"))
+        self.assertLess(n, infer_loops.FAST_PREFIX + 16)
+        self.assertEqual(check(k, spec, launch, [lp]), "proved")
+
+    def test_a_less_than_comparison(self):
+        k, spec, launch = long_rowsum(compare="setp.lt.s32 \t%p1")
+        lp, _ = self.explorations(k, spec, launch)
+        self.assertEqual(lp.trips, 10000)
+        self.assertEqual(check(k, spec, launch, [lp]), "proved")
+
+    def test_the_search_when_the_bound_is_not_solved(self):
+        # without the symbolic solve: doubling then bisection finds T for `<`, ...
+        with unittest.mock.patch.object(infer_loops, "_solve", lambda *a: None):
+            (lp,) = proposed(*long_rowsum(compare="setp.lt.s32 \t%p1"))
+            self.assertEqual(lp.trips, 10000)
+            # ... but jumps past the one trip `!=` leaves on, and one trip at a time is too long
+            with self.assertRaisesRegex(infer_loops.NoProposal, "more than 4096 trips"):
+                proposed(*long_rowsum())
+
+    def test_a_kernel_one_trip_short_is_refused(self):
+        k, spec, launch = long_rowsum(bound=159984)
+        lp, _ = self.explorations(k, spec, launch)
+        self.assertEqual(lp.trips, 9999)           # the honest count of the kernel
+        self.assertNotEqual(check(k, spec, launch, [lp]), "proved")
+
+    def test_a_lie_about_the_trip_count_is_refused(self):
+        k, spec, launch = long_rowsum()
+        (lp,) = proposed(k, spec, launch)
+        for T in (9999, 10001):
+            with self.subTest(T=T):
+                self.assertRegex(check(k, spec, launch, [dataclasses.replace(lp, trips=T)]), r"^vc: ")
+
+    def test_a_short_loop_is_still_run_one_trip_at_a_time(self):
+        (lp,) = proposed(*rowsum())
+        self.assertEqual(lp.trips, 49)
+
+
+def mnist_trip(k, U=16, wrong=None):
+    """The terms trip k adds: x[0, 0, j // 28, j % 28] * h[j, tx] for j = U k + u."""
+    out = []
+    for u in reversed(range(U)):
+        j = U * k + u
+        if j == wrong:
+            j += 1
+        out.append(Mul(Read("x", (IConst(0), IConst(0), IConst(j // 28), IConst(j % 28))),
+                       Read("h", (IConst(j), IVar("tx")))))
+    return out
+
+
+class Reductions(unittest.TestCase):
+    """The body f(j) of a running sum (untrusted `_fit_reduction`): fitted on the prefix,
+    each trip read must add exactly the instances U k .. U k + U - 1."""
+
+    def test_image_digits_over_every_trip(self):
+        body, U, _ = infer_loops._fit_reduction("sum", [mnist_trip(k) for k in range(49)], "j")
+        self.assertEqual(U, 16)
+        self.assertEqual(body.a.idx[2:], (IBin("//", J, IConst(28)), IBin("%", J, IConst(28))))
+
+    def test_image_digits_over_a_prefix_and_later_trips(self):
+        ks = list(range(8)) + [24, 47, 48]
+        body, U, _ = infer_loops._fit_reduction("sum", [mnist_trip(k) for k in ks], "j", ks)
+        self.assertIsNotNone(body)
+
+    def test_a_later_trip_that_differs_is_refused(self):
+        ks = list(range(8)) + [24, 47, 48]
+        per = [mnist_trip(k, wrong=16 * 47 + 3 if k == 47 else None) for k in ks]
+        self.assertEqual(infer_loops._fit_reduction("sum", per, "j", ks), (None, 0, None))
+
+    def test_a_body_whose_instances_cross_trips_is_refused(self):
+        # trip k adds j = k and j = k + 8: one sum over 0 .. 15, but not U k, U k + 1
+        per = [[Read("x", (IConst(k),)), Read("x", (IConst(k + 8),))] for k in range(8)]
+        self.assertEqual(infer_loops._fit_reduction("sum", per, "j"), (None, 0, None))
+
+    def test_tx_and_tx_plus_a_constant_fit_in_normal_form(self):
+        # z[0, tx], z[0, tx + 32], ...: the first index has no constant written
+        def term(j):
+            return Read("z", (IConst(0), TX if j == 0 else IBin("+", TX, IConst(32 * j))))
+        per = [[term(4 * k + u) for u in range(4)] for k in range(8)]
+        body, U, norm = infer_loops._fit_reduction("sum", per, "j")
+        self.assertIsNotNone(body)
+        self.assertIsNot(norm, fold_sums.close)
+        self.assertEqual(body.idx, (IConst(0), IBin("+", TX, IBin("*", J, IConst(32)))))  # no `+ 0` left
+
+
+def ranged_canonical(e, R):
+    """`ints.canonical` with each reduction's own variable ranged over [0, size - 1] in its
+    body: the hook vc.verify needs before an invariant over j // 28 can be checked."""
+    import ints
+
+    def idx(x, R):
+        return ints.to_iexpr(ints.from_iexpr(x, R))
+
+    def walk(e, R):
+        if isinstance(e, core.Const):
+            return e
+        if isinstance(e, Read):
+            return Read(e.tensor, tuple(idx(x, R) for x in e.idx))
+        if isinstance(e, core.Reduction):
+            size = e.size if isinstance(e.size, int) else idx(e.size, R)
+            hi = size - 1 if isinstance(size, int) else R.of(ints.from_iexpr(size, R))[1] - 1
+            return type(e)(e.var, size, walk(e.body, R.narrowed({e.var: (0, max(hi, 0))})), walk(e.init, R))
+        args = []
+        for f in e.__dataclass_fields__:
+            y = getattr(e, f)
+            args.append(walk(y, R) if isinstance(y, core.Expr) else idx(y, R) if isinstance(y, core.IExpr) else y)
+        return type(e)(*args)
+    return walk(e, R)
+
+
+class DigitIndexedLoops(unittest.TestCase):
+    """The row sum with x read as an image, x[b, j // 28, j % 28]: the proposer fits the
+    digits, but vc.verify cannot yet put j // 28 of the sum's own variable in normal form
+    (ints.canonical gives it no range), so the proposal is withheld with that reason
+    rather than handed to vc.verify to fail on."""
+
+    def image_rowsum(self):
+        b = IVar("b")
+        spec = Program([Input("x", (8, 28, 28))], [Def("ret", ("b",), (8,), Sum(
+            "j", 784, Read("x", (b, IBin("//", J, IConst(28)), IBin("%", J, IConst(28))))))], ["ret"])
+        k, _, launch = rowsum()
+        return k, spec, launch
+
+    def test_withheld_until_ints_canonical_ranges_a_reduction_variable(self):
+        with self.assertRaisesRegex(infer_loops.NoProposal, "ints.canonical gives no range"):
+            proposed(*self.image_rowsum())
+
+    def test_proposed_once_it_does(self):
+        import ints
+        with unittest.mock.patch.object(ints, "canonical", ranged_canonical):
+            (lp,) = proposed(*self.image_rowsum())
+        (acc,) = lp.floats.values()
+        self.assertEqual(lp.trips, 49)
+        self.assertEqual(acc.body.idx[1:], (IBin("//", IVar(acc.var), IConst(28)), IBin("%", IVar(acc.var), IConst(28))))
 
 
 if __name__ == "__main__":

@@ -126,10 +126,20 @@ head, body = statement(qa_text)
 bound = "  for +h_a: {Nat.is_lt(a, N2147483648)"
 assert head.count(bound) == 1 and "  for ~N4294967296: Nat" in head
 refused(head.replace(bound, "  for +h_a: {Nat.is_lt(a, N4294967296)") + body, "the dividend bound raised to 2^32")
-# a remainder by the wrong constant: sub(i, (i / 896) * 895) is not a remainder
+# a remainder by the wrong constant: i - (i / 896) * 895 is no remainder. It is the natural
+# number i // 896 + i % 896 (bitproof's difference rule proves that), never i % 896
+wrong_r = ("sub", i, ("wrap", ("mul", quotient(M), C(895))))
+text, arith, w = bp.law("wrong_r", wrong_r, b)
+assert arith != ("mod", plain_i, 896) and "f_qr" in text, arith
+for env in itertools.islice(lanes(None, b), 0, None, 97):
+    assert bp.evaluate(wrong_r, env) == bp.evaluate(arith, env), env
+head, body = statement(text)
+claim = f"== {w.r(arith)} : Nat}}"
+assert head.count(claim) == 1
 try:
-    bp.law("wrong_r", ("sub", i, ("wrap", ("mul", quotient(M), C(895)))), b)
-    raise AssertionError("sub(i, q 895) accepted")
+    bp.check_bend(bp.BIT_IMPORTS + bp.MAGIC_IMPORT + bp.RING_IMPORT
+                  + head.replace(claim, f"== {w.r(('mod', plain_i, 896))} : Nat}}") + body, MAGIC_DEPS, 60)
+    raise AssertionError("Bend accepted i - (i / 896) * 895 as i % 896")
 except bp.NoProof as exc:
-    assert "not a remainder" in str(exc), exc
-print("  refused in Python: i - (i / 896) * 895 as a remainder")
+    assert "Bend rejected" in str(exc), exc
+print("  refused by Bend: i - (i / 896) * 895 claimed as i % 896 (it is i // 896 + i % 896)")

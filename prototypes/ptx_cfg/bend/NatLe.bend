@@ -263,3 +263,31 @@ law eq_lt:
 def eq_lt(a, b, c, e, h):
   %Equal.sym(Nat, a, b, e) : {Nat.is_lt(_, c) == True{} : Bool}
   h
+
+# a <= b and b < c give a < c.
+law le_lt_trans:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for h1: {Nat.is_le(a, b) == True{} : Bool}
+  for h2: {Nat.is_lt(b, c) == True{} : Bool}
+  {Nat.is_lt(a, c) == True{} : Bool}
+
+def le_lt_trans(a, b, c, h1, h2):
+  match a b c:
+    case 0n 0n 0n:
+      h2
+    case 0n 0n 1n+r:
+      {==}
+    case 0n 1n+q 0n:
+      h2
+    case 0n 1n+q 1n+r:
+      {==}
+    case 1n+p 0n 0n:
+      Empty.absurd({Nat.is_lt(1n+p, 0n) == True{} : Bool}, Lt.ft_clash(h1))
+    case 1n+p 0n 1n+r:
+      Empty.absurd({Nat.is_lt(1n+p, 1n+r) == True{} : Bool}, Lt.ft_clash(h1))
+    case 1n+p 1n+q 0n:
+      h2
+    case 1n+p 1n+q 1n+r:
+      le_lt_trans(p, q, r, h1, h2)

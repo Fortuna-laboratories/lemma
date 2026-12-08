@@ -89,6 +89,7 @@ class Report:
     result: object = None
     scratch: dict = field(default_factory=dict)       # scratch buffer this launch wrote -> _Scratch
     scratch_reads: list = field(default_factory=list) # (buffer, element, site, sigma) it read
+    temps: list = field(default_factory=list)         # the PTX side's named intermediates (_Temps)
 
 
 def verify_one_barrier(kernel, *, grid_x, block_x, make_mem):
@@ -687,14 +688,246 @@ def _reads_from(site_boxes, sigma, f, e_site, R, outer, inner, extra=None):
     return ok
 
 
+class _Temps:
+    """Named intermediate values of the PTX side (`_Derived.at`): each store site of derived
+    contents as a definition over the writer's thread variables, `T[bx, tx] = value stored
+    by thread (bx, tx)`, read at the writer a load solves for. A name only: at every thread
+    a load reads (checked by `_check_derived` to execute the site), `T` at the solved writer
+    is the inlined value exactly. It keeps a value read k times across p phases from being
+    copied k^p times into a claim. `inputs`: the stage spec's inputs, against which each
+    definition must be well-formed (every read in bounds over the definition's box)."""
+
+    def __init__(self, inputs, thread_vars, R, shapes):
+        self.inputs, self.thread_vars, self.R, self.shapes = list(inputs), tuple(thread_vars), R, shapes
+        self.defs = {}              # name -> Def, in the order defined (each reads only earlier ones)
+        self.sites = {}             # (buffer, phase, site) -> name, or None: inline that site
+
+    def read(self, buf, phase, k, site, sigma, R):
+        """`Read(T, writer)` for the value site k stores at the writer `sigma` solves for
+        (the reader's own grid variables), or None to inline the value. The writer's index
+        must be inside T's box for every thread of the launch (R): the claim's program is
+        checked well-formed by intervals, the threads that take the path unknown to it."""
+        key = (buf, phase, k)
+        if key not in self.sites:
+            self.sites[key] = self._define(buf, phase, k, site)
+        name = self.sites[key]
+        if name is None:
+            return None
+        polys = [sigma[v] if v in sigma else var(v) for v, _ in self.thread_vars]
+        try:
+            idx = tuple(ints.to_iexpr(p) for p in polys)
+            if any(not 0 <= R.of(p)[0] <= R.of(p)[1] < n for p, n in zip(polys, self.defs[name].shape)):
+                return None             # not inside T for every thread: inline instead
+        except Unknown:
+            return None                 # an index with a negative coefficient: inline instead
+        return core.Read(name, idx)
+
+    def _define(self, buf, phase, k, site):
+        names = [v for v, _ in self.thread_vars]
+        if not names or not site.boxes:
+            return None
+        if _index_vars(site.value) - set(names) - set(self.R.data):
+            return None                 # names a variable outside the launch's threads
+        # over the hull of the threads that execute the site, from thread 0 on each axis
+        shape = tuple(max(b[v][1] for b in site.boxes) + 1 for v in names)
+        body = _with_ireads(site.value, self.R, self.shapes)
+        name = "".join(c if c.isalnum() else "_" for c in f"sh_{buf}_{phase}_{k}")
+        while name in self.defs or any(i.name == name for i in self.inputs):
+            name += "_"
+        d = Def(name, tuple(names), shape, body)
+        try:
+            prove._wellformed(Program(self.inputs, [*self.defs.values(), d], [name]), "candidate")
+        except prove.Unsupported:
+            return None                 # a read out of bounds somewhere in the hull: inline
+        self.defs[name] = d
+        return name
+
+
+def _alpha(e):
+    """`e` with every reduction variable renamed `_a{h}`, h its height (one more than the
+    tallest reduction in its body): two terms that differ only in the names they bind become
+    equal. A binder strictly inside another is lower, one strictly outside it higher, so no
+    renaming captures; the caller makes sure no other name in `e` starts with `_a`."""
+    def go(x):
+        if isinstance(x, core.Reduction):
+            body, hb = go(x.body)
+            init, hi = go(x.init)
+            name = f"_a{hb + 1}"
+            body = core.subst(body, {x.var: IVar(name)}) if x.var != name else body
+            return type(x)(name, x.size, body, init), max(hb + 1, hi)
+        if isinstance(x, (core.Add, core.Mul)):
+            (a, ha), (b, hb) = go(x.a), go(x.b)
+            return type(x)(a, b), max(ha, hb)
+        if isinstance(x, core.Neg):
+            a, h = go(x.a)
+            return core.Neg(a), h
+        if isinstance(x, core.Fn):
+            a, h = go(x.a)
+            return core.Fn(x.name, a), h
+        if isinstance(x, core.Select):
+            (a, ha), (b, hb) = go(x.a), go(x.b)
+            return core.Select(x.i, x.j, a, b), max(ha, hb)
+        return x, 0
+    return go(e)[0]
+
+
+def _lin(e):
+    """`e` with each index that is not a constant written `x + c`: the summands of its
+    top-level tree of `+` in their order, then all its constant summands added into one
+    `c` (0 when there is none). Equal over the naturals (+ is associative and commutative):
+    `16 * m + 1 + 1` and `16 * m` become `16 * m + 2` and `16 * m + 0`, one shape."""
+    def summands(x):
+        return summands(x.a) + summands(x.b) if isinstance(x, IBin) and x.op == "+" else [x]
+
+    def index(x):
+        if isinstance(x, IConst):
+            return x
+        parts = summands(x)
+        c = sum(p.value for p in parts if isinstance(p, IConst))
+        rest = [p for p in parts if not isinstance(p, IConst)]
+        if not rest:
+            return x
+        out = rest[0]
+        for p in rest[1:]:
+            out = IBin("+", out, p)
+        return IBin("+", out, IConst(c))
+    return core.map_index(e, index)
+
+
+def _faithful(e):
+    """`e` with each constant c read as Lemma's sources read a literal (`core.real_literal`,
+    the shortest decimal for it), only where that decimal rounds back to c itself in binary32:
+    then it is within half an ulp of c and names c alone (binary32's rounding is monotone),
+    so no two constants become one. `9.999999974752427e-07` (the f32 of 1e-6) reads 1e-06.
+    Where real_literal names another number it is not applied: it reads 2^-10 (exactly a
+    bfloat16) as 0.00098, which no binary32 rounds to 2^-10, and FLT_MIN as 1.18e-38.
+    Applied to a claim only, after every bit-exact test of a constant (`fast_exp`'s
+    log2(e), `log_of_lg2`'s ln(2), `recip`'s powers of two) has read the exact value."""
+    def const(v):
+        if not math.isfinite(v) or v == 0.0 or float(np.float32(v)) != v:
+            return v                    # not a binary32 value: left as it is
+        r = core.real_literal(v)
+        return r if float(np.float32(r)) == v else v
+
+    def go(x):
+        if isinstance(x, core.Const):
+            return core.Const(const(x.value))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(go(x.a), go(x.b))
+        if isinstance(x, core.Neg):
+            return core.Neg(go(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, go(x.a))
+        if isinstance(x, core.Select):
+            return core.Select(x.i, x.j, go(x.a), go(x.b))
+        if isinstance(x, core.Reduction):
+            return type(x)(x.var, x.size, go(x.body), go(x.init))
+        return x
+    return go(e)
+
+
+def _unzero(x):
+    """An index `x + 0` as `x` (equal over the naturals)."""
+    return x.a if isinstance(x, IBin) and x.op == "+" and x.b == IConst(0) else x
+
+
+def _reroll(e, fresh):
+    """`e` with each written-out reduction given back in the form a spec writes it, so the
+    flat gate (whose sizes are opaque) can meet the spec's `sum[k:n]` / `max[k:n]` inside an
+    exp, a reciprocal or another reduction:
+
+      * a tree of `Add` nodes whose leaves, 0.0 dropped, are n >= 2 terms becomes
+        `Sum(k, n, body)` (the sum of its leaves, in any order: addition of reals is
+        associative and commutative);
+      * a chain of one-term maxima `max(... max(max(init, b0), b1) ..., b_{n-1})`, as
+        `max.f32` reads (`Terms.fop`), becomes `Max(k, n, body, init)`, the maximum of init
+        and the b_i (maximum is associative and commutative too).
+
+    Each is admitted only if `fold_sums.check` finds that the n instances of body, closed,
+    are exactly the terms, closed, with their bound variables renamed by height (`_alpha`)
+    and their index constants gathered (`_lin`), neither of which changes a value, as
+    multisets; `fold_sums.fit` only guesses body.
+    Anything else keeps its shape, its parts rerolled. `fresh()` gives a variable name used
+    nowhere (and not of the form `_a...`)."""
+    import fold_sums
+    if any(n.startswith("_a") for n in fold_sums._names(e)):
+        return e
+
+    def roll(exprs):
+        """(var, body, n): the terms as one reduction's instances, as they are or else with
+        their index constants gathered (`_lin`, which may write `v + 0`); None if neither."""
+        if len(exprs) < 2:
+            return None, None, 0
+        for norm in (lambda t: t, _lin):
+            terms = [fold_sums.close(norm(_alpha(t))) for t in exprs]
+            var = fresh()
+            body = fold_sums.fit(terms, var)
+            if body is not None and fold_sums.check(terms, var, len(terms), body):
+                # each index x + 0 that `_lin` wrote is x: the same value, the gate's shape
+                return var, core.map_index(body, _unzero), len(terms)
+        return None, None, 0
+
+    def go(x):
+        if isinstance(x, core.Add):
+            parts = fold_sums.leaves(x)
+            done = {id(t): go(t) for t in parts}
+            var, body, n = roll([done[id(t)] for t in parts if t != core.Const(0.0)])
+            if var is not None:
+                return core.Sum(var, n, body, core.Const(0.0))
+
+            def rebuild(y):
+                return core.Add(rebuild(y.a), rebuild(y.b)) if isinstance(y, core.Add) else done[id(y)]
+            return rebuild(x)
+        if isinstance(x, core.Max) and x.size == 1:
+            chain, y = [], x
+            while isinstance(y, core.Max) and y.size == 1 and y.var not in _index_vars(y.body):
+                chain.append(y)
+                y = y.init
+            if not chain:                   # a one-term max over its own variable: as any reduction
+                return core.Max(x.var, x.size, go(x.body), go(x.init))
+            bodies = [go(m.body) for m in chain]
+            init = go(y)
+            var, body, n = roll(bodies)
+            if var is not None:
+                return core.Max(var, n, body, init)
+            out = init
+            for m, b in zip(reversed(chain), reversed(bodies)):
+                out = core.Max(m.var, 1, b, out)
+            return out
+        if isinstance(x, core.Mul):
+            return core.Mul(go(x.a), go(x.b))
+        if isinstance(x, core.Neg):
+            return core.Neg(go(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, go(x.a))
+        if isinstance(x, core.Select):
+            return core.Select(x.i, x.j, go(x.a), go(x.b))
+        if isinstance(x, core.Reduction):
+            return type(x)(x.var, x.size, go(x.body), go(x.init))
+        return x
+    return go(e)
+
+
+def _fresh_names(*exprs):
+    """A source of variable names that no expression of `exprs` mentions, free or bound."""
+    import itertools
+    import fold_sums
+    used = set()
+    for e in exprs:
+        used |= fold_sums._names(e) | _index_vars(e)
+    gen = (f"_k{i}" for i in itertools.count())
+    return lambda: next(n for n in gen if n not in used)
+
+
 class _Derived:
     """What a shared array holds after the barrier that ends the last phase storing it: at
     element j, the value its one writer stored, read through the writer's thread variables
-    solved from j. `vc._check_derived` checks every read against the stores, box by box."""
+    solved from j. `vc._check_derived` checks every read against the stores, box by box.
+    With `temps`, the value is read from a named definition of the site (`_Temps`)."""
 
-    def __init__(self, buf, phase, sites, block_vars, R):
+    def __init__(self, buf, phase, sites, block_vars, R, temps=None):
         self.buf, self.phase, self.sites, self.block_vars = buf, phase, sites, block_vars
-        self.R = R
+        self.R, self.temps = R, temps
 
     def at(self, f: Poly, R):
         found = []
@@ -708,27 +941,52 @@ class _Derived:
             raise Unknown(f"a load of {self.buf} at {f}: {len(found)} store sites of phase {self.phase} "
                           f"could have written it (one is needed)")
         k, sigma = found[0]
+        for v in self.block_vars:
+            # a thread variable the element does not name, which every thread executing the
+            # site has at one value (`if (tid < 1) s[0] = ...`): the writer's is that value
+            pinned = {b[v] for b in self.sites[k].boxes if v in b}
+            if v not in sigma and len(pinned) == 1 and len({*next(iter(pinned))}) == 1:
+                sigma = {**sigma, v: const(next(iter(pinned))[0])}
+        if self.temps is not None:
+            named = self.temps.read(self.buf, self.phase, k, self.sites[k], sigma, R)
+            if named is not None:
+                return named, k, sigma
         return _subst_expr(self.sites[k].value, sigma, R), k, sigma
 
 
+def _phase_stores(path, buf):
+    """(phase, element, value) of each store of `buf` on the path. A shared store carries
+    its phase; a global one (an output a one-CTA launch reads back) is in the phase of the
+    barriers the path passed before it."""
+    bars = 0
+    for sp, b, e, val in path.stores:
+        if sp == "bar":
+            bars += 1
+        elif b == buf and sp.startswith("shared@"):
+            yield int(sp.split("@")[1]), e, val
+        elif b == buf and sp == "global":
+            yield bars, e, val
+
+
 def _shared_stores(path, phase, buf):
-    return [(e, val) for sp, b, e, val in path.stores if sp == f"shared@{phase}" and b == buf]
+    return [(e, val) for ph, e, val in _phase_stores(path, buf) if ph == phase]
 
 
-def _derive(taken, p, buf, thread_vars, shapes, R):
+def _derive(taken, p, buf, thread_vars, shapes, R, temps=None, glob=False):
     """The contents of `buf` read in phase p: the stores of the last phase q < p that
     stores it, by the threads that take each path (`taken`: (path, boxes or None)).
+    `glob`: buf is an output a one-CTA launch reads back; a refusal says so.
 
     At most one thread of a block stores each element: shown symbolically
     (`threads.injective` over the block's variables, the block's own index a parameter),
     else counted thread by thread on a small launch, else refused."""
-    stored = {int(sp.split("@")[1]) for path, _ in taken for sp, b, _, _ in path.stores
-              if b == buf and sp.startswith("shared@")}
+    stored = {ph for path, _ in taken for ph, _, _ in _phase_stores(path, buf)}
     q = max((x for x in stored if x < p), default=None)
+    what = f"{buf} is read and written by the kernel: " if glob else ""
     if p in stored:
-        raise Unknown(f"{buf} is loaded and stored in phase {p} (no barrier between a store and a load)")
+        raise Unknown(f"{what}{buf} is loaded and stored in phase {p} (no barrier between a store and a load)")
     if q is None:
-        raise Unknown(f"{buf} is loaded in phase {p}, but no earlier phase stores it (an uninitialized read)")
+        raise Unknown(f"{what}{buf} is loaded in phase {p}, but no earlier phase stores it (an uninitialized read)")
     size = int(np.prod(shapes[buf]))
     sites = []
     for path, boxes in taken:
@@ -750,7 +1008,7 @@ def _derive(taken, p, buf, thread_vars, shapes, R):
     ok, why = threads.injective([(s.e, s.boxes) for s in sites], block_vars, grid_vars, R)
     if not ok:
         _count_writers(sites, buf, q, size, thread_vars, why)
-    d = _Derived(buf, q, sites, block_vars, R)
+    d = _Derived(buf, q, sites, block_vars, R, temps)
     d.why = why
     return d
 
@@ -771,6 +1029,18 @@ def _count_writers(sites, buf, q, size, thread_vars, why):
     if (count > 1).any():
         raise Unknown(f"{buf}: {int((count > 1).sum())} elements are stored by more than one thread in "
                       f"phase {q} (duplicate writers)")
+
+
+def _nested(taken, d):
+    """Whether contents `d` (derived from the stores of phase d.phase) are stored from values
+    some path read from derived contents first: a value read k times in each of p phases is
+    then copied k^p times into a claim when inlined (`_Temps` names it instead)."""
+    return any(r[0] <= d.phase for path, _ in taken for r in path.reads)
+
+
+def _phased(path):
+    """Whether a path passes a barrier, or stores or loads shared memory."""
+    return bool(path.log) or any(st[0] == "bar" or st[0].startswith("shared@") for st in path.stores)
 
 
 def _check_barriers(taken, rep):
@@ -1080,11 +1350,15 @@ def _check_scratch_reads(taken, scratch_in, thread_vars, R, rep):
 
 
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None,
-           scratch_in=None, scratch_out=None):
+           scratch_in=None, scratch_out=None, shared_temps=False):
     """`types`, when given, is each buffer's element type as the source declares it
     (`int`, `float`): an index input must be `int` memory and every other buffer `float`.
     `scratch_in` (name -> `_Scratch`) and `scratch_out` (name -> shape) are the scratch
-    buffers earlier launches wrote and this one writes (see `verify_launches`)."""
+    buffers earlier launches wrote and this one writes (see `verify_launches`).
+
+    `shared_temps`: read derived contents (shared arrays, and global buffers a one-CTA
+    launch reads back) from named definitions (`_Temps`), not inlined at every read. Off by
+    default; a claim past the flat gate's budget with derived contents retries with it."""
     scratch_in, scratch_out = dict(scratch_in or {}), dict(scratch_out or {})
     if loops and (scratch_in or scratch_out):
         raise Unknown("scratch buffers with loop invariants (not in this driver)")
@@ -1139,6 +1413,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ranges[lp.var] = (0, lp.trips - 1)
     R = Ranges(ranges)
     dom = literal.LitTerms(R)
+    temps = _Temps(spec.inputs, thread_vars, R, shapes) if shared_temps else None
+    nested = []                        # derived contents stored from derived contents (a retry names them)
     for p, (value, w) in scalars.items():
         params[p] = dom.iconst(value, w)          # with its certificate tree
     heads = {lp.head: lp for lp in loops}
@@ -1151,15 +1427,23 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     cuts = set(heads) | _cycle_heads(kernel)
     outputs = set(spec.outputs)
 
+    # One CTA and no loop: `bar.sync` orders every thread's global accesses as it does its
+    # shared ones, so an output stored in one phase may be read back in a later one, its
+    # contents derived as a shared array's are. Across CTAs no barrier orders them: refused.
+    one_cta = all(n == 1 for n in grid)
+
     def mem():
         m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
         m.index_bounds, m.elements = index, elements
         m.scratch, m.scratch_out = scratch_in, frozenset(scratch_out)
+        m.global_raw = one_cta and not loops
         return m
 
     tv = tuple(v for v, _ in thread_vars)
     tshape = tuple(n for _, n in thread_vars)
+    staged = []                        # per path explored before a loop's way out: whether it passed a phase
+    derived_paths = {}                 # id -> path, for the paths whose shared stores _check_derived covers
     sites = []                         # (buffer, element Poly, vars, shapes, value, site id)
 
     shared_sites = []                  # (phase, array, element, vars, shape, value, invariant)
@@ -1170,8 +1454,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             if space == "bar" or buf in scratch_out:      # scratch: _collect_scratch
                 continue
             if space.startswith("shared@"):
-                if not loops:           # derived contents: _check_derived covers these stores
-                    continue
+                if not loops or id(path) in derived_paths:
+                    continue            # derived contents: _check_derived covers these stores
                 phase = int(space.split("@")[1])
                 inv = (contents[lp.head].get(phase + 1, {}) if lp else {}).get(buf)
                 if inv is None or sub:
@@ -1232,6 +1516,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         contents_in.reader = list(thread_vars)
     if loops:
         entry_paths = symbolic.explore(kernel, kernel.entry, {}, cuts, mem)
+        staged.extend(_phased(p) for p in entry_paths)
     else:
         # Without loops the shared arrays need no invariant: each phase's contents are
         # derived from the stores of the phase before, one phase at a time, exploring again
@@ -1252,7 +1537,9 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             first = min(ph for ph, _ in pending)
             for ph, buf in sorted(pending):
                 if ph == first:
-                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, thread_vars, shapes, R)
+                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, thread_vars, shapes, R, temps,
+                                                              glob=buf not in kernel.shared)
+                    nested.append(_nested(taken, derived[ph][buf]))
         taken = live(entry_paths)
         _check_derived(taken, derived, thread_vars, shapes, R, rep)
         if scratch_in:
@@ -1273,6 +1560,41 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
                                    path.conds, True))
             store_events(path, vars_, shape_, sub=sub, box=True)
+
+    def explore_after(start, regs, ctx):
+        """The paths from `start`, the way out of a loop, to `ret`. Shared contents derived
+        as in a launch without loops, when that is all of them: no barrier, shared store or
+        shared load before `start` (so its phases are numbered from 0 and the paths from it
+        make every store a phase reads), no loop with phase invariants, and every path from
+        it ends at `ret` (no later loop). Otherwise the plain exploration, as before."""
+        plain = lambda: symbolic.explore(kernel, start, regs, cuts, mem)
+        if any(staged) or any(lp.shared for lp in loops):
+            return plain()
+        derived = {}
+        while True:
+            pending = set()
+
+            def dmem():
+                m = mem()
+                m.shared_inv, m.derive = derived, pending
+                return m
+            paths = symbolic.explore(kernel, start, regs, cuts, dmem)
+            if any(p.end != "ret" for p in paths):
+                return plain()
+            if not pending:
+                break
+            taken = live(paths, ctx)
+            _check_barriers(taken, rep)
+            first = min(ph for ph, _ in pending)
+            for ph, buf in sorted(pending):
+                if ph == first:
+                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, thread_vars, shapes, R, temps,
+                                                              glob=buf not in kernel.shared)
+                    nested.append(_nested(taken, derived[ph][buf]))
+        if derived:
+            _check_derived(live(paths, ctx), derived, thread_vars, shapes, R, rep)
+            derived_paths.update((id(p), p) for p in paths)
+        return paths
 
     arrivals, order = {}, []        # loop head -> (the one live path into it, its conditions, boxes)
 
@@ -1405,6 +1727,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             runs = _iterations(path.conds, lp, R)      # the iterations that take this path
             if runs:                                    # none: no iteration of any thread takes it
                 body.append((path, runs))
+        staged.extend(_phased(p) for p, _ in body)
         around = [p for p, _ in body if p.end == lp.head]
         # the way out computes the same registers (the test is the body's last instruction):
         # then the step condition holds for every m, the last included
@@ -1484,7 +1807,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             if lp.post in cuts:          # the way out is a loop head itself: reached as it is
                 arrive([symbolic.Path(lp.post, lp.post, after, [], [])], ctx)
             else:
-                arrive(symbolic.explore(kernel, lp.post, after, cuts, mem), ctx)
+                arrive(explore_after(lp.post, after, ctx), ctx)
 
     # shared memory: each phase's stores give the next phase's invariant, every element once
     groups = {}
@@ -1551,6 +1874,13 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # floats: one flat gate call ---------------------------------------------------------
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
+    if temps is not None:
+        rep.temps = list(temps.defs.values())
+        for d in rep.temps:
+            n = _terms(d.body, {})
+            if n > MAX_CLAIM_TERMS:
+                raise Unknown(f"{d.name}: a definition of {n} terms is beyond the flat gate's budget of "
+                              f"{MAX_CLAIM_TERMS} (an unrolled reduction)")
     for i, (name, vars_, shape_, got, want) in enumerate(rep.float_vcs):
         n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:     # an unrolled reduction: fold each sum back, term by term
@@ -1561,17 +1891,53 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                                        "fold_sums.check", True))
             n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:
+            if any(nested) and temps is None:
+                # derived contents inlined at every read: name them instead, and start over
+                return verify(kernel, spec, grid=grid, block=block, names=names, loops=loops, timeout=timeout,
+                              types=types, scratch_in=scratch_in, scratch_out=scratch_out, shared_temps=True)
             raise Unknown(f"{name}: a claim of {n} terms is beyond the flat gate's budget of {MAX_CLAIM_TERMS} "
                           "(an unrolled reduction)")
     rep.result = []                # one claim per condition
+    rolled = None                  # rep.temps with each written-out reduction rerolled, once needed
     for i, v in enumerate(rep.float_vcs):
-        res = _flat(spec, [v], timeout)
-        if not (res[0].ok and res[0].claim):
+        name, vars_, shape_, got, want = v
+        tried = set()
+
+        def attempt(g, w, ts, why=None):
+            """The claim g = w, reading the intermediates ts, at the gate: once, and only
+            within the budget as the gate unfolds it (each intermediate inlined at each read)."""
+            if (g, w, tuple(ts)) in tried:
+                return None
+            tried.add((g, w, tuple(ts)))
+            if _unfolded(g, ts) > MAX_CLAIM_TERMS:
+                return None
+            r = _flat(spec, [(name, vars_, shape_, g, w)], timeout, temps=ts)
+            if r[0].ok and r[0].claim and why:
+                rep.float_vcs[i] = (name, vars_, shape_, g, w)
+                rep.int_checks.append((f"{name}: {why[0]}", why[1], True))
+            return r
+
+        def rerolled():
+            nonlocal rolled
+            if rolled is None:
+                rolled = [Def(d.name, d.vars, d.shape, _reroll(d.body, _fresh_names(d.body))) for d in rep.temps]
+            return _reroll(got, _fresh_names(got)), rolled
+
+        ROLL = ("each written-out reduction is one sum or max, term by term (Bend did not derive "
+                "the written-out form)", "fold_sums.check")
+        res = None
+        if rep.temps:
+            # named intermediates: each read once; their written-out reductions rerolled first
+            # (the gate unfolds an intermediate at each read, rerolled it stays small)
+            again, ts = rerolled()
+            res = attempt(again, want, ts, ROLL)
+        if not (res and res[0].ok and res[0].claim):
+            res = attempt(got, want, rep.temps) or res
+        if not (res and res[0].ok and res[0].claim):
             # Bend did not derive it. A written-out nest of sums (an unrolled stencil, whose
             # sliding window x[r, u + j] Lemma's normalizer does not gather) is given to the
             # gate as the spec's own sum when its terms are exactly the sum's instances
             # (fold_sums.fold_as): Python decides that equality, Bend's part is reflexive.
-            name, vars_, shape_, got, want = v
             Rv = Ranges({x: (0, n - 1) for x, n in zip(vars_, shape_)})
 
             def canon(e, Rv=Rv):
@@ -1581,11 +1947,33 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     return e
             folded = fold_sums.fold_as(got, want, canon)
             if folded is not None:
-                rep.float_vcs[i] = v = (name, vars_, shape_, folded, want)
-                rep.int_checks.append((f"{name}: the written-out sum is the spec's sum, term by term "
-                                       "(Bend did not derive the written-out form)", "fold_sums.fold_as", True))
-                res = _flat(spec, [v], timeout)
-        rep.result.append((v[0],) + res)
+                res = attempt(folded, want, rep.temps, ("the written-out sum is the spec's sum, term by term "
+                                                        "(Bend did not derive the written-out form)",
+                                                        "fold_sums.fold_as")) or res
+        if not (res and res[0].ok and res[0].claim):
+            # Still not derived. Sizes are opaque to the gate, so a written-out reduction
+            # nested in an exp or another reduction never meets the spec's sum[k:n] or
+            # max[k:n]: give each back as one (`_reroll`, admitted by fold_sums.check), in
+            # the claim and in the named intermediates it reads.
+            again, ts = rerolled()
+            res = attempt(again, want, ts, ROLL) or res
+        if not (res and res[0].ok and res[0].claim):
+            # Still not: a binary32 immediate (the f32 of 1e-6) against the decimal a spec
+            # writes (1e-06). Each constant read as its literal where that is exact in
+            # binary32 (`_faithful`), both sides, as they are and with reductions rerolled.
+            for g, ts in ((got, rep.temps), rerolled()):
+                r = attempt(_faithful(g), _faithful(want), [Def(d.name, d.vars, d.shape, _faithful(d.body)) for d in ts],
+                            ("each binary32 constant is the decimal that names it (core.real_literal, exact "
+                             "in binary32)", "vc._faithful"))
+                res = r or res
+                if res and res[0].ok and res[0].claim:
+                    break
+        if res is None:
+            raise Unknown(f"{name}: a claim of {_unfolded(got, rep.temps)} terms, its intermediates unfolded, is "
+                          f"beyond the flat gate's budget of {MAX_CLAIM_TERMS}")
+        rep.result.append((rep.float_vcs[i][0],) + res)
+    if rolled is not None:
+        rep.temps_rolled = rolled
     return rep
 
 
@@ -1593,6 +1981,28 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 # reduction) it runs for many minutes. Every claim proved so far has at most a few hundred;
 # a 7,242-term claim (logits-697c4fe88c89) ran 10 minutes and hit the prover's own search budget.
 MAX_CLAIM_TERMS = 4096
+
+
+def _unfolded(e, temps):
+    """The size of `e` as the gate unfolds it: each read of an intermediate of `temps` counted
+    as the unfolded size of that intermediate's body."""
+    sizes = {}
+    for d in temps:                     # each reads only earlier ones
+        sizes[d.name] = _unfolded_in(d.body, sizes, {})
+    return _unfolded_in(e, sizes, {})
+
+
+def _unfolded_in(e, sizes, memo):
+    if id(e) in memo:
+        return memo[id(e)]
+    n = sizes[e.tensor] if isinstance(e, core.Read) and e.tensor in sizes else 1
+    for f in getattr(e, "__dataclass_fields__", ()):
+        x = getattr(e, f)
+        for y in (x if isinstance(x, tuple) else (x,)):
+            if hasattr(y, "__dataclass_fields__"):
+                n += _unfolded_in(y, sizes, memo)
+    memo[id(e)] = n
+    return n
 
 
 def _terms(e, memo):
@@ -1709,7 +2119,7 @@ def _enumerated(stores, size, R, why):
     return True, f"enumerated at this shape ({why})"
 
 
-def _flat(spec, vcs, timeout, share=False):
+def _flat(spec, vcs, timeout, share=False, temps=()):
     defs_a, defs_b, earlier = [], [], []
     vcs = sorted(vcs, key=lambda v: not v[0].startswith("store"))     # stores first: steps reuse them
     for name, vars_, shape_, got, want in vcs:
@@ -1719,7 +2129,8 @@ def _flat(spec, vcs, timeout, share=False):
         defs_b.append(Def(name, tuple(vars_), tuple(shape_), body))
         earlier.append((name, tuple(vars_), tuple(shape_), got))
     a = Program(list(spec.inputs), defs_a, [d.name for d in defs_a])
-    b = Program(list(spec.inputs), defs_b, [d.name for d in defs_b])
+    # the PTX side's named intermediates (`_Temps`) before the claims; unread ones are dead
+    b = Program(list(spec.inputs), [*temps, *defs_b], [d.name for d in defs_b])
     os.environ["LEMMA_STRICT"] = "1"
     return prove.check(a, b, timeout=timeout), a, b
 

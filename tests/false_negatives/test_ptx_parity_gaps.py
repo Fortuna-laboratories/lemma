@@ -281,3 +281,107 @@ def test_a_nested_weighted_window_gathers():
         return Program(XW, [Def("y", ("r", "u"), (4, 4), body)], ["y"])
     assert derives(spec, cand())
     assert not derives(spec, cand(wrong=True))           # the middle row of weights reversed
+
+
+# -- a sum of no terms (a loop's entry claim: the running sum before its first trip) ------
+
+def test_an_empty_sum_is_its_start():
+    # tests/cuda/76ca647b1d3ba206.cu, entry_r78: step(sc) + sum[v:0](...) against step(sc)
+    assert derives(*pair(Add(step(s), Sum("j", 0, Mul(y, a))), step(s)))
+    assert derives(*pair(Sum("j", 0, Mul(y, a), x), x))                       # with a start
+
+
+def test_a_one_term_sum_is_not_its_start():
+    assert not derives(*pair(Add(step(s), Sum("j", 1, Mul(y, a))), step(s)))
+    assert not derives(*pair(Sum("j", 0, Mul(y, a), x), y))
+
+
+# -- a select decided by a bound (Lem.lt_ne) ---------------------------------------------
+
+def _sel(i_, j_, n=2):
+    from lemma.core import Select
+    return Select(i_, j_, Mul(a, Const(-0.25)), Fn("recip", b))
+
+
+def test_a_select_on_an_index_at_its_bound_takes_its_other_arm():
+    # tests/cuda/76ca647b1d3ba206.cu, store_1: select(v0 == 2, -0.25, 1 / b[v0]), v0 below 2
+    assert derives(*pair(_sel(i, IConst(2)), Fn("recip", b), n=2))
+    assert derives(*pair(_sel(IConst(2), i), Fn("recip", b), n=2))           # the bound on the left
+
+
+def test_a_select_the_bound_does_not_decide_is_refused():
+    assert not derives(*pair(_sel(i, IConst(1)), Fn("recip", b), n=2))      # i may be 1
+    assert not derives(*pair(_sel(i, IConst(2)), Mul(a, Const(-0.25)), n=2))  # the arm not taken
+
+
+# -- a digit of a digit (Lem.mod_quot_digit, Lem.mod_rem_digit) ---------------------------
+
+def _digits(middle, last):
+    """tests/cuda/d0319c2411d9f165.cu, launch t0: out[v] = a[v / 12, v % 12 / 4, v % 12 % 4]."""
+    v = IVar("v")
+    A = [Input("a", (2, 3, 4))]
+
+    def prog(mid, lst):
+        return Program(A, [Def("out", ("v",), (24,), Read("a", (IBin("//", v, IConst(12)), mid(v), lst(v))))],
+                       ["out"])
+    spec = prog(lambda v: IBin("//", IBin("%", v, IConst(12)), IConst(4)),
+                lambda v: IBin("%", IBin("%", v, IConst(12)), IConst(4)))
+    return spec, prog(middle, last)
+
+
+def _quot(d, m):
+    return lambda v: IBin("%", IBin("//", v, IConst(d)), IConst(m))
+
+
+def _rem(m):
+    return lambda v: IBin("%", v, IConst(m))
+
+
+def test_a_digit_of_a_digit_derives():
+    assert derives(*_digits(_quot(4, 3), _rem(4)))
+    spec, cand = _digits(_quot(4, 3), _rem(4))
+    assert derives(cand, spec)                                                # the other way round
+
+
+def test_a_wrong_digit_is_refused():
+    assert not derives(*_digits(_rem(3), _rem(4)))                            # v % 3, not v / 4 % 3
+    assert not derives(*_digits(_quot(4, 3), _quot(4, 4)))                    # v / 4 % 4, not v % 4
+
+
+# -- a running maximum, one max.f32 at a time (unchained) ---------------------------------
+
+def _running_max(*terms):
+    """max over j < t + 2 of x[j] from 0, against the reader's one-term maxima on top of the
+    maximum over j < t: the step of a loop that adds two terms to a running maximum."""
+    t = IVar("t")
+    X = [Input("x", (6,))]
+
+    def at(k):
+        return t if k == 0 else IBin("+", t, IConst(k))
+    spec = Max("j", IBin("+", IBin("+", t, IConst(1)), IConst(1)), Read("x", (IVar("j"),)), Const(0.0))
+    cand = Max("j", t, Read("x", (IVar("j"),)), Const(0.0))
+    for k in terms:
+        cand = Max("k", 1, Read("x", (at(k),)), cand)
+
+    def prog(e):
+        return Program(X, [Def("m", ("t",), (4,), e)], ["m"])
+    return prog(spec), prog(cand)
+
+
+def test_a_running_maximum_unchains():
+    assert derives(*_running_max(0, 1))
+
+
+def test_a_wrong_running_maximum_is_refused():
+    assert not derives(*_running_max(0, 0))                 # a term repeated
+    assert not derives(*_running_max(1))                    # a term short
+    assert not derives(*_running_max(1, 0))                 # out of order: max is not commutative here
+
+
+# -- pinned: what the stated hypotheses cannot give ----------------------------------------
+
+def test_twice_a_value_is_not_its_double_without_a_constant_sum():
+    # tests/cuda/d0319c2411d9f165.cu, launch ret: nvcc writes x * 2.0f as x + x. Constants
+    # are opaque c(id): no stated fact says c(2.0) = c(1.0) + c(1.0) (`cm_` states products
+    # only). Deriving it needs a constant-sum hypothesis in the claim (TCB), not added here.
+    assert not derives(*pair(Mul(x, Const(2.0)), Add(x, x)))

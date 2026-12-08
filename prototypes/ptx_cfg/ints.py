@@ -146,6 +146,58 @@ def normal(p: Poly, R: Ranges) -> Poly:
     return Poly.of(_rejoin(out))
 
 
+def split_negative(p: Poly, R: Ranges):
+    """p with no negative coefficient, or None. A term -k (x // c) is cancelled where p
+    holds a x for a = ceil(k / c): a x = a c (x // c) + a (x % c) (f_qr, f_divdiv: true
+    of every natural x), so p = (a c - k) (x // c) + a (x % c) + the rest. nvcc's `4 i - 23 (i // 6)`
+    (a mad by -23) is `i // 6 + 12 ((i // 3) % 2) + 4 (i % 3)`, x % c written as its
+    digits(c); the add-back `tx - tx // 7` is
+    `6 (tx // 7) + tx % 7`. Any other negative term (a negative constant, a variable)
+    refuses. Mirrored by bitproof.Writer._difference, which proves the same rewrite in
+    Bend; test_int_parity.py checks both by evaluation."""
+    d = dict(p.d())
+    for _ in range(8):
+        neg = sorted(((m, k) for m, k in d.items() if k < 0), key=lambda t: repr(t[0]))
+        if not neg:
+            return Poly.of(d)
+        mono, k = neg[0]
+        if len(mono) != 1 or mono[0].kind != "div" or any(c <= 0 for _, c in mono[0].arg.terms):
+            return None
+        at = mono[0]
+        x, c = at.arg, at.c
+        a = -(-(-k) // c)
+        if any(d.get(m, 0) < a * xc for m, xc in x.terms):
+            return None
+        for m, xc in x.terms:
+            d[m] = d[m] - a * xc
+        d[mono] = d[mono] + a * c
+        P = 1
+        for ci in digits(c):          # x % c as its mixed-radix digits
+            for m, xc in mod(div(x, P, R), ci, R).terms:
+                d[m] = d.get(m, 0) + a * P * xc
+            P *= ci
+        d = {m: v for m, v in d.items() if v}
+    return None
+
+
+def digits(c: int) -> list:
+    """The radices split_negative writes x % c in, least significant first: c's prime
+    powers, the largest prime first (x % 6 is 3 ((x // 3) % 2) + x % 3, as a reader of
+    an (n, 2, 3) array numbers it). bitproof.Writer._expand proves the same digits."""
+    out, n, f = [], c, 2
+    while f * f <= n:
+        if n % f == 0:
+            q = 1
+            while n % f == 0:
+                n //= f
+                q *= f
+            out.append((f, q))
+        f += 1
+    if n > 1:
+        out.append((n, n))
+    return [q for _, q in sorted(out, reverse=True)]
+
+
 def const(v):
     return Poly.of({(): v})
 

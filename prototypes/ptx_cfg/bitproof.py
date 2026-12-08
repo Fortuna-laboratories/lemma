@@ -10,16 +10,18 @@ a Bend proof that the two are equal, using only
   `f_sext`, `f_modlt`, `f_divlt`; where a law needs them, `f_mulhi`, `f_mulhis` (nvcc's
   signed multiplier, its dividend added back), `f_sub`, `f_divdiv`, `f_divsmall`, `f_lo`,
   `f_floor`, `f_qr`, `f_srem`/`f_sdiv`/`f_urem`/`f_udiv` (rem and div by a positive
-  constant) and `f_orins` (a bit field inserted between two parts of the other operand of
-  an or); all are tested in `schemas.py`;
+  constant), `f_orins` (a bit field inserted between two parts of the other operand of
+  an or) and `f_aneg`/`f_mneg` (x plus the word of a negative immediate -k, times q, is
+  sub(x, k q) where k q <= x); all are tested in `schemas.py`;
 * facts about the constants above CALC (Bend counts in unary, and its stack holds a
   proof term's nesting and such a count together): each one checked here, in Python, on
   the numbers before it is stated, as Lemma's `sz_` facts are, and regenerated from its
   name before Bend sees the law (`_checked_statement`);
-* lemmas proved once (NatLt.bend), for the bounds that show nothing wraps, NatRing.bend's
-  associativity and distributivity (an or's high part refactored as q 2^k), and
-  Magic.bend's division by a constant through a magic multiplier (after a high word, or a
-  shift of a product: nvcc's unsigned and 16-bit divisions).
+* lemmas proved once (NatLt.bend, NatLe.bend), for the bounds that show nothing wraps,
+  NatRing.bend's ring laws (an or's high part refactored as q 2^k; the linear forms that
+  show a difference x - y is a natural R, x == y + R), and Magic.bend's division by a
+  constant through a magic multiplier (after a high word, or a shift of a product: nvcc's
+  unsigned and 16-bit divisions) and its `div_add_mul`, (Y c + R) // c == Y + R // c.
 
 Untrusted: a wrong step makes Bend refuse the law.
 """
@@ -67,6 +69,14 @@ SCHEMAS = {
     "f_mulhis": lambda w: (f"@a: Nat -> @m: Nat -> {{Nat.is_lt(a, {w.k(T31)}) == True{{}} : Bool}} -> "
                            f"{{Nat.is_le({w.k(T31)}, m) == True{{}} : Bool}} -> {{Nat.is_lt(m, {w.k(WORD)}) == True{{}} : Bool}} -> "
                            f"{{io(7n, Nat.add(io(9n, a, m), a), 0n) == io(0n, Nat.mul(a, m), {w.k(WORD)}) : Nat}}"),
+    # x plus the word m = 2^32 - k of a negative immediate -k (times q): x - k (x - q k),
+    # where that is a natural number
+    "f_aneg": lambda w: (f"@x: Nat -> @m: Nat -> @k: Nat -> {{Nat.add(m, k) == {w.k(WORD)} : Nat}} -> "
+                         f"{{Nat.is_le(k, x) == True{{}} : Bool}} -> {{Nat.is_lt(x, {w.k(WORD)}) == True{{}} : Bool}} -> "
+                         "{io(7n, Nat.add(x, m), 0n) == io(10n, x, k) : Nat}"),
+    "f_mneg": lambda w: (f"@q: Nat -> @x: Nat -> @m: Nat -> @k: Nat -> {{Nat.add(m, k) == {w.k(WORD)} : Nat}} -> "
+                         f"{{Nat.is_le(Nat.mul(q, k), x) == True{{}} : Bool}} -> {{Nat.is_lt(x, {w.k(WORD)}) == True{{}} : Bool}} -> "
+                         "{io(7n, Nat.add(io(7n, Nat.mul(q, m), 0n), x), 0n) == io(10n, x, Nat.mul(q, k)) : Nat}"),
     "f_sub": lambda w: (f"@b: Nat -> @r: Nat -> {{Nat.is_lt(Nat.add(b, r), {w.k(WORD)}) == True{{}} : Bool}} -> "
                         "{io(10n, Nat.add(b, r), b) == r : Nat}"),
     # rem/div.s32 (C's truncation) and .u32 of a dividend that fits, by a positive divisor:
@@ -243,6 +253,43 @@ class Writer:
     def _big_mod(self, t):
         raise NoProof("remainder by a large constant")
 
+    def upper(self, t):
+        """(M, proof of {t <= M}): the inclusive maximum, which `bound`'s exclusive one
+        overstates under a sum of products (8 32 + 32 for (x % 8) 32 + y % 32, whose
+        largest value is 255). Le.lt_succ_le at a leaf's bound; Le.le_add and Le.le_mul
+        above it, their constants by computation up to CALC, above it by constant facts."""
+        op = t[0]
+        if op == "c":
+            return t[1], f"Le.le_refl({self.k(t[1])})"
+        if op == "add":
+            (A, pa), (B, pb) = self.upper(t[1]), self.upper(t[2])
+            p = f"Le.le_add({self.r(t[1])}, {self.r(t[2])}, {self.k(A)}, {self.k(B)}, {pa}, {pb})"
+            name = self.k_add(A, B)
+            if name:
+                p = f"Le.le_eq({self.r(t)}, Nat.add({self.k(A)}, {self.k(B)}), {self.k(A + B)}, {p}, {name})"
+            return A + B, p
+        if op == "mul" and t[2][0] == "c":
+            (A, pa), c = self.upper(t[1]), t[2][1]
+            p = f"Le.le_mul({self.r(t[1])}, {self.k(A)}, {self.k(c)}, {pa})"
+            name = self.k_mul(A, c)
+            if name:
+                p = f"Le.le_eq({self.r(t)}, Nat.mul({self.k(A)}, {self.k(c)}), {self.k(A * c)}, {p}, {name})"
+            return A * c, p
+        B, pb = self.bound(t)                # a leaf: below B, so at most B - 1
+        if B < 1 or B > SMALL:
+            raise NoProof(f"no inclusive bound for {op}")
+        return B - 1, f"Le.lt_succ_le({self.r(t)}, {self.k(B - 1)}, {pb})"
+
+    def below_tight(self, t, K):
+        """A proof of {t < K} through `upper` (or None when its maximum is not below K)."""
+        try:
+            M, pM = self.upper(t)
+        except NoProof:
+            return None
+        if M >= K:
+            return None
+        return f"Le.le_lt_trans({self.r(t)}, {self.k(M)}, {self.k(K)}, {pM}, {self.k_lt(M, K)})"
+
     # -- elimination: (arith term, proof of {t == arith}) ----------------------------------
     def eliminate(self, t, raw=False):
         """`raw`: a high word (literal.high_word) under a shift stays (a m) // 2^32, for the
@@ -271,7 +318,13 @@ class Writer:
                     f"{self.k_lt(t[2], T31)})")
             return self._word_magic(t, out, self._trans(t, ("mulhi", a, t[2]), out, inner, step), raw)
         if op == "sub":
-            return self._remainder(t)
+            try:
+                return self._remainder(t)
+            except NoProof as exc:
+                try:
+                    return self._sub_general(t)
+                except NoProof:
+                    raise exc from None
         if op in DIVIDE:
             return self._divide(t)
         if op == "div" or op == "mod":
@@ -351,8 +404,13 @@ class Writer:
                 except NoProof:
                     continue
                 if B > K:
-                    continue
-                below = pl if B == K else f"Lt.lt_trans({self.r(lo)}, {self.k(B)}, {self.k(K)}, {pl}, {self.k_lt(B, K)})"
+                    # the exclusive bound of a sum overstates it: its largest value may
+                    # still be below K (call6's (x % 8) 32 + tx % 32 under a multiple of 256)
+                    below = self.below_tight(lo, K)
+                    if below is None:
+                        continue
+                else:
+                    below = pl if B == K else f"Lt.lt_trans({self.r(lo)}, {self.k(B)}, {self.k(K)}, {pl}, {self.k_lt(B, K)})"
                 hi_form = ("mul", q, ("c", K))
                 out = ("add", hi_form, lo)
                 fact = self._or_fact(K, lo_first)
@@ -387,6 +445,15 @@ class Writer:
             raise NoProof(f"or of {self.r(a)} and {self.r(b)} that is not an addition")
         if op == "wrap" and t[1][0] == "add" and t[1][1][0] == "mulhi" and t[1][1][1] == t[1][2]:
             return self._word_magic(t, *self._mulhi_added(t), raw)
+        if op == "wrap" and t[1][0] == "add" and self._negative_word(t[1]) is not None:
+            try:                         # the plain reading first: a word that does not wrap
+                return self._wrap_sext(t, raw)
+            except NoProof:
+                return self._wrap_negative(t)
+        return self._wrap_sext(t, raw)
+
+    def _wrap_sext(self, t, raw):
+        op = t[0]
         if op == "wrap" or op == "sext":
             a, pa = self.eliminate(t[1], raw and op == "sext")
             limit = W32 if op == "wrap" else S31
@@ -573,6 +640,15 @@ class Writer:
                 b = ("mul", flat[0], b[2])
                 step_b = f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(c)}), {self.r(b0[1])}, {self.r(flat[0])}, {flat[1]})"
                 pb = step_b if pb is None else f"Equal.trans(Nat, {self.r(t[2])}, {self.r(b0)}, {self.r(b)}, {pb}, {step_b})"
+        if c >= 2 and c - 1 <= SMALL and b[1] != ("div", a, c):
+            # a quotient computed through others (nvcc's add-back: ((n - q) // 2 + q) // 4
+            # with q = n // 7): each quotient's divisible part taken out, as ints.div does
+            q, pq = self._norm_div(b[1])
+            if q == ("div", a, c):
+                b0 = b
+                b = ("mul", q, b[2])
+                step_b = f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(c)}), {self.r(b0[1])}, {self.r(q)}, {pq})"
+                pb = step_b if pb is None else f"Equal.trans(Nat, {self.r(t[2])}, {self.r(b0)}, {self.r(b)}, {pb}, {step_b})"
         if not (c >= 2 and c - 1 <= SMALL and b[1] == ("div", a, c)):
             raise NoProof("a sub.s32 that is not a remainder")
         out = ("mod", a, c)
@@ -589,6 +665,383 @@ class Writer:
                 f"Equal.cong(Nat, Nat, v => io(10n, v, {rb}), {ra}, {whole}, Equal.sym(Nat, {whole}, {ra}, {qr})), "
                 f"{self.schema('f_sub')}({rb}, {rr}, {fits}))")
         return out, self._trans(t, ("sub", a, b), out, inner, step)
+
+    # -- linear forms: sums of atom * constant, proved equal by the ring laws ------------
+    # A linear form is (((atom, coefficient), ...) sorted by the atom's rendering, constant);
+    # its canonical tree is atom1 * k1 + (atom2 * k2 + (... + constant)). An atom is any
+    # term that is not a sum or a product by a constant (a variable, a quotient, ...).
+
+    def _canon(self, L):
+        terms, c0 = L
+        out = ("c", c0)
+        for a, k in reversed(terms):
+            out = ("add", ("mul", a, ("c", k)), out)
+        return out
+
+    def _form(self, d: dict, c0: int):
+        return tuple(sorted(((a, k) for a, k in d.items() if k), key=lambda t: self.r(t[0]))), c0
+
+    def _pretty(self, L):
+        """The form as a plain sum (no `* 1`, no `+ 0`), as literal.of_poly writes one."""
+        terms, c0 = L
+        out = None
+        for a, k in terms:
+            t = a if k == 1 else ("mul", a, ("c", k))
+            out = t if out is None else ("add", out, t)
+        if c0 or out is None:
+            out = ("c", c0) if out is None else ("add", out, ("c", c0))
+        return out
+
+    def _eq(self, a, b, c, p, q):
+        """a == c from a == b (p) and b == c (q); None is a syntactic identity."""
+        if p is None:
+            return q
+        if q is None:
+            return p
+        r = lambda x: x if isinstance(x, str) else self.r(x)        # a tree, or its rendering
+        return f"Equal.trans(Nat, {r(a)}, {r(b)}, {r(c)}, {p}, {q})"
+
+    def _sym(self, a, b, p):
+        return None if p is None else f"Equal.sym(Nat, {self.r(a)}, {self.r(b)}, {p})"
+
+    def _lin(self, t):
+        """(L, proof of {t == canon(L)})."""
+        op = t[0]
+        if op == "c":
+            return ((), t[1]), None
+        if op == "add":
+            (L1, p1), (L2, p2) = self._lin(t[1]), self._lin(t[2])
+            c1, c2 = self._canon(L1), self._canon(L2)
+            L, pg = self._merge(L1, L2)
+            return L, self._eq(t, ("add", c1, c2), self._canon(L), self._cong2("add", t[1], t[2], c1, c2, p1, p2), pg)
+        if op == "mul" and t[2][0] == "c":
+            L1, p1 = self._lin(t[1])
+            c1, c = self._canon(L1), t[2][1]
+            L, ps = self._scale(L1, c)
+            pm = self._cong1(lambda v: f"Nat.mul({v}, {self.k(c)})", t[1], c1, p1)
+            return L, self._eq(t, ("mul", c1, t[2]), self._canon(L), pm, ps)
+        return (((t, 1),), 0), f"Ring.lin_atom({self.r(t)})"
+
+    def _scale(self, L, c):
+        """(L c, proof of {canon(L) * c == canon(L c)})."""
+        terms, c0 = L
+        src = ("mul", self._canon(L), ("c", c))
+        if c == 0:
+            return ((), 0), f"Ring.mul_zero_r({self.r(self._canon(L))})"
+        if not terms:
+            return ((), c0 * c), self.k_mul(c0, c) or "{==}"
+        (a, k), rest = terms[0], (terms[1:], c0)
+        m, r = ("mul", a, ("c", k)), self._canon(rest)
+        mid = ("add", ("mul", m, ("c", c)), ("mul", r, ("c", c)))
+        split = f"Ring.add_mul({self.r(m)}, {self.r(r)}, {self.k(c)})"
+        kc = ("mul", ("c", k), ("c", c))
+        mk = ("mul", a, ("c", k * c))
+        pa = self._eq(("mul", m, ("c", c)), ("mul", a, kc), mk, f"Ring.mul_assoc({self.r(a)}, {self.k(k)}, {self.k(c)})",
+                      self._cong1(lambda v: f"Nat.mul({self.r(a)}, {v})", kc, ("c", k * c), self.k_mul(k, c) or "{==}"))
+        Lr, pr = self._scale(rest, c)
+        out = (((a, k * c),) + Lr[0], Lr[1])
+        both = self._cong2("add", ("mul", m, ("c", c)), ("mul", r, ("c", c)), mk, self._canon(Lr), pa, pr)
+        return out, self._eq(src, mid, self._canon(out), split, both)
+
+    def _merge(self, L1, L2):
+        """(L1 + L2, proof of {canon(L1) + canon(L2) == canon(L1 + L2)})."""
+        (T1, c1), (T2, c2) = L1, L2
+        A, B = self._canon(L1), self._canon(L2)
+        src = ("add", A, B)
+        key = lambda T: self.r(T[0][0])
+        if not T1 and not T2:
+            return ((), c1 + c2), self.k_add(c1, c2) or "{==}"
+        if not T1 or (T2 and key(T2) < key(T1)):
+            (b, l), rest = T2[0], (T2[1:], c2)
+            m, r = ("mul", b, ("c", l)), self._canon(rest)
+            mid = ("add", m, ("add", A, r))
+            step = f"Ring.add_left_comm({self.r(A)}, {self.r(m)}, {self.r(r)})"
+            L, p = self._merge(L1, rest)
+            out = (((b, l),) + L[0], L[1])
+            tail = self._cong1(lambda v: f"Nat.add({self.r(m)}, {v})", ("add", A, r), self._canon(L), p)
+            return out, self._eq(src, mid, self._canon(out), step, tail)
+        (a, k), rest = T1[0], (T1[1:], c1)
+        m, r = ("mul", a, ("c", k)), self._canon(rest)
+        if not T2 or key(T1) < key(T2):
+            mid = ("add", m, ("add", r, B))
+            step = f"Ring.add_assoc({self.r(m)}, {self.r(r)}, {self.r(B)})"
+            L, p = self._merge(rest, L2)
+            out = (((a, k),) + L[0], L[1])
+            tail = self._cong1(lambda v: f"Nat.add({self.r(m)}, {v})", ("add", r, B), self._canon(L), p)
+            return out, self._eq(src, mid, self._canon(out), step, tail)
+        (_, l), rest2 = T2[0], (T2[1:], c2)
+        m2, r2 = ("mul", a, ("c", l)), self._canon(rest2)
+        mid = ("add", ("add", m, m2), ("add", r, r2))
+        step = f"Ring.add_swap4({self.r(m)}, {self.r(r)}, {self.r(m2)}, {self.r(r2)})"
+        kl = ("add", ("c", k), ("c", l))
+        ml = ("mul", a, ("c", k + l))
+        join = self._eq(("add", m, m2), ("mul", a, kl), ml,
+                        f"Equal.sym(Nat, {self.r(('mul', a, kl))}, {self.r(('add', m, m2))}, "
+                        f"Ring.mul_add({self.r(a)}, {self.k(k)}, {self.k(l)}))",
+                        self._cong1(lambda v: f"Nat.mul({self.r(a)}, {v})", kl, ("c", k + l), self.k_add(k, l) or "{==}"))
+        L, p = self._merge(rest, rest2)
+        out = (((a, k + l),) + L[0], L[1])
+        both = self._cong2("add", ("add", m, m2), ("add", r, r2), ml, self._canon(L), join, p)
+        return out, self._eq(src, mid, self._canon(out), step, both)
+
+    def _norm_div(self, t):
+        """(t', proof of {t == t'}): every quotient (Y c + R) // c in t written Y + R // c
+        (Mg.div_add_mul), and Y where R < c (f_divsmall), innermost first: the part of a
+        dividend its divisor divides taken out, as ints.div does. A fallback of
+        _remainder, for a quotient nvcc computes through others."""
+        op = t[0]
+        if op in ("add", "mul"):
+            a, pa = self._norm_div(t[1])
+            b, pb = self._norm_div(t[2])
+            return (op, a, b), self._cong2(op, t[1], t[2], a, b, pa, pb)
+        if op == "mod":
+            a, pa = self._norm_div(t[1])
+            return ("mod", a, t[2]), self._cong1(lambda v: f"io(1n, {v}, {self.k(t[2])})", t[1], a, pa)
+        if op != "div":
+            return t, None
+        x, px = self._norm_div(t[1])
+        c = t[2]
+        cur = ("div", x, c)
+        p0 = self._cong1(lambda v: f"io(0n, {v}, {self.k(c)})", t[1], x, px)
+        if c < 2 or c - 1 > SMALL:
+            return cur, p0
+        L, pL = self._lin(x)
+        dq = {a: k // c for a, k in L[0] if k % c == 0}
+        dr = {a: k for a, k in L[0] if k % c}
+        q0, r0 = divmod(L[1], c)
+        if not dq and not q0:
+            return cur, p0
+        Y, R = self._pretty(self._form(dq, q0)), self._pretty(self._form(dr, r0))
+        split = ("add", ("mul", Y, ("c", c)), R)
+        Ls, ps = self._lin(split)
+        if Ls != L:
+            return cur, p0
+        to_split = self._eq(x, self._canon(L), split, pL, self._sym(split, self._canon(L), ps))
+        facts = [self.schema(n) for n in ("f_floor", "f_qr")]
+        law = (f"Mg.div_add_mul(~io, ~{facts[0]}, ~{facts[1]}, ~f_modlt, {self.r(Y)}, {self.r(R)}, {c - 1}n)")
+        out = ("add", Y, ("div", R, c))
+        split_div = ("div", split, c)
+        p = self._eq(cur, split_div, out, self._cong1(lambda v: f"io(0n, {v}, {self.k(c)})", x, split, to_split), law)
+        below = self.below_tight(R, c)
+        if below is not None:                    # R // c == 0
+            zero = f"{self.schema('f_divsmall')}({self.r(R)}, {self.k(c)}, {below})"
+            ry = self.r(Y)
+            step = (f"Equal.trans(Nat, {self.r(out)}, Nat.add({ry}, 0n), {ry}, Equal.cong(Nat, Nat, "
+                    f"v => Nat.add({ry}, v), {self.r(('div', R, c))}, 0n, {zero}), Mg.add_zero_r({ry}))")
+            p = self._eq(cur, out, Y, p, step)
+            out = Y
+        return out, self._eq(t, cur, out, p0, p)
+
+    def _expand(self, x, chain):
+        """(E, proof of {x == E}): x in the mixed radix `chain` (ints.digits, least
+        significant first), E = ((x // P) c_n + ...) c_1 + x % c_1 with the digits
+        (x // P_j) % c_(j+1) and one quotient x // P (P the product of the chain): f_qr at
+        each digit, f_divdiv to keep each quotient one atom (as ints.div does)."""
+        Ps = [1]
+        for ci in chain:
+            if ci - 1 > SMALL:
+                raise NoProof("a digit above SMALL")
+            Ps.append(Ps[-1] * ci)
+        ys = [x] + [("div", x, P) for P in Ps[1:]]
+        E, pE = ys[-1], None                          # {ys[j] == E}
+        for j in range(len(chain), 0, -1):
+            ci, y = chain[j - 1], ys[j - 1]
+            q_raw = ("div", y, ci)
+            to_q = None                               # x // c1 is ys[1] itself
+            if j > 1:                                 # (x // P) // ci == x // (P ci)
+                prod = ("mul", ("c", Ps[j - 1]), ("c", ci))
+                to_q = self._eq(q_raw, f"io(0n, {self.r(x)}, {self.r(prod)})", ys[j],
+                                f"{self.schema('f_divdiv')}({self.r(x)}, {self.k(Ps[j - 1])}, {self.k(ci)})",
+                                self._cong1(lambda v: f"io(0n, {self.r(x)}, {v})", prod, ("c", Ps[j]),
+                                            self.k_mul(Ps[j - 1], ci) or "{==}"))
+            p_q = self._eq(q_raw, ys[j], E, to_q, pE)
+            whole = ("add", ("mul", q_raw, ("c", ci)), ("mod", y, ci))
+            back = f"Equal.sym(Nat, {self.r(whole)}, {self.r(y)}, {self.schema('f_qr')}({self.r(y)}, {ci - 1}n))"
+            new = ("add", ("mul", E, ("c", ci)), ("mod", y, ci))
+            step = self._cong1(lambda v: f"Nat.add(Nat.mul({v}, {self.k(ci)}), {self.r(('mod', y, ci))})", q_raw, E, p_q)
+            E, pE = new, self._eq(y, whole, new, back, step)
+        return E, pE
+
+    def _difference(self, a, b):
+        """(R, proof of {a == b + R}) for a natural R: the linear forms of a and b
+        subtracted, a negative quotient term -k (x // c) cancelled through a x = a c (x // c)
+        + a (x % c) with x % c as its digits (ints.split_negative writes the same
+        polynomial; literal.LitTerms keeps it)."""
+        import ints
+        (LA, pA), (LB, _) = self._lin(a), self._lin(b)
+        D = dict(LA[0])
+        for at, k in LB[0]:
+            D[at] = D.get(at, 0) - k
+        c0 = LA[1] - LB[1]
+        rest = dict(LA[0])
+        rest_c = LA[1]
+        splits = []
+        for _ in range(8):
+            neg = sorted((at for at, k in D.items() if k < 0), key=self.r)
+            if not neg:
+                break
+            at = neg[0]
+            if at[0] != "div" or at[2] - 1 > SMALL:
+                raise NoProof(f"a negative term {self.r(at)} in a difference")
+            x, c = at[1], at[2]
+            Lx, _ = self._lin(x)
+            mult = -(-(-D[at]) // c)
+            if any(D.get(xa, 0) < mult * xk or rest.get(xa, 0) < mult * xk for xa, xk in Lx[0]) or \
+                    c0 < mult * Lx[1] or rest_c < mult * Lx[1]:
+                raise NoProof(f"a negative term {self.r(at)} that the difference does not cover")
+            for xa, xk in Lx[0]:
+                D[xa] -= mult * xk
+                rest[xa] -= mult * xk
+            c0 -= mult * Lx[1]
+            rest_c -= mult * Lx[1]
+            chain = ints.digits(c)
+            E, pE = self._expand(x, chain)
+            LE, _ = self._lin(E)
+            for ea, ek in LE[0]:
+                D[ea] = D.get(ea, 0) + mult * ek
+            c0 += mult * LE[1]
+            splits.append((x, mult, E, pE))
+        else:
+            raise NoProof("too many negative terms in a difference")
+        if c0 < 0 or any(k < 0 for k in D.values()):
+            raise NoProof("a difference that is not a natural number")
+        R = self._pretty(self._form(D, c0))
+        target = ("add", b, R)
+        Lt_, pT = self._lin(target)
+        if not splits:
+            if Lt_ != LA:
+                raise NoProof("a difference whose linear forms do not match")
+            return R, self._eq(a, self._canon(LA), target, pA, self._sym(target, self._canon(LA), pT))
+        # a == canon(LA) == x1 m1 + (... + canon(rest)) == E1 m1 + ... == canon(LT) == b + R
+        T1 = T2 = self._canon(self._form(rest, rest_c))
+        pT12 = None
+        for x, mult, E, pE in reversed(splits):
+            T1n, T2n = ("add", ("mul", x, ("c", mult)), T1), ("add", ("mul", E, ("c", mult)), T2)
+            # (x m + T1) == (E m + T2), from x == E and T1 == T2
+            px = self._cong1(lambda v: f"Nat.mul({v}, {self.k(mult)})", x, E, pE)
+            pT12 = self._cong2("add", ("mul", x, ("c", mult)), T1, ("mul", E, ("c", mult)), T2, px, pT12)
+            T1, T2 = T1n, T2n
+        L1, p1 = self._lin(T1)
+        L2, p2 = self._lin(T2)
+        if L1 != LA or L2 != Lt_:
+            raise NoProof("a split difference whose linear forms do not match")
+        c_a, c_t = self._canon(LA), self._canon(Lt_)
+        chain = self._eq(a, c_a, T1, pA, self._sym(T1, c_a, p1))
+        chain = self._eq(a, T1, T2, chain, pT12)
+        chain = self._eq(a, T2, c_t, chain, p2)
+        return R, self._eq(a, c_t, target, chain, self._sym(target, c_t, pT))
+
+    def _sub_core(self, t, a, b, inner):
+        """sub(a, b) == R where a == b + R (f_sub): (R, proof of {t == R}, proof of {a == b + R})."""
+        R, p_eq = self._difference(a, b)
+        whole = ("add", b, R)
+        W_, pW = self.bound(whole)
+        fits = self.below(self.r(whole), W_, pW, WORD)
+        ra, rb = self.r(a), self.r(b)
+        step = self._eq(("sub", a, b), ("sub", whole, b), R,
+                        self._cong1(lambda v: f"io(10n, {v}, {rb})", a, whole, p_eq),
+                        f"{self.schema('f_sub')}({rb}, {self.r(R)}, {fits})")
+        return R, self._trans(t, ("sub", a, b), R, inner, step), p_eq
+
+    def _sub_general(self, t):
+        """sub(x, y) of a difference that is a natural number (a sub.s32 or a 16-bit sub
+        that literal.LitTerms reads as x - y: the add-back `tx - tx // 7` of nvcc's
+        unsigned magic division)."""
+        a, pa = self.eliminate(t[1])
+        b, pb = self.eliminate(t[2])
+        first = None if pa is None else f"Equal.cong(Nat, Nat, v => io(10n, v, {self.r(t[2])}), {self.r(t[1])}, {self.r(a)}, {pa})"
+        second = None if pb is None else f"Equal.cong(Nat, Nat, v => io(10n, {self.r(a)}, v), {self.r(t[2])}, {self.r(b)}, {pb})"
+        inner = (f"Equal.trans(Nat, {self.r(t)}, io(10n, {self.r(a)}, {self.r(t[2])}), {self.r(('sub', a, b))}, {first}, {second})"
+                 if first and second else first or second)
+        R, proof, _ = self._sub_core(t, a, b, inner)
+        return R, proof
+
+    def _negative_word(self, s):
+        """For s = x + w with w the word m >= 2^31 of a negative immediate -k (k = 2^32 - m),
+        or the wrapped product q m: (x, q or None, m, x's side, whether q is the product's
+        right operand), or None."""
+        for xi, wi in ((1, 2), (2, 1)):
+            w = s[wi]
+            if w[0] == "c" and T31 <= w[1] < WORD:
+                return s[xi], None, w[1], xi, False
+            if w[0] == "wrap" and w[1][0] == "mul":
+                u, v = w[1][1], w[1][2]
+                if v[0] == "c" and T31 <= v[1] < WORD:
+                    return s[xi], u, v[1], xi, False
+                if u[0] == "c" and T31 <= u[1] < WORD:
+                    return s[xi], v, u[1], xi, True
+        return None
+
+    def _wrap_negative(self, t):
+        """wrap(x + m) and wrap(wrap(q m) + x) for the word m = 2^32 - k of a negative
+        immediate: x - k and x - q k (f_aneg, f_mneg) where that is a natural number, then
+        the difference (f_sub): codex mnist_mlp's `mad.lo.s32 %r, c, -3456, i`."""
+        X, Q, m, xi, q_right = self._negative_word(t[1])
+        k = WORD - m
+        x, px = self.eliminate(X)
+        rm, rx = self.k(m), self.r(x)
+        hk = self.k_add(m, k)
+        if Q is None:
+            mid = ("wrap", ("add", x, ("c", m)))
+            if xi == 1:
+                inner = self._cong1(lambda v: f"io(7n, Nat.add({v}, {rm}), 0n)", X, x, px)
+            else:                                # wrap(m + X) == wrap(m + x) == wrap(x + m)
+                pre = ("wrap", ("add", ("c", m), x))
+                inner = self._eq(t, pre, mid, self._cong1(lambda v: f"io(7n, Nat.add({rm}, {v}), 0n)", X, x, px),
+                                 f"Equal.cong(Nat, Nat, v => io(7n, v, 0n), Nat.add({rm}, {rx}), Nat.add({rx}, {rm}), "
+                                 f"Ring.add_comm({rm}, {rx}))")
+            b = ("c", k)
+            name, args = "f_aneg", f"{rx}, {rm}, {self.k(k)}"
+        else:
+            q, pq = self.eliminate(Q)
+            rq = self.r(q)
+            wq = ("wrap", ("mul", q, ("c", m)))
+            mid = ("wrap", ("add", wq, x))
+            # the word's product as q m, then the sum as (q m) + x
+            prod0 = ("mul", ("c", m), Q) if q_right else ("mul", Q, ("c", m))
+            prod1 = ("mul", ("c", m), q) if q_right else ("mul", q, ("c", m))
+            ctx_w = (lambda v: f"io(7n, Nat.add(io(7n, {v}, 0n), {self.r(X)}), 0n)") if xi == 2 else \
+                    (lambda v: f"io(7n, Nat.add({self.r(X)}, io(7n, {v}, 0n)), 0n)")
+            s0 = t
+            s1 = ("wrap", ("add", ("wrap", prod1), X) if xi == 2 else ("add", X, ("wrap", prod1)))
+            p01 = self._cong1(ctx_w, prod0, prod1, None if pq is None else self._cong1(
+                (lambda v: f"Nat.mul({rm}, {v})") if q_right else (lambda v: f"Nat.mul({v}, {rm})"), Q, q, pq))
+            s2 = ("wrap", ("add", wq, X) if xi == 2 else ("add", X, wq))
+            p12 = None
+            if q_right:
+                ctx2 = (lambda v: f"io(7n, Nat.add(io(7n, {v}, 0n), {self.r(X)}), 0n)") if xi == 2 else \
+                       (lambda v: f"io(7n, Nat.add({self.r(X)}, io(7n, {v}, 0n)), 0n)")
+                p12 = (f"Equal.cong(Nat, Nat, v => {ctx2('v')}, Nat.mul({rm}, {rq}), Nat.mul({rq}, {rm}), "
+                       f"Ring.mul_comm({rm}, {rq}))")
+            s3 = ("wrap", ("add", wq, x) if xi == 2 else ("add", x, wq))
+            ctx3 = (lambda v: f"io(7n, Nat.add({self.r(wq)}, {v}), 0n)") if xi == 2 else \
+                   (lambda v: f"io(7n, Nat.add({v}, {self.r(wq)}), 0n)")
+            p23 = self._cong1(ctx3, X, x, px)
+            p34 = None
+            if xi == 1:
+                p34 = (f"Equal.cong(Nat, Nat, v => io(7n, v, 0n), Nat.add({rx}, {self.r(wq)}), Nat.add({self.r(wq)}, {rx}), "
+                       f"Ring.add_comm({rx}, {self.r(wq)}))")
+            inner = self._eq(s0, s1, s2, p01, p12)
+            inner = self._eq(s0, s2, s3, inner, p23)
+            inner = self._eq(s0, s3, mid, inner, p34)
+            b = ("mul", q, ("c", k))
+            name, args = "f_mneg", f"{rq}, {rx}, {rm}, {self.k(k)}"
+        R, p_eq = self._difference(x, b)
+        rb, rR = self.r(b), self.r(R)
+        whole = ("add", b, R)
+        le = (f"Le.le_eq({rb}, {self.r(whole)}, {rx}, Le.le_add_r({rb}, {rR}), "
+              f"{self._sym(x, whole, p_eq) or '{==}'})")
+        X_, pX = self.bound(x)
+        hx = self.below(rx, X_, pX, WORD)
+        to_sub = f"{self.schema(name)}({args}, {hk or '{==}'}, {le}, {hx})"
+        W_, pW = self.bound(whole)
+        fits = self.below(self.r(whole), W_, pW, WORD)
+        sub = ("sub", x, b)
+        rest = self._eq(sub, ("sub", whole, b), R,
+                        self._cong1(lambda v: f"io(10n, {v}, {rb})", x, whole, p_eq),
+                        f"{self.schema('f_sub')}({rb}, {rR}, {fits})")
+        step = self._eq(mid, sub, R, to_sub, rest)
+        return R, self._eq(t, mid, R, inner, step)
 
     def _as_multiple(self, t, K):
         """(q, proof of {t == q * K}) for a sum of products by multiples of K, or None.
@@ -618,6 +1071,24 @@ class Writer:
             else:
                 fwd = f"Equal.trans(Nat, {mq}, {nk}, {rt}, {assoc}, {{==}})"
             return q, f"Equal.sym(Nat, {mq}, {rt}, {fwd})"
+        if t[0] == "mul" and t[2][0] == "c" and t[1][0] == "mul" and t[1][2][0] == "c" and t[2][1] and t[1][2][1]:
+            # (x c1) c2 with K | c1 c2 but not c2 (an index scaled twice, 192 then 4): one
+            # product x (c1 c2) first (mul_assoc and the constant c1 c2)
+            x, c1, c2 = t[1][1], t[1][2][1], t[2][1]
+            if (c1 * c2) % K:
+                return None
+            flat = ("mul", x, ("c", c1 * c2))
+            m = self._as_multiple(flat, K)
+            if m is None:
+                return None
+            nk = f"Nat.mul({self.r(x)}, Nat.mul({self.k(c1)}, {self.k(c2)}))"
+            name = self.k_mul(c1, c2)
+            to_c = (f"Equal.cong(Nat, Nat, v => Nat.mul({self.r(x)}, v), Nat.mul({self.k(c1)}, {self.k(c2)}), "
+                    f"{self.k(c1 * c2)}, {name})" if name else "{==}")
+            to_flat = (f"Equal.trans(Nat, {rt}, {nk}, {self.r(flat)}, Ring.mul_assoc({self.r(x)}, {self.k(c1)}, "
+                       f"{self.k(c2)}), {to_c})")
+            q, p = m
+            return q, f"Equal.trans(Nat, {rt}, {self.r(flat)}, Nat.mul({self.r(q)}, {self.k(K)}), {to_flat}, {p})"
         if t[0] == "add":
             u, v = self._as_multiple(t[1], K), self._as_multiple(t[2], K)
             if u is None or v is None:

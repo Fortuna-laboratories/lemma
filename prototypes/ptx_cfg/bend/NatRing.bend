@@ -84,3 +84,66 @@ def mul_assoc(a, b, c):
     case 1n+p:
       %mul_assoc(p, b, c) : {Nat.mul(Nat.add(b, Nat.mul(p, b)), c) == Nat.add(Nat.mul(b, c), _) : Nat}
       add_mul(b, Nat.mul(p, b), c)
+
+# For generated certificates, which import this file and not Lemmas.bend: the sums of
+# bitproof.py's linear forms (a sum of atom * constant terms, then a constant).
+law add_assoc:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  {Nat.add(Nat.add(a, b), c) == Nat.add(a, Nat.add(b, c)) : Nat}
+
+def add_assoc(a, b, c):
+  Lem.add_assoc_nat(a, b, c)
+
+law add_comm:
+  for +a: Nat
+  for +b: Nat
+  {Nat.add(a, b) == Nat.add(b, a) : Nat}
+
+def add_comm(a, b):
+  Lem.add_comm(a, b)
+
+# An atom as a linear form: a == a 1 + 0.
+law lin_atom:
+  for +a: Nat
+  {a == Nat.add(Nat.mul(a, 1n), 0n) : Nat}
+
+def lin_atom(a):
+  Equal.sym(Nat, Nat.add(Nat.mul(a, 1n), 0n), a,
+    Equal.trans(Nat, Nat.add(Nat.mul(a, 1n), 0n), Nat.mul(a, 1n), a,
+      Lem.add_zero_r(Nat.mul(a, 1n)),
+      Equal.trans(Nat, Nat.mul(a, 1n), Nat.add(a, Nat.mul(a, 0n)), a,
+        mul_succ_r(a, 0n),
+        Equal.trans(Nat, Nat.add(a, Nat.mul(a, 0n)), Nat.add(a, 0n), a,
+          Equal.cong(Nat, Nat, v => Nat.add(a, v), Nat.mul(a, 0n), 0n, mul_zero_r(a)),
+          Lem.add_zero_r(a)))))
+
+# x + (m + r) == m + (x + r)
+law add_left_comm:
+  for +x: Nat
+  for +m: Nat
+  for +r: Nat
+  {Nat.add(x, Nat.add(m, r)) == Nat.add(m, Nat.add(x, r)) : Nat}
+
+def add_left_comm(x, m, r):
+  Equal.trans(Nat, Nat.add(x, Nat.add(m, r)), Nat.add(Nat.add(x, m), r), Nat.add(m, Nat.add(x, r)),
+    Equal.sym(Nat, Nat.add(Nat.add(x, m), r), Nat.add(x, Nat.add(m, r)), Lem.add_assoc_nat(x, m, r)),
+    Equal.trans(Nat, Nat.add(Nat.add(x, m), r), Nat.add(Nat.add(m, x), r), Nat.add(m, Nat.add(x, r)),
+      Equal.cong(Nat, Nat, v => Nat.add(v, r), Nat.add(x, m), Nat.add(m, x), Lem.add_comm(x, m)),
+      Lem.add_assoc_nat(m, x, r)))
+
+# (a + b) + (c + d) == (a + c) + (b + d)
+law add_swap4:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for +d: Nat
+  {Nat.add(Nat.add(a, b), Nat.add(c, d)) == Nat.add(Nat.add(a, c), Nat.add(b, d)) : Nat}
+
+def add_swap4(a, b, c, d):
+  Equal.trans(Nat, Nat.add(Nat.add(a, b), Nat.add(c, d)), Nat.add(a, Nat.add(b, Nat.add(c, d))), Nat.add(Nat.add(a, c), Nat.add(b, d)),
+    Lem.add_assoc_nat(a, b, Nat.add(c, d)),
+    Equal.trans(Nat, Nat.add(a, Nat.add(b, Nat.add(c, d))), Nat.add(a, Nat.add(c, Nat.add(b, d))), Nat.add(Nat.add(a, c), Nat.add(b, d)),
+      Equal.cong(Nat, Nat, v => Nat.add(a, v), Nat.add(b, Nat.add(c, d)), Nat.add(c, Nat.add(b, d)), add_left_comm(b, c, d)),
+      Equal.sym(Nat, Nat.add(Nat.add(a, c), Nat.add(b, d)), Nat.add(a, Nat.add(c, Nat.add(b, d))), Lem.add_assoc_nat(a, c, Nat.add(b, d)))))

@@ -115,7 +115,8 @@ class _Normalizer:
             second = self.cong(lambda u: em.operation(x, self.render(a), u), x.b, b, pb)
             p = self.trans(x, mid, y, first, second)
             if isinstance(x, core.Select):
-                return y, p
+                z, pz = self.decided(y)
+                return (y, p) if pz is None else (z, self.trans(x, y, z, p, pz))
             y, p = self.ring(x, y, p, axes)
             if isinstance(y, core.Add) and self.unshifted:
                 z, pz = self.rotations(y, axes)
@@ -135,12 +136,35 @@ class _Normalizer:
             return self._reduction(x, axes)
         raise TypeError(x)
 
+    def decided(self, y):
+        """select(i == c, a, b) where i is below the size c in scope (`_below`): i is not c
+        (`Lem.lt_ne`), and the select is b, by computation. Either side may be the bound.
+        Return (b, the proof), or (y, None)."""
+        em = self.em
+        for v, c, lemma in ((y.i, y.j, "Lem.lt_ne"), (y.j, y.i, "Lem.lt_ne_r")):
+            if not (isinstance(c, IConst) and c.value in em.sid):
+                continue
+            below = self.prover._below(v, c.value)
+            if below is None:
+                continue
+            flag = f"{lemma}({em.i(v)}, {em.i(c)}, {below})"
+            ra, rb = self.render(y.a), self.render(y.b)
+            return y.b, (f"Equal.cong(Bool, R, u => P.sel(~R, u, {ra}, {rb}), "
+                         f"Nat.is_eq({em.i(y.i)}, {em.i(y.j)}), False{{}}, {flag})")
+        return y, None
+
     @staticmethod
     def _rest(x):
         return (x.i, x.j) if isinstance(x, core.Select) else ()
 
     def _reduction(self, x, axes):
         em = self.em
+        if isinstance(x, core.Sum) and core.size_expr(x.size) == IConst(0):
+            # a sum of no terms is its start, by computation (P.sum at 0n). A loop's entry
+            # claim reads so: the running sum before its first iteration. Not a maximum:
+            # an empty maximum has no agreed value.
+            y, p = self.norm(x.init, axes)
+            return y, self.trans(x, x.init, y, "{==}", p)
         if isinstance(x, core.Sum):
             plain, pp = self.below(x, axes)
             if pp is not None:
@@ -1133,6 +1157,25 @@ class _Normalizer:
             proof = _nat_trans(em.i(i), em.i(current), em.i(after), proof, step)
             current = after
 
+    def _digit_args(self, inner, b):
+        """`inner` is y % (a b), a, b > 1 sizes of the programs: the arguments of
+        `Lem.mod_quot_digit` and `Lem.mod_rem_digit` at y, from the facts the claim states
+        about a, b and a b (`qr_`, `ml_`, `sz_`). None when one is not stated."""
+        em, known = self.em, self.prover.known
+        if not (isinstance(inner, IBin) and inner.op == "%" and isinstance(inner.b, IConst)):
+            return None
+        ab = inner.b.value
+        if b <= 1 or ab % b or ab // b <= 1:
+            return None
+        a = ab // b
+        names = [f"sz_{ab}_{a}_{b}"] + [f"{law}_{v}" for law in ("qr", "ml") for v in (a, b, ab)]
+        if any(name not in known for name in names) or any(v not in em.sid for v in (a, b, ab)):
+            return None
+        sz, qra, qrb, qrab, mla, mlb, mlab = names
+        na, nb, nab = (em.i(IConst(v)) for v in (a, b, ab))
+        return (f"~io, ~{na}, ~{nb}, ~{nab}, ~{sz}, ~{qra}, ~{qrb}, ~{qrab}, ~{mla}, ~{mlb}, ~{mlab}, "
+                f"{em.i(inner.a)}")
+
     def _index_rule(self, x, em, known):
         """One rewrite at the top of the index x: (the new index, its proof), or None."""
         if not isinstance(x, IBin):
@@ -1153,7 +1196,17 @@ class _Normalizer:
                 below = self.prover._below(inner, n)
                 if below is not None:
                     return inner, f"lo_{n}({em.i(inner)}, {below})"
+            # (y % (a n)) % n = y % n
+            digit = self._digit_args(inner, n)
+            if digit is not None:
+                return IBin("%", inner.a, x.b), f"Lem.mod_rem_digit({digit})"
             return None
+        # (y % (a b)) // b = (y // b) % a
+        if x.op == "//" and isinstance(x.b, IConst):
+            digit = self._digit_args(x.a, x.b.value)
+            if digit is not None:
+                a = x.a.b.value // x.b.value
+                return IBin("%", IBin("//", x.a.a, x.b), IConst(a)), f"Lem.mod_quot_digit({digit})"
         # (y // a) // b = y // (a * b) (`qq_a_b`)
         if (x.op == "//" and isinstance(x.b, IConst) and isinstance(x.a, IBin) and x.a.op == "//"
                 and isinstance(x.a.b, IConst)):

@@ -130,3 +130,39 @@ law add_zero_r:
 
 def add_zero_r(a):
   Lem.add_zero_r(a)
+
+# A quotient with a part its divisor divides: (Y c + R) // c == Y + R // c (c = 1 + cp),
+# from f_floor at Y + R // c, through R == (R // c) c + R % c and R % c < c. bitproof.py
+# takes such a part out of a quotient as ints.div does (nvcc's add-back division).
+law div_add_mul:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~f_floor: @x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> {Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}
+  for ~f_qr: @k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}
+  for ~f_modlt: @k: Nat -> @b: Nat -> {Nat.is_lt(io(1n, k, 1n+b), 1n+b) == True{} : Bool}
+  for +Y: Nat
+  for +R: Nat
+  for +cp: Nat
+  {io(0n, Nat.add(Nat.mul(Y, 1n+cp), R), 1n+cp) == Nat.add(Y, io(0n, R, 1n+cp)) : Nat}
+
+def div_add_mul(io, f_floor, f_qr, f_modlt, Y, R, cp):
+  +Q = io(0n, R, 1n+cp)
+  +M = io(1n, R, 1n+cp)
+  +Yc = Nat.mul(Y, 1n+cp)
+  +Qc = Nat.mul(Q, 1n+cp)
+  +x = Nat.add(Yc, R)
+  +YQc = Nat.mul(Nat.add(Y, Q), 1n+cp)
+  +qr = f_qr(R, cp)
+  # x == Yc + (Qc + M) == (Yc + Qc) + M == (Y + Q) 1n+cp + M
+  +e1 = Equal.cong(Nat, Nat, v => Nat.add(Yc, v), R, Nat.add(Qc, M), Equal.sym(Nat, Nat.add(Qc, M), R, qr))
+  +e2 = Equal.sym(Nat, Nat.add(Nat.add(Yc, Qc), M), Nat.add(Yc, Nat.add(Qc, M)), Lem.add_assoc_nat(Yc, Qc, M))
+  +e3 = Equal.cong(Nat, Nat, v => Nat.add(v, M), Nat.add(Yc, Qc), YQc,
+          Equal.sym(Nat, YQc, Nat.add(Yc, Qc), Ring.add_mul(Y, Q, 1n+cp)))
+  +ex = Equal.trans(Nat, x, Nat.add(Yc, Nat.add(Qc, M)), Nat.add(YQc, M), e1,
+          Equal.trans(Nat, Nat.add(Yc, Nat.add(Qc, M)), Nat.add(Nat.add(Yc, Qc), M), Nat.add(YQc, M), e2, e3))
+  # lower: (Y + Q) 1n+cp <= (Y + Q) 1n+cp + M == x
+  +lower = Le.le_eq(YQc, Nat.add(YQc, M), x, Le.le_add_r(YQc, M), Equal.sym(Nat, x, Nat.add(YQc, M), ex))
+  # upper: x == (Y + Q) 1n+cp + M < (Y + Q) 1n+cp + 1n+cp == 1n+cp + (Y + Q) 1n+cp == (1 + (Y + Q)) 1n+cp
+  +up1 = Lt.lt_add_both(YQc, M, 1n+cp, f_modlt(R, cp))
+  +up2 = Lt.lt_eq(Nat.add(YQc, M), Nat.add(YQc, 1n+cp), Nat.add(1n+cp, YQc), up1, Lem.add_comm(YQc, 1n+cp))
+  +upper = Le.eq_lt(x, Nat.add(YQc, M), Nat.add(1n+cp, YQc), ex, up2)
+  f_floor(x, 1n+cp, Nat.add(Y, Q), lower, upper)

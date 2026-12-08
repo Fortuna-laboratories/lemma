@@ -613,6 +613,10 @@ class _Mem:
     elements = {}               # global buffer -> Element (buffer_contract); default: 4-byte float/int
     scratch = {}                # scratch buffers an earlier launch wrote: name -> contents (vc._Scratch)
     scratch_out = frozenset()   # scratch buffers this launch writes
+    # An output buffer read back after a barrier, as shared memory is (`vc.verify` sets it
+    # only for a launch of one CTA without loops: there `bar.sync` orders the global
+    # accesses of every thread of the launch, as it does shared ones).
+    global_raw = False
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
@@ -621,6 +625,7 @@ class _Mem:
         m.phase, m.shared_inv, m.log = self.phase, self.shared_inv, list(self.log)
         m.reads, m.derive = list(self.reads), self.derive
         m.scratch, m.scratch_out, m.gathers = self.scratch, self.scratch_out, list(self.gathers)
+        m.global_raw = self.global_raw
         return m
 
     def special(self, s):
@@ -713,31 +718,36 @@ class _Mem:
             raise Unknown(f"{buf} read at an element that depends on loaded index data")
         self.index(buf, e, True)
 
+    def _phased(self, buf, e):
+        """A load of shared array `buf`, or of an output a one-CTA launch reads back
+        (`global_raw`), at element e: what the phase's contents say it holds. Established
+        by the stores of an earlier phase (checked in vc.py), unchanged since (no store to
+        `buf` in this phase)."""
+        self.index(buf, e, True)
+        inv = self.shared_inv.get(self.phase, {}).get(buf)
+        if inv is None and self.derive is not None:
+            # not derived yet: an opaque value for now; vc derives this phase's contents
+            # from the stores before it and explores again, until no such value is left
+            self.derive.add((self.phase, buf))
+            self.log.append((self.phase, buf, "ld"))
+            return F(Read(f"unresolved {buf}", ()))
+        if inv is None:
+            raise Unknown(f"a load of {buf} in phase {self.phase}, for which no invariant says what it holds")
+        self.log.append((self.phase, buf, "ld"))
+        if hasattr(inv, "at"):              # derived contents: the writer's value
+            if self.R.data_atoms(e):
+                raise Unknown(f"a load of {buf} at an element that depends on loaded index data")
+            value, site, sigma = inv.at(e, self.R)
+            self.reads.append((self.phase, buf, e, site, sigma))
+            return F(value)
+        return F(ints.canonical(inv(ints.to_iexpr(e)), self.R))
+
     def load(self, space, base, offset, ins):
         buf, sp, e = self._split(base.p + const(offset), ins)
         if sp != space:
             raise Unknown("address space")
         if space == "shared":
-            # what the phase invariant says this element holds: established by the stores of
-            # the phase before (checked in vc.py), unchanged since (no store in this phase)
-            self.index(buf, e, True)
-            inv = self.shared_inv.get(self.phase, {}).get(buf)
-            if inv is None and self.derive is not None:
-                # not derived yet: an opaque value for now; vc derives this phase's contents
-                # from the stores before it and explores again, until no such value is left
-                self.derive.add((self.phase, buf))
-                self.log.append((self.phase, buf, "ld"))
-                return F(Read(f"unresolved {buf}", ()))
-            if inv is None:
-                raise Unknown(f"a load of {buf} in phase {self.phase}, for which no invariant says what it holds")
-            self.log.append((self.phase, buf, "ld"))
-            if hasattr(inv, "at"):              # derived contents: the writer's value
-                if self.R.data_atoms(e):
-                    raise Unknown(f"a load of {buf} at an element that depends on loaded index data")
-                value, site, sigma = inv.at(e, self.R)
-                self.reads.append((self.phase, buf, e, site, sigma))
-                return F(value)
-            return F(ints.canonical(inv(ints.to_iexpr(e)), self.R))
+            return self._phased(buf, e)
         if buf in self.scratch_out:
             raise Unknown(f"scratch buffer {buf} is read by the launch that writes it (read before it is written)")
         if buf in self.scratch:
@@ -750,6 +760,15 @@ class _Mem:
             value, site, sigma = self.scratch[buf].at(e, self.R)
             self.gathers.append((buf, e, site, sigma))
             return F(value)
+        if self.global_raw and buf in self.written and buf not in self.scratch_out:
+            # an output this one-CTA launch stores and reads back, across a barrier: derived
+            # as shared contents are. A non-coherent load (`ld.global.nc`, the read-only
+            # cache) may return what the buffer held before the launch: refused.
+            if "nc" in getattr(ins, "op", ()):
+                raise Unknown(f"{buf} is written by the kernel and read through the non-coherent cache (ld.global.nc)")
+            if self.element(buf).kind != "real":
+                raise Unknown(f"{buf} is read and written by the kernel, and holds integers")
+            return self._phased(buf, e)
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
         el = self.element(buf)
@@ -790,6 +809,8 @@ class _Mem:
         if space == "shared":
             self.log.append((self.phase, buf, "st"))
             space = f"shared@{self.phase}"
+        elif self.global_raw:
+            self.log.append((self.phase, buf, "st"))      # a load of buf in this phase is refused
         self.stores.append((space, buf, e, value))
 
     def barrier(self, ins):
@@ -962,7 +983,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     """Every path from `start` to the next cutpoint or `ret`, executing symbolically."""
     out = []
     init_mem = mk_mem()
-    init_bounds = dict(init_mem.dom.R.r)
+    init_bounds = dict(init_mem.dom.R.r) if init_mem is not None else {}
     for p, truth in conds:
         init_bounds = _tighten_bounds(init_bounds, p, truth)
         if init_bounds is None:
@@ -1004,7 +1025,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                     if ins.negated:
                         p = negate(p)
                     fall = block.succ[1] if len(block.succ) > 1 else None
-                    dec = _tri_pred(p, ints.Ranges({**mem.dom.R.r, **bounds}))
+                    dec = _tri_pred(p, ints.Ranges({**(mem.dom.R.r if mem is not None else {}), **bounds}))
                     if dec is True:
                         conds = conds + ((p, True),)
                         label = ins.args[0]

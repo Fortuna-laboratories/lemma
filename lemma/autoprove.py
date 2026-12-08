@@ -167,7 +167,7 @@ class _Prover:
     def _congruence(self, left, right, axes):
         if isinstance(left, core.Reduction):
             if (left.size, left.init) != (right.size, right.init):
-                return None
+                return self.unchained(left, right, axes)
             var = left.var   # both sides have been alpha-renamed at this depth
             proof = self._term(left.body, right.body, axes + [var])
             if proof is None:
@@ -209,6 +209,47 @@ class _Prover:
             args[i] = self.render(after)
         return term
 
+
+    # -- a running maximum, one max.f32 at a time ------------------------------------------
+
+    def unchained(self, left, right, axes):
+        """`left` is a maximum over a + 1 terms, `right` the one-term maximum max[k:1](init=z,
+        b) that the PTX reader writes for one `max.f32` (b not reading k). The maximum over
+        a + 1 terms is, by computation once `lit_1` turns a + n(1) into 1 + a, the one-term
+        maximum of the maximum over a terms and the term at a. Then the starts and the terms
+        are compared (`Lem.sum_ext`): a loop step that adds 16 terms to a running maximum is
+        16 such maxima, unpeeled one at a time. Return the proof, or None."""
+        if not (isinstance(left, core.Max) and isinstance(right, core.Max) and right.size == 1
+                and _plus_one_size(left.size) and "lit_1" in self.known
+                and right.var not in normal._free(right.body)):
+            return None
+        em, var = self.emitter, right.var
+        a = left.size.a
+        fewer = core.Max(left.var, core.literal(a), left.body, left.init)
+        last = core.subst(left.body, {left.var: a})
+        new = core.Max(var, 1, last, fewer)
+        combine = em.combine(left)
+        one, at = em.i(core.IConst(1)), em.i(a)
+        size = (f"Equal.trans(Nat, Nat.add({at}, {one}), Nat.add({at}, 1n), 1n+{at}, "
+                f"Equal.cong(Nat, Nat, u => Nat.add({at}, u), {one}, 1n, lit_1), Lem.add_one_r({at}))")
+        whole = (f"Equal.cong(Nat, R, m => P.sum(~R, ~{combine}, ~({self.render(left.init)}), "
+                 f"~(+{left.var} => {self.render(left.body)}), m), Nat.add({at}, {one}), 1n+{at}, {size})")
+        unit = f"P.sum(~R, ~{combine}, ~({self.render(fewer)}), ~(+{var} => {self.render(last)}), 1n)"
+        # at 1 + a terms the maximum unfolds to combine(max over a terms, the term at a): the
+        # one-term maximum of the two, at the numeral 1, by computation
+        back = (f"Equal.cong(Nat, R, m => P.sum(~R, ~{combine}, ~({self.render(fewer)}), "
+                f"~(+{var} => {self.render(last)}), m), 1n, {one}, Equal.sym(Nat, {one}, 1n, lit_1))")
+        peel = f"Equal.trans(R, {self.render(left)}, {unit}, {self.render(new)}, {whole}, {back})"
+        checkpoint = len(self.helpers)
+        start = self._term(fewer, right.init, axes) if fewer != right.init else "{==}"
+        term = self._term(last, right.body, axes) if last != right.body else "{==}"
+        if start is None or term is None:
+            del self.helpers[checkpoint:]
+            return None
+        ext = (f"Lem.sum_ext(~R, ~{combine}, ~({self.render(fewer)}), ~({self.render(right.init)}), "
+               f"~(+{var} => {self.render(last)}), ~(+{var} => {self.render(right.body)}), ~({start}), "
+               f"~(+{var} => {term}), {one})")
+        return f"Equal.trans(R, {self.render(left)}, {self.render(new)}, {self.render(right)}, {peel}, {ext})"
 
     # -- the last term of a sum of a + 1 terms ----------------------------------------------
 

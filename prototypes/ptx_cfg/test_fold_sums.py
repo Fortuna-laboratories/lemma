@@ -248,5 +248,92 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("beyond the flat gate's budget", r.reason)
 
 
+def digits(k, row=0):
+    """x[k // 28, k % 28] * w[k, tx]: an image read in order, as mnist's first layer does."""
+    return Mul(Read("x", (IConst(row + k // 28), IConst(k % 28))), Read("w", (IConst(k), TX)))
+
+
+def tap(k):
+    """t[c, 3 + ky, kx] * w[c, ky, kx] with k = 25 c + 5 ky + kx: no constant differs between
+    every two taps (a 5 x 5 convolution over 6 channels)."""
+    c, ky, kx = k // 25, (k // 5) % 5, k % 5
+    return Mul(Read("t", (IConst(c), IConst(3 + ky), IConst(kx))), Read("w", (IConst(c), IConst(ky), IConst(kx))))
+
+
+class DigitFitTest(unittest.TestCase):
+    """`fit` (untrusted) guesses index constants that are digits of the rank, j // d % e;
+    `check` (trusted, unchanged) still admits only exactly the instances."""
+
+    def fits(self, terms):
+        terms = [fold_sums.close(t) for t in terms]
+        body = fold_sums.fit(terms, "j")
+        return body is not None and fold_sums.check(terms, "j", len(terms), body), body
+
+    def test_an_image_read_in_order(self):
+        terms = [digits(k) for k in range(784)]
+        np.random.default_rng(0).shuffle(terms)
+        ok, body = self.fits(terms)
+        self.assertTrue(ok)
+        x = body.a.idx
+        self.assertEqual(x, (IBin("//", IVar("j"), IConst(28)), IBin("%", IVar("j"), IConst(28))))
+
+    def test_a_convolution_with_no_distinct_index(self):
+        terms = [tap(k) for k in range(150)]
+        np.random.default_rng(1).shuffle(terms)
+        ok, body = self.fits(terms)
+        self.assertTrue(ok)
+        self.assertIn("%", str(body))
+
+    def test_an_offset_digit(self):
+        # 2 + ((k + 7) // 4) % 3: the first run is short and the digit starts mid-cycle
+        ok, body = self.fits([Read("x", (IConst(2 + ((k + 7) // 4) % 3), IConst(k))) for k in range(40)])
+        self.assertTrue(ok)
+
+    def test_an_offset_row(self):
+        ok, _ = self.fits([digits(k, row=5) for k in range(784)])
+        self.assertTrue(ok)
+
+    def test_a_wrong_digit_in_one_term_is_refused(self):
+        terms = [digits(k) for k in range(784)]
+        terms[100] = Mul(Read("x", (IConst(3), IConst(17))), Read("w", (IConst(100), TX)))
+        self.assertFalse(self.fits(terms)[0])
+
+    def test_two_swapped_digits_are_refused(self):
+        terms = [digits(k) for k in range(784)]
+        a, b = terms[30].a, terms[31].a
+        terms[30], terms[31] = Mul(b, terms[30].b), Mul(a, terms[31].b)
+        self.assertFalse(self.fits(terms)[0])
+
+    def test_a_missing_or_repeated_tap_is_refused(self):
+        terms = [tap(k) for k in range(150)]
+        self.assertFalse(self.fits(terms[:70] + terms[71:])[0])
+        self.assertFalse(self.fits(terms[:70] + [terms[69]] + terms[71:])[0])
+
+    def test_check_refuses_a_near_miss_body(self):
+        terms = [fold_sums.close(digits(k)) for k in range(784)]
+        body = fold_sums.fit(terms, "j")
+        j = IVar("j")
+        for wrong in ((IBin("//", j, IConst(27)), IBin("%", j, IConst(28))),
+                      (IBin("//", j, IConst(28)), IBin("%", j, IConst(27))),
+                      (IBin("//", j, IConst(28)), IBin("%", IBin("+", j, IConst(1)), IConst(28)))):
+            with self.subTest(wrong=str(wrong)):
+                bad = Mul(Read("x", wrong), body.b)
+                self.assertFalse(fold_sums.check(terms, "j", len(terms), bad))
+
+    def test_an_unrolled_image_row_sum_folds_exactly(self):
+        e = unrolled(lambda k: Read("x", (IConst(k // 28), IConst(k % 28))), n=896, lanes=28)
+        folded, sizes = fold_sums.fold(e)
+        self.assertEqual(sizes, [896])
+        x = np.random.default_rng(2).standard_normal((32, 28)).astype(np.float32)
+        self.assertTrue(np.allclose(evaluate(folded, x), x.sum(), rtol=1e-4))
+
+    def test_norm_index_writes_every_constant(self):
+        self.assertEqual(fold_sums.norm_index(Read("z", (IConst(0), TX))),
+                         Read("z", (IConst(0), IBin("+", TX, IConst(0)))))
+        chain = IBin("+", IBin("+", IBin("//", TX, IConst(8)), IConst(1)), IConst(1))
+        self.assertEqual(fold_sums.norm_index(Read("z", (chain,))),
+                         Read("z", (IBin("+", IBin("//", TX, IConst(8)), IConst(2)),)))
+
+
 if __name__ == "__main__":
     unittest.main()

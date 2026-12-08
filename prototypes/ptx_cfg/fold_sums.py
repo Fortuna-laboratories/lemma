@@ -26,8 +26,10 @@ changed coefficient), the tree is left as it is, so the claim stays over the bud
 is refused there.
 
 Only `leaves`, `close`, `check` and the grouping in `_Folder.tree` are trusted. `fit`,
-which guesses `body` from a group (index constants that are affine in a term's rank), is
-not: whatever it guesses is admitted only if `check` holds.
+which guesses `body` from a group (index constants that are affine in a term's rank, or
+digits of it such as k // 28 and k % 28), is not: whatever it guesses is admitted only if
+`check` holds. `norm_index` is not trusted either: an exact rewrite for callers that check
+their own fits against normalized terms (`infer_loops`), never used by the fold here.
 """
 from __future__ import annotations
 
@@ -200,8 +202,12 @@ def _fill(skeleton: Expr, exprs: list[IExpr]) -> Expr:
 
 def fit(terms: list[Expr], var: str) -> Expr | None:
     """A body over `var` whose instances 0 .. n - 1 may be `terms`: one skeleton, and each
-    index constant that varies is b + a*k in the rank k of the term by the first one that
-    varies. None if the terms do not look like that. Unchecked: see `check`."""
+    index constant that varies is a function of the rank k of the term, either affine,
+    b + a*k, or a digit of a mixed-radix numbering, b + a*(((k + o) // d) % e) (the `% e`
+    or the `// d` may be absent: x[k // 28, k % 28], w[c, k // 5 % 5, k % 5]). The rank is
+    the order of the first index constant that differs between every two terms, else the
+    order of all the varying constants, compared left to right. None if the terms do not
+    look like that. Unchecked: see `check`."""
     shapes = [_skeleton(t) for t in terms]
     skel = shapes[0][0]
     if any(s != skel for s, _ in shapes):
@@ -210,17 +216,118 @@ def fit(terms: list[Expr], var: str) -> Expr | None:
     varying = [p for p in range(len(rows[0])) if len({r[p] for r in rows}) > 1]
     if not varying:
         return None
-    rows.sort(key=lambda r: r[varying[0]])
+    distinct = [p for p in varying if len({r[p] for r in rows}) == len(rows)]
+    if distinct:
+        rows.sort(key=lambda r: r[distinct[0]])
+    else:
+        rows.sort(key=lambda r: tuple(r[p] for p in varying))
+    k = IVar(var)
     fills = []
     for p in range(len(rows[0])):
         if p not in varying:
             fills.append(IConst(rows[0][p]))
             continue
-        b, a = rows[0][p], rows[1][p] - rows[0][p]
-        if a <= 0 or b < 0 or any(r[p] != b + a * k for k, r in enumerate(rows)):
+        f = _fit_digit([r[p] for r in rows], k)
+        if f is None:
             return None
-        fills.append(core.iadd(core.imul(IVar(var), IConst(a)), IConst(b)))
+        fills.append(f)
     return _fill(skel, fills)
+
+
+def _fit_digit(vals: list[int], k: IExpr) -> IExpr | None:
+    """An index expression in `k` whose value at k = 0 .. n - 1 is `vals`: b + a*k, or
+    b + a*(((k + o) // d) % e), each part present only when needed; None if neither."""
+    b, a = vals[0], vals[1] - vals[0]
+    if a > 0 and b >= 0 and all(v == b + a * i for i, v in enumerate(vals)):
+        return core.iadd(core.imul(k, IConst(a)), IConst(b))
+    runs = []                                  # [value, length] of each run of equal values
+    for v in vals:
+        if runs and runs[-1][0] == v:
+            runs[-1][1] += 1
+        else:
+            runs.append([v, 1])
+    if len(runs) < 2:
+        return None
+    inner = {n for _, n in runs[1:-1]}
+    if len(inner) > 1:
+        return None
+    if inner:
+        d = inner.pop()
+    else:                                      # two runs: the longer is a whole one
+        d = max(runs[0][1], runs[1][1])
+    if runs[0][1] > d or runs[-1][1] > d:
+        return None
+    off = (d - runs[0][1]) % d
+    w = [v for v, _ in runs]
+    steps = [y - x for x, y in zip(w, w[1:])]
+    up = [s for s in steps if s > 0]
+    if not up:
+        return None
+    a = up[0]
+    if all(s == a for s in steps):             # no wrap: b + a*((k + o) // d)
+        base, e = w[0], None
+    else:                                      # wraps at a drop: base is the value after it
+        i = next(i for i, s in enumerate(steps) if s != a)
+        base, top = w[i + 1], w[i]
+        if top <= base or (top - base) % a or (w[0] - base) % a or w[0] < base:
+            return None
+        e = (top - base) // a + 1
+        q0 = (w[0] - base) // a
+        if q0 >= e:
+            return None
+        off += q0 * d
+    if base < 0:
+        return None
+
+    def value(i):
+        q = (i + off) // d
+        return base + a * (q % e if e else q)
+    if any(value(i) != v for i, v in enumerate(vals)):
+        return None
+    x = core.iadd(k, IConst(off))
+    if d > 1:
+        x = IBin("//", x, IConst(d))
+    if e:
+        x = IBin("%", x, IConst(e))
+    return core.iadd(core.imul(x, IConst(a)), IConst(base))
+
+
+def norm_index(e: Expr) -> Expr:
+    """`e` with each index expression's chain of additions in one normal form: the
+    constants summed into one last addend, which is written even when it is 0 at the top
+    of an index (`tx` is `tx + 0`, `tx + 1 + 1` is `tx + 2`), so terms whose constant is 0
+    share the skeleton of the others. An exact rewrite over the naturals. Untrusted: a
+    caller that fits normalized terms checks normalized instances against them."""
+    def chain(x, out):
+        if isinstance(x, IBin) and x.op == "+":
+            chain(x.a, out), chain(x.b, out)
+        else:
+            out.append(inner(x))
+
+    def split(x):
+        parts = []
+        chain(x, parts)
+        c = sum(y.value for y in parts if isinstance(y, IConst))
+        rest = [y for y in parts if not isinstance(y, IConst)]
+        core_ = None
+        for y in rest:
+            core_ = y if core_ is None else IBin("+", core_, y)
+        return core_, c
+
+    def inner(x):
+        if isinstance(x, IBin) and x.op == "+":
+            r, c = split(x)
+            return IConst(c) if r is None else (IBin("+", r, IConst(c)) if c else r)
+        if isinstance(x, IBin):
+            return IBin(x.op, inner(x.a), inner(x.b))
+        if isinstance(x, IRead):
+            return IRead(x.tensor, tuple(top(y) for y in x.idx))
+        return x
+
+    def top(x):
+        r, c = split(x)
+        return IConst(c) if r is None else IBin("+", r, IConst(c))
+    return core.map_index(e, top)
 
 
 # --- the fold -------------------------------------------------------------------------

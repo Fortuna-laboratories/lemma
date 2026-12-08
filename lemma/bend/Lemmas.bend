@@ -795,6 +795,29 @@ def lt_one_zero(j, a):
       lt_never({1n+k == 0n : Nat},
         Equal.trans(Bool, False{}, Nat.is_lt(k, 0n), True{}, Equal.sym(Bool, Nat.is_lt(k, 0n), False{}, lt_zero(k)), a))
 
+# Below y: not y. A select on an index equal to a bound it is below takes its other arm.
+law lt_ne:
+  for +x: Nat
+  for +y: Nat
+  for a: {Nat.is_lt(x, y) == True{} : Bool}
+  {Nat.is_eq(x, y) == False{} : Bool}
+
+def lt_ne(x, y, a):
+  match x y:
+    case 0n 0n: lt_never({Nat.is_eq(0n, 0n) == False{} : Bool}, a)
+    case 0n 1n+q: {==}
+    case 1n+p 0n: {==}
+    case 1n+p 1n+q: lt_ne(p, q, a)
+
+law lt_ne_r:
+  for +x: Nat
+  for +y: Nat
+  for a: {Nat.is_lt(x, y) == True{} : Bool}
+  {Nat.is_eq(y, x) == False{} : Bool}
+
+def lt_ne_r(x, y, a):
+  Equal.trans(Bool, Nat.is_eq(y, x), Nat.is_eq(x, y), False{}, index_eq_comm(y, x), lt_ne(x, y, a))
+
 # Over the reals max(a, b) = add(b, fn(4n, add(a, neg(b)))), so max(a, a) == a.
 law max_idem:
   for ~R: Data
@@ -1208,3 +1231,255 @@ def sum_permutation(~R: Data, ~add: R -> R -> R, ~zero: R,
       Equal.trans(R, ranked_sum, ys_sum, right,
         Equal.cong(List<&2,R>, R, ts => term_sum(~R, ~add, ts, zero), ranked, ys, same),
         tree_sum(~R, ~add, ~zero, ~assoc, ~comm, ~unit, target))))
+
+# -- Division with remainder is unique ---------------------------------------------------
+# From the facts a claim states about one divisor b (`qr_b`: k is (k / b) b + k % b, and
+# `ml_b`: k % b is below b), the quotient and remainder of c b + r, r below b, are c and r.
+# A digit of a digit is then a digit of the whole index: (k % (a b)) / b is (k / b) % a,
+# and (k % (a b)) % b is k % b.
+
+def nat_pred(n: Nat) -> Nat:
+  match n:
+    case 0n: 0n
+    case 1n+p: p
+
+law succ_inj:
+  for +x: Nat
+  for +y: Nat
+  for +e: {1n+x == 1n+y : Nat}
+  {x == y : Nat}
+
+def succ_inj(x, y, e):
+  Equal.cong(Nat, Nat, nat_pred, 1n+x, 1n+y, e)
+
+law add_cancel_l:
+  for +b: Nat
+  for +x: Nat
+  for +y: Nat
+  for +e: {Nat.add(b, x) == Nat.add(b, y) : Nat}
+  {x == y : Nat}
+
+def add_cancel_l(b, x, y, e):
+  match b:
+    case 0n: e
+    case 1n+p: add_cancel_l(p, x, y, succ_inj(Nat.add(p, x), Nat.add(p, y), e))
+
+law lt_add_self:
+  for +b: Nat
+  for +t: Nat
+  {Nat.is_lt(Nat.add(b, t), b) == False{} : Bool}
+
+def lt_add_self(b, t):
+  match b:
+    case 0n: lt_zero(t)
+    case 1n+p: lt_add_self(p, t)
+
+law lt_add_l:
+  for +b: Nat
+  for +x: Nat
+  for +y: Nat
+  for +a: {Nat.is_lt(x, y) == True{} : Bool}
+  {Nat.is_lt(Nat.add(b, x), Nat.add(b, y)) == True{} : Bool}
+
+def lt_add_l(b, x, y, a):
+  match b:
+    case 0n: a
+    case 1n+p: lt_add_l(p, x, y, a)
+
+law lt_add_r:
+  for +r: Nat
+  for +b: Nat
+  for +d: Nat
+  for +a: {Nat.is_lt(r, b) == True{} : Bool}
+  {Nat.is_lt(r, Nat.add(b, d)) == True{} : Bool}
+
+def lt_add_r(r, b, d, a):
+  match r b:
+    case 0n 0n: lt_never({Nat.is_lt(0n, Nat.add(0n, d)) == True{} : Bool}, a)
+    case 0n 1n+q: {==}
+    case 1n+s 0n: lt_never({Nat.is_lt(1n+s, Nat.add(0n, d)) == True{} : Bool}, a)
+    case 1n+s 1n+q: lt_add_r(s, q, d, a)
+
+# s below a, r below b: s b + r below a b.
+law digit_lt:
+  for +s: Nat
+  for +r: Nat
+  for +a: Nat
+  for +b: Nat
+  for +sa: {Nat.is_lt(s, a) == True{} : Bool}
+  for +rb: {Nat.is_lt(r, b) == True{} : Bool}
+  {Nat.is_lt(Nat.add(Nat.mul(s, b), r), Nat.mul(a, b)) == True{} : Bool}
+
+def digit_lt(s, r, a, b, sa, rb):
+  match s a:
+    case 0n 0n: lt_never({Nat.is_lt(r, 0n) == True{} : Bool}, sa)
+    case 0n 1n+a1: lt_add_r(r, b, Nat.mul(a1, b), rb)
+    case 1n+s1 0n: lt_never({Nat.is_lt(Nat.add(Nat.add(b, Nat.mul(s1, b)), r), 0n) == True{} : Bool}, sa)
+    case 1n+s1 1n+a1:
+      +sb = Nat.mul(s1, b)
+      %Equal.sym(Nat, Nat.add(Nat.add(b, sb), r), Nat.add(b, Nat.add(sb, r)), add_assoc_nat(b, sb, r)) : {Nat.is_lt(_, Nat.add(b, Nat.mul(a1, b))) == True{} : Bool}
+      lt_add_l(b, Nat.add(sb, r), Nat.mul(a1, b), digit_lt(s1, r, a1, b, sa, rb))
+
+# q b + s = c b + r with s, r below b: q = c.
+law divmod_quot:
+  for +b: Nat
+  for +q: Nat
+  for +c: Nat
+  for +s: Nat
+  for +r: Nat
+  for +sb: {Nat.is_lt(s, b) == True{} : Bool}
+  for +rb: {Nat.is_lt(r, b) == True{} : Bool}
+  for +e: {Nat.add(Nat.mul(q, b), s) == Nat.add(Nat.mul(c, b), r) : Nat}
+  {q == c : Nat}
+
+def divmod_quot(b, q, c, s, r, sb, rb, e):
+  match q c:
+    case 0n 0n: {==}
+    case 0n 1n+c1:
+      +t = Nat.add(Nat.mul(c1, b), r)
+      +big = Equal.trans(Nat, s, Nat.add(Nat.add(b, Nat.mul(c1, b)), r), Nat.add(b, t), e, add_assoc_nat(b, Nat.mul(c1, b), r))
+      +no = lt_add_self(b, t)
+      +yes = Equal.trans(Bool, Nat.is_lt(Nat.add(b, t), b), Nat.is_lt(s, b), True{}, Equal.cong(Nat, Bool, u => Nat.is_lt(u, b), Nat.add(b, t), s, Equal.sym(Nat, s, Nat.add(b, t), big)), sb)
+      lt_never({0n == 1n+c1 : Nat}, Equal.trans(Bool, False{}, Nat.is_lt(Nat.add(b, t), b), True{}, Equal.sym(Bool, Nat.is_lt(Nat.add(b, t), b), False{}, no), yes))
+    case 1n+q1 0n:
+      +t = Nat.add(Nat.mul(q1, b), s)
+      +big = Equal.trans(Nat, r, Nat.add(Nat.add(b, Nat.mul(q1, b)), s), Nat.add(b, t), Equal.sym(Nat, Nat.add(Nat.add(b, Nat.mul(q1, b)), s), r, e), add_assoc_nat(b, Nat.mul(q1, b), s))
+      +no = lt_add_self(b, t)
+      +yes = Equal.trans(Bool, Nat.is_lt(Nat.add(b, t), b), Nat.is_lt(r, b), True{}, Equal.cong(Nat, Bool, u => Nat.is_lt(u, b), Nat.add(b, t), r, Equal.sym(Nat, r, Nat.add(b, t), big)), rb)
+      lt_never({1n+q1 == 0n : Nat}, Equal.trans(Bool, False{}, Nat.is_lt(Nat.add(b, t), b), True{}, Equal.sym(Bool, Nat.is_lt(Nat.add(b, t), b), False{}, no), yes))
+    case 1n+q1 1n+c1:
+      +qb = Nat.mul(q1, b)
+      +cb = Nat.mul(c1, b)
+      +left = Equal.sym(Nat, Nat.add(Nat.add(b, qb), s), Nat.add(b, Nat.add(qb, s)), add_assoc_nat(b, qb, s))
+      +mid = Equal.trans(Nat, Nat.add(b, Nat.add(qb, s)), Nat.add(Nat.add(b, qb), s), Nat.add(Nat.add(b, cb), r), left, e)
+      +both = Equal.trans(Nat, Nat.add(b, Nat.add(qb, s)), Nat.add(Nat.add(b, cb), r), Nat.add(b, Nat.add(cb, r)), mid, add_assoc_nat(b, cb, r))
+      +inner = add_cancel_l(b, Nat.add(qb, s), Nat.add(cb, r), both)
+      Equal.cong(Nat, Nat, x => 1n+x, q1, c1, divmod_quot(b, q1, c1, s, r, sb, rb, inner))
+
+law divmod_rem:
+  for +b: Nat
+  for +q: Nat
+  for +c: Nat
+  for +s: Nat
+  for +r: Nat
+  for +sb: {Nat.is_lt(s, b) == True{} : Bool}
+  for +rb: {Nat.is_lt(r, b) == True{} : Bool}
+  for +e: {Nat.add(Nat.mul(q, b), s) == Nat.add(Nat.mul(c, b), r) : Nat}
+  {s == r : Nat}
+
+def divmod_rem(b, q, c, s, r, sb, rb, e):
+  +same = divmod_quot(b, q, c, s, r, sb, rb, e)
+  +moved = Equal.trans(Nat, Nat.add(Nat.mul(c, b), s), Nat.add(Nat.mul(q, b), s), Nat.add(Nat.mul(c, b), r), Equal.cong(Nat, Nat, u => Nat.add(Nat.mul(u, b), s), c, q, Equal.sym(Nat, q, c, same)), e)
+  add_cancel_l(Nat.mul(c, b), s, r, moved)
+
+# The quotient and the remainder of c b + r, r below b, by the facts stated about b.
+law digit_quot:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~b: Nat
+  for ~qr: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~ml: @y: Nat -> {Nat.is_lt(io(1n, y, b), b) == True{} : Bool}
+  for +c: Nat
+  for +r: Nat
+  for +rb: {Nat.is_lt(r, b) == True{} : Bool}
+  {io(0n, Nat.add(Nat.mul(c, b), r), b) == c : Nat}
+
+def digit_quot(io, b, qr, ml, c, r, rb):
+  +k = Nat.add(Nat.mul(c, b), r)
+  divmod_quot(b, io(0n, k, b), c, io(1n, k, b), r, ml(k), rb, qr(k))
+
+law digit_rem:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~b: Nat
+  for ~qr: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~ml: @y: Nat -> {Nat.is_lt(io(1n, y, b), b) == True{} : Bool}
+  for +c: Nat
+  for +r: Nat
+  for +rb: {Nat.is_lt(r, b) == True{} : Bool}
+  {io(1n, Nat.add(Nat.mul(c, b), r), b) == r : Nat}
+
+def digit_rem(io, b, qr, ml, c, r, rb):
+  +k = Nat.add(Nat.mul(c, b), r)
+  divmod_rem(b, io(0n, k, b), c, io(1n, k, b), r, ml(k), rb, qr(k))
+
+# k % (a b) is (k / b) % a, then k % b, as digits: ((k / b) % a) b + k % b.
+law mod_digits:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~a: Nat
+  for ~b: Nat
+  for ~ab: Nat
+  for ~sz: {ab == Nat.mul(a, b) : Nat}
+  for ~qra: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, a), a), io(1n, k, a)) == k : Nat}
+  for ~qrb: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~qrab: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, ab), ab), io(1n, k, ab)) == k : Nat}
+  for ~mla: @y: Nat -> {Nat.is_lt(io(1n, y, a), a) == True{} : Bool}
+  for ~mlb: @y: Nat -> {Nat.is_lt(io(1n, y, b), b) == True{} : Bool}
+  for ~mlab: @y: Nat -> {Nat.is_lt(io(1n, y, ab), ab) == True{} : Bool}
+  for +k: Nat
+  {io(1n, k, ab) == Nat.add(Nat.mul(io(1n, io(0n, k, b), a), b), io(1n, k, b)) : Nat}
+
+def mod_digits(io, a, b, ab, sz, qra, qrb, qrab, mla, mlb, mlab, k):
+  +q = io(0n, k, b)
+  +r = io(1n, k, b)
+  +qq = io(0n, q, a)
+  +s = io(1n, q, a)
+  +x = Nat.add(Nat.mul(s, b), r)
+  +h1 = Equal.sym(Nat, Nat.add(Nat.mul(q, b), r), k, qrb(k))
+  +h2 = Equal.sym(Nat, Nat.add(Nat.mul(qq, a), s), q, qra(q))
+  +m1 = Equal.cong(Nat, Nat, u => Nat.mul(u, b), q, Nat.add(Nat.mul(qq, a), s), h2)
+  +m2 = mul_distrib_r(Nat.mul(qq, a), s, b)
+  +m3 = Equal.cong(Nat, Nat, u => Nat.add(u, Nat.mul(s, b)), Nat.mul(Nat.mul(qq, a), b), Nat.mul(qq, Nat.mul(a, b)), mul_assoc_nat(qq, a, b))
+  +m4 = Equal.cong(Nat, Nat, u => Nat.add(Nat.mul(qq, u), Nat.mul(s, b)), Nat.mul(a, b), ab, Equal.sym(Nat, ab, Nat.mul(a, b), sz))
+  +qb = Equal.trans(Nat, Nat.mul(q, b), Nat.mul(Nat.add(Nat.mul(qq, a), s), b), Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), m1,
+    Equal.trans(Nat, Nat.mul(Nat.add(Nat.mul(qq, a), s), b), Nat.add(Nat.mul(Nat.mul(qq, a), b), Nat.mul(s, b)), Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), m2,
+      Equal.trans(Nat, Nat.add(Nat.mul(Nat.mul(qq, a), b), Nat.mul(s, b)), Nat.add(Nat.mul(qq, Nat.mul(a, b)), Nat.mul(s, b)), Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), m3, m4)))
+  +h3 = Equal.cong(Nat, Nat, u => Nat.add(u, r), Nat.mul(q, b), Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), qb)
+  +h4 = Equal.trans(Nat, k, Nat.add(Nat.mul(q, b), r), Nat.add(Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), r), h1, h3)
+  +h5 = Equal.trans(Nat, k, Nat.add(Nat.add(Nat.mul(qq, ab), Nat.mul(s, b)), r), Nat.add(Nat.mul(qq, ab), x), h4, add_assoc_nat(Nat.mul(qq, ab), Nat.mul(s, b), r))
+  +lt0 = digit_lt(s, r, a, b, mla(q), mlb(k))
+  +lt = Equal.trans(Bool, Nat.is_lt(x, ab), Nat.is_lt(x, Nat.mul(a, b)), True{}, Equal.cong(Nat, Bool, u => Nat.is_lt(x, u), ab, Nat.mul(a, b), sz), lt0)
+  +at = Equal.cong(Nat, Nat, u => io(1n, u, ab), k, Nat.add(Nat.mul(qq, ab), x), h5)
+  Equal.trans(Nat, io(1n, k, ab), io(1n, Nat.add(Nat.mul(qq, ab), x), ab), x, at, digit_rem(~io, ~ab, ~qrab, ~mlab, qq, x, lt))
+
+law mod_quot_digit:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~a: Nat
+  for ~b: Nat
+  for ~ab: Nat
+  for ~sz: {ab == Nat.mul(a, b) : Nat}
+  for ~qra: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, a), a), io(1n, k, a)) == k : Nat}
+  for ~qrb: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~qrab: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, ab), ab), io(1n, k, ab)) == k : Nat}
+  for ~mla: @y: Nat -> {Nat.is_lt(io(1n, y, a), a) == True{} : Bool}
+  for ~mlb: @y: Nat -> {Nat.is_lt(io(1n, y, b), b) == True{} : Bool}
+  for ~mlab: @y: Nat -> {Nat.is_lt(io(1n, y, ab), ab) == True{} : Bool}
+  for +k: Nat
+  {io(0n, io(1n, k, ab), b) == io(1n, io(0n, k, b), a) : Nat}
+
+def mod_quot_digit(io, a, b, ab, sz, qra, qrb, qrab, mla, mlb, mlab, k):
+  +s = io(1n, io(0n, k, b), a)
+  +x = Nat.add(Nat.mul(s, b), io(1n, k, b))
+  Equal.trans(Nat, io(0n, io(1n, k, ab), b), io(0n, x, b), s,
+    Equal.cong(Nat, Nat, u => io(0n, u, b), io(1n, k, ab), x, mod_digits(~io, ~a, ~b, ~ab, ~sz, ~qra, ~qrb, ~qrab, ~mla, ~mlb, ~mlab, k)),
+    digit_quot(~io, ~b, ~qrb, ~mlb, s, io(1n, k, b), mlb(k)))
+
+law mod_rem_digit:
+  for ~io: Nat -> Nat -> Nat -> Nat
+  for ~a: Nat
+  for ~b: Nat
+  for ~ab: Nat
+  for ~sz: {ab == Nat.mul(a, b) : Nat}
+  for ~qra: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, a), a), io(1n, k, a)) == k : Nat}
+  for ~qrb: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, b), b), io(1n, k, b)) == k : Nat}
+  for ~qrab: @k: Nat -> {Nat.add(Nat.mul(io(0n, k, ab), ab), io(1n, k, ab)) == k : Nat}
+  for ~mla: @y: Nat -> {Nat.is_lt(io(1n, y, a), a) == True{} : Bool}
+  for ~mlb: @y: Nat -> {Nat.is_lt(io(1n, y, b), b) == True{} : Bool}
+  for ~mlab: @y: Nat -> {Nat.is_lt(io(1n, y, ab), ab) == True{} : Bool}
+  for +k: Nat
+  {io(1n, io(1n, k, ab), b) == io(1n, k, b) : Nat}
+
+def mod_rem_digit(io, a, b, ab, sz, qra, qrb, qrab, mla, mlb, mlab, k):
+  +s = io(1n, io(0n, k, b), a)
+  +x = Nat.add(Nat.mul(s, b), io(1n, k, b))
+  Equal.trans(Nat, io(1n, io(1n, k, ab), b), io(1n, x, b), io(1n, k, b),
+    Equal.cong(Nat, Nat, u => io(1n, u, b), io(1n, k, ab), x, mod_digits(~io, ~a, ~b, ~ab, ~sz, ~qra, ~qrb, ~qrab, ~mla, ~mlb, ~mlab, k)),
+    digit_rem(~io, ~b, ~qrb, ~mlb, s, io(1n, k, b), mlb(k)))
