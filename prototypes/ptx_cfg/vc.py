@@ -31,6 +31,7 @@ import literal
 from ints import Poly, Ranges, Unknown, const, var
 import symbolic
 from symbolic import F, I, P
+import threads
 
 
 @dataclass
@@ -50,6 +51,7 @@ class Report:
     int_checks: list = field(default_factory=list)
     float_vcs: list = field(default_factory=list)     # (name, vars, shape, from the PTX, wanted)
     stores: list = field(default_factory=list)        # (buffer, Poly element, var ranges, site)
+    store_domains: list = field(default_factory=list) # (buffer, element over the launch, {var: (lo, hi)})
     result: object = None
     scratch: dict = field(default_factory=dict)       # scratch buffer this launch wrote -> _Scratch
     scratch_reads: list = field(default_factory=list) # (buffer, element, site, sigma) it read
@@ -214,30 +216,28 @@ def _eval_poly(p: Poly, env: dict, shape=()):
     return out
 
 
-def _taken(conds, env, shape):
-    """Which threads of the launch satisfy every condition of a path."""
-    mask = np.ones(shape, bool)
-    for p, taken in conds:
-        if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
-            raise Unknown(f"condition {p} is not a comparison of exact integers")
-        a, b = _eval_poly(p.a.p, env, shape), _eval_poly(p.b.p, env, shape)
-        r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[p.cmp]
-        mask &= (r != p.neg) == taken
-    return mask
-
-
-def _in_bounds_where(buf, e, size, env, mask, shape, R=None, thread_vars=()):
-    if R is not None and R.data_atoms(e):
+def _in_bounds_where(buf, e, size, boxes, R, thread_vars):
+    """`e` is inside [0, size) at every thread of the boxes (the threads that take a path):
+    decided on each box by its interval, halving undecided boxes down to single threads
+    within a budget (`threads.forall`)."""
+    if R.data_atoms(e):
         # An element that depends on loaded index data: over each box of the threads that
         # take the path, its interval (the data atoms over their spec bounds) is inside.
-        for vars_, shape_, sub in _boxes_of(mask, thread_vars):
+        for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
             Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
             symbolic.in_bounds(Rb, buf, _sub_poly(e, sub, Rb), size)
         return
-    vals = _eval_poly(e, env, shape)[mask]
-    if vals.size and (vals.min() < 0 or vals.max() >= size):
-        raise Unknown(f"{buf}: element {e} is outside [0, {size}) for threads that take this path "
-                      f"(values [{vals.min()}, {vals.max()}])")
+    names = [v for v, _ in thread_vars]
+
+    def inside(b):
+        lo, hi = R.narrowed(b).of(e)
+        return True if 0 <= lo and hi < size else False if hi < 0 or lo >= size else None
+    for box in boxes:
+        ok, where = threads.forall(threads.as_ranges(box, names), inside)
+        if not ok:
+            lo, hi = R.narrowed(where).of(e)
+            raise Unknown(f"{buf}: element {e} is outside [0, {size}) for threads that take this path "
+                          f"(values [{lo}, {hi}])")
 
 
 def _boxes(mask):
@@ -254,10 +254,31 @@ def _boxes(mask):
     return out
 
 
-def _boxes_of(mask, thread_vars):
+def _mask(boxes, thread_vars):
+    """The enumerated mask of a box list (None: every thread), for the small-launch
+    fallbacks only."""
+    shape = tuple(n for _, n in thread_vars)
+    if boxes is None:
+        return np.ones(shape, bool)
+    m = np.zeros(shape, bool)
+    for box in boxes:
+        m[tuple(slice(lo, hi + 1) for lo, hi in box)] = True
+    return m
+
+
+def _box_dicts(boxes, thread_vars):
+    """Each box as {variable: (lo, hi)}, every thread variable present (None: the launch)."""
+    names = [v for v, _ in thread_vars]
+    if boxes is None:
+        return [{v: (0, n - 1) for v, n in thread_vars}]
+    return [threads.as_ranges(b, names) for b in boxes]
+
+
+def _boxes_of(boxes, thread_vars):
     """Each box as (variables, extents, substitution): a variable fixed in the box becomes
     its number, a variable over lo..hi becomes v + lo with v in 0..hi - lo."""
-    boxes = _boxes(mask)
+    if isinstance(boxes, np.ndarray):
+        boxes = _boxes(boxes)
     if len(boxes) > MAX_BOXES:
         raise Unknown(f"the threads that take a path form {len(boxes)} boxes (more than {MAX_BOXES})")
     out = []
@@ -275,19 +296,20 @@ def _boxes_of(mask, thread_vars):
     return out
 
 
-def _holds(p: P, R: Ranges, env: dict):
-    """Evaluate a comparison at concrete values of its variables."""
-    if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
-        raise Unknown(f"condition {p} is not a comparison of exact integers")
+def _iterations(conds, lp, R):
+    """The iterations m of loop `lp` at which every (condition, taken) holds as taken, as
+    sorted runs [(lo, hi)]: decided symbolically over the iteration axis."""
+    if not conds:
+        return [(0, lp.trips - 1)]
+    threads.check_vars(conds, {lp.var}, "the loop's iteration variable")
+    return [b[0] for b in threads.decompose(conds, [(lp.var, lp.trips)], R)]
 
-    def ev(x):
-        q = _sub_poly(x.p, {k: const(v) for k, v in env.items()}, R)
-        if q.const() is None:
-            raise Unknown(f"condition {x.p} depends on more than {sorted(env)}")
-        return q.const()
-    a, b = ev(p.a), ev(p.b)
-    r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[p.cmp]
-    return r != p.neg
+
+def _first(runs, n=5):
+    out = []
+    for lo, hi in runs:
+        out.extend(range(lo, min(hi, lo + n) + 1))
+    return out[:n]
 
 
 def _fresh(e, counter):
@@ -427,7 +449,7 @@ def _invert(e: Poly, f: Poly, block_vars, R):
     """Writer thread variables `sigma` with e(sigma) = f, read as a mixed-radix numbering:
     e = offset + sum of c_k * digit_k, a digit being a block thread variable v or one of
     v // c, v % c. Each digit is (f - offset) // c_k, modulo the next coefficient over
-    c_k. A heuristic: vc checks every reader thread by enumeration."""
+    c_k. A heuristic: vc checks every reader, box by box (`_reads_from`)."""
     off, digits = const(0), []
     for mono, c in e.terms:
         term = Poly.of({mono: c})
@@ -471,13 +493,70 @@ def _invert(e: Poly, f: Poly, block_vars, R):
 class _Site:
     e: Poly                 # element, over the writer's thread variables
     value: object           # core.Expr stored, over the same
-    mask: object            # bool array over the launch's threads: who executes this store
+    boxes: list             # the threads that execute this store: {variable: (lo, hi)} boxes
+    thread_vars: tuple = ()
+
+    @property
+    def mask(self):
+        """The enumerated mask of `boxes` (small-launch fallbacks only)."""
+        names = [v for v, _ in self.thread_vars]
+        return _mask([tuple(b[v] for v in names) for b in self.boxes], self.thread_vars)
+
+
+# A check the symbolic route cannot decide falls back to counting thread by thread only on
+# launches at most this large; past it, the check refuses.
+ENUM_CAP = 1 << 16
+
+
+def _launch_size(thread_vars):
+    return int(np.prod([n for _, n in thread_vars])) if thread_vars else 1
+
+
+def _reads_from(site_boxes, sigma, f, e_site, R, outer, inner, extra=None):
+    """Whether, at every thread of the box `outer` (a reader's box), the writer that `sigma`
+    solves (its variables `inner`, the others the reader's own) executes the store site
+    (its threads are `site_boxes`) and stored there exactly the element f read:
+    e_site(sigma) = f. Decided as an identity of polynomials over the box, else by
+    intervals on halves of it (`threads.forall`). `extra(box)` adds one more condition."""
+    Rb = R.narrowed(outer)
+    try:
+        g = _rejoin(_sub_poly(e_site, sigma, Rb), Rb) - _rejoin(_sub_poly(f, {}, Rb), Rb)
+    except Unknown:
+        return False
+    same = not g.terms
+
+    def check(b):
+        RR = R.narrowed(b)
+        hull = {}
+        for v in inner:
+            hull[v] = RR.of(sigma[v])
+        for v, r in b.items():
+            hull.setdefault(v, r)
+        if any(threads.contains(wb, hull) for wb in site_boxes):
+            where = True
+        elif not any(threads.overlap(wb, hull) for wb in site_boxes):
+            return False
+        else:
+            where = None
+        if same:
+            elem = True
+        else:
+            lo, hi = RR.of(g)
+            elem = True if lo == hi == 0 else False if lo > 0 or hi < 0 else None
+            if elem is False:
+                return False
+        more = extra(b) if extra else True
+        if more is False:
+            return False
+        return True if where and elem and more else None
+    ok, _ = threads.forall_safe(outer, check)
+    return ok
 
 
 class _Derived:
     """What a shared array holds after the barrier that ends the last phase storing it: at
     element j, the value its one writer stored, read through the writer's thread variables
-    solved from j. `vc._check_derived` checks every read against the stores, by thread."""
+    solved from j. `vc._check_derived` checks every read against the stores, box by box."""
 
     def __init__(self, buf, phase, sites, block_vars, R):
         self.buf, self.phase, self.sites, self.block_vars = buf, phase, sites, block_vars
@@ -502,11 +581,13 @@ def _shared_stores(path, phase, buf):
     return [(e, val) for sp, b, e, val in path.stores if sp == f"shared@{phase}" and b == buf]
 
 
-def _derive(taken, p, buf, env, thread_vars, shapes, R):
+def _derive(taken, p, buf, thread_vars, shapes, R):
     """The contents of `buf` read in phase p: the stores of the last phase q < p that
-    stores it, by the threads that take each path (`taken`: (path, mask))."""
-    tshape = tuple(n for _, n in thread_vars)
-    every = np.ones(tshape, bool)
+    stores it, by the threads that take each path (`taken`: (path, boxes or None)).
+
+    At most one thread of a block stores each element: shown symbolically
+    (`threads.injective` over the block's variables, the block's own index a parameter),
+    else counted thread by thread on a small launch, else refused."""
     stored = {int(sp.split("@")[1]) for path, _ in taken for sp, b, _, _ in path.stores
               if b == buf and sp.startswith("shared@")}
     q = max((x for x in stored if x < p), default=None)
@@ -515,29 +596,47 @@ def _derive(taken, p, buf, env, thread_vars, shapes, R):
     if q is None:
         raise Unknown(f"{buf} is loaded in phase {p}, but no earlier phase stores it (an uninitialized read)")
     size = int(np.prod(shapes[buf]))
-    bvars = [v for v, _ in thread_vars if v.startswith("b")]
-    count = np.zeros(tuple(n for v, n in thread_vars if v.startswith("b")) + (size,), np.int64)
     sites = []
-    for path, mask in taken:
-        mask = every if mask is None else mask
+    for path, boxes in taken:
         for e, val in _shared_stores(path, q, buf):
-            el = _eval_poly(e, env, tshape)[mask]
-            if el.size and (el.min() < 0 or el.max() >= size):
-                raise Unknown(f"{buf}: a store of phase {q} outside [0, {size})")
-            np.add.at(count, tuple(env[v][mask] for v in bvars) + (el,), 1)
             for s in sites:
                 if s.e == e and s.value == val.e:
-                    s.mask = s.mask | mask
+                    s.boxes = s.boxes + _box_dicts(boxes, thread_vars)
                     break
             else:
-                sites.append(_Site(e, val.e, mask.copy()))
+                sites.append(_Site(e, val.e, _box_dicts(boxes, thread_vars), tuple(thread_vars)))
+    for s in sites:                         # every store of the phase inside the array
+        for b in s.boxes:
+            ok, _ = threads.forall_safe(b, lambda bb, e=s.e: (lambda lh: True if 0 <= lh[0] and lh[1] < size else
+                                        False if lh[1] < 0 or lh[0] >= size else None)(R.narrowed(bb).of(e)))
+            if not ok:
+                raise Unknown(f"{buf}: a store of phase {q} outside [0, {size})")
+    block_vars = tuple(v for v, _ in thread_vars if v.startswith("t"))
+    grid_vars = tuple(v for v, _ in thread_vars if v.startswith("b"))
+    ok, why = threads.injective([(s.e, s.boxes) for s in sites], block_vars, grid_vars, R)
+    if not ok:
+        _count_writers(sites, buf, q, size, thread_vars, why)
+    d = _Derived(buf, q, sites, block_vars, R)
+    d.why = why
+    return d
+
+
+def _count_writers(sites, buf, q, size, thread_vars, why):
+    """The small-launch fallback of `_derive`: count each element's writers per block."""
+    if _launch_size(thread_vars) > ENUM_CAP:
+        raise Unknown(f"{buf}: the stores of phase {q} are not shown to store each element at most once "
+                      f"per block ({why}), and {_launch_size(thread_vars)} threads are too many to count")
+    env = _thread_grid(thread_vars)
+    tshape = tuple(n for _, n in thread_vars)
+    bvars = [v for v, _ in thread_vars if v.startswith("b")]
+    count = np.zeros(tuple(n for v, n in thread_vars if v.startswith("b")) + (size,), np.int64)
+    for s in sites:
+        mask = s.mask
+        el = _eval_poly(s.e, env, tshape)[mask]
+        np.add.at(count, tuple(env[v][mask] for v in bvars) + (el,), 1)
     if (count > 1).any():
         raise Unknown(f"{buf}: {int((count > 1).sum())} elements are stored by more than one thread in "
                       f"phase {q} (duplicate writers)")
-    block_vars = tuple(v for v, _ in thread_vars if v.startswith("t"))
-    d = _Derived(buf, q, sites, block_vars, R)
-    d.count = count
-    return d
 
 
 def _check_barriers(taken, rep):
@@ -550,11 +649,15 @@ def _check_barriers(taken, rep):
         raise Unknown("the threads reach different barriers (a barrier under a thread-dependent branch)")
 
 
-def _check_derived(taken, derived, env, thread_vars, shapes, R, rep):
+def _check_derived(taken, derived, thread_vars, shapes, R, rep):
     """The checks that make derived shared contents what the threads read, over exactly the
     threads that take each path: one barrier sequence for all threads; no array loaded and
     stored in one phase; and each derived load reads, at every thread, an element that one
-    thread stored in the phase it was derived from, the thread its solved variables name."""
+    thread stored in the phase it was derived from, the thread its solved variables name.
+
+    The last is decided per box of readers (`_reads_from`): the solved writer, in the
+    reader's block, executes the store site, and the site's element there is the element
+    read. At most one thread of the block stores it (`_derive`), so it is the one store."""
     _check_barriers(taken, rep)
     kinds = {}
     for path, _ in taken:
@@ -567,41 +670,24 @@ def _check_derived(taken, derived, env, thread_vars, shapes, R, rep):
             raise Unknown(f"{buf} is loaded and stored in phase {ph} (no barrier between a store and a load)")
     if not derived:
         return
-    tshape = tuple(n for _, n in thread_vars)
-    every = np.ones(tshape, bool)
-    bvars = [v for v, _ in thread_vars if v.startswith("b")]
     for ph, bufs in derived.items():        # the final paths store what the derivation used
         for buf, d in bufs.items():
-            again = _derive(taken, ph, buf, env, thread_vars, shapes, R)
+            again = _derive(taken, ph, buf, thread_vars, shapes, R)
             same = (again.phase == d.phase and len(again.sites) == len(d.sites) and all(
-                a.e == b.e and a.value == b.value and np.array_equal(a.mask, b.mask) for a, b in zip(again.sites, d.sites)))
+                a.e == b.e and a.value == b.value and a.boxes == b.boxes for a, b in zip(again.sites, d.sites)))
             if not same:
                 raise Unknown(f"{buf}: the stores of phase {d.phase} changed once later phases were derived")
-    for path, mask in taken:
-        mask = every if mask is None else mask
+    for path, boxes in taken:
         for ph, buf, f, k, sigma in path.reads:
             d = derived[ph][buf]
             site = d.sites[k]
-            size = int(np.prod(shapes[buf]))
-            fv = _eval_poly(f, env, tshape)[mask]
-            if fv.size and (fv.min() < 0 or fv.max() >= size):
-                raise Unknown(f"{buf}: a load of phase {ph} outside [0, {size})")
-            writer = {}
-            for v, n in thread_vars:
-                if v in d.block_vars:
-                    if v not in sigma:
-                        raise Unknown(f"{buf}: element {site.e} does not name the writer's {v}")
-                    w = _eval_poly(sigma[v], env, tshape)[mask]
-                    if w.size and (w.min() < 0 or w.max() >= n):
-                        raise Unknown(f"{buf}: element {f} of phase {ph} solves to a thread outside the block")
-                    writer[v] = w
-                else:
-                    writer[v] = env[v][mask]
-            ok = bool(site.mask[tuple(writer[v] for v, _ in thread_vars)].all()) if thread_vars else bool(site.mask)
-            ok = ok and np.array_equal(_eval_poly(site.e, writer, fv.shape), fv)
-            ok = ok and bool((d.count[tuple(env[v][mask] for v in bvars) + (fv,)] == 1).all())
+            for v in d.block_vars:
+                if v not in sigma:
+                    raise Unknown(f"{buf}: element {site.e} does not name the writer's {v}")
+            ok = all(_reads_from(site.boxes, sigma, f, site.e, R, b, d.block_vars)
+                     for b in _box_dicts(boxes, thread_vars))
             rep.int_checks.append((f"phase {ph}: each load of {buf} at {f} reads the one store of phase {d.phase} "
-                                   f"by thread {sigma}", "", ok))
+                                   f"by thread {sigma}", d.why, ok))
             if not ok:
                 raise Unknown(f"{buf}: a load of phase {ph} at {f} reads an element that no single thread "
                               f"stored in phase {d.phase} (an uninitialized read or a wrong writer)")
@@ -656,8 +742,9 @@ def _rejoin(p: Poly, R) -> Poly:
         (M / b) * (Q // M) + (Q % M) // b = Q // b     for b dividing M (b = 1: Q)
 
     A writer that numbers its threads `bx * 8 + tx` and a reader that solves them as
-    digits of the element it reads meet in such sums. `_Scratch.carry` checks every
-    rewrite by evaluation over the reading launch."""
+    digits of the element it reads meet in such sums. Each rewrite is applied only under
+    its side condition (b divides M; the coefficients match), and every atom's argument
+    is a natural (ints.div and ints.mod refuse a value that may be negative)."""
     out = const(0)
     for mono, c in p.terms:
         t = const(c)
@@ -707,9 +794,8 @@ class _Scratch:
         self.buf, self.size, self.sites, self.thread_vars, self.R = buf, size, sites, thread_vars, R
         self.launch = launch
         self.vars = tuple(v for v, _ in thread_vars)
-        self.count = np.zeros(size, np.int64)
-        self.owner = np.full(size, -1, np.int64)
-        self.reader = None          # the reading launch's thread grid, set by verify: (env, shape)
+        self.owner = None           # per element, the site that stores it (small writers only)
+        self.reader = None          # the reading launch's thread variables, set by verify
 
     def solve(self, k, f, R):
         """The writer's thread variables, as polynomials over the reader's, with element
@@ -722,21 +808,35 @@ class _Scratch:
                           f"variable {self.vars}")
         return sigma
 
+    def counted(self):
+        """How often each element is stored, and the site that stores it: by enumeration,
+        for small writer launches only."""
+        if _launch_size(self.thread_vars) > ENUM_CAP:
+            raise Unknown(f"scratch buffer {self.buf}: {_launch_size(self.thread_vars)} writer threads are "
+                          "too many to count")
+        env = _thread_grid(self.thread_vars)
+        tshape = tuple(n for _, n in self.thread_vars)
+        count = np.zeros(self.size, np.int64)
+        owner = np.full(self.size, -1, np.int64)
+        for k, site in enumerate(self.sites):
+            el = _eval_poly(site.e, env, tshape)[site.mask]
+            np.add.at(count, el, 1)
+            owner[el] = k
+        self.owner = owner
+        return count, owner
+
+    def _reader_env(self):
+        if self.reader is None or _launch_size(self.reader) > ENUM_CAP:
+            return None
+        return _thread_grid(self.reader), tuple(n for _, n in self.reader)
+
     def carry(self, value, sigma, R):
         """The writer's value with its thread variables replaced, all at once, by `sigma`
         (over the reader's variables), each index in normal form under the reader's ranges
-        with its digits rejoined. Each rejoined index is checked equal to the substituted
-        one at every thread of the reading launch."""
+        with its digits rejoined (`_rejoin`: three identities of floor division and
+        remainder over the naturals, each applied only under its side condition)."""
         def index(x):
-            p = _sub_poly(ints.from_iexpr(x, self.R), sigma, R)
-            q = _rejoin(p, R)
-            if q != p:
-                if self.reader is None:
-                    raise Unknown(f"scratch buffer {self.buf}: no reading grid to check {p} = {q} on")
-                env, shape = self.reader
-                if not np.array_equal(_eval_poly(p, env, shape), _eval_poly(q, env, shape)):
-                    raise Unknown(f"scratch buffer {self.buf}: rejoining digits changed {p} into {q}")
-            return ints.to_iexpr(q)
+            return ints.to_iexpr(_rejoin(_sub_poly(ints.from_iexpr(x, self.R), sigma, R), R))
         return core.map_index(value, index)
 
     def at(self, f: Poly, R):
@@ -746,11 +846,21 @@ class _Scratch:
                 found.append((k, self.solve(k, f, R)))
             except Unknown:
                 continue
-        if len(found) > 1 and self.reader is not None:
-            # several sites solve symbolically: keep the one that owns the elements read
-            env, shape = self.reader
+        if len(found) > 1:
+            # several sites solve: keep those whose element at the solved writer is f itself
+            def exact(k, sg):
+                try:
+                    return _rejoin(_sub_poly(self.sites[k].e, sg, R), R) == _rejoin(_sub_poly(f, {}, R), R)
+                except Unknown:
+                    return False
+            found = [(k, sg) for k, sg in found if exact(k, sg)] or found
+        env = self._reader_env() if len(found) > 1 else None
+        if len(found) > 1 and env is not None and _launch_size(self.thread_vars) <= ENUM_CAP:
+            # still several: keep the one that owns the elements read (small launches)
             try:
-                fv = _eval_poly(f, env, shape).reshape(-1)
+                if self.owner is None:
+                    self.counted()
+                fv = _eval_poly(f, *env).reshape(-1)
                 fv = fv[(fv >= 0) & (fv < self.size)]
                 owners = set(self.owner[fv].tolist())
                 found = [(k, sg) for k, sg in found if owners == {k}]
@@ -768,17 +878,14 @@ class _Scratch:
 
 
 def _collect_scratch(taken, outs, shapes, thread_vars, R, name):
-    """The scratch buffers this launch writes: each store site, the threads that execute
-    it, and how often each element is stored. Every element at most once."""
-    tshape = tuple(n for _, n in thread_vars)
-    env = _thread_grid(thread_vars)
-    every = np.ones(tshape, bool)
+    """The scratch buffers this launch writes: each store site and the threads that execute
+    it. Every element at most once: shown symbolically (`threads.injective` over all the
+    launch's thread variables), else counted on a small launch, else refused."""
     out = {}
     for buf in outs:
         size = int(np.prod(shapes[buf]))
         sites = []
-        for path, mask in taken:
-            mask = every if mask is None else mask
+        for path, boxes in taken:
             for sp, b, e, val in path.stores:
                 if b != buf or sp != "global":
                     continue
@@ -786,52 +893,52 @@ def _collect_scratch(taken, outs, shapes, thread_vars, R, name):
                     raise Unknown(f"scratch buffer {buf}: a stored value or element depends on loaded index data")
                 for site in sites:
                     if site.e == e and site.value == val.e:
-                        site.mask = site.mask | mask
+                        site.boxes = site.boxes + _box_dicts(boxes, thread_vars)
                         break
                 else:
-                    sites.append(_Site(e, val.e, mask.copy()))
+                    sites.append(_Site(e, val.e, _box_dicts(boxes, thread_vars), tuple(thread_vars)))
         if not sites:
             continue
         contents = _Scratch(buf, size, sites, thread_vars, R, name)
-        for k, site in enumerate(sites):
-            el = _eval_poly(site.e, env, tshape)[site.mask]
-            if el.size and (el.min() < 0 or el.max() >= size):
-                raise Unknown(f"scratch buffer {buf}: a store outside [0, {size})")
-            np.add.at(contents.count, el, 1)
-            contents.owner[el] = k
-        if (contents.count > 1).any():
-            raise Unknown(f"scratch buffer {buf}: {int((contents.count > 1).sum())} elements are stored by more "
-                          "than one thread (duplicate writers)")
+        for site in sites:
+            for b in site.boxes:
+                ok, _ = threads.forall_safe(b, lambda bb, e=site.e: (lambda lh: True if 0 <= lh[0] and lh[1] < size else
+                                            False if lh[1] < 0 or lh[0] >= size else None)(R.narrowed(bb).of(e)))
+                if not ok:
+                    raise Unknown(f"scratch buffer {buf}: a store outside [0, {size})")
+        ok, why = threads.injective([(s.e, s.boxes) for s in sites], tuple(v for v, _ in thread_vars), (), R)
+        contents.why = why
+        if not ok:
+            if _launch_size(thread_vars) > ENUM_CAP:
+                raise Unknown(f"scratch buffer {buf}: the stores are not shown to store each element at most once "
+                              f"({why}), and {_launch_size(thread_vars)} threads are too many to count")
+            count, _ = contents.counted()        # small writer: count (the fallback)
+            if (count > 1).any():
+                raise Unknown(f"scratch buffer {buf}: {int((count > 1).sum())} elements are stored by more "
+                              "than one thread (duplicate writers)")
         out[buf] = contents
     return out
 
 
-def _check_scratch_reads(taken, scratch_in, thread_vars, shapes, rep):
-    """Each scratch read, at every thread that takes its path: the element is in the
-    buffer, the solved writer is a thread of the writer's launch that executes the solved
-    store site, that site stores exactly this element there, and nothing else stores it."""
-    tshape = tuple(n for _, n in thread_vars)
-    env = _thread_grid(thread_vars)
-    every = np.ones(tshape, bool)
-    for path, mask in taken:
-        mask = every if mask is None else mask
+def _check_scratch_reads(taken, scratch_in, thread_vars, R, rep):
+    """Each scratch read, at every thread that takes its path, decided per box of readers
+    (`_reads_from`): the element is in the buffer, the solved writer is a thread of the
+    writer's launch that executes the solved store site, and that site stores exactly this
+    element there. The writer stores each element at most once (`_collect_scratch`), so
+    nothing else stores it."""
+    for path, boxes in taken:
         for buf, f, k, sigma in path.gathers:
             d = scratch_in[buf]
             site = d.sites[k]
-            fv = _eval_poly(f, env, tshape)[mask]
-            ok = not fv.size or (fv.min() >= 0 and fv.max() < d.size)
-            writer = {}
-            for v, n in d.thread_vars:
-                w = _eval_poly(sigma[v], env, tshape)[mask]
-                ok = ok and (not w.size or (w.min() >= 0 and w.max() < n))
-                writer[v] = w
-            if ok and fv.size:
-                at = tuple(writer[v] for v, _ in d.thread_vars)
-                ok = bool(site.mask[at].all()) if d.thread_vars else bool(site.mask)
-                ok = ok and np.array_equal(_eval_poly(site.e, writer, fv.shape), fv)
-                ok = ok and bool((d.count[fv] == 1).all())
+
+            def inside(b, f=f, size=d.size):
+                lo, hi = R.narrowed(b).of(f)
+                return True if 0 <= lo and hi < size else False if hi < 0 or lo >= size else None
+            ok = all(set(sigma) == set(d.vars) and
+                     _reads_from(site.boxes, sigma, f, site.e, R, b, d.vars, extra=inside)
+                     for b in _box_dicts(boxes, thread_vars))
             rep.int_checks.append((f"each read of scratch {buf} at {f} is the one store of launch {d.launch} "
-                                   f"by thread {sigma}", "", ok))
+                                   f"by thread {sigma}", d.why, ok))
             if not ok:
                 raise Unknown(f"scratch buffer {buf}: a read at {f} is not of an element exactly one thread of "
                               f"launch {d.launch} stored (an unwritten element or a wrong writer)")
@@ -932,6 +1039,16 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     raise Unknown(f"a store to {buf} in phase {phase}: no invariant for what the next phase reads")
                 shared_sites.append((phase, buf, e, vars_, shape_, val, inv))
                 continue
+            # the threads (and iterations) that make this store, in launch coordinates, and
+            # its element over them: for the symbolic exactly-once check
+            domain = {}
+            for v, n in zip(vars_, shape_):
+                lo = (sub[v] - ints.var(v)).const() if sub and v in sub else 0
+                domain[v] = (lo, lo + n - 1)
+            for v, x in (sub or {}).items():
+                if x.const() is not None:
+                    domain[v] = (x.const(), x.const())
+            rep.store_domains.append((buf, e, domain))
             if sub is not None:
                 # canonical over the box: its variables range over 0 .. extent - 1 only
                 Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
@@ -943,25 +1060,21 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", box))
 
     # entry ------------------------------------------------------------------------------
-    # The threads that take each path are computed exactly, over the whole launch. A path
-    # no thread takes is dropped; a path some threads take is split into boxes of threads
-    # whose union is exactly those threads, and its accesses and stores range over them.
-    grid_env = None                    # every thread's indices, built for the first condition
+    # The threads that take each path are decided symbolically, as boxes over the launch
+    # (`threads.decompose`): the boxes are exactly the threads whose path conditions hold.
+    # A path no thread takes is dropped; a path some threads take ranges over its boxes,
+    # and its accesses and stores range over them.
+    full = tuple((0, n - 1) for _, n in thread_vars)
 
-    def grid():
-        nonlocal grid_env
-        grid_env = grid_env if grid_env is not None else _thread_grid(thread_vars)
-        return grid_env
-
-    def mask_of(path):
-        """Which threads take the path: None for all of them."""
+    def boxes_of(path):
+        """Which threads take the path, as boxes: None for all of them."""
         if not path.conds:
             return None
-        mask = _taken(path.conds, grid(), tshape)
-        return None if mask.all() else mask
+        bs = threads.decompose(path.conds, thread_vars, R, MAX_BOXES)
+        return None if bs == [full] else bs
 
-    for contents in scratch_in.values():      # which site owns what this launch reads
-        contents.reader = (grid(), tshape)
+    for contents in scratch_in.values():      # the launch that reads it
+        contents.reader = list(thread_vars)
     if loops:
         entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), mem)
     else:
@@ -979,33 +1092,33 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), dmem)
             if not pending:
                 break
-            taken = [(p, m) for p in entry_paths for m in [mask_of(p)] if m is None or m.any()]
+            taken = [(p, b) for p in entry_paths for b in [boxes_of(p)] if b is None or b]
             _check_barriers(taken, rep)
             first = min(ph for ph, _ in pending)
             for ph, buf in sorted(pending):
                 if ph == first:
-                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, grid(), thread_vars, shapes, R)
-        taken = [(p, m) for p in entry_paths for m in [mask_of(p)] if m is None or m.any()]
-        _check_derived(taken, derived, grid_env, thread_vars, shapes, R, rep)
+                    derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, thread_vars, shapes, R)
+        taken = [(p, b) for p in entry_paths for b in [boxes_of(p)] if b is None or b]
+        _check_derived(taken, derived, thread_vars, shapes, R, rep)
         if scratch_in:
-            _check_scratch_reads(taken, scratch_in, thread_vars, shapes, rep)
+            _check_scratch_reads(taken, scratch_in, thread_vars, R, rep)
         if scratch_out:
             rep.scratch = _collect_scratch(taken, scratch_out, shapes, thread_vars, R, kernel.name)
 
     pre = None
     for path in entry_paths:
-        mask = mask_of(path)            # None: every thread takes the path
-        if mask is not None and not mask.any():
+        boxes = boxes_of(path)          # None: every thread takes the path
+        if boxes is not None and not boxes:
             continue
-        if mask is None:
+        if boxes is None:
             for buf, e, size in path.bounds:
                 symbolic.in_bounds(R, buf, e, size)
         else:
             if path.end != "ret":
                 raise Unknown("a thread-dependent condition before a loop (not in this driver)")
             for buf, e, size in path.bounds:
-                _in_bounds_where(buf, e, size, grid_env, mask, tshape, R, thread_vars)
-            for vars_, shape_, sub in _boxes_of(mask, thread_vars):
+                _in_bounds_where(buf, e, size, boxes, R, thread_vars)
+            for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
                 rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
                                        path.conds, True))
                 store_events(path, vars_, shape_, sub=sub, box=True)
@@ -1051,7 +1164,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         for r, e in lp.floats.items():
             regs[r] = F(ints.canonical(e, R))
         mv = (lp.var,) + tv
-        go_round = [m for m in range(lp.trips) if m + 1 < lp.trips]
+        go_round = [(0, lp.trips - 2)] if lp.trips > 1 else []
         cuts = set(heads) | ({lp.post} if lp.post else set())
 
         def lmem():
@@ -1067,17 +1180,16 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             o.end == lp.post and all(o.regs[r] == around[0].regs[r] for r in list(lp.ints) + list(lp.floats))
             for o in body if o.end != lp.head)
         for path in body:
-            taken_at = [m for m in range(lp.trips)
-                        if all(_holds(p, R, {lp.var: m}) == t for p, t in path.conds)]
-            if taken_at:                    # every access in bounds for the iterations that take this path
-                Rp = Ranges({**R.r, lp.var: (min(taken_at), max(taken_at))})
+            runs = _iterations(path.conds, lp, R)      # the iterations that take this path
+            if runs:                        # every access in bounds for the iterations that take this path
+                Rp = Ranges({**R.r, lp.var: (runs[0][0], runs[-1][1])})
                 for buf, e, size in path.bounds:
                     symbolic.in_bounds(Rp, buf, e, size)
             if path.end == lp.head:
-                ok = taken_at == go_round
+                ok = runs == go_round
                 rep.int_checks.append((f"{lp.head}: goes round exactly when m + 1 < {lp.trips}", path.conds, ok))
                 if not ok:
-                    raise Unknown(f"the loop goes round at m in {taken_at[:5]}..., not exactly m + 1 < {lp.trips}")
+                    raise Unknown(f"the loop goes round at m in {_first(runs)}..., not exactly m + 1 < {lp.trips}")
                 nxt = {lp.var: var(lp.var) + const(1)}
                 for r, want in lp.ints.items():
                     got = path.regs[r].p
@@ -1090,10 +1202,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     rep.float_vcs.append((f"step_{r[1:]}", mv, (n_step,) + tshape, path.regs[r].e,
                                           ints.canonical(core.subst(want, {lp.var: IBin("+", IVar(lp.var), IConst(1))}), R)))
                 continue
-            ok = taken_at == [lp.trips - 1]
+            ok = runs == [(lp.trips - 1, lp.trips - 1)]
             rep.int_checks.append((f"{lp.head}: leaves exactly at m = {lp.trips - 1}", path.conds, ok))
             if not ok:
-                raise Unknown(f"the loop leaves at m in {taken_at[:5]}, not at {lp.trips - 1} only")
+                raise Unknown(f"the loop leaves at m in {_first(runs)}, not at {lp.trips - 1} only")
             if lp.post:
                 if path.end != lp.post or not out_same:
                     raise Unknown("the way out does not compute what going round does")
@@ -1179,9 +1291,17 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # stores: each output element exactly once -----------------------------------------
     for out in outputs:
         mine = [s for s in rep.stores if s[0] == out]
-        ok, why = _one_writer(mine, int(np.prod(spec.shape_of(out))), R)
+        size = int(np.prod(spec.shape_of(out)))
+        ok, why = _one_writer(mine, size, R)
         if not ok:
-            ok, why = _enumerated(mine, int(np.prod(spec.shape_of(out))), R, why)
+            # every store site with the threads that make it, in launch coordinates
+            recs = {}
+            for buf, e0, dmn in rep.store_domains:
+                if buf == out:
+                    recs.setdefault(e0, []).append(dmn)
+            digit_vars = tuple(sorted({v for doms in recs.values() for d in doms for v in d}))
+            ok2, why2 = threads.exactly_once(list(recs.items()), size, digit_vars, R)
+            ok, why = (True, why2) if ok2 else _enumerated(mine, size, R, f"{why}; {why2}")
         rep.int_checks.append((f"{out}: every element written exactly once", why, ok))
         if not ok:
             raise Unknown(f"{out}: {why}")
@@ -1195,6 +1315,20 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
     for i, (name, vars_, shape_, got, want) in enumerate(rep.float_vcs):
+        # a written-out nest of sums (an unrolled stencil): the spec's sum, term by term
+        Rv = Ranges({v: (0, n - 1) for v, n in zip(vars_, shape_)})
+
+        def canon(e, Rv=Rv):
+            try:
+                return ints.canonical(e, Rv)
+            except (Unknown, KeyError):
+                return e
+        folded = fold_sums.fold_as(got, want, canon)
+        if folded is not None:
+            got = folded
+            rep.float_vcs[i] = (name, vars_, shape_, got, want)
+            rep.int_checks.append((f"{name}: the written-out sum is the spec's sum, term by term",
+                                   "fold_sums.fold_as", True))
         n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:     # an unrolled reduction: fold each sum back, term by term
             (got, gf), (want, wf) = fold_sums.fold(got, vars_), fold_sums.fold(want, vars_)
@@ -1311,10 +1445,11 @@ def _shared(got, earlier):
 def _enumerated(stores, size, R, why):
     """Every element each store site writes, over its whole box of variables, counted:
     each output element must be written exactly once. Exhaustive at this shape."""
+    total = sum(int(np.prod(s[3])) for s in stores)
+    if total > ENUM_CAP:
+        return False, f"{why}; {total} stores are too many to enumerate"
     count = np.zeros(size, np.int64)
     for buf, e, vars_, shape_, site in stores:
-        if int(np.prod(shape_)) > MAX_THREADS:
-            return False, f"{why}; {int(np.prod(shape_))} stores are too many to enumerate"
         grids = np.meshgrid(*[np.arange(n, dtype=np.int64) for n in shape_], indexing="ij")
         env = dict(zip(vars_, grids))
         try:

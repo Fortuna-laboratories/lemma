@@ -20,6 +20,11 @@ For the compiled CUDA corpus, the parity harness measures whole-module parsing,
 instruction lowering, concrete launches and Bend claims with both NVRTC math
 modes. [Scorecard and source-reader retirement checklist](PARITY_REPORT.md)
 
+The cutpoint verifier's integer checks are symbolic over boxes of threads: a guarded
+launch with shared memory and a scratch buffer costs the same at 32 threads as at 67
+million. Convolutions with any kernel size, stride and board prove, and the tensor-core
+checker takes the board as a parameter. [Timings, convolution mutants and gaps](GENERALIZE_REPORT.md)
+
 ## Original cutpoint experiments
 
 It works on the three shapes tried (a reduction, a running sum, a tiled product), and it removes the loop problem from the trusted reader.

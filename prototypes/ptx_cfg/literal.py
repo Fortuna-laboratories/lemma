@@ -145,6 +145,11 @@ class LitTerms(symbolic.Terms):
             if rem is not None:
                 return self._keep(I(self._fit(rem, ty, 32), 32, ("sub", tree(args[0]), tree(args[1]))))
         out = super().iop(name_, ty, args, mods)
+        if (not isinstance(out, I) or name_ in ("min", "max")
+                or any(isinstance(x, (symbolic.IMinMax, symbolic.IOr)) for x in args)):
+            # kept apart for a comparison (its operands carry their own trees), or the one
+            # operand a min/max always equals on these ranges
+            return out
         w = sem.WIDTH[ty]
         a = [tree(x) for x in args]
         signed = ty in sem.SIGNED

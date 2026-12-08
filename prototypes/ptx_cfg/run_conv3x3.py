@@ -1,6 +1,15 @@
-"""Finite two-CTA convolution proof under the PTX bf16 MMA operand contract."""
+"""Finite-launch convolution proof under the PTX bf16 MMA operand contract.
+
+The board geometry is a parameter (`Geometry`): the side, the number of boards, the taps
+and padding of the convolution the outputs must equal, and the tile shape the compiled
+kernel uses. Scacchi's kernel reads rows, side and cells at run time (`ConvShape`), so
+one compiled PTX serves every board size; the CTA count follows from the rows. The 9x9
+single board is `NINE`. Everything else in the checker (cp.async staging, ldmatrix
+addressing, the MMA fragment law, the epilogue) is independent of the geometry.
+"""
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -11,9 +20,54 @@ from bounded import Address, AsyncShared, Words
 from sem import Refused
 
 PTX = Path(__file__).parent / "k/conv3x3_kernel.ptx"
-SIZE = {"input": 81 * 256, "weight": 128 * 2304, "x": 81 * 256, "z": 81 * 256,
-        **dict.fromkeys(("bias", "mean", "scale", "beta"), 512)}
-SMEM = 49152
+
+
+@dataclass(frozen=True)
+class Geometry:
+    side: int = 9          # board side
+    boards: int = 1        # boards in the batch, row = board * cells + cell
+    k: int = 3             # taps per side of the convolution the outputs must equal
+    pad: int = 1           # zero padding: tap (dy, dx) reads cell (y + dy - pad, x + dx - pad)
+    channels: int = 128    # input and output channels (compiled into the kernel)
+    bm: int = 64           # rows per CTA (the kernel's MT = 2)
+    bk: int = 32           # K elements per pipeline stage
+    stages: int = 3
+    threads: int = 256
+    smem: int = 49152      # dynamic shared bytes per CTA
+
+    @property
+    def cells(self):
+        return self.side * self.side
+
+    @property
+    def rows(self):
+        return self.boards * self.cells
+
+    @property
+    def kdim(self):
+        return self.k * self.k * self.channels
+
+    @property
+    def kiters(self):
+        return self.kdim // self.bk
+
+    @property
+    def grid(self):
+        return -(-self.rows // self.bm)
+
+    @property
+    def stage_bytes(self):
+        return (self.bm + self.channels) * self.bk * 2
+
+    @property
+    def sizes(self):
+        """Bytes of each buffer the launch binds."""
+        rows = self.rows * self.channels * 2
+        return {"input": rows, "weight": self.channels * self.kdim * 2, "x": rows, "z": rows,
+                **dict.fromkeys(("bias", "mean", "scale", "beta"), self.channels * 4)}
+
+
+NINE = Geometry()
 
 
 def require(condition, reason):
@@ -45,29 +99,32 @@ def swizzle(row, chunk):
     return 64 * row + 16 * (chunk ^ ((row >> 1) & 3))
 
 
-@lru_cache(maxsize=16384)
-def input_pair(row, k):
-    tap, c = divmod(k, 128)
-    dy, dx = divmod(tap, 3)
-    y, x = divmod(row, 9)
-    y, x = y + dy - 1, x + dx - 1
-    if row >= 81 or not (0 <= y < 9 and 0 <= x < 9):
+@lru_cache(maxsize=65536)
+def input_pair(g, row, k):
+    """The two input halfwords that column k, k + 1 of the implicit GEMM's row `row`
+    reads: tap k // channels of the zero-padded convolution, channel k % channels."""
+    tap, c = divmod(k, g.channels)
+    dy, dx = divmod(tap, g.k)
+    board, cell = divmod(row, g.cells)
+    y, x = divmod(cell, g.side)
+    y, x = y + dy - g.pad, x + dx - g.pad
+    if row >= g.rows or not (0 <= y < g.side and 0 <= x < g.side):
         return (0, 0)
-    i = (9 * y + x) * 128 + c
+    i = (board * g.cells + g.side * y + x) * g.channels + c
     return (("input", i), ("input", i + 1))
 
 
-def output(term, row, n, residual):
+def output(term, row, n, residual, g=NINE):
     def rounded(v):
         return term("cvt.rn.bf16.f32", v)
 
     def bf(v):
         return term("cvt.f32.bf16", rounded(v))
 
-    acc = term("conv-prefix", row, n, 1152)
+    acc = term("conv-prefix", row, n, g.kdim)
     v = bf(term("add.f32", term("bias", n), bf(term("mul.f32", 0x3f800000, acc))))
     if residual:
-        v = bf(term("add.f32", v, term("cvt.f32.bf16", term("x", row * 128 + n))))
+        v = bf(term("add.f32", v, term("cvt.f32.bf16", term("x", row * g.channels + n))))
     centered = term("sub.f32", v, term("mean", n))
     bn = bf(term("fma.rn.f32", centered, term("scale", n), term("beta", n)))
     return rounded(v), rounded(term("max.f32", bn, 0))
@@ -76,20 +133,20 @@ def output(term, row, n, residual):
 class Tile:
     scalar_types = ("b32",)
 
-    def __init__(self, kernel, bx, residual, written):
-        self.bx, self.residual, self.written = bx, residual, written
+    def __init__(self, kernel, bx, residual, written, g=NINE):
+        self.bx, self.residual, self.written, self.g = bx, residual, written, g
         self.dom = ConvWords()
         self.shared_name, = kernel.extern_shared
         ptr = lambda buf: Address("generic", buf)
         fields = [ptr(s) for s in ("bias", "mean", "scale", "beta")]
         fields += [ptr("x") if residual else 0] * 2 + [ptr("z"), 0, 0]
         self.params = dict(zip(dict(kernel.params), ((ptr("input"),), (ptr("weight"),),
-                                                      (81, 9, 81), fields), strict=True))
+                                                      (g.rows, g.side, g.cells), fields), strict=True))
         self.shape = kernel.params[2][0]
-        self.shared = AsyncShared(256)
+        self.shared = AsyncShared(g.threads)
         self.x_reads = set()
         self.ld_count, self.mma_count = [0] * 8, [0] * 8
-        self.expected = lru_cache(maxsize=8192)(lambda r, n: output(self.dom.term, r, n, residual))
+        self.expected = lru_cache(maxsize=8192)(lambda r, n: output(self.dom.term, r, n, residual, g))
 
     def param_load(self, mem, size):
         width = 4 if mem.base == self.shape else 8
@@ -116,7 +173,7 @@ class Tile:
     def address(self, ptr, offset, size, space):
         require(isinstance(ptr, Address) and ptr.space == space, f"invalid {space} address")
         start = ptr.offset + offset
-        length = SMEM if space == "shared" else SIZE[ptr.buf]
+        length = self.g.smem if space == "shared" else self.g.sizes[ptr.buf]
         require(0 <= start <= length - size and start % size == 0, "access alignment or bounds")
         return start
 
@@ -160,9 +217,9 @@ class Tile:
                 offset = swizzle(row, 2 * half + lane // 16)
             else:
                 col = warp % 4 * 32 + (tile - 2) * 16 + lane % 8 + lane // 16 * 8
-                offset = 4096 + swizzle(col, 2 * half + lane // 8 % 2)
+                offset = self.g.bm * 64 + swizzle(col, 2 * half + lane // 8 % 2)
             addr = self.address(regs[src.base], src.offset, 16, "shared")
-            require(addr == stage % 3 * 12288 + offset, "ldmatrix swizzled row address")
+            require(addr == stage % self.g.stages * self.g.stage_bytes + offset, "ldmatrix swizzled row address")
             # Collective reads are distributed across the warp. Treat every
             # such read as foreign to every subsequent writer until bar.sync.
             rows.append([self.shared.read(addr + 2 * i, -2) for i in range(8)])
@@ -174,22 +231,23 @@ class Tile:
         # A, B and C fragment before naming ANY output by its tensor prefix.
         step, tile = divmod(self.mma_count[warp], 8)
         k = step * 16
-        require(k < 1152, "extra mma")
-        row0 = self.bx * 64 + warp // 4 * 32 + tile // 4 * 16
+        g = self.g
+        require(k < g.kdim, "extra mma")
+        row0 = self.bx * g.bm + warp // 4 * 32 + tile // 4 * 16
         col0 = warp % 4 * 32 + tile % 4 * 8
         def product(rows, columns, acc):
             for m, vector in enumerate(rows):
                 for i in range(0, 16, 2):
-                    require(tuple(vector[i:i + 2]) == input_pair(row0 + m, k + i), "mma A fragment")
+                    require(tuple(vector[i:i + 2]) == input_pair(g, row0 + m, k + i), "mma A fragment")
             for n, vector in enumerate(columns):
-                base = (col0 + n) * 1152 + k
+                base = (col0 + n) * g.kdim + k
                 require(all(v == ("weight", base + i) for i, v in enumerate(vector)), "mma B fragment")
             for m in range(16):
                 for n in range(8):
                     row, col = row0 + m, col0 + n
                     require(acc[m][n] == ((row, col, k) if k else 0), "mma C prefix")
                     prefix = (row, col, k + 16)
-                    acc[m][n] = self.dom.term("conv-prefix", *prefix) if k == 1136 else prefix
+                    acc[m][n] = self.dom.term("conv-prefix", *prefix) if k == g.kdim - 16 else prefix
             return acc
 
         sem.mma_bf16(ins, lanes, product)
@@ -224,18 +282,18 @@ class Tile:
                 for i, v in enumerate(pair):
                     self.shared.write(off + 2 * i, self.tid, v)
             elif load:
-                require(ptr.buf == "x" and self.residual and off // (64 * 256) == self.bx,
+                require(ptr.buf == "x" and self.residual and off // (self.g.bm * self.g.channels * 2) == self.bx,
                         "residual partition")
                 indices = (off // 2, off // 2 + 1)
                 require(all(i not in self.written["x"] for i in indices), "read overwritten residual")
                 self.x_reads.update(indices)
                 regs[reg] = tuple(self.dom.term("x", i) for i in indices)
             else:
-                require(ptr.buf in self.written and off // (64 * 256) == self.bx, "output partition")
+                require(ptr.buf in self.written and off // (self.g.bm * self.g.channels * 2) == self.bx, "output partition")
                 pair = regs[reg]
                 require(isinstance(pair, tuple) and len(pair) == 2, "output pair")
                 for i, v in enumerate(pair, off // 2):
-                    row, n = divmod(i, 128)
+                    row, n = divmod(i, self.g.channels)
                     require(v is self.expected(row, n)[ptr.buf == "z"], f"{ptr.buf}[{row},{n}] expression")
                     require(i not in self.written[ptr.buf], "duplicate output")
                     require(ptr.buf != "x" or i not in self.x_reads, "in-place residual race")
@@ -243,10 +301,11 @@ class Tile:
 
     def finish(self):
         self.shared.finish()
-        require(self.mma_count == [36 * 16] * 8 and self.ld_count == [36 * 8] * 8, "warp coverage")
+        per = self.g.kiters * (self.g.bk // 16)     # k-steps of 16 per warp
+        require(self.mma_count == [per * 8] * 8 and self.ld_count == [per * 4] * 8, "warp coverage")
 
 
-def verify(kernel, residual):
+def verify(kernel, residual, g=NINE):
     require((kernel.version, kernel.target) == ("9.3", "sm_120a"), "PTX version or target")
     require(set(kernel.reg_types.values()) <= {"pred", "b16", "b32", "b64"}, "register type")
     require([t for _, t in kernel.params] == ["u64", "u64", "b8[]", "b8[]"], "parameter ABI")
@@ -254,13 +313,13 @@ def verify(kernel, residual):
     require(kernel.ptr_align == {p: 1, w: 1} and kernel.aggregates == {shape: (12, 4), ep: (72, 8)},
             "parameter layout")
     require(list(kernel.extern_shared.values()) == [128] and not kernel.shared, "dynamic shared ABI")
-    require(kernel.maxntid == (256,) and kernel.minnctapersm == 2, "launch directives")
+    require(kernel.maxntid == (g.threads,) and kernel.minnctapersm == 2, "launch directives")
     written = {"z": set()}
     if residual:
         written["x"] = set()
-    for bx in range(2):
-        vc.verify_collectives(kernel, 256, Tile(kernel, bx, residual, written))
-    require(all(len(s) == 81 * 128 for s in written.values()), "incomplete output")
+    for bx in range(g.grid):
+        vc.verify_collectives(kernel, g.threads, Tile(kernel, bx, residual, written, g))
+    require(all(len(s) == g.rows * g.channels for s in written.values()), "incomplete output")
 
 
 def inventory(kernel):
@@ -286,6 +345,8 @@ if __name__ == "__main__":
     parser.add_argument("ptx", type=Path, default=PTX, nargs="?")
     parser.add_argument("--inventory", action="store_true")
     parser.add_argument("--mode", choices=("both", "plain", "residual"), default="both")
+    parser.add_argument("--side", type=int, default=9, help="board side (default 9)")
+    parser.add_argument("--boards", type=int, default=1, help="boards in the batch (default 1)")
     args = parser.parse_args()
     try:
         kernel = ptx.read(args.ptx.read_text())
@@ -294,7 +355,9 @@ if __name__ == "__main__":
         else:
             for residual in (False, True):
                 if args.mode in ("both", "residual" if residual else "plain"):
-                    verify(kernel, residual)
-                    print(f"PASS residual={residual}, 2 CTAs, 10368 bf16 elements per output")
+                    g = Geometry(side=args.side, boards=args.boards)
+                    verify(kernel, residual, g)
+                    print(f"PASS residual={residual}, {args.boards} board(s) of {args.side}x{args.side}, "
+                          f"{g.grid} CTAs, {g.rows * g.channels} bf16 elements per output")
     except (Refused, ptx.Unreadable, KeyError) as error:
         parser.exit(1, f"REFUSED {error}\n")

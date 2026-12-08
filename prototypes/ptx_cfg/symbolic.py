@@ -37,6 +37,57 @@ class P:            # a predicate: cmp(a, b)
     neg: bool = False
 
 
+@dataclass(frozen=True)
+class PB:           # a predicate: the conjunction ('and') or disjunction ('or') of predicates
+    op: str
+    args: tuple
+    neg: bool = False
+
+
+def negate(p):
+    if isinstance(p, P):
+        return P(p.cmp, p.a, p.b, not p.neg)
+    if isinstance(p, PB):
+        return PB(p.op, p.args, not p.neg)
+    raise Unknown(f"negation of {p}")
+
+
+@dataclass(frozen=True)
+class IMinMax:
+    """min or max of two exact integers, kept apart: only a comparison reads it, as the
+    comparisons of its operands (max(a, b) > c is a > c or b > c). Every other consumer
+    refuses (it is not an `I`, and its `p` raises)."""
+    op: str
+    a: I
+    b: I
+    w: int
+
+    @property
+    def p(self):
+        raise Unknown(f"{self.op}.u{self.w} of {self.a.p} and {self.b.p} used as an integer")
+
+
+@dataclass(frozen=True)
+class IOr:
+    """a | b of two naturals whose bits may overlap. Only `and` with a run of bits reads it,
+    (a | b) & M = (a & M) | (b & M), and then a comparison with 0: x | y = 0 exactly when
+    x = 0 and y = 0. Every other consumer refuses with the message an `or` that is not an
+    addition always gave."""
+    a: I
+    b: I
+    w: int
+
+    @property
+    def p(self):
+        raise Unknown(f"or of {[self.a.p, self.b.p]} that is not an addition")
+
+
+def _deferred(args):
+    for x in args:
+        if isinstance(x, (IMinMax, IOr)):
+            x.p                                  # raises its own refusal
+
+
 def _f32(bits):
     return float(np.uint32(bits).view(np.float32))
 
@@ -102,10 +153,39 @@ class Terms:
             raise Unknown(f"{p} may leave the {ty} range [{lo}, {hi}]")
         return p
 
+    def _deferred_iop(self, name, ty, args):
+        """min/max and an `or` whose bits overlap: kept apart for a comparison (IMinMax,
+        IOr), or None when this instruction is something else."""
+        w = sem.WIDTH[ty]
+        if name in ("min", "max") and len(args) == 2 and all(isinstance(x, I) for x in args):
+            for x in args:
+                self._fit(x.p, ty, w)
+                if ty.startswith("u") and self.R.of(x.p)[0] < 0:
+                    raise Unknown(f"{name}.{ty} of a value that may be negative")
+            lo, hi = self.R.of(args[0].p - args[1].p)
+            if hi <= 0:                 # a <= b at every point: the one operand, exactly
+                return args[1] if name == "max" else args[0]
+            if lo >= 0:
+                return args[0] if name == "max" else args[1]
+            return IMinMax(name, args[0], args[1], w)
+        if name == "and" and len(args) == 2 and isinstance(args[0], IOr) and isinstance(args[1], I):
+            k = args[1].p.const()
+            if k is not None and k > 0:
+                lo_bit = (k & -k).bit_length() - 1
+                run = k >> lo_bit
+                if not run & (run + 1):        # one run of bits
+                    o = args[0]
+                    return IOr(self.iop("and", ty, [o.a, args[1]]), self.iop("and", ty, [o.b, args[1]]), w)
+        return None
+
     def iop(self, name, ty, args, mods=()):
         if mods:
             raise Unknown("integer modifiers must be lowered first")
         w = sem.WIDTH[ty]
+        out = self._deferred_iop(name, ty, args)
+        if out is not None:
+            return out
+        _deferred(args)
         if any(not isinstance(x, I) for x in args):
             raise Unknown(f"{name}.{ty} on a float or predicate")
         p = [x.p for x in args]
@@ -146,6 +226,8 @@ class Terms:
                     r = x + y
                     break
             else:
+                if all(R.of(x)[0] >= 0 for x in p):
+                    return IOr(args[0], args[1], w)       # overlapping bits: for a comparison only
                 raise Unknown(f"or of {p} that is not an addition")
         elif name in ("min", "max", "div", "rem", "xor", "not"):
             if name == "div" and p[1].const():
@@ -164,6 +246,17 @@ class Terms:
     def setp(self, cmp, ty, a, b):
         if ty in sem.FLOATS:
             raise Unknown("a float comparison")
+        flip = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
+        if isinstance(b, (IMinMax, IOr)) and not isinstance(a, (IMinMax, IOr)) and cmp in flip:
+            a, b, cmp = b, a, flip[cmp]
+        if isinstance(a, IMinMax) and isinstance(b, I) and cmp in ("lt", "le", "gt", "ge"):
+            # max(x, y) > c: x > c or y > c; max(x, y) < c: x < c and y < c (min: the dual)
+            both = (cmp in ("lt", "le")) == (a.op == "max")
+            return PB("and" if both else "or", (self.setp(cmp, ty, a.a, b), self.setp(cmp, ty, a.b, b)))
+        if isinstance(a, IOr) and isinstance(b, I) and b.p.const() == 0 and cmp in ("eq", "ne"):
+            # x | y = 0 exactly when x = 0 and y = 0 (x, y naturals)
+            return PB("and" if cmp == "eq" else "or", (self.setp(cmp, ty, a.a, b), self.setp(cmp, ty, a.b, b)))
+        _deferred((a, b))
         if cmp not in ("eq", "ne", "lt", "le", "gt", "ge") or not all(isinstance(x, I) for x in (a, b)):
             raise Unknown(f"setp.{cmp}.{ty} of a value that is not an exact integer")
         w = sem.WIDTH[ty]
@@ -179,8 +272,10 @@ class Terms:
         raise Unknown("selp")
 
     def pred(self, name, *a):
-        if name == "not":
-            return P(a[0].cmp, a[0].a, a[0].b, not a[0].neg)
+        if name == "not" and len(a) == 1:
+            return negate(a[0])
+        if name in ("and", "or") and len(a) == 2 and all(isinstance(x, (P, PB)) for x in a):
+            return PB(name, tuple(a))
         raise Unknown(f"{name}.pred")
 
     def cvt(self, to, frm, a, mods=()):
@@ -443,7 +538,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                         break
                     p = regs[ins.guard]
                     if ins.negated:
-                        p = P(p.cmp, p.a, p.b, not p.neg)
+                        p = negate(p)
                     fall = block.succ[1] if len(block.succ) > 1 else None
                     m2 = mem.fork()
                     go(ins.args[0], dict(regs), conds + ((p, True),), m2, False, visited.copy())

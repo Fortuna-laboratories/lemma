@@ -163,12 +163,20 @@ def _gcd_out(p: Poly, c: int):
     return Poly.of({m: k // g for m, k in p.terms}), c // g, g
 
 
+def _quotient(p: Poly, c: int) -> Poly:
+    """The part of p that is c times a polynomial: every coefficient that c divides, and
+    of a positive coefficient k the multiple c (k // c). Then p = c q + rest with rest's
+    coefficients those c does not divide (a positive one reduced below c), so that
+    p // c = q + rest // c and p % c = rest % c over the integers."""
+    return Poly.of({m: k // c for m, k in p.terms if k % c == 0 or k > 0})
+
+
 def div(p: Poly, c: int, R: Ranges) -> Poly:
     """floor(p / c) for p >= 0."""
     p, c, _ = _gcd_out(p, c)
     if c == 1:
         return p
-    q = Poly.of({m: k // c for m, k in p.terms if k % c == 0})
+    q = _quotient(p, c)
     rest = p - q * const(c)
     lo, hi = R.of(rest)
     if 0 <= lo and hi < c:
@@ -187,7 +195,7 @@ def mod(p: Poly, c: int, R: Ranges) -> Poly:
         return mod(p, c, R) * const(g)
     if c == 1:
         return const(0)
-    q = Poly.of({m: k // c for m, k in p.terms if k % c == 0})
+    q = _quotient(p, c)
     rest = p - q * const(c)
     lo, hi = R.of(rest)
     if 0 <= lo and hi < c:

@@ -90,6 +90,47 @@ def check(terms: list[Expr], var: str, n: int, body: Expr) -> bool:
     return instances == Counter(terms)
 
 
+MAX_NEST = 4096            # instances `fold_as` compares at most
+
+
+def fold_as(got: Expr, want: Expr, canon) -> Expr | None:
+    """`want` when it is a nest of sums sum[v1:n1](... sum[vk:nk](body)) (body with no
+    reduction in it) and `got` is that same sum written out: the leaves of got's Add tree,
+    0.0 dropped, are the n1 ... nk instances of body, as multisets, each side closed
+    (`close`) and put in index normal form by `canon` (an exact rewrite of each index
+    expression over the claim's variables, `ints.canonical`). Otherwise None.
+
+    This is `check` for a nest of sums of any length: an unrolled convolution's taps
+    w[1, 2] * x[v + 1, u + 2], which Lemma's normalizer does not gather back into a
+    two-level sum, are given to the gate as the spec writes them."""
+    if not isinstance(got, Add):
+        return None
+    nest, body = [], want
+    while isinstance(body, Sum) and isinstance(body.init, Const) and body.init.value == 0.0:
+        if not isinstance(body.size, int):
+            return None
+        nest.append((body.var, body.size))
+        body = body.body
+    count = 1
+    for _, n in nest:
+        count *= n
+    if not nest or count > MAX_NEST or _names(body, inner_only=True):
+        return None
+    terms = [x for x in leaves(got) if x != Const(0.0)]
+    if len(terms) != count:
+        return None
+    instances = Counter()
+    point = [0] * len(nest)
+    for _ in range(count):
+        instances[canon(close(core.subst(body, {v: IConst(i) for (v, _), i in zip(nest, point)})))] += 1
+        for k in reversed(range(len(nest))):
+            point[k] += 1
+            if point[k] < nest[k][1]:
+                break
+            point[k] = 0
+    return want if instances == Counter(canon(close(x)) for x in terms) else None
+
+
 def _names(e: Expr, inner_only=False) -> set[str]:
     """The index variables bound inside `e` (inner_only) or also those free in it."""
     found = set()
