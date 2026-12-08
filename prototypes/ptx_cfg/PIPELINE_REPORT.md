@@ -6,9 +6,22 @@ Three NVRTC-compiled bf16 tensor-core GEMM pipelines are proved equal to their L
 
 All runs used `LEMMA_STRICT=1`, NVRTC 13.5 and Bend 2.0.40 on 4 CPUs, with M = 64 and N = 32 (a 2 × 2 grid of 32 × 16 CTA tiles), 64 threads per CTA and K = 16 · KT. "Derived" counts claims Bend derived whose two sides differ. Each output also has a store claim, `sum[k: 16·KT]` against the spec's `sum[k: K]`. That claim is the end of the induction chain and is identical to the spec after the constant `16·KT` is written as `K`, so it is reported but not counted.
 
-RESULTS_TABLE
+| Kernel | Stages | Target | K-tiles | Loop trips | Body runs | Bend claims derived | Verdict | Wall time |
+|---|---:|---|---:|---:|---:|---:|---|---:|
+| 1 `gemm2` | 2 | sm_120 | 16 | 15 | 8 | 3 / 3 (+1 store) | PROVED | 14.1 s |
+| 1 `gemm2` | 2 | sm_120 | 4,096 | 4,095 | 8 | 3 / 3 (+1 store) | PROVED | 13.5 s |
+| 1 `gemm2` | 2 | sm_90 | 16 | 15 | 8 | 3 / 3 (+1 store) | PROVED | 13.9 s |
+| 1 `gemm2` | 2 | sm_90 | 4,096 | 4,095 | 8 | 3 / 3 (+1 store) | PROVED | 12.5 s |
+| 2 `gemm3` | 3 | sm_120 | 16 | 14 | 12 | 4 / 4 (+1 store) | PROVED | 16.1 s |
+| 2 `gemm3` | 3 | sm_120 | 4,096 | 4,094 | 12 | 4 / 4 (+1 store) | PROVED | 15.9 s |
+| 2 `gemm3` | 3 | sm_90 | 16 | 14 | 12 | 4 / 4 (+1 store) | PROVED | 15.5 s |
+| 2 `gemm3` | 3 | sm_90 | 4,096 | 4,094 | 12 | 4 / 4 (+1 store) | PROVED | 15.6 s |
+| 3 `dual` | 2 (+1 single V) | sm_120 | 16 | 15 | 8 | 6 / 6 (+2 store) | PROVED | 20.8 s |
+| 3 `dual` | 2 (+1 single V) | sm_120 | 4,096 | 4,095 | 8 | 6 / 6 (+2 store) | PROVED | 20.7 s |
+| 3 `dual` | 2 (+1 single V) | sm_90 | 16 | 15 | 8 | 6 / 6 (+2 store) | PROVED | 22.5 s |
+| 3 `dual` | 2 (+1 single V) | sm_90 | 4,096 | 4,095 | 8 | 6 / 6 (+2 store) | PROVED | 18.7 s |
 
-Body runs are the loop-body executions of the whole proof: 3S − 1 proposer trips, S symbolic trips and one exit trip. They and the claim list are identical at KT = 16 and KT = 4,096. The time difference is noise in Bend's claim checks; the Python side takes about 1–2 s in every row.
+Body runs are the loop-body executions of the whole proof: 3S − 1 proposer trips, S symbolic trips and one exit trip. They and the claim list are identical at KT = 16 and KT = 4,096. Wall time is dominated by Bend's claim checks; the Python side takes about 1–2 s in every row.
 
 | Kernel | Bend claims (each derived) |
 |---|---|
