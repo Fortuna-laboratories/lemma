@@ -580,6 +580,30 @@ class Path:
     barriers: int = 0
     reads: list = field(default_factory=list)    # derived shared loads: (phase, array, element, site, sigma)
     gathers: list = field(default_factory=list)  # scratch loads: (buffer, element, site, sigma)
+    sync: list = field(default_factory=list)     # flag events in path order (`Sync`), never in `stores`
+
+
+@dataclass(frozen=True)
+class Sync:
+    """A flag event of a path (multi-GPU step 2, MULTI_GPU_STEP2.md), in path order:
+
+    * `fence`: a `fence.sc.sys` / `fence.acq_rel.sys` (or `membar.sys`); `stores` are the
+      path's stores before it, `marks` the number of stores and of global accesses then.
+    * `release`: a release pattern on flag `buf` at `element`, storing `value` (a Poly);
+      `stores` are the path's stores before the release (before its fence, in the fence
+      form): those it makes visible to the thread that observes it.
+    * `wait`: a recognized spin-wait (`waits`) on flag `buf` at `element`, left only once
+      its acquire read `value`.
+    * `guarded`: a load of output `buf` at `element` after a wait on the same path, which
+      reads the output's definition there; `vc._check_sync` proves that the release the
+      wait observes comes after the one store of that element."""
+    kind: str
+    buf: str | None = None
+    element: object = None
+    value: object = None
+    stores: tuple = ()
+    marks: tuple = ()
+    site: object = None
 
 
 @dataclass(frozen=True)
@@ -662,6 +686,7 @@ class _Mem:
         self.reads = []
         self.derive = None      # a set: collect loads no invariant covers yet (vc derives them)
         self.gathers = []
+        self.sync = []          # flag events (`Sync`), in path order
 
     written = ()
     index_bounds = {}           # integer index buffers (spec `index[...] < bound`): name -> bound
@@ -672,6 +697,13 @@ class _Mem:
     # only for a launch of one CTA without loops: there `bar.sync` orders the global
     # accesses of every thread of the launch, as it does shared ones).
     global_raw = False
+    # Flags (multi-GPU step 2): the flag buffers of a module with `// lemma: flag` lines;
+    # the outputs a load may read after a spin-wait (name -> `vc._definition_at`, checked
+    # by `vc._check_sync`); and whether flag events are refused here (a counted loop's
+    # body: a wait or release there is not in this step).
+    flags = frozenset()
+    guarded = {}
+    no_sync = False
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
@@ -681,6 +713,7 @@ class _Mem:
         m.reads, m.derive = list(self.reads), self.derive
         m.scratch, m.scratch_out, m.gathers = self.scratch, self.scratch_out, list(self.gathers)
         m.global_raw = self.global_raw
+        m.flags, m.guarded, m.no_sync, m.sync = self.flags, self.guarded, self.no_sync, list(self.sync)
         return m
 
     def special(self, s):
@@ -824,6 +857,22 @@ class _Mem:
             if self.element(buf).kind != "real":
                 raise Unknown(f"{buf} is read and written by the kernel, and holds integers")
             return self._phased(buf, e)
+        if buf in self.flags:
+            raise Unknown(f"{buf} is a flag buffer: read only by the ld.acquire.sys of a spin-wait")
+        if buf in self.guarded and any(ev.kind == "wait" for ev in self.sync):
+            # an output read after a spin-wait on this path: its definition at the element
+            # read, as `_ReadBack` reads an output after a barrier. `vc._check_sync` proves
+            # that the release the wait observes comes after the element's one store.
+            if "nc" in getattr(ins, "op", ()):
+                raise Unknown(f"{buf} is written by the kernel and read through the non-coherent cache (ld.global.nc)")
+            if self.element(buf).kind != "real":
+                raise Unknown(f"{buf} is read and written by the kernel, and holds integers")
+            if self.R.data_atoms(e):
+                raise Unknown(f"{buf} read after a spin-wait at an element that depends on loaded index data")
+            self.index(buf, e, True)
+            value, _, _ = self.guarded[buf].at(e, self.R)
+            self.sync.append(Sync("guarded", buf, e, site=ins))
+            return F(value)
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
         el = self.element(buf)
@@ -847,6 +896,8 @@ class _Mem:
 
     def store(self, space, base, offset, value, ins):
         buf, sp, e = self._split(base.p + const(offset), ins)
+        if buf in self.flags:
+            raise Unknown(f"a store to flag buffer {buf} that is no release pattern ({RELEASE_PATTERNS})")
         if self.R.data_atoms(e):
             raise Unknown(f"a store to {buf} at an element that depends on loaded index data (a scatter)")
         el = self.element(buf, space)
@@ -871,6 +922,93 @@ class _Mem:
     def barrier(self, ins):
         self.stores.append(("bar", id(ins), None, None))      # which barrier: its instruction
         self.phase += 1
+
+    # flags (multi-GPU step 2) -----------------------------------------------------------
+    def _flag_access(self, what):
+        if self.no_sync:
+            raise Unknown(f"{what} inside a counted loop (flags are read and written outside loops only)")
+        if not self.flags:
+            raise Unknown(f"{what} in a launch without flag buffers (`// lemma: flag`, multi_gpu.py)")
+
+    def _word(self, x, what):
+        """A 32-bit flag value: an exact integer that is a natural below 2^32 everywhere."""
+        if not isinstance(x, I):
+            raise Unknown(f"{what} is not an exact integer")
+        lo, hi = self.R.of(x.p)
+        if lo < 0 or hi >= 1 << 32:
+            raise Unknown(f"{what} {x.p} may leave the 32-bit unsigned range [{lo}, {hi}]")
+        return x.p
+
+    def fence(self, ins, semantics, scope):
+        """`fence.sc` / `fence.acq_rel` (or `membar`): at `.sys` scope only."""
+        self._flag_access(f"a fence ({ins})")
+        if scope != "sys":
+            raise Unknown(f"{ins}: scope .{scope} does not hold the peer GPU")
+        self.sync.append(Sync("fence", stores=tuple(self.stores), marks=(len(self.stores), len(self.bounds)),
+                              site=ins))
+
+    def sync_store(self, ins, base, offset, value, semantics, scope):
+        """A strong store to a flag: a release pattern, `st.release.sys`, or `st.relaxed.sys`
+        right after a `.sys` fence with no memory access between them (then the stores it
+        makes visible are those before the fence)."""
+        self._flag_access(f"a flag store ({ins})")
+        if not isinstance(base, I):
+            raise Unknown(f"{ins}: address that is not an exact integer")
+        buf, sp, e = self._split(base.p + const(offset), ins)
+        if buf not in self.flags:
+            raise Unknown(f"{ins}: a {semantics} store to {buf}, which is not a flag buffer (`// lemma: flag`)")
+        if self.R.data_atoms(e):
+            raise Unknown(f"a store to flag buffer {buf} at an element that depends on loaded index data")
+        if semantics == "volatile":
+            raise Unknown(f"a store to flag buffer {buf} that is no release pattern ({RELEASE_PATTERNS})")
+        if scope != "sys":
+            raise Unknown(f"{buf}: {ins}: scope .{scope} does not hold the peer GPU")
+        last = self.sync[-1] if self.sync else None
+        if semantics == "release":
+            before = tuple(self.stores)
+        elif semantics == "relaxed" and last is not None and last.kind == "fence" and \
+                last.marks == (len(self.stores), len(self.bounds)):
+            before = last.stores
+        else:
+            raise Unknown(f"a store to flag buffer {buf} that is no release pattern ({RELEASE_PATTERNS})")
+        v = self._word(value, f"the value a release stores to {buf},")
+        self.index(buf, e, True)
+        self.sync.append(Sync("release", buf, e, v, before, site=ins))
+
+    def wait_region(self, wait, regs):
+        """A recognized spin-wait (`waits.Wait`), run as one step: it reads flag `buf` at
+        one element until it reads v, and changes nothing else (the explorer drops the
+        registers it writes)."""
+        self._flag_access(f"the spin-wait at {wait.head}")
+        base = regs.get(wait.address.base)
+        if not isinstance(base, I):
+            raise Unknown(f"the spin-wait at {wait.head}: its address {wait.address.base} holds no exact integer")
+        buf, sp, e = self._split(base.p + const(wait.address.offset))
+        if sp != "global" or buf not in self.flags:
+            raise Unknown(f"a spin-wait at {wait.head} on {buf}, which is not a flag buffer (`// lemma: flag`)")
+        if self.R.data_atoms(e):
+            raise Unknown(f"a spin-wait on flag buffer {buf} at an element that depends on loaded index data")
+        if isinstance(wait.value, int):
+            v = const(wait.value)
+        else:
+            v = self._word(regs.get(wait.value), f"the value the spin-wait at {wait.head} waits for,")
+        self.index(buf, e, True)
+        self.sync.append(Sync("wait", buf, e, v, site=wait.head))
+
+    def bad_wait(self, bad, regs):
+        """The refusal of a spin-wait `waits` does not admit, naming the buffer it reads."""
+        what = "it"
+        base = regs.get(bad.address.base) if bad.address is not None else None
+        if isinstance(base, I):
+            try:
+                what = self._base(base.p)[0]
+            except Unknown:
+                pass
+        raise Unknown(bad.why.replace(" reads it ", f" reads {what} "))
+
+
+# The release patterns on a flag (MULTI_GPU_STEP2.md), for refusals.
+RELEASE_PATTERNS = "st.release.sys, or fence.sc.sys / fence.acq_rel.sys right before st.relaxed.sys"
 
 
 Memory = _Mem
@@ -1035,7 +1173,11 @@ def _tighten_bounds(bounds, p, truth):
 
 
 def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
-    """Every path from `start` to the next cutpoint or `ret`, executing symbolically."""
+    """Every path from `start` to the next cutpoint or `ret`, executing symbolically. A
+    spin-wait (`waits`) is run as one step by the memory (`_Mem.wait_region`); a spin-wait
+    `waits` does not admit is refused."""
+    from . import waits
+    regions = waits.find(kernel)
     out = []
     init_mem = mk_mem()
     init_bounds = dict(init_mem.dom.R.r) if init_mem is not None else {}
@@ -1057,11 +1199,20 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
             last[0], last[1] = bounds, (R.narrowed(tight) if tight else None)
         dom.path_R = last[1]
 
+    def spin(w, regs, mem):
+        """A spin-wait as one step: left to its exit, the registers it writes unavailable."""
+        if mem is None or not hasattr(mem, "wait_region"):
+            raise Unknown(f"a spin-wait at {w.head}")
+        mem.wait_region(w, regs)
+        for r in w.written:
+            regs.pop(r, None)
+        return w.exit
+
     def go(label, regs, conds, mem, first, visited, bounds):
         while True:
             if label in cutpoints and not first:
                 out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log,
-                                reads=mem.reads, gathers=mem.gathers))
+                                reads=mem.reads, gathers=mem.gathers, sync=mem.sync))
                 if len(out) > MAX_PATHS:
                     raise Unknown(f"more than {MAX_PATHS} paths from {start}")
                 return
@@ -1069,11 +1220,21 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                 raise Unknown(f"cycle at {label} without a cutpoint invariant")
             visited.add(label)
             first = False
+            if label in regions.bad:
+                if mem is None or not hasattr(mem, "bad_wait"):
+                    raise Unknown(f"a spin-wait at {label}")
+                mem.bad_wait(regions.bad[label], regs)
+            if label in regions.heads:
+                label = spin(regions.heads[label], regs, mem)
+                continue
             block = kernel.blocks[label]
-            for ins in block.instrs:
+            for k, ins in enumerate(block.instrs):
+                if (label, k) in regions.firsts:          # the load before a spin-wait's loop
+                    label = spin(regions.firsts[label, k], regs, mem)
+                    break
                 if ins.op[0] == "ret":
                     out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log,
-                                    reads=mem.reads, gathers=mem.gathers))
+                                    reads=mem.reads, gathers=mem.gathers, sync=mem.sync))
                     if len(out) > MAX_PATHS:
                         raise Unknown(f"more than {MAX_PATHS} paths from {start}")
                     return
