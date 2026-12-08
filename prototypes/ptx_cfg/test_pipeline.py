@@ -7,8 +7,7 @@ Bend tests need the `bend` binary and run under LEMMA_STRICT=1 (vc._flat sets it
 import os
 import unittest
 
-os.environ.setdefault("LEMMA_LLM", "0")
-os.environ["LEMMA_STRICT"] = "1"
+os.environ.setdefault("LEMMA_LLM", "0")   # LEMMA_STRICT=1 is set by the gate (vc._flat) per claim
 
 import pipeline
 from lemma import prove
@@ -31,6 +30,10 @@ class Proved(unittest.TestCase):
         rep = pipeline.check(name, arch=arch, **kw)
         self.assertTrue(rep.proved, rep.claims)
         return rep
+
+    def test_kernel1_at_n_equals_k(self):
+        # the launch of the transposed-B and swap_k refusals below proves when unmutated
+        self.assertEqual(self.proved("gemm2", N=256).derived, 3)
 
     def test_kernel1_two_stage_double_buffer(self):
         rep = self.proved("gemm2")
@@ -186,6 +189,11 @@ class Integers(unittest.TestCase):
         self.assertEqual(d._num(x, "s32"), Lin.var("q", -1536))  # exact as a signed delta
         with self.assertRaisesRegex(Refused, "wrap"):
             d.iop("shr", "u32", [x, 4])                        # as unsigned it depends on the wrap
+
+    def test_unsigned_min_reads_the_constant_unsigned(self):
+        x = Lin.var("q") + 5
+        self.assertEqual(self.d.iop("min", "u32", [x, 0x80000000]), x)
+        self.assertEqual(self.d.iop("max", "s32", [x, 0x80000000]), x)   # -2**31 as s32
 
     def test_undecided_branch_refuses(self):
         with self.assertRaisesRegex(Refused, "undecided branch"):

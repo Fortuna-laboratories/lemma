@@ -273,6 +273,8 @@ class Dom(Bits):
         if name in ("and", "or", "xor") and isinstance(x, int):
             x, k = k, x
         require(isinstance(k, int), f"{name} of two symbolic integers")
+        # the constant as this op reads it: a w-bit mask, or the integer of type ty
+        k = self.wrap(k, w) if name in ("and", "or", "xor", "shr") else self.num(self.wrap(k, w), ty)
         if name not in ("and", "or", "xor"):
             x = self._num(x, ty)          # shifts, division, min/max need the exact value
         x = lift(x)
@@ -281,12 +283,11 @@ class Dom(Bits):
         lo, hi = x.bounds(self.box)
         in_range = 0 <= lo and hi < 1 << w
         if name == "and":
-            k = self.wrap(k, w)
             if k < 1 << p:
                 return lowbits & k
             if in_range and (k | ((1 << p) - 1)) == (1 << w) - 1:
                 return low(x - lowbits + (lowbits & k))
-        elif name in ("or", "xor") and self.wrap(k, w) < 1 << p and in_range:
+        elif name in ("or", "xor") and k < 1 << p and in_range:
             new = lowbits | k if name == "or" else lowbits ^ k
             return low(x - lowbits + new)
         elif name == "shr" and 0 <= k < w and (in_range or ty in SIGNED):

@@ -1,6 +1,6 @@
 # N-stage `cp.async` pipelines with `ldmatrix` + `mma.sync`, proved at a loop cutpoint
 
-Three NVRTC-compiled bf16 tensor-core GEMM pipelines are proved equal to their Lemma specs for any number of K-tiles. Each K-tile is 16 elements. The kernels are a 2-stage double buffer, a 3-stage ring and an asymmetric fa-5090-style pipeline. Every floating-point claim is derived by Bend through `vc._flat` under `LEMMA_STRICT=1`. The proof never unrolls the K loop. It takes the same number of loop-body executions (3S − 1 untrusted proposal trips, S symbolic trips and one exit trip) and the same Bend claims at 16 K-tiles as at 4,096. [Verifier](pipeline.py) · [Tests](test_pipeline.py)
+Three NVRTC-compiled bf16 tensor-core GEMM pipelines are proved equal to their Lemma specs for any number of K-tiles. Each K-tile is 16 elements. The kernels are a 2-stage double buffer, a 3-stage ring and an asymmetric fa-5090-style pipeline. Every floating-point claim is derived by Bend through `vc._flat` under `LEMMA_STRICT=1`. The proof never unrolls the K loop. It takes the same number of loop-body executions (3S − 1 untrusted proposal trips, S symbolic trips and one exit trip) and the same Bend claims at 16 K-tiles as at 4,096. Kernel 3 has the buffering, group order and barriers of a flash-attention kernel. Its arithmetic is two GEMMs, `S = Q·Kᵀ` and `O = Q·Vᵀ`; there is no softmax and no P·V. All MMAs are bf16; FP16 MMA is not covered. [Verifier](pipeline.py) · [Tests](test_pipeline.py)
 
 ## Results
 
@@ -140,10 +140,19 @@ LEMMA_STRICT=1 python -m pytest -q test_pipeline.py
   - The MMA is read over the reals.
   - `cp.async` sources are generic addresses of global buffers, as nvcc emits them (as in [CONV3X3_REPORT.md](CONV3X3_REPORT.md)).
   - The ordering model is the existing `AsyncShared` one: a converged CTA barrier publishes retired groups.
+- **bf16 only.** `sem.mma_bf16` and `lower_ptx` decode only `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`; the FP16 form is not covered.
 - **No GPU run.** Nothing here executed on a GPU. Only Bend's verdicts count, and there are no numeric checks.
 
 ## Existing tests
 
 No existing file in `prototypes/ptx_cfg` changed. This work adds only `pipeline.py`, `test_pipeline.py`, this report and the PTX cache. `vc.py`, `symbolic.py` and `bitproof.py` are imported, not edited.
 
-`test_pipeline.py` passes 21 tests with 9 subtests in 140 s. The existing `test_*.py` files in this directory pass 301 tests before and after this change. Both runs used `LEMMA_STRICT=1` with no GPU and no Lean toolchain; the elan download was not reachable from this environment. 36 test IDs fail identically on the unmodified base branch (`af0fb32`) and with this branch applied: 28 in `test_loop_infer.py`, 6 in `test_stem.py` and 2 in `test_dtypes_vec_math.py`. The failure lists were diffed and are equal, so this work adds no failures.
+`test_pipeline.py` passes 23 tests with 9 subtests. They include an unmutated N = K = 256 launch of Kernel 1, the positive control for the two Bend refusals that use that shape. The existing `test_*.py` files in this directory pass 301 tests before and after this change. 36 test IDs fail identically on the unmodified base branch (`af0fb32`) and with this branch applied. The failure lists were diffed and are equal. One test from each file was rerun alone, serially, without `LEMMA_STRICT` exported, and failed for an environmental reason:
+
+| File | Failing IDs | Cause in this environment |
+|---|---:|---|
+| `test_loop_infer.py` | 28 | `cupy.cuda.get_cuda_path()` is `None`: no CUDA toolkit to build the `-I…/include` NVRTC option (`Path(None)` → `TypeError`) |
+| `test_stem.py` | 6 | BendTT `--verdict` needs Lean v4.34.0; the elan download from GitHub was refused by the network |
+| `test_dtypes_vec_math.py` | 2 | NVRTC cannot open `cuda_fp16.h`: no CUDA headers installed |
+
+So the existing tests are untouched but not all green here. The 36 failures need a CUDA toolkit and Lean, which this environment did not have. The new kernels avoid both: they include no CUDA headers, and every claim goes through the flat gate, which does not use BendTT.
