@@ -27,7 +27,8 @@ The laws the gate obeys:
       is the product of two others); only for programs that take a remainder
       by b, `lo_b` (a number below b is its own remainder by b); for those
       and for programs with a recurrence, `lit_v` (the literal v is v, for v
-      up to SMALL); for either program that sums in blocks of b terms, or a
+      up to SMALL, and up to LITERALS where a program reads at the literal v
+      or v - 1); for either program that sums in blocks of b terms, or a
       candidate that takes the remainder of a variable by the length b of
       one of its sums without also taking its quotient, `dm_b`:
       for r < b, position c * b + r has quotient c and remainder r by b
@@ -38,11 +39,13 @@ The laws the gate obeys:
       that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
       (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
       `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
-      quotient by k is below a); and `cm_`, that the
+      quotient by k is below a); `cm_`, that the
       product of two constants of the programs (a constant, or 1 / a
-      constant) is a third, where it is, in exact rational arithmetic
+      constant) is a third, where it is, in exact rational arithmetic; and
+      `ca_`, that the sum of two such constants, 1 among them, is a third (or
+      1), where it is, also in exact rational arithmetic: 1 + 1 is 2
       (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
-      `_nested_digits`, `constant_products`). A gradient
+      `_nested_digits`, `constant_products`, `constant_sums`). A gradient
       claim (`gradproof`) also states `below_c_n`, that literal index c is
       inside an axis of literal size n, for the reads its programs make at a
       constant index (`_claim`).
@@ -529,9 +532,13 @@ def _hypotheses(em, spec, *, block_widths):
         # t", lets a sum of t + 1 terms be the sum of t terms and one more, unfolds a sum of
         # four terms that a kernel wrote out one by one (a float4), and decides a bound such
         # as "j below t below 2" by computation, where the reader folded an index on its
-        # range. Bend counts in unary, so only literals up to SMALL are stated.
+        # range, and writes out a sum whose kernel unrolled its loops at literal positions
+        # (`sumproof.unrolled`). Bend counts in unary, so only literals up to SMALL are
+        # stated, and up to LITERALS those at which a program reads written out terms (and
+        # the length one past them).
+        written = _literal_reads(spec) | _literal_reads(em.cand)
         for v in sorted(em.sid):
-            if v <= SMALL:
+            if v <= SMALL or v <= LITERALS and (v in written or v - 1 in written):
                 hyps.append((f"lit_{v}", f"{{n({_nat(em.sid[v])}) == {v}n : Nat}}"))
     for b in moduli:
         # A number below b is its own remainder by b. Stated only where a program takes one.
@@ -543,6 +550,11 @@ def _hypotheses(em, spec, *, block_widths):
         # 0.5 * 0.5 is 0.25, 0.5 * (1 / 3) is 1 / 6. Constants are otherwise opaque. Stated
         # only where the programs hold all three, and checked in exact rational arithmetic.
         hyps.append((name, f"{{mul({em.e(a, '')}, {em.e(b, '')}) == {em.e(product, '')} : R}}"))
+    for name, a, b, total in constant_sums(em):
+        # A sum of two constants (1 among them) that is a third constant of the programs, in
+        # the reals: 1 + 1 is 2, so x + x is x * 2. Stated only where the programs hold the
+        # sum (1 always counts), and checked in exact rational arithmetic, like `cm_`.
+        hyps.append((name, f"{{add({em.e(a, '')}, {em.e(b, '')}) == {em.e(total, '')} : R}}"))
     nested = sorted(_nested_digits(spec) | _nested_digits(em.cand))
     for a, b in nested:
         # Dividing by a and then by b is dividing by a * b. Stated only where an index takes
@@ -582,7 +594,8 @@ def _hypotheses(em, spec, *, block_widths):
     return hyps
 
 
-SMALL = 64      # the largest literal whose value a claim states (`lit_`)
+SMALL = 64      # the largest literal whose value every claim states (`lit_`), and written out to
+LITERALS = 128  # the largest literal whose value a claim states (`lit_`), for written-out reads
 
 
 def constant_value(x: Expr) -> Fraction | None:
@@ -603,9 +616,8 @@ def constant_name(em, a: Expr, b: Expr) -> str:
     return f"cm_{key(a)}_{key(b)}"
 
 
-def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
-    """(name, a, b, c) for each two constant atoms a, b of the two programs whose product in
-    the reals is a third one, c (a constant, a reciprocal, or 1)."""
+def _constant_atoms(em) -> dict:
+    """Each constant atom of the two programs (`constant_value`), with its exact value."""
     atoms: dict = {}
 
     def visit(x):
@@ -618,7 +630,13 @@ def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
 
     for d in em.spec.defs + em.cand.defs:
         visit(d.body)
-    atoms = {x: v for x, v in atoms.items() if v not in (0, 1)}
+    return atoms
+
+
+def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
+    """(name, a, b, c) for each two constant atoms a, b of the two programs whose product in
+    the reals is a third one, c (a constant, a reciprocal, or 1)."""
+    atoms = {x: v for x, v in _constant_atoms(em).items() if v not in (0, 1)}
     by_value = {}
     for x, v in sorted(atoms.items(), key=lambda kv: repr(kv[0])):
         by_value.setdefault(v, x)
@@ -631,6 +649,51 @@ def constant_products(em) -> list[tuple[str, Expr, Expr, Expr]]:
             if c is not None and c != a and c != b:
                 out.append((constant_name(em, a, b), a, b, c))
     return out
+
+
+def constant_sum_name(em, a: Expr, b: Expr) -> str:
+    """The hypothesis that a + b is a constant of the programs (`constant_sums`)."""
+    def key(x):
+        return f"c{em.cid[x.value]}" if isinstance(x, Const) else f"r{em.cid[x.a.value]}"
+    return f"ca_{key(a)}_{key(b)}"
+
+
+def constant_sums(em) -> list[tuple[str, Expr, Expr, Expr]]:
+    """(name, a, b, c) for each two constant atoms a, b of the two programs, 1 among them,
+    whose sum in the reals is a third constant atom c of the programs, or 1: x + x is
+    x * 2.0 (1 + 1 = 2), 0.5 x + 0.5 x is x (0.5 + 0.5 = 1). Checked in exact rational
+    arithmetic (`Fraction`), never in floating point: 0.1 + 0.2 is not 0.3 here. a and b
+    are ordered by `repr`, a first."""
+    atoms = {x: v for x, v in _constant_atoms(em).items() if v != 0}
+    atoms.setdefault(Const(1.0), Fraction(1))
+    by_value = {}
+    for x, v in sorted(atoms.items(), key=lambda kv: repr(kv[0])):
+        by_value.setdefault(v, x)
+    out = []
+    ordered = sorted(atoms, key=repr)
+    for i, a in enumerate(ordered):
+        for b in ordered[i:]:
+            c = by_value.get(atoms[a] + atoms[b])
+            if c is not None:
+                out.append((constant_sum_name(em, a, b), a, b, c))
+    return out
+
+
+def _literal_reads(p: Program) -> set[int]:
+    """The literals at which `p` reads a tensor: an index that is a literal on its own."""
+    found: set[int] = set()
+
+    def visit(x):
+        if isinstance(x, core.Read):
+            found.update(i.value for i in x.idx if isinstance(i, IConst))
+        for child in (getattr(x, "a", None), getattr(x, "b", None), getattr(x, "body", None),
+                      getattr(x, "init", None), getattr(x, "base", None), getattr(x, "step", None)):
+            if isinstance(child, Expr):
+                visit(child)
+
+    for d in p.defs:
+        visit(d.body)
+    return found
 
 
 def _moduli(p: Program) -> set[int]:

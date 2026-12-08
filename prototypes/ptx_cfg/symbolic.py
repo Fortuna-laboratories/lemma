@@ -221,6 +221,12 @@ class Terms:
 
     def __init__(self, R: Ranges):
         self.R = R
+        # The ranges of the threads that take the path being executed (`explore` sets them
+        # from the path's branch conditions; None: the launch's R). Used only by `_fit`, the
+        # no-wrap check: a register on a path is only ever read by the threads that take it,
+        # so it need not fit at threads that branch away (step's `i / 10` as the 16-bit
+        # `(205 i) >> 11` under `if (i < 40)`). Every normal form stays launch-wide (self.R).
+        self.path_R = None
 
     def iconst(self, v, w):
         return I(const(v), w)
@@ -255,7 +261,7 @@ class Terms:
         raise Unknown(f"{kind} immediate")
 
     def _fit(self, p, ty, w):
-        lo, hi = self.R.of(p)
+        lo, hi = (self.path_R or self.R).of(p)
         signed = ty in sem.SIGNED
         a, b = (-(1 << (w - 1)), (1 << (w - 1)) - 1) if signed else (0, (1 << w) - 1)
         if ty.startswith("b"):
@@ -353,6 +359,13 @@ class Terms:
                 raise Unknown(f"{name}.{ty}")
         else:
             raise Unknown(f"{name}.{ty}")
+        if w == 16 and name in ("add", "sub", "mul", "shl"):
+            # The low 16 bits of these are the same for .s16 and .u16: the register holds
+            # r exactly if r is a 16-bit pattern read either way (the window a b16 result
+            # already has). Which reading is meant is the consumer's: every consumer refits
+            # its operand to its own type (iop, cvt, setp), so `shr.u16` of 205 (i % 256)
+            # <= 52275 reads it, and `shr.s16` or `cvt.s32.s16` of it refuses.
+            return I(self._fit(r, "b16", w), w)
         return I(self._fit(r, ty, w), w)
 
     def setp_flags(self, cmp, ty, a, b, flags):
@@ -989,6 +1002,19 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
         if init_bounds is None:
             return out
 
+    last = [None, None]
+
+    def on_path(mem, bounds):
+        """Point the domain's no-wrap check (`Terms.path_R`) at this path's thread box."""
+        dom = getattr(mem, "dom", None)
+        if dom is None or not hasattr(dom, "path_R"):
+            return
+        if last[0] is not bounds:
+            R = dom.R
+            tight = {v: b for v, b in bounds.items() if v in R.r and R.r[v] != b}
+            last[0], last[1] = bounds, (R.narrowed(tight) if tight else None)
+        dom.path_R = last[1]
+
     def go(label, regs, conds, mem, first, visited, bounds):
         while True:
             if label in cutpoints and not first:
@@ -1015,6 +1041,7 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                         break
                     p = regs.get(ins.guard)
                     if isinstance(p, FP):
+                        on_path(mem, bounds)
                         label = diamond(kernel, block, ins, p, regs, mem.dom, mem)
                         break
                     if isinstance(p, I) and p.p.const() in (0, 1):     # mov.pred %p, 0
@@ -1053,9 +1080,14 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                     else:
                         return
                     break
+                on_path(mem, bounds)
                 sem.step(ins, regs, mem.dom, mem)
             else:
                 label = block.succ[0]
 
-    go(start, dict(regs), tuple(conds), init_mem, True, set(), init_bounds)
+    try:
+        go(start, dict(regs), tuple(conds), init_mem, True, set(), init_bounds)
+    finally:
+        if init_mem is not None and hasattr(init_mem.dom, "path_R"):
+            init_mem.dom.path_R = None
     return out

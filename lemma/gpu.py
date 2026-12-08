@@ -41,6 +41,119 @@ def available() -> bool:
         return False
 
 
+def device_arch() -> str | None:
+    """The current device as an NVRTC virtual architecture (compute_XY), or None."""
+    try:
+        import cupy as cp
+        if cp.cuda.runtime.getDeviceCount() > 0:
+            return f"compute_{cp.cuda.Device().compute_capability}"
+    except Exception:
+        pass
+    return None
+
+
+def cuda_path() -> str | None:
+    """The CUDA toolkit cupy found (its headers and libraries), or None."""
+    try:
+        import cupy
+        return cupy.cuda.get_cuda_path() or None
+    except Exception:
+        return None
+
+
+def check_ptx(ptx_text, ptx_sha256) -> None:
+    """The PTX handed to the GPU is the PTX that was proved: its SHA-256 must be the one the
+    proof recorded. Anything else (a missing text, a missing digest, one changed byte) is
+    refused before a module is loaded."""
+    import hashlib
+    if not isinstance(ptx_text, str) or not ptx_text or not isinstance(ptx_sha256, str) or not ptx_sha256:
+        raise ValueError("exact-PTX launch needs both the proved PTX text and its SHA-256")
+    got = hashlib.sha256(ptx_text.encode()).hexdigest()
+    if got != ptx_sha256:
+        raise ValueError(f"PTX does not match its proof: SHA-256 {got} is not the proved {ptx_sha256}")
+
+
+def _nvjitlink():
+    """libnvJitLink from the toolkit NVRTC came from, or None."""
+    import ctypes
+    import ctypes.util
+    import os
+    names = []
+    root = cuda_path()
+    for lib in ("lib", "lib64") if root else ():
+        folder = os.path.join(root, lib)
+        if os.path.isdir(folder):
+            names += sorted((os.path.join(folder, f) for f in os.listdir(folder)
+                             if f.startswith("libnvJitLink.so")), reverse=True)
+    found = ctypes.util.find_library("nvJitLink")
+    names += [found] if found else []
+    names += ["libnvJitLink.so.13", "libnvJitLink.so.12", "libnvJitLink.so"]
+    for name in names:
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    return None
+
+
+def _assemble(ptx_text: str, sm: str) -> bytes:
+    """The proved PTX assembled to a cubin for `sm` by nvJitLink (ptxas of NVRTC's own
+    toolkit). Only the assembler runs: the PTX is input, byte for byte."""
+    import ctypes
+    lib = _nvjitlink()
+    if lib is None:
+        raise RuntimeError("the driver cannot load this PTX and libnvJitLink was not found")
+    handle = ctypes.c_void_p()
+    options = (ctypes.c_char_p * 1)(f"-arch={sm}".encode())
+    data = ptx_text.encode()
+
+    def log():
+        size = ctypes.c_size_t()
+        if lib.nvJitLinkGetErrorLogSize(handle, ctypes.byref(size)) or not size.value:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        lib.nvJitLinkGetErrorLog(handle, buf)
+        return buf.value.decode(errors="replace").strip()
+
+    if lib.nvJitLinkCreate(ctypes.byref(handle), 1, options):
+        raise RuntimeError(f"nvJitLinkCreate failed for {sm}")
+    try:
+        for step, status in (("add", lambda: lib.nvJitLinkAddData(handle, 2, data, ctypes.c_size_t(len(data)),
+                                                                   b"proved.ptx")),     # NVJITLINK_INPUT_PTX
+                             ("complete", lambda: lib.nvJitLinkComplete(handle))):
+            code = status()
+            if code:
+                raise RuntimeError(f"nvJitLink {step} failed ({code}): {log()}")
+        size = ctypes.c_size_t()
+        if lib.nvJitLinkGetLinkedCubinSize(handle, ctypes.byref(size)):
+            raise RuntimeError(f"nvJitLink produced no cubin: {log()}")
+        cubin = ctypes.create_string_buffer(size.value)
+        if lib.nvJitLinkGetLinkedCubin(handle, cubin):
+            raise RuntimeError(f"nvJitLink produced no cubin: {log()}")
+        return cubin.raw
+    finally:
+        lib.nvJitLinkDestroy(ctypes.byref(handle))
+
+
+def load_ptx(cp, ptx_text: str):
+    """A module from the exact proved PTX, with no second NVRTC compilation: handed to the
+    driver as PTX (`cuModuleLoadData`), or, when this driver predates the PTX ISA NVRTC
+    wrote, assembled by nvJitLink and the cubin handed to the driver. Returns (module, how)."""
+    from cupy.cuda import function
+    from cupy_backends.cuda.api.driver import CUDADriverError
+    module = function.Module()
+    try:
+        module.load(ptx_text.encode())
+        return module, "cuModuleLoadData(ptx)"
+    except CUDADriverError as e:
+        if "PTX" not in str(e) and "JIT" not in str(e):
+            raise
+    sm = f"sm_{cp.cuda.Device().compute_capability}"
+    module = function.Module()
+    module.load(_assemble(ptx_text, sm))
+    return module, f"nvJitLink(ptx -> {sm} cubin) + cuModuleLoadData"
+
+
 class Resident:
     """The elements of one tensor that a compiled call left on the device: `n` elements
     of `alloc` from `offset` on. Nothing writes them again (each call's results get an
@@ -219,7 +332,20 @@ class GpuProgram:
 
     immutable_inputs = False
 
-    def __init__(self, src: str, prog: Program, *, plan=None):
+    def __init__(self, src: str, prog: Program, *, plan=None, ptx_text=None, ptx_sha256=None, symbols=None):
+        # Exact PTX (`LEMMA_PTX_VERIFY=1`): the module is the PTX that was proved, checked
+        # against its digest before anything is loaded, and its kernels are the PTX entries
+        # the proof names. `src` is then the CUDA it was compiled from, for a reader only.
+        exact = ptx_text is not None or ptx_sha256 is not None or symbols is not None
+        if exact:
+            check_ptx(ptx_text, ptx_sha256)
+            if plan is None:
+                raise ValueError("exact-PTX launch needs the launch plan that was proved")
+            missing = sorted({l.kernel for l in plan.launches} - set(symbols or {}))
+            if missing:
+                raise ValueError(f"exact-PTX launch has no PTX entry for {', '.join(missing)}")
+        self.ptx_sha256 = ptx_sha256 if exact else None
+        self.ptx_loader = None
         import cupy as cp
         self.cp = cp
         self.prog = prog
@@ -247,10 +373,15 @@ class GpuProgram:
             # kernel's linked name: a helper may then share a name with a CUDA built-in
             # of another signature, as it may for clang.
             names = tuple(dict.fromkeys(launch.kernel for launch in plan.launches))
-            self.module = cp.RawModule(code=src, options=("--std=c++14",), name_expressions=names)
+            if exact:
+                self.module, self.ptx_loader = load_ptx(cp, ptx_text)
+                function = lambda name: self.module.get_function(symbols[name])
+            else:
+                self.module = cp.RawModule(code=src, options=("--std=c++14",), name_expressions=names)
+                function = self.module.get_function
             produced = dict(plan.buffers)
             for launch in plan.launches:
-                self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),
+                self.launches.append((launch.kernel, launch.args, function(launch.kernel),
                                       launch.grid, launch.block))
         else:
             # One kernel per tensor, named after it: thread i computes element i. The text is

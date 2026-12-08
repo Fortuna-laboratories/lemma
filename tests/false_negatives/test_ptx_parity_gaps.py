@@ -378,10 +378,99 @@ def test_a_wrong_running_maximum_is_refused():
     assert not derives(*_running_max(1, 0))                 # out of order: max is not commutative here
 
 
-# -- pinned: what the stated hypotheses cannot give ----------------------------------------
+# -- a sum of two constants (`ca_`, exact) ---------------------------------------------------
 
-def test_twice_a_value_is_not_its_double_without_a_constant_sum():
-    # tests/cuda/d0319c2411d9f165.cu, launch ret: nvcc writes x * 2.0f as x + x. Constants
-    # are opaque c(id): no stated fact says c(2.0) = c(1.0) + c(1.0) (`cm_` states products
-    # only). Deriving it needs a constant-sum hypothesis in the claim (TCB), not added here.
-    assert not derives(*pair(Mul(x, Const(2.0)), Add(x, x)))
+def test_twice_a_value_is_its_double():
+    # tests/cuda/d0319c2411d9f165.cu, launch ret: nvcc writes x * 2.0f as x + x. `ca_` states
+    # c(1.0) + c(1.0) = c(2.0), checked in exact rational arithmetic.
+    assert derives(*pair(Mul(x, Const(2.0)), Add(x, x)))
+    assert derives(*pair(Add(x, x), Mul(Const(2.0), x)))
+    assert derives(*pair(Add(Mul(Const(2.0), x), y), Add(Add(x, y), x)))                   # x + y + x
+    assert derives(*pair(x, Add(Mul(x, Const(0.5)), Mul(Const(0.5), x))))                  # 0.5 + 0.5 = 1
+    assert derives(*pair(Mul(Const(2.0), x), Add(Mul(x, Const(1.5)), Mul(Const(0.5), x))))
+    assert derives(*pair(Mul(Add(x, y), Const(2.0)), Add(Add(x, y), Add(x, y))))
+
+
+def test_a_wrong_double_is_refused():
+    assert not derives(*pair(Mul(x, Const(3.0)), Add(x, x)))                               # no such fact
+    assert not derives(*pair(Mul(x, Const(2.0001)), Add(x, x)))
+    # the fact 1 + 1 = 2 is stated, but does not apply
+    assert not derives(*pair(Mul(x, Const(2.0)), Add(Add(x, x), x)))                       # a term too many
+    assert not derives(*pair(Mul(x, Const(2.0)), Add(x, y)))                               # another term
+    # 0.1 + 0.2 is not 0.3 in exact arithmetic (as binary32 values, nor as binary64 ones)
+    assert not derives(*pair(Mul(Const(0.3), x), Add(Mul(x, Const(0.1)), Mul(Const(0.2), x))))
+
+
+def test_constant_sums_are_exact():
+    from fractions import Fraction
+    spec, cand = pair(Mul(Const(0.3), x), Add(Mul(x, Const(0.1)), Add(Mul(Const(0.2), x), Mul(Const(2.0), x))))
+    em = prove._Emitter(spec, cand)
+    for _, a, b, c in prove.constant_sums(em):
+        assert prove.constant_value(a) + prove.constant_value(b) == prove.constant_value(c)
+    named = {(prove.constant_value(a), prove.constant_value(b)) for _, a, b, _ in prove.constant_sums(em)}
+    assert (Fraction(1), Fraction(1)) in named                                               # 1 + 1 = 2
+    assert (Fraction(0.1), Fraction(0.2)) not in named and (Fraction(0.2), Fraction(0.1)) not in named
+
+
+# -- equal blocks are not a partition into blocks (normal.blocks, no IndexError) -----------
+
+def _row_twice(c):
+    """prototypes/ptx_cfg/test_staging.py, after_loop: y[i] = s[(i + 1) % 32] + t[0], t[0] =
+    s[0] * c, which nvcc writes s[0] + s[0] at c = 2. Two equal sums among three terms used
+    to stop `blocks` with an IndexError."""
+    ii = IVar("i")
+    X = [Input("x", (32, 64))]
+
+    def row(at, k):
+        return Sum(k, 64, Read("x", (at, IVar(k))))
+    at = IBin("%", IBin("+", ii, IConst(1)), IConst(32))
+
+    def prog(body):
+        return Program(X, [Def("y", ("i",), (32,), body)], ["y"])
+    spec = prog(Add(row(at, "k"), Mul(row(IConst(0), "j"), Const(c))))
+    return spec, prog(Add(row(at, "k"), Add(row(IConst(0), "j"), row(IConst(0), "j"))))
+
+
+def test_two_equal_sums_derive_as_twice_the_sum():
+    assert derives(*_row_twice(2.0))
+
+
+def test_two_equal_sums_are_not_three_times_the_sum():
+    assert not derives(*_row_twice(3.0))                     # refused, not an IndexError
+
+
+# -- a long sum, written out in unrolled blocks (sumproof.unrolled, `lit_` to 128) ----------
+
+def _hidden_sum(order=None, units=72, block=8):
+    """examples/proposals/codex/mnist_mlp.cu, store_0: the spec sums relu(h_j) * w[j, i] over
+    the hidden units j and adds the bias; the kernel's loops are unrolled, so the candidate is
+    the bias plus blocks of `block` terms, each written last term first on top of a zero, at
+    literal positions. `order` lists the positions the candidate writes, in blocks."""
+    ii, k = IVar("i"), IVar("k")
+    inputs = [Input("a", (3, units)), Input("w", (units, 4)), Input("b", (4,))]
+
+    def term(j):
+        return Mul(Fn("relu", Sum("k", 3, Read("a", (k, j)))), Read("w", (j, ii)))
+    bias = Read("b", (ii,))
+    spec = Add(Sum("j", units, term(IVar("j"))), bias)
+    positions = list(range(units)) if order is None else order
+    cand = bias
+    for start in range(0, len(positions), block):
+        chunk = Const(0.0)
+        for p in positions[start:start + block]:
+            chunk = Add(term(IConst(p)), chunk)
+        cand = Add(cand, chunk)
+
+    def prog(body):
+        return Program(inputs, [Def("y", ("i",), (4,), body)], ["y"])
+    return prog(spec), prog(cand)
+
+
+def test_a_long_sum_written_out_in_blocks_derives():
+    assert derives(*_hidden_sum())                                        # 72 terms: above SMALL
+    assert derives(*_hidden_sum(order=list(range(71, -1, -1))))           # another order
+
+
+def test_a_wrong_long_written_out_sum_is_refused():
+    assert not derives(*_hidden_sum(order=[0] + list(range(1, 72))[:-1] + [1]))   # a term repeated
+    assert not derives(*_hidden_sum(order=list(range(71))))                       # a term short

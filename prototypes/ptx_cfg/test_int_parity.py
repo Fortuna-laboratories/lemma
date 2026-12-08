@@ -281,8 +281,12 @@ assert "Le.le_lt_trans" in text
 big_lo = ("wrap", ("add", ("wrap", ("mul", ("and", bx, 7), C(512))), ("and", tx, 511)))
 text, _ = proved("c6_big", ("or", ("wrap", ("shl", ("shr", tx, 9), 12)), big_lo), {"bx": 16, "tx": 1024})
 assert "c_mul_7_512" in text and "c_add_3584_511" in text
-refused_in_python(("or", c6_hi, ("wrap", ("add", c6_lo, ("and", tx, 32)))), c6_b, "not an addition",
-                  "a low part that reaches 287 under a multiple of 256")
+# a low part that reaches 287 is still below 512, and the high part is a multiple of 512
+# once its factor 256 is distributed (16 256, 2 256): the or is the sum, and is proved
+proved("c6_287", ("or", c6_hi, ("wrap", ("add", c6_lo, ("and", tx, 32)))), c6_b)
+c6_near = ("or", c6_hi, ("wrap", ("add", c6_lo, ("wrap", ("shl", ("and", tx, 63), 3)))))
+refused_in_python(c6_near, c6_b, "not an addition", "a low part that reaches 759 under a multiple of 512")
+assert any(bp.evaluate(c6_near, env) != bp.evaluate(c6_hi, env) + bp.evaluate(c6_near[2], env) for env in lanes(c6_b))
 try:
     bp.Writer({}).k_lt(256, 256)
     raise AssertionError("a false constant comparison was stated")
@@ -397,4 +401,164 @@ for bad in (lambda: dom.iop("add", "s32", [dom.iop("mul", "s32", [bxi, dom.icons
     except literal.symbolic.Unknown:
         pass
 print(f"  split_negative on {checked} random differences evaluates as before; near misses refused")
+
+# -- 12. A 16-bit magic division under a branch (step-df5c20d80fdb launch 2) ---------------
+# network_step's `if (i < 40) { s = i / 10; label = i % 10; }` over 512 threads: nvcc writes
+# i / 10 as the 16-bit (205 i) >> 11. 205 i is a 16-bit value only at the threads that
+# take the branch (i <= 39: at most 7995); launch-wide (i <= 511: up to 104755) it wraps.
+# symbolic.explore points the no-wrap check (Terms.path_R) at the path's thread box.
+print("16-bit magic division under a branch (step launch 2):")
+import ptx
+import sem
+import symbolic
+R5 = ints.Ranges({"tx": (0, 511)})
+dom = literal.LitTerms(R5)
+t16 = dom.cvt("u16", "u32", I(ints.var("tx"), 32, ("var", "tx")))
+
+
+def s16_chain(dom):
+    prod = dom.iop("mul", "s16", [t16, dom.iconst(205, 16)])
+    q = dom.iop("shr", "u16", [prod, dom.iconst(11, 16)])
+    return q, dom.iop("sub", "s16", [t16, dom.iop("mul", "s16", [q, dom.iconst(10, 16)])])
+
+
+for box, why in ((None, "launch-wide (i <= 511: 104755)"), ((0, 400), "on a branch i <= 400 (82000)")):
+    dom.path_R = None if box is None else R5.narrowed({"tx": box})
+    try:
+        s16_chain(dom)
+        raise AssertionError(f"205 i accepted as a 16-bit value {why}")
+    except symbolic.Unknown as exc:
+        assert "may leave the b16 range" in str(exc), exc
+        print("  refused in Python: 205 i as a 16-bit value", why)
+dom.path_R = R5.narrowed({"tx": (0, 39)})
+q10, r10 = s16_chain(dom)
+dom.path_R = None
+assert q10.p == ints.div(ints.var("tx"), 10, R5) and r10.p == ints.mod(ints.var("tx"), 10, R5), (q10.p, r10.p)
+q_t = ("shr", ("mul", tx, C(205)), 11)
+assert q10.t == q_t, q10.t
+# Bend's law is over the launch's bound (tx < 512): Magic.bend's premise 2 * 512 <= 2^11
+proved("step_q10", q_t, {"tx": 512}, ("div", tx, 10))
+text, _ = proved("step_r10", r10.t, {"tx": 512}, ("mod", tx, 10))
+refused_by_bend(tamper(text, "== io(1n, tx, 10n) : Nat}", "== io(1n, tx, 9n) : Nat}"), "i - 10 ((205 i) >> 11) claimed as i % 9")
+# check_symbolic: every kept tree against the VC's polynomial, statements regenerated
+assert len(bp.check_symbolic(dom, 120)) >= 2
+# the same through explore: the branch's box reaches the check, and a wider branch refuses
+STEP16 = """
+.version 9.3
+.target sm_120a
+.address_size 64
+.visible .entry s16()
+{
+	.reg .pred 	%p<2>;
+	.reg .b16 	%rs<6>;
+	.reg .b32 	%r<4>;
+	mov.u32 	%r1, %tid.x;
+	setp.gt.u32 	%p1, %r1, LIMIT;
+	@%p1 bra 	$L__BB0_2;
+	cvt.u16.u32 	%rs1, %r1;
+	mul.lo.s16 	%rs3, %rs1, 205;
+	shr.u16 	%rs4, %rs3, 11;
+	cvt.u32.u16 	%r2, %rs4;
+$L__BB0_2:
+	ret;
+}
+"""
+
+
+def explore16(limit):
+    k = ptx.read(STEP16.replace("LIMIT", str(limit)))
+    d = literal.LitTerms(R5)
+    ids = {"%tid.x": I(ints.var("tx"), 32), "%ctaid.x": I(ints.const(0), 32), "%ntid.x": I(ints.const(512), 32)}
+    paths = symbolic.explore(k, k.entry, {}, set(), lambda: symbolic._Mem(k, ids, {}, {}, R5, d))
+    assert d.path_R is None                            # reset once explore returns
+    return paths
+
+
+got = [p.regs["%r2"].p for p in explore16(39) if "%r2" in p.regs]
+assert got == [ints.div(ints.var("tx"), 10, R5)], got
+try:
+    explore16(400)
+    raise AssertionError("205 i accepted as a 16-bit value on a branch i <= 400")
+except symbolic.Unknown as exc:
+    assert "may leave the b16 range" in str(exc), exc
+print("  explore: i / 10 under i <= 39; refused under i <= 400")
+# After the loop (a path resumed at a cutpoint, without the branch's box): network_step's
+# `and.b16 %rs6, %rs1, 255; mul.lo.s16 %rs7, %rs6, 205; shr.u16 %rs8, %rs7, 11`. 205 (i % 256)
+# <= 52275 is a 16-bit pattern launch-wide, and shr.u16 reads it unsigned: (i % 256) // 10.
+# A signed reader of the same bits (52275 is -13261 as s16) refuses.
+dom = literal.LitTerms(R5)
+regs = {"%rs1": t16}
+for s_ in ("and.b16 %rs6, %rs1, 255", "mul.lo.s16 %rs7, %rs6, 205", "shr.u16 %rs8, %rs7, 11"):
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+assert regs["%rs8"].p == ints.div(ints.mod(ints.var("tx"), 256, R5), 10, R5), regs["%rs8"].p
+assert len(bp.check_symbolic(dom, 120)) >= 1           # Bend: (205 (i & 255)) >> 11 is (i % 256) // 10
+for s_ in ("shr.s16 %rs9, %rs7, 11", "cvt.s32.s16 %r9, %rs7", "mul.lo.s16 %rs9, %rs7, 2"):
+    try:
+        sem.step(ptx.read_instruction(s_), dict(regs), dom, None)
+        raise AssertionError(f"{s_} read 205 (i % 256) as a 16-bit value it is not")
+    except symbolic.Unknown as exc:
+        assert "may leave the" in str(exc), exc
+print("  launch-wide: shr.u16 of 205 (i % 256) is (i % 256) // 10; shr.s16, cvt.s32.s16, a second product refused")
+
+# -- 13. A byte offset scaled after a sum, or'd with a low constant (attend, fast mode) ----
+# attend_decode and decode's `_Z6attend` (--use_fast_math): ((bx 16) & -32 + tx 256) as s32,
+# widened by 4, then | 16: the high part (q 32 + tx 256) 4 is a multiple of 32 only after
+# distributing the 4 (NatRing.add_mul), so the or is the sum
+print("or of a scaled sum (attend_decode / decode launch 4, fast):")
+R6 = ints.Ranges({"bx": (0, 15), "tx": (0, 127)})
+dom = literal.LitTerms(R6)
+import sem
+regs = {"%r1": I(ints.var("bx"), 32, ("var", "bx")), "%r2": I(ints.var("tx"), 32, ("var", "tx"))}
+for s_ in ("shl.b32 %r5, %r2, 8", "shl.b32 %r6, %r1, 4", "and.b32 %r7, %r6, -32", "add.s32 %r8, %r7, %r5",
+           "mul.wide.s32 %rd13, %r8, 4", "or.b64 %rd14, %rd13, 16", "or.b64 %rd15, 16, %rd13"):
+    sem.step(ptx.read_instruction(s_), regs, dom, None)          # attend's PTX, as nvcc emits it
+rd13 = regs["%rd13"]
+for name, out in (("att", regs["%rd14"]), ("att_swap", regs["%rd15"])):
+    assert out.p == ints.div(ints.var("bx"), 2, R6) * ints.const(128) + ints.var("tx") * ints.const(1024) + ints.const(16), out.p
+    text, plain = proved(name, out.t, {"bx": 16, "tx": 128})
+    assert "Ring.add_mul" in text, name
+assert len(bp.check_symbolic(dom, 120)) >= 2           # regenerated statements, the VC's polynomial
+refused_by_bend(tamper(text, "== Nat.add(Nat.mul(Nat.add(Nat.mul(io(0n, Nat.mul(bx, 16n), 32n), 4n), Nat.mul(tx, 32n)), 32n), 16n) : Nat}",
+                       "== Nat.add(Nat.mul(Nat.add(Nat.mul(io(0n, Nat.mul(bx, 16n), 32n), 4n), Nat.mul(tx, 32n)), 32n), 17n) : Nat}"),
+                "(q 32 + tx 256) 4 | 16 claimed as ... + 17")
+# | 128 overlaps bit 7 of q 128 (q = bx // 2 odd): no addition, in Python before Bend
+near = ("or", rd13.t, C(128))
+refused_in_python(near, {"bx": 16, "tx": 128}, "not an addition", "(q 32 + tx 256) 4 | 128 (bit 7 overlaps)")
+assert any(bp.evaluate(near, {"bx": b_, "tx": 0}) != bp.evaluate(rd13.t, {"bx": b_, "tx": 0}) + 128 for b_ in range(16))
+
+# -- 14. ints.canonical ranges a reduction's own variable in its body ---------------------
+print("ints.canonical under a reduction:")
+from lemma.core import IBin, IConst, IVar, Read, Sum, Max, Const as LConst
+J = IVar("j")
+digit = lambda: (IBin("//", J, IConst(28)), IBin("%", J, IConst(28)))
+R7 = ints.Ranges({"b": (0, 7), "t": (0, 9)})
+e = Sum("j", 784, Read("x", (IVar("b"),) + digit()))
+assert ints.canonical(e, R7) == e                      # j // 28, j % 28: j in [0, 783]
+# a bound read off the size (t + 1 <= 10): (j // 16) is 0, so the index is j
+e2 = Max("j", IBin("+", IVar("t"), IConst(1)), Read("x", (IBin("+", IBin("*", IBin("//", J, IConst(16)), IConst(16)), IBin("%", J, IConst(16))),)), LConst(0.0))
+assert ints.canonical(e2, R7).body == Read("x", (J,)), ints.canonical(e2, R7)
+# the variable is ranged only inside its own body: the same j outside still has no range
+for bad in (Read("x", digit()), Sum("k", 4, Read("x", digit()))):
+    try:
+        ints.canonical(bad, R7)
+        raise AssertionError("an unbound j was given a range")
+    except KeyError:
+        pass
+print("  j // 28 and j % 28 under sum[j: 784]; j // 16 under max[j: t + 1]; a free j still refuses")
+# -- 15. An integer selp on a predicate the ranges do not decide stays refused --------------
+# fused/transformer_encoder launch 2's grid-stride trip count: `selp.b32 %r, 1, 0, %p` on
+# tid + ntid < 1536 over 1024 threads is 1 or 0 by thread; no single polynomial is either
+# (the max.u32 before it is the next refusal). Decided by the ranges it is the operand.
+print("integer selp (fused transformer_encoder launch 2):")
+R8 = ints.Ranges({"tx": (0, 1023)})
+dom = literal.LitTerms(R8)
+i3 = I(ints.var("tx") + ints.const(1024), 32, ("add", tx, C(1024)))
+undecided = dom.setp("lt", "u32", i3, dom.iconst(1536, 32))
+try:
+    dom.select(undecided, dom.iconst(1, 32), dom.iconst(0, 32))
+    raise AssertionError("an integer selp on an undecided predicate was read")
+except symbolic.Unknown as exc:
+    assert "do not decide" in str(exc), exc
+assert dom.select(dom.setp("lt", "u32", i3, dom.iconst(2048, 32)), dom.iconst(1, 32), dom.iconst(0, 32)).p == ints.const(1)
+print("  refused in Python: selp 1, 0 on tid + 1024 < 1536; decided on tid + 1024 < 2048")
 print("ok")

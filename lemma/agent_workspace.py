@@ -15,7 +15,9 @@ def propose(directory, options, fn, kernel, refused=None):
     workspace_dir: list[Path] = []
 
     def _write_check_script(work: Path, prover_path: Path | None = None) -> None:
-        settings = {key: os.environ[key] for key in ("LEMMA_DEVICE", "LEMMA_DTYPE", "LEMMA_BEND", "LEMMA_STRICT")
+        # The PTX gate's settings travel too: check.py must prove the way this process does.
+        settings = {key: os.environ[key] for key in ("LEMMA_DEVICE", "LEMMA_DTYPE", "LEMMA_BEND", "LEMMA_STRICT",
+                                                     "LEMMA_PTX_VERIFY", "LEMMA_PTX_ARCH", "LEMMA_PTX_NVRTC_OPTIONS")
                     if key in os.environ}
         active_prover = prover_path or prover_overlay.prover_dir()
         if active_prover is not None:
@@ -94,6 +96,8 @@ def check_source(spec, first, src, *, workspace=False):
     from . import core
 
     inputs, expected = first
+    if os.environ.get("LEMMA_PTX_VERIFY") == "1":
+        return _check_ptx(spec, inputs, expected, src, workspace=workspace)
     if kernels.has_launches(src):
         cand, plan = kernels.lift(src, spec)
     else:
@@ -120,6 +124,27 @@ def check_source(spec, first, src, *, workspace=False):
             "and open a Tier 1 PR to contribute to Lemma (see CONTRIBUTING.md)."
         )
     return f"PASS. Proved{' and run once on the GPU' if use_gpu else ', checked on the CPU'}.{note}"
+
+
+def _check_ptx(spec, inputs, expected, src, *, workspace=False):
+    """`check_source` under LEMMA_PTX_VERIFY=1: the PTX NVRTC emits for this snapshot is
+    proved (`ptx_admit`), and on the GPU that proved PTX, checked against its digest, is
+    what runs. The CUDA reader is not asked, and a refusal is not retried with it."""
+    from . import core, ptx_admit
+
+    verdict = ptx_admit.verify_cuda(spec, src)
+    if not verdict.ok:
+        raise ValueError(f"candidate not proven: PTX {verdict.stage}: {verdict.reason}\n"
+                         f"{_false_negative_hint(workspace)}")
+    use_gpu = os.environ.get("LEMMA_DEVICE") != "cpu" and gpu.available()
+    if use_gpu:
+        run = gpu.GpuProgram(src, spec, **ptx_admit.gpu_arguments(verdict))
+    else:
+        run = lambda x: core.run(spec, x)
+    mismatch = verify._close(run(inputs), expected, spec.outputs)
+    note = f" Warning: on the tracing inputs {mismatch}." if mismatch else ""
+    where = " and its PTX run once on the GPU" if use_gpu else ", checked on the CPU"
+    return f"PASS. PTX proved (sha256 {verdict.ptx_sha256[:16]}, {verdict.arch}){where}.{note}"
 
 
 def check():

@@ -7,7 +7,11 @@ missing guess can only make a correct kernel fail to prove.
 
 How a loop is read, for one launch (every size is a number here):
   1. The loops are the natural loops of the CFG (a back edge to a block that dominates
-     it). A loop with another loop inside is not proposed for.
+     it). Two levels at most: a loop whose inner loop has a loop inside is not proposed
+     for. The outer loop's trips are run through its inner loops one inner trip at a time
+     (`_through`); each inner loop is then read as any loop, from the registers on
+     reaching it at a symbolic outer trip (its trip variable `{outer}_0`, `{outer}_1`, ...),
+     and its stores count as the outer loop's (its trip a digit of a writer).
   2. The registers on reaching the head come from exploring the path that reaches it.
      The loop is then run one trip at a time, symbolically, from those registers: the
      integer registers as polynomials in the thread variables, every float register the
@@ -44,6 +48,14 @@ How a loop is read, for one launch (every size is a number here):
      every thread, or (a guard before it) by boxes of threads, simulated over the whole
      launch (a register is a polynomial valid at every thread); one loop after another;
      not at all (a dead loop, no thread reaches it: nothing is proposed for it).
+  7. A loop without a barrier that stores shared memory gets `Loop.stored`: what each
+     array holds once it has left, the (trip, thread) pair that stored ELEM solved from it
+     (several sites of an unrolled loop as one over the virtual trip U m + k). Later
+     explorations read it in the phases after the barrier that follows, as vc does.
+  8. Scratch buffers (`scratch_in`, `scratch_out`) are read and stored as `vc.verify` does.
+  9. A running sum whose trips add whole sums (`s += a + b`) is proposed as the sum of
+     those, when the spec sums such a body; and terms that fit no body alone may continue
+     the sum the value on entry already is (one short trip after an unrolled head).
 """
 from __future__ import annotations
 
@@ -126,7 +138,7 @@ class _Launch:
     """The same thread ids, parameters, shapes and ranges `vc.verify` uses (untrusted copy:
     if it differed, a proposal would only fail to check)."""
 
-    def __init__(self, kernel, spec, grid, block, names, scratch_in=None):
+    def __init__(self, kernel, spec, grid, block, names, scratch_in=None, scratch_out=None):
         self.kernel, self.spec = kernel, spec
         ids, ranges, tvars = {}, {}, []
         for axis, n in zip("xyz", grid):
@@ -147,7 +159,8 @@ class _Launch:
             ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
             ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
         params, shapes, index = {}, {}, {}
-        scratch_in = scratch_in or {}
+        scratch_in, scratch_out = scratch_in or {}, dict(scratch_out or {})
+        self.scratch_in, self.scratch_out = scratch_in, scratch_out
         for p, ty in kernel.params:
             buf = names[p]
             if isinstance(buf, bool):
@@ -156,7 +169,8 @@ class _Launch:
                 continue
             ranges["@" + buf] = (1 << 32, 1 << 44)
             params[p] = I(var("@" + buf), 64)
-            shapes[buf] = ((scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
+            shapes[buf] = (scratch_out[buf] if buf in scratch_out else
+                           (scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
             inp = next((i for i in spec.inputs if i.name == buf), None)
             if inp is not None and inp.kind == "index":
                 index[buf] = inp.bound
@@ -183,10 +197,27 @@ class _Launch:
             params[p] = self.dom.iconst(*vc._scalar(p, ty, value))
         self.full_params = params
 
+    phase, held = 0, {}         # where an exploration starts, as vc.verify numbers phases
+    nested = {}                 # inner loop head -> (its way out, its vc.Loop or None): see `_through`
+    expand = True               # continue paths through the loops of `nested`
+    symbolic = False            # ... read once from their invariants (else run one trip at a time)
+    inner_mode = False          # reading a loop inside another (its shared stores are the outer's)
+    inner_found = []            # the invariants `_inner_invariants` found
+    loops_cfg = {}
+    inner_vars = ()             # the trip variables of `nested`'s invariants (digits of a writer)
+    ctx = ()                    # the conditions that reached the loop being read
+
     def mem(self, shared_inv=None, derive=True):
         m = symbolic._Mem(self.kernel, self.ids, self.full_params, self.shapes, self.R, self.dom)
         m.written = self.outputs
         m.index_bounds = self.index
+        m.scratch, m.scratch_out = self.scratch_in, frozenset(self.scratch_out)
+        m.phase = self.phase
+        if shared_inv is None and self.held:
+            # what earlier loops left in shared memory, readable in the phases after theirs
+            nbar = sum(1 for b in self.kernel.blocks.values() for i in b.instrs if i.op[0] == "bar")
+            shared_inv = {ph: {buf: fn for buf, (fn, sp) in self.held.items() if ph > sp}
+                          for ph in range(self.phase, self.phase + nbar + 1)}
         if shared_inv is not None:
             m.shared_inv = shared_inv
         if derive:
@@ -243,6 +274,63 @@ def _sum_terms(e, r):
     return rest
 
 
+def _spine_terms(e, r):
+    """`e` as the placeholder of r plus whole summands: the `Add` nodes on the way from the
+    root down to the placeholder, each one's other side kept as one term (`s += a + b` adds
+    the one term a + b), 0.0 dropped. None if the placeholder is not on one such way."""
+    terms = []
+    while not (isinstance(e, Read) and e.tensor == _PLACE + r):
+        if not isinstance(e, Add):
+            return None
+        pa, pb = bool(_placeholders(e.a)), bool(_placeholders(e.b))
+        if pa == pb:
+            return None
+        terms.append(e.b if pa else e.a)
+        e = e.a if pa else e.b
+    return [t for t in reversed(terms) if t != Const(0.0)]
+
+
+def _skeleton(e):
+    """The shape of a term: its constructors and the tensors it reads, no index."""
+    if isinstance(e, Read):
+        return ("read", e.tensor)
+    if isinstance(e, Const):
+        return ("const",)
+    if isinstance(e, core.Reduction):
+        return (type(e).__name__, _skeleton(e.body), _skeleton(e.init))
+    parts = [_skeleton(getattr(e, f)) for f in e.__dataclass_fields__ if isinstance(getattr(e, f), core.Expr)]
+    return (type(e).__name__, *parts)
+
+
+def _grouped(e, shape):
+    """`e` as a sum of whole terms of the skeleton `shape` (0.0 dropped), or None."""
+    if _skeleton(e) == shape:
+        return [e]
+    if e == Const(0.0):
+        return []
+    if isinstance(e, Add):
+        a, b = _grouped(e.a, shape), _grouped(e.b, shape)
+        return None if a is None or b is None else a + b
+    return None
+
+
+def _spec_groups(spec) -> bool:
+    """Whether a reduction of the spec sums a body that is itself a sum (`sum[j](a + b)`):
+    a loop adding `a + b` each trip is then proposed as that, not as its leaves."""
+    found = []
+
+    def look(x):
+        if isinstance(x, core.Reduction) and isinstance(x.body, Add):
+            found.append(x)
+        for f in getattr(x, "__dataclass_fields__", ()):
+            y = getattr(x, f)
+            if isinstance(y, core.Expr):
+                look(y)
+    for d in spec.defs:
+        look(d.body)
+    return bool(found)
+
+
 def _max_terms(e, r):
     """`e` as max(placeholder of r, terms...): a chain of one-term maxima (max.f32)."""
     terms = []
@@ -267,8 +355,76 @@ def _mentions(e, v):
 
 
 def _explore(L, head, regs, cuts, shared_inv=None):
+    """The paths from `head` to the next cutpoint. A path that reaches the head of a loop
+    inside the one being read (`L.nested`) is continued through it (`_through`)."""
+    paths = _raw(L, head, regs, cuts, shared_inv)
+    if L.nested and L.expand:
+        paths = _through(L, head, paths, cuts, shared_inv)
+    return paths
+
+
+def _raw(L, head, regs, cuts, shared_inv=None):
     return symbolic.explore(L.kernel, head, regs, cuts,
                             lambda: L.mem(shared_inv, derive=shared_inv is None))
+
+
+def _through(L, head, paths, cuts, shared_inv):
+    """Each path that ends at the head H of a loop inside the one being read (not `head`
+    itself), continued through that loop and on from its way out, as one path: its
+    conditions, stores, accesses and phase log joined. The inner loop is run one trip at
+    a time (`L.nested[H]` has no invariant yet: the registers at its way out are what its
+    last trip computes), or read once from its invariant (its stores over its own trip
+    variable, its registers at the way out the invariant at its T)."""
+    out, todo = [], list(paths)
+    while todo:
+        p = todo.pop(0)
+        if p.end not in L.nested or p.end == head:
+            out.append(p)
+            continue
+        H = p.end
+        post, ilp = L.nested[H]
+        saved = L.phase
+        L.phase = saved + sum(1 for st in p.stores if st[0] == "bar")
+        try:
+            stores, log = [], []
+            if ilp is None or not L.symbolic:
+                regs = dict(p.regs)
+                for _ in range(MAX_TRIPS):
+                    q = _taken_path(L, _raw(L, H, regs, cuts | {post}, shared_inv), L.ctx)
+                    stores += q.stores
+                    log += q.log
+                    regs = dict(q.regs)
+                    if q.end == post:
+                        break
+                    if q.end != H:
+                        raise NoProposal(f"loop at {H}: a trip ends at {q.end}")
+                else:
+                    raise NoProposal(f"loop at {H}: more than {MAX_TRIPS} trips")
+            else:
+                changed = _written(L.kernel, _reachable(L.kernel, H, {post}))
+                iregs = {r: v for r, v in p.regs.items() if r not in changed}
+                for r, q in ilp.ints.items():
+                    iregs[r] = I(q, p.regs[r].w if r in p.regs and isinstance(p.regs[r], I) else 32)
+                for r, e in ilp.floats.items():
+                    iregs[r] = F(ints.canonical(e, L.R))
+                trips = [q for q in _raw(L, H, iregs, cuts | {post}, shared_inv) if q.end in (H, post)]
+                if not trips:
+                    raise NoProposal(f"loop at {H}: no trip reaches its head or its way out")
+                stores, log = list(trips[0].stores), list(trips[0].log)
+                regs = {r: v for r, v in iregs.items()}
+                for r, q in ilp.ints.items():
+                    regs[r] = I(vc._sub_poly(q, {ilp.var: const(ilp.trips)}, L.R), iregs[r].w)
+                for r, e in ilp.floats.items():
+                    regs[r] = F(ints.canonical(core.subst(e, {ilp.var: IConst(ilp.trips)}), L.R))
+            rest = [symbolic.Path(post, post, regs, [], [])] if post in cuts else _raw(L, post, regs, cuts, shared_inv)
+        finally:
+            L.phase = saved
+        for q in rest:
+            todo.append(symbolic.Path(p.start, q.end, q.regs, list(p.conds) + list(q.conds),
+                                      list(p.stores) + stores + list(q.stores), list(p.bounds) + list(q.bounds),
+                                      list(p.log) + log + list(q.log), reads=list(p.reads) + list(q.reads),
+                                      gathers=list(p.gathers) + list(q.gathers)))
+    return out
 
 
 def _taken_path(L, paths, ctx=()):
@@ -503,13 +659,202 @@ def _shared_invariants(L, head, post, regs, cuts, mvar):
         found = []
         for e, v in mine:
             try:
-                found.append(vc._subst_expr(v, vc._invert(e, var(vc.ELEM), L.block_vars, R), R))
+                found.append(vc._subst_expr(v, vc._invert(e, var(vc.ELEM), L.block_vars + L.inner_vars, R), R,
+                                            rejoin=True))
             except Unknown:
                 pass
         if len(found) != 1:
             raise NoProposal(f"loop at {head}: {len(found)} store sites of {buf} solve for its element")
         out.setdefault(ph, {})[buf] = found[0]
     return out
+
+
+def _inner_invariants(L, head, pre, ints_inv, carried_f, cuts, mvar, ctx, T):
+    """The invariants of the loops inside the loop at `head` (two levels), each read as any
+    loop is, from the registers on reaching it at a symbolic trip of the outer loop (its
+    integer invariant `ints_inv`): their trip variables `{mvar}_0`, `{mvar}_1`, ... Each
+    must be reached by one path from the outer head or from the way out of the one before.
+    Sets `L.nested` to them (`_through` then reads them once, symbolically)."""
+    saved = dict(L.loop_ranges)
+    L.with_loops({**saved, mvar: (0, T - 1)})
+    regs = dict(pre)
+    for r, p in ints_inv.items():
+        regs[r] = I(p, pre[r].w)
+    for r in carried_f:
+        regs[r] = _place(r)
+    found, seen = [], set()
+    L.expand, L.inner_mode = False, True
+    try:
+        paths = [p for p in _raw(L, head, regs, cuts) if p.end in L.nested]
+        while paths:
+            if len(paths) != 1:
+                raise NoProposal(f"loop at {head}: {len(paths)} paths reach the loops inside it")
+            p = paths[0]
+            H = p.end
+            ipost, _ = L.nested[H]
+            if H in seen:
+                raise NoProposal(f"loop at {H} is reached twice inside the loop at {head}")
+            seen.add(H)
+            if any(_placeholders(v.e) for r, v in p.regs.items() if isinstance(v, F) and r in
+                   _written(L.kernel, _reachable(L.kernel, H, {ipost}))):
+                raise NoProposal(f"loop at {H}: changes a float the loop at {head} carries")
+            ivar = f"{mvar}_{len(found)}"
+            ilp, _, _ = infer_loop(L, H, L.loops_cfg[H], p.regs, cuts, ivar, _fresh(L.spec), ctx)
+            if ilp.post != ipost:
+                raise NoProposal(f"loop at {H}: leaves mid-trip, inside the loop at {head}")
+            L.with_loops({**L.loop_ranges, ivar: (0, ilp.trips - 1)})
+            found.append(ilp)
+            changed = _written(L.kernel, _reachable(L.kernel, H, {ipost}))
+            after = {r: v for r, v in p.regs.items() if r not in changed}
+            for r, q in ilp.ints.items():
+                after[r] = I(vc._sub_poly(q, {ivar: const(ilp.trips)}, L.R), p.regs[r].w)
+            for r, e in ilp.floats.items():
+                after[r] = F(ints.canonical(core.subst(e, {ivar: IConst(ilp.trips)}), L.R))
+            rest = [symbolic.Path(ipost, ipost, after, [], [])] if ipost in cuts else _raw(L, ipost, after, cuts)
+            paths = [q for q in rest if q.end in L.nested]
+    finally:
+        L.expand, L.inner_mode = True, False
+    if seen != set(L.nested):
+        raise NoProposal(f"loop at {head}: the loops inside it at {sorted(set(L.nested) - seen)} are not reached")
+    L.nested = {h: (post, next(lp for lp in found if lp.head == h)) for h, (post, _) in L.nested.items()}
+    L.inner_vars = tuple(lp.var for lp in found)
+    return found
+
+
+def _flat(kernel, head, post):
+    """Whether no barrier is in the loop (the blocks from its head, its way out excluded)."""
+    return not any(i.op[0] == "bar" for b in _reachable(kernel, head, {post} if post else set())
+                   for i in kernel.blocks[b].instrs)
+
+
+def _stored_contents(L, head, post, regs, cuts, mvar):
+    """What a loop without a barrier leaves in each shared array it stores: at element ELEM,
+    the value the one (trip, thread) pair whose store is ELEM stored, the pair solved from
+    ELEM (`vc._invert`, a mixed-radix numbering of the trip and the block's threads). With
+    several store sites (an unrolled `e += 4`), each site's solution is tried at every site:
+    one that gives every site's value is proposed. vc checks every store against it and one
+    writer per element over (trip, thread)."""
+    paths = [p for p in _explore(L, head, regs, cuts) if p.end in (head, post)]
+    if not paths:
+        raise NoProposal(f"loop at {head}: no trip reaches the head or the way out")
+    sites = {}
+    for space, buf, e, val in paths[0].stores:
+        if not space.startswith("shared@"):
+            continue
+        if _placeholders(val.e) or any(r.tensor.startswith("unresolved") for r in _reads(val.e)):
+            raise NoProposal(f"loop at {head}: {buf} stores a value carried or loaded from shared memory")
+        sites.setdefault(buf, []).append((e, val.e))
+    if any(_shared_list(p) != _shared_list(paths[0]) for p in paths[1:]):
+        raise NoProposal(f"loop at {head}: the paths of a trip store shared memory differently")
+    digits = (mvar,) + L.block_vars
+    out = {}
+    for buf, mine in sites.items():
+        size = int(np.prod(L.shapes[buf]))
+        R = L.R.narrowed({vc.ELEM: (0, size - 1)})
+        found = []
+        for e, v in mine:
+            lo, hi = L.R.of(e)
+            Rk = L.R.narrowed({vc.ELEM: (max(lo, 0), min(hi, size - 1))})
+            try:
+                cand = vc._subst_expr(v, vc._invert(e, var(vc.ELEM), digits, Rk), Rk, R, rejoin=True)
+            except (Unknown, KeyError):
+                continue
+            if mvar in vc._index_vars(cand) or any(t in vc._index_vars(cand) for t in L.block_vars):
+                continue
+            if all(_same(cand, e2, v2, L.R) for e2, v2 in mine):
+                found.append(cand)
+        if not found and len(mine) > 1:
+            # an unrolled loop: U sites a trip, site k at the virtual trip t = U m + k
+            cand = _merged_contents(L, mine, mvar, digits[1:], size)
+            if cand is not None and all(_same(cand, e2, v2, L.R) for e2, v2 in mine):
+                found.append(cand)
+        if not found:
+            raise NoProposal(f"loop at {head}: no store site of {buf} gives what the loop leaves there")
+        out[buf] = found[0]
+    return out
+
+
+_VTRIP = "\0t"         # the virtual trip of an unrolled loop's store sites
+
+
+def _retrip(p, mvar, U, k):
+    """p, linear in the trip m at its top level (A m + rest, A divisible by U, m nowhere
+    else), over the virtual trip t = U m + k: (A / U) t + rest - (A / U) k. None if not."""
+    A, rest = 0, const(0)
+    for mono, c in p.terms:
+        if any(a.kind == "var" and a.name == mvar for a in mono):
+            if mono != (ints.Atom("var", name=mvar),):
+                return None
+            A = c
+            continue
+        if any(a.kind != "var" and mvar in threads.poly_vars(a.arg) for a in mono):
+            return None
+        rest = rest + Poly.of({mono: c})
+    if A % U:
+        return None
+    return const(A // U) * var(_VTRIP) + rest - const((A // U) * k)
+
+
+def _merged_contents(L, mine, mvar, block_vars, size):
+    """The sites of an unrolled loop as one site over the virtual trip t = U m + k (site k
+    the k-th by its element's constant): each site's element and value, written over t,
+    must be one element and one value; that site is then inverted from ELEM. None if not."""
+    U = len(mine)
+    A = next((c for mono, c in mine[0][0].terms if mono == (ints.Atom("var", name=mvar),)), 0)
+    if not A or A % U:
+        return None
+    offs = [e.d().get((), 0) for e, _ in mine]
+    o0, step = min(offs), A // U
+    ks = [(o - o0) // step if (o - o0) % step == 0 else None for o in offs]
+    if sorted(k for k in ks if k is not None) != list(range(U)):
+        return None
+    T = L.R.of(var(mvar))[1] + 1
+    Rt = L.R.narrowed({_VTRIP: (0, U * T - 1)})
+    elems, values = set(), set()
+    for (e, v), k in zip(mine, ks):
+        et = _retrip(e, mvar, U, k)
+        if et is None:
+            return None
+        try:
+            vt = core.map_index(v, lambda x, k=k: _retrip_i(x, mvar, U, k, L.R, Rt))
+            vt = ints.canonical(vt, Rt)
+        except (Unknown, KeyError, ValueError):
+            return None
+        elems.add(et)
+        values.add(vt)
+    if len(elems) != 1 or len(values) != 1:
+        return None
+    (et,), (vt,) = elems, values
+    R = Rt.narrowed({vc.ELEM: (0, size - 1)})
+    try:
+        sigma = vc._invert(et, var(vc.ELEM), (_VTRIP,) + tuple(block_vars), R)
+        cand = vc._subst_expr(vt, sigma, R, rejoin=True)
+    except (Unknown, KeyError):
+        return None
+    if _VTRIP in vc._index_vars(cand) or mvar in vc._index_vars(cand) or \
+            any(t in vc._index_vars(cand) for t in block_vars):
+        return None
+    return cand
+
+
+def _retrip_i(x, mvar, U, k, R, Rt):
+    p = _retrip(ints.from_iexpr(x, R), mvar, U, k)
+    if p is None:
+        raise ValueError("not linear in the trip")
+    return ints.to_iexpr(p)
+
+
+def _shared_list(p):
+    return [(b, e, val.e) for space, b, e, val in p.stores if space.startswith("shared@")]
+
+
+def _same(contents, e, value, R):
+    """Whether `contents` at element e is `value` (both in normal form under R)."""
+    try:
+        got = ints.canonical(core.subst(contents, {vc.ELEM: ints.to_iexpr(e)}), R)
+        return got == ints.canonical(value, R)
+    except (Unknown, KeyError):
+        return False
 
 
 def _reads(e):
@@ -588,7 +933,7 @@ def _fit_reduction(kind, terms_per_trip, j, ks=None):
     return None, 0, None
 
 
-def _fold_init(init, terms_per_trip, j, norm=fold_sums.close):
+def _fold_init(init, terms_per_trip, j, norm=fold_sums.close, shape=None):
     """When the value on entry is the first instances of the loop's own body: a sum of
     terms (nvcc's straight-line head before a remainder loop), or a sum over its first n0
     instances (an earlier loop's, which this one continues). That body and n0, else None.
@@ -602,7 +947,8 @@ def _fold_init(init, terms_per_trip, j, norm=fold_sums.close):
         body = core.subst(init.body, {init.var: IVar(j)}) if init.var != j else init.body
         ok = bool(flat) and not _placeholders(init) and _adds(body, j, n0, flat, norm)
         return (body, n0) if ok else None
-    lead = [x for x in fold_sums.leaves(init) if x != Const(0.0)]
+    lead = ([x for x in fold_sums.leaves(init) if x != Const(0.0)] if shape is None else
+            _grouped(init, shape))
     if not lead or _placeholders(init):
         return None
     terms = [norm(t) for t in lead] + flat
@@ -640,7 +986,9 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
 def _infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx, fast):
     kernel = L.kernel
     post = _post(kernel, body)
-    after = _reachable(kernel, head)
+    # a loop inside another: what it carries is what its own trips write (the outer loop's
+    # registers written after it are the outer loop's)
+    after = _reachable(kernel, head, {post}) if L.inner_mode else _reachable(kernel, head)
     written = _written(kernel, after)
     changed = _written(kernel, body)
     # a predicate the loop writes holds no invariant: vc refuses a read of it before its write
@@ -678,8 +1026,30 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
         ints_inv[r] = inv
         if exit_path.regs[r].p != vc._sub_poly(inv, {mvar: const(T)}, L.R):
             through = False
-    shared = {}
-    if any(sp.startswith("shared@") for p in trips for sp, *_ in p.stores):
+    shared, stored = {}, {}
+    if L.nested and head not in L.nested:
+        # loops inside this one: their invariants, this loop's trip variable in scope
+        L.inner_found = _inner_invariants(L, head, pre, ints_inv, carried_f, cuts, mvar, ctx, T)
+    if L.inner_mode:
+        pass                          # a loop inside another: its stores are the outer loop's
+    elif any(sp.startswith("shared@") for p in trips for sp, *_ in p.stores) and _flat(L.kernel, head, post):
+        # no barrier in the loop: what its trips store across (trip, thread) is what it leaves
+        if L.boxes(ctx) is not None:
+            raise NoProposal(f"loop at {head}: shared memory in a loop only some threads reach")
+        if not through:
+            raise NoProposal(f"loop at {head}: stores shared memory and leaves mid-trip")
+        saved = dict(L.loop_ranges)
+        L.with_loops({**saved, mvar: (0, T - 1)})
+        regs = dict(pre)
+        for r, p in ints_inv.items():
+            regs[r] = I(p, pre[r].w)
+        for r in carried_f:
+            regs[r] = _place(r)
+        try:
+            stored = _stored_contents(L, head, post, regs, cuts | {post}, mvar)
+        finally:
+            L.with_loops(saved)
+    elif any(sp.startswith("shared@") for p in trips for sp, *_ in p.stores):
         if L.boxes(ctx) is not None:
             raise NoProposal(f"loop at {head}: shared memory in a loop only some threads reach")
         L.with_loops({**L.loop_ranges, mvar: (0, T - 1)})
@@ -688,7 +1058,11 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
             regs[r] = I(p, pre[r].w)
         for r in carried_f:
             regs[r] = _place(r)
-        shared = _shared_invariants(L, head, post, regs, cuts | {post}, mvar)
+        L.symbolic = True             # loops inside: read once, from their invariants
+        try:
+            shared = _shared_invariants(L, head, post, regs, cuts | {post}, mvar)
+        finally:
+            L.symbolic = False
         T2, states, trips, ks2 = _simulate(L, head, post, pre, carried_f, cuts | {post},
                                            lambda k: _at_trip(L, shared, mvar, k), ks, ctx, hint)
         if T2 != T or ks2 != ks or trips[-1].end != exit_path.end or any(
@@ -711,18 +1085,37 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
                 break
         else:
             raise NoProposal(f"loop at {head}: {r} is neither a running sum nor a running maximum")
+        shape = None                  # the skeleton of a whole term, when the trips add whole sums
+        if kind == "sum" and _spec_groups(L.spec):
+            spine = [_spine_terms(o.e, r) for o in outs]
+            shapes = {_skeleton(t) for trip in (spine if all(x is not None for x in spine) else [[None]])
+                      for t in trip if t is not None}
+            if all(x for x in spine if x is not None) and None not in spine and len(shapes) == 1 and \
+                    spine != per and isinstance(spine[0][0], Add):
+                per, shape = spine, shapes.pop()
         jv, taken, i = jvar, set().union(*(fold_sums._names(t) for trip in per for t in trip)), 0
         while jv in taken:            # the sum's variable is named by none of its terms
             i += 1
             jv = f"{jvar}_{i}"
         f, U, norm = _fit_reduction(kind, per, jv, kss)
+        if f is None and kind == "sum" and init != Const(0.0) and per and per[0] and \
+                all(len(t) == len(per[0]) for t in per):
+            # the terms alone fit no body (one short trip: x[4] twice), but they continue
+            # the sum the value on entry already is (an unrolled loop before a remainder)
+            K, U = _prefix(kss), len(per[0])
+            for nm in _norms():
+                whole = _fold_init(init, per[:K], jv, nm, shape)
+                if whole is not None and all(_adds(whole[0], jv, whole[1] + U * k, [nm(t) for t in trip], nm)
+                                             for k, trip in zip(kss, per)):
+                    f, norm = whole[0], nm
+                    break
         if f is None:
             raise NoProposal(f"loop at {head}: the terms of {r} are not one body over the trips")
         n = IBin("*", IConst(U), m) if U != 1 else m
         if kind == "sum":
             s = Sum(jv, n, f)
             K = _prefix(kss)
-            whole = _fold_init(init, per[:K], jv, norm) if init != Const(0.0) else None
+            whole = _fold_init(init, per[:K], jv, norm, shape) if init != Const(0.0) else None
             if whole is not None and not all(   # each trip read adds the next instances of it
                     _adds(whole[0], jv, whole[1] + U * k, [norm(t) for t in trip], norm)
                     for k, trip in zip(kss, per)):
@@ -737,7 +1130,7 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
         if T < 2:
             raise NoProposal(f"loop at {head}: one trip, left mid-trip")
         post = None
-    return vc.Loop(head, mvar, T, ints_inv, floats_inv, post=post, shared=shared), states, trips
+    return vc.Loop(head, mvar, T, ints_inv, floats_inv, post=post, shared=shared, stored=stored), states, trips
 
 
 def _readable(lp, R):
@@ -754,10 +1147,12 @@ def _readable(lp, R):
                              "own variable), which ints.canonical gives no range") from exc
 
 
-def propose(kernel, spec, *, grid, block, names, scratch_in=None) -> list:
-    """The loops to pass to `vc.verify` for this launch, or NoProposal."""
+def propose(kernel, spec, *, grid, block, names, scratch_in=None, scratch_out=None) -> list:
+    """The loops to pass to `vc.verify` for this launch, or NoProposal. `scratch_in`
+    (name -> `vc._Scratch`) and `scratch_out` (name -> shape) as `vc.verify` takes them: a
+    scratch read is the value its one writer stored, a scratch store is like any store."""
     try:
-        return _propose(kernel, spec, grid, block, names, scratch_in)
+        return _propose(kernel, spec, grid, block, names, scratch_in, scratch_out)
     except (NoProposal, Unknown):
         raise
     except uop.Refused as exc:
@@ -766,42 +1161,76 @@ def propose(kernel, spec, *, grid, block, names, scratch_in=None) -> list:
         raise NoProposal(f"proposer error {type(exc).__name__}: {exc}") from exc
 
 
-def _propose(kernel, spec, grid, block, names, scratch_in):
+def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
     known = {i.name for i in spec.inputs} | {d.name for d in spec.defs}
-    if scratch_in or any(isinstance(b, str) and b not in known for b in names.values()):
-        raise NoProposal("scratch buffers with loops (vc.verify takes no loop invariants with them)")
+    known |= set(scratch_in or ()) | set(scratch_out or ())
+    unknown = sorted({b for b in names.values() if isinstance(b, str) and b not in known})
+    if unknown:
+        raise NoProposal(f"buffer {', '.join(unknown)} is neither in the spec nor a scratch buffer")
     loops_cfg = natural_loops(kernel)
     if not loops_cfg:
         return []
-    for h, body in loops_cfg.items():
-        inner = [h2 for h2 in loops_cfg if h2 != h and h2 in body]
-        if inner:
-            raise NoProposal(f"loop at {h} has a loop inside ({', '.join(inner)})")
-    L = _Launch(kernel, spec, grid, block, names, scratch_in)
+    inner_of = {h: [h2 for h2 in loops_cfg if h2 != h and h2 in body] for h, body in loops_cfg.items()}
+    for h, inner in inner_of.items():
+        deep = [h2 for h2 in inner if inner_of[h2]]
+        if deep:            # two levels at most: an outer loop, and loops inside it with none inside
+            raise NoProposal(f"loop at {h} has a loop inside ({', '.join(deep)}) that has a loop inside")
+    L = _Launch(kernel, spec, grid, block, names, scratch_in, scratch_out)
+    L.loops_cfg = loops_cfg
     heads = set(loops_cfg)
     proposed, done = [], set()
     pending = []
 
-    def reach(paths, ctx=()):
+    def reach(paths, ctx=(), phase=0, held=None):
         """The loops these paths reach, with the conditions under which they do: those no
-        thread takes are dead (nothing is proposed); a guard leaves boxes of threads."""
+        thread takes are dead (nothing is proposed); a guard leaves boxes of threads. With
+        each, the phase it is reached in and what shared memory holds (as vc.verify)."""
         for p in paths:
             conds = tuple(ctx) + tuple(p.conds)
             if L.boxes(conds) == [] or p.end == "ret":
                 continue
             if p.end in done or any(q[0] == p.end for q in pending):
                 raise NoProposal(f"loop at {p.end} is reached twice")
-            pending.append((p.end, p.regs, conds))
+            bars = sum(1 for st in p.stores if st[0] == "bar")
+            pending.append((p.end, p.regs, conds, phase + bars, dict(held or {})))
+
+    def explore_from(start, regs, phase, held):
+        L.phase, L.held = phase, held
+        try:
+            return _explore(L, start, regs, heads)
+        finally:
+            L.phase, L.held = 0, {}
 
     reach(_explore(L, kernel.entry, {}, heads))
+    epoch = 0
     while pending:
-        head, pre, ctx = pending.pop(0)
+        head, pre, ctx, phase, held = pending.pop(0)
         done.add(head)
         mvar = f"m{len(proposed)}" if len(loops_cfg) > 1 else "m"
-        lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
+        flat = _flat(kernel, head, _post(kernel, loops_cfg[head]))
+        L.phase, L.held = (phase, held) if flat else (0, {})
+        L.nested = {h2: (_post(kernel, loops_cfg[h2]), None) for h2 in inner_of[head]}
+        L.ctx, L.inner_found, L.inner_vars = ctx, [], ()
+        try:
+            lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
+            inner_found = list(L.inner_found)
+        finally:
+            L.phase, L.held = 0, {}
+            L.nested, L.inner_found, L.inner_vars = {}, [], ()
+        if inner_of[head] and len(inner_found) != len(inner_of[head]):
+            raise NoProposal(f"loop at {head}: no invariant for the loops inside it")
+        flat = flat and not lp.shared
         L.with_loops({**L.loop_ranges, mvar: (0, lp.trips - 1)})
         _readable(lp, L.R)
         proposed.append(lp)
+        proposed.extend(inner_found)
+        if flat:
+            phase_out, held_out = phase, dict(held)
+            for buf, f in vc.phase_contents({0: lp.stored}, {v for v in L.tv if v.startswith("b")}).get(0, {}).items():
+                held_out[buf] = (f, phase)
+        else:
+            epoch += 1 << 20
+            phase_out, held_out = epoch, {}
         if lp.post is None:            # left mid-trip: on to ret, nothing to propose after it
             rest = _explore(L, trips[-1].end, dict(trips[-1].regs), heads)
             if any(p.end != "ret" for p in rest if L.boxes(ctx + tuple(p.conds)) != []):
@@ -817,7 +1246,7 @@ def _propose(kernel, spec, grid, block, names, scratch_in):
         for r, e in lp.floats.items():
             after[r] = F(ints.canonical(core.subst(e, {mvar: IConst(lp.trips)}), L.R))
         if lp.post in heads:           # its way out is the next loop's head
-            reach([symbolic.Path(lp.post, lp.post, after, [], [])], ctx)
+            reach([symbolic.Path(lp.post, lp.post, after, [], [])], ctx, phase_out, held_out)
         else:
-            reach(_explore(L, lp.post, after, heads), ctx)
+            reach(explore_from(lp.post, after, phase_out, held_out), ctx, phase_out, held_out)
     return proposed

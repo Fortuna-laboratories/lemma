@@ -1089,6 +1089,17 @@ class Writer:
                        f"{self.k(c2)}), {to_c})")
             q, p = m
             return q, f"Equal.trans(Nat, {rt}, {self.r(flat)}, Nat.mul({self.r(q)}, {self.k(K)}), {to_flat}, {p})"
+        if t[0] == "mul" and t[2][0] == "c" and t[1][0] == "add" and t[2][1]:
+            # (u + v) c with K | each of u c and v c but not c (attend's byte offset
+            # (q 32 + tx 256) 4 under the or with 16): distributed first (add_mul)
+            u, v, c = t[1][1], t[1][2], t[2][1]
+            dist = ("add", ("mul", u, ("c", c)), ("mul", v, ("c", c)))
+            m = self._as_multiple(dist, K)
+            if m is None:
+                return None
+            q, p = m
+            return q, (f"Equal.trans(Nat, {rt}, {self.r(dist)}, Nat.mul({self.r(q)}, {self.k(K)}), "
+                       f"Ring.add_mul({self.r(u)}, {self.r(v)}, {self.k(c)}), {p})")
         if t[0] == "add":
             u, v = self._as_multiple(t[1], K), self._as_multiple(t[2], K)
             if u is None or v is None:

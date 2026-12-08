@@ -1,0 +1,399 @@
+"""Opt-in PTX admission (`LEMMA_PTX_VERIFY=1`): the PTX NVRTC emits is what is proved,
+cached and loaded on the GPU, byte for byte; the CUDA reader is never asked."""
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import lemma as lm
+from lemma import agent_workspace, core, cuda, gpu, kernels, ptx_admit, verify
+from conftest import HAVE_BEND
+from proposal import square_cu
+
+
+def _have_nvrtc():
+    try:
+        from cupy_backends.cuda.libs import nvrtc
+        nvrtc.getVersion()
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = [pytest.mark.skipif(not HAVE_BEND, reason="bend is not installed"),
+              pytest.mark.skipif(not _have_nvrtc(), reason="needs cupy's NVRTC")]
+needs_gpu = pytest.mark.skipif(not gpu.available(), reason="needs cupy and a CUDA GPU")
+
+i, j, k = core.IVar("i"), core.IVar("j"), core.IVar("k")
+
+SCALE = """// lemma: launch scale grid 1 block 256
+__global__ void scale(float* y, const float* x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 200) y[i] = x[i] * 0.5f + x[i];
+}
+"""
+SCALE_SPEC = core.Program([core.Input("x", (200,))], [core.Def(
+    "y", ("i",), (200,), core.Add(core.Mul(core.Read("x", (i,)), core.Const(0.5)), core.Read("x", (i,))))], ["y"])
+
+MATVEC = """// lemma: launch matvec grid 1 block 16
+__global__ void matvec(float* y, const float* A, const float* x) {
+    int i = threadIdx.x;
+    float acc = 0.f;
+    for (int k = 0; k < 32; ++k) acc += A[i * 32 + k] * x[k];
+    y[i] = acc;
+}
+"""
+MATVEC_SPEC = core.Program([core.Input("A", (16, 32)), core.Input("x", (32,))], [core.Def(
+    "y", ("i",), (16,), core.Sum("k", 32, core.Mul(core.Read("A", (i, k)), core.Read("x", (k,)))))], ["y"])
+
+FLOAT4 = """// lemma: launch scale4 grid 1 block 16
+__global__ void scale4(float* y, const float* x) {
+    int i = threadIdx.x;
+    float4 v = reinterpret_cast<const float4*>(x)[i];
+    v.x *= 2.f; v.y *= 2.f; v.z *= 2.f; v.w *= 2.f;
+    reinterpret_cast<float4*>(y)[i] = v;
+}
+"""
+FLOAT4_SPEC = core.Program([core.Input("x", (64,))], [core.Def(
+    "y", ("i",), (64,), core.Mul(core.Read("x", (i,)), core.Const(2.0)))], ["y"])
+
+EMBED = """// lemma: launch embed grid 4 block 8
+__global__ void embed(float* y, const int* tok, const float* table) {
+    int r = blockIdx.x, c = threadIdx.x;
+    y[r * 8 + c] = table[tok[r] * 8 + c];
+}
+"""
+EMBED_SPEC = core.Program([core.Input("tok", (4,), kind="index", bound=10), core.Input("table", (10, 8))], [core.Def(
+    "y", ("i", "j"), (4, 8), core.Read("table", (core.IRead("tok", (i,)), j)))], ["y"])
+
+HALF = """#include <cuda_fp16.h>
+// lemma: launch twice grid 1 block 64
+__global__ void twice(__half* y, const __half* x) { int i = threadIdx.x; y[i] = __hadd(x[i], x[i]); }
+"""
+HALF_SPEC = core.Program([core.Input("x", (64,))], [core.Def(
+    "y", ("i",), (64,), core.Add(core.Read("x", (i,)), core.Read("x", (i,))))], ["y"])
+
+VALID = {"elementwise": (SCALE, SCALE_SPEC), "matvec": (MATVEC, MATVEC_SPEC), "float4": (FLOAT4, FLOAT4_SPEC),
+         "embed": (EMBED, EMBED_SPEC), "half": (HALF, HALF_SPEC)}
+
+WRONG = {
+    "wrong constant": (SCALE.replace("0.5f", "0.25f"), SCALE_SPEC),
+    "short guard": (SCALE.replace("i < 200", "i < 199"), SCALE_SPEC),
+    "short loop": (MATVEC.replace("k < 32", "k < 31"), MATVEC_SPEC),
+    "transposed read": (MATVEC.replace("A[i * 32 + k]", "A[k * 16 + i]"), MATVEC_SPEC),
+    "wrong row": (EMBED.replace("tok[r] * 8", "tok[c % 4] * 8"), EMBED_SPEC),
+    "does not compile": (SCALE.replace("x[i] * 0.5f", "x[i] * undefined_name"), SCALE_SPEC),
+}
+
+
+@pytest.fixture(autouse=True)
+def _ptx_mode(monkeypatch):
+    monkeypatch.setenv("LEMMA_PTX_VERIFY", "1")
+    monkeypatch.delenv("LEMMA_STRICT", raising=False)
+    monkeypatch.delenv("LEMMA_PTX_NVRTC_OPTIONS", raising=False)
+    monkeypatch.setattr(ptx_admit, "_PROVED", {})
+
+
+@pytest.fixture
+def no_reader(monkeypatch):
+    """The CUDA reader must not be asked: any call to it fails the test."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("the CUDA reader was asked under LEMMA_PTX_VERIFY=1")
+    monkeypatch.setattr(kernels, "lift", refuse)
+    monkeypatch.setattr(cuda, "lift", refuse)
+
+
+def _prove(spec, src, d=None):
+    lines = []
+    v = verify.prove_text(spec, str(d) if d else None, src, lines)
+    return v, lines
+
+
+def test_the_switch_is_exactly_one(monkeypatch):
+    for value, on in (("1", True), ("0", False), ("", False), ("true", False)):
+        monkeypatch.setenv("LEMMA_PTX_VERIFY", value)
+        assert ptx_admit.enabled() is on
+    monkeypatch.delenv("LEMMA_PTX_VERIFY")
+    assert not ptx_admit.enabled()
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+def test_default_mode_never_asks_the_ptx_gate(monkeypatch, tmp_path, value):
+    if value is None:
+        monkeypatch.delenv("LEMMA_PTX_VERIFY")
+    else:
+        monkeypatch.setenv("LEMMA_PTX_VERIFY", value)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the PTX gate was asked in default mode")
+    monkeypatch.setattr(ptx_admit, "verify_cuda", refuse)
+    v, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert v.ptx is None
+    assert not (tmp_path / "candidate.ptx").exists() and not (tmp_path / "ptx_manifest.json").exists()
+
+
+@pytest.mark.parametrize("name", list(VALID))
+def test_valid_kernels_admit_with_their_ptx(name, tmp_path, no_reader):
+    src, spec = VALID[name]
+    v, lines = _prove(spec, src, tmp_path)
+    assert v.ok, v.detail
+    pv = v.ptx
+    assert pv.ok and pv.stage == "proved" and not pv.cached
+    assert pv.ptx_sha256 == hashlib.sha256(pv.ptx.encode()).hexdigest()
+    assert ".entry" in pv.ptx and pv.arch.startswith("compute_")
+    assert any(o == f"--gpu-architecture={pv.arch}" for o in pv.nvrtc_options)
+    # every launch's every store has a claim Bend derived; every integer check passed
+    assert pv.claims and all(pv.claims) and all(isinstance(c, str) and c for launch in pv.claims for c in launch)
+    assert pv.int_checks and all(ok for *_, ok in pv.int_checks)
+    # the plan the launcher takes: the source's kernel names, bound to the PTX's entries
+    assert {l.kernel for l in pv.plan.launches} <= set(pv.symbols)
+    assert all(pv.symbols[l.kernel] in pv.ptx for l in pv.plan.launches)
+    assert set(pv.plan.buffers) == set(spec.outputs)
+    assert v.cand is spec and v.claim == pv.claim and v.launches == len(pv.plan.launches)
+    # the cache entry records the proved PTX beside its manifest and claims
+    assert (tmp_path / "candidate.ptx").read_text() == pv.ptx
+    manifest = json.loads((tmp_path / "ptx_manifest.json").read_text())
+    assert manifest["ptx_sha256"] == pv.ptx_sha256
+    assert tuple(manifest["nvrtc_options"]) == pv.nvrtc_options and manifest["arch"] == pv.arch
+    assert manifest["symbols"] == pv.symbols and manifest["claims"] >= 1
+    assert manifest["spec_sha256"] == hashlib.sha256(spec.text().encode()).hexdigest()
+    assert manifest["candidate_sha256"] == hashlib.sha256(src.encode()).hexdigest()
+    assert (tmp_path / "CLAIM.bend").read_text() == pv.claim
+    # vc sets LEMMA_STRICT=1 for itself; it must not leak into the rest of the process
+    assert "LEMMA_STRICT" not in os.environ
+
+
+@pytest.mark.parametrize("name", list(WRONG))
+def test_wrong_kernels_are_refused_without_falling_back(name, tmp_path, no_reader):
+    src, spec = WRONG[name]
+    v, _ = _prove(spec, src, tmp_path)
+    assert not v.ok and not v.ptx.ok
+    assert v.detail.startswith(("candidate not proven: PTX", "candidate rejected by the front-end: PTX"))
+    assert v.ptx.plan is None and v.ptx.claims == ()
+    assert not (tmp_path / "candidate.ptx").exists() and not (tmp_path / "ptx_manifest.json").exists()
+
+
+def test_a_refusal_removes_an_earlier_record(tmp_path, no_reader):
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok
+    assert (tmp_path / "candidate.ptx").exists()
+    assert not _prove(SCALE_SPEC, WRONG["wrong constant"][0], tmp_path)[0].ok
+    assert not (tmp_path / "candidate.ptx").exists() and not (tmp_path / "ptx_manifest.json").exists()
+
+
+def test_an_exception_in_the_verifier_is_a_refusal(monkeypatch, no_reader):
+    vc = ptx_admit._prototype()[2]
+
+    def broken(*args, **kwargs):
+        raise TypeError("verifier bug")
+    monkeypatch.setattr(vc, "verify_launches", broken)
+    v, _ = _prove(SCALE_SPEC, SCALE)
+    assert not v.ok and "verifier bug" in v.detail
+
+
+def test_a_result_without_a_derived_claim_is_refused(monkeypatch, no_reader):
+    from lemma import prove
+    vc = ptx_admit._prototype()[2]
+    real = vc.verify_launches
+
+    def no_claim(*args, **kwargs):
+        reports = real(*args, **kwargs)
+        for r in reports:
+            r.result = [(n, prove.Result(True, "checked"), *rest) for n, _, *rest in r.result]
+        return reports
+    monkeypatch.setattr(vc, "verify_launches", no_claim)
+    v, _ = _prove(SCALE_SPEC, SCALE)
+    assert not v.ok and "no derived claim" in v.detail
+
+
+def test_a_failed_integer_check_is_refused(monkeypatch, no_reader):
+    vc = ptx_admit._prototype()[2]
+    real = vc.verify_launches
+
+    def failing(*args, **kwargs):
+        reports = real(*args, **kwargs)
+        reports[0].int_checks.append(("planted", None, False))
+        return reports
+    monkeypatch.setattr(vc, "verify_launches", failing)
+    v, _ = _prove(SCALE_SPEC, SCALE)
+    assert not v.ok and "failed integer check: planted" in v.detail
+
+
+def test_tampered_ptx_is_refused_before_it_is_loaded(monkeypatch, no_reader):
+    pv = ptx_admit.verify_cuda(SCALE_SPEC, SCALE)
+    assert pv.ok
+
+    def load(*args, **kwargs):
+        raise AssertionError("a module was loaded")
+    monkeypatch.setattr(gpu, "load_ptx", load)
+    args = ptx_admit.gpu_arguments(pv)
+    tampered = pv.ptx.replace("0f3F000000", "0f3E800000")        # 0.5f -> 0.25f
+    assert tampered != pv.ptx
+    for change in ({"ptx_text": tampered}, {"ptx_text": pv.ptx + "\n"}, {"ptx_sha256": "0" * 64},
+                   {"ptx_sha256": None}, {"ptx_text": None}):
+        with pytest.raises(ValueError, match="PTX"):
+            gpu.GpuProgram(SCALE, SCALE_SPEC, **{**args, **change})
+    with pytest.raises(ValueError, match="no PTX entry for scale"):
+        gpu.GpuProgram(SCALE, SCALE_SPEC, **{**args, "symbols": {}})
+    with pytest.raises(ValueError, match="launch plan"):
+        gpu.GpuProgram(SCALE, SCALE_SPEC, **{**args, "plan": None})
+
+
+def test_tampered_ptx_never_runs_through_install(monkeypatch, no_reader):
+    """A verdict whose PTX was changed after its proof does not install on the GPU."""
+    pv = ptx_admit.verify_cuda(SCALE_SPEC, SCALE)
+    pv.ptx = pv.ptx.replace("0f3F000000", "0f3E800000")
+
+    class Kernel:
+        first, spec, name = None, SCALE_SPEC, "scale"
+    kernel = Kernel()
+    monkeypatch.setattr(gpu, "load_ptx", lambda *a: (_ for _ in ()).throw(AssertionError("loaded")))
+    lines = []
+    verify._install(kernel, SCALE_SPEC, "gpu", lines, "PTX-proven candidate", source=SCALE, plan=pv.plan, ptx=pv)
+    assert kernel.status == "reference" and "could not build" in kernel.detail and "SHA-256" in kernel.detail
+
+
+def test_the_proof_cache_keys_on_the_ptx_and_its_options(monkeypatch, tmp_path, no_reader):
+    rp, _, vc, *_ = ptx_admit._prototype()
+    calls = []
+    real = vc.verify_launches
+    monkeypatch.setattr(vc, "verify_launches", lambda *a, **kw: calls.append(1) or real(*a, **kw))
+    first, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    second, lines = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert first.ok and second.ok and len(calls) == 1
+    assert second.ptx.cached and not first.ptx.cached and "cached" in lines[0]
+    assert second.ptx.ptx_sha256 == first.ptx.ptx_sha256 and second.ptx.claims == first.ptx.claims
+    # other NVRTC options are another key, even when they happen to emit the same PTX
+    monkeypatch.setenv("LEMMA_PTX_NVRTC_OPTIONS", "-DLEMMA_UNUSED=1")
+    third, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert third.ok and not third.ptx.cached and len(calls) == 2
+    assert third.ptx.nvrtc_options[-1] == "-DLEMMA_UNUSED=1"
+    assert json.loads((tmp_path / "ptx_manifest.json").read_text())["nvrtc_options"][-1] == "-DLEMMA_UNUSED=1"
+    # other PTX bytes are another key
+    compile_ptx = rp.compile_ptx
+    monkeypatch.setattr(rp, "compile_ptx", lambda *a: (lambda t, s: (t + "\n// recompiled\n", s))(*compile_ptx(*a)))
+    fourth, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert fourth.ok and not fourth.ptx.cached and len(calls) == 3
+    assert fourth.ptx.ptx_sha256 != third.ptx.ptx_sha256
+    assert (tmp_path / "candidate.ptx").read_text().endswith("// recompiled\n")
+    # a refusal is never cached
+    _prove(SCALE_SPEC, WRONG["wrong constant"][0])
+    _prove(SCALE_SPEC, WRONG["wrong constant"][0])
+    assert len(calls) == 5
+
+
+def test_an_unsupported_allocation_type_fails_closed(no_reader):
+    pytest.importorskip("cupy")
+    pv = ptx_admit.verify_cuda(HALF_SPEC, HALF)
+    assert pv.ok and pv.plan.elements["y"] == "__half"
+    with pytest.raises(NotImplementedError, match="float and int buffers only"):
+        gpu.GpuProgram(HALF, HALF_SPEC, **ptx_admit.gpu_arguments(pv))
+
+
+def _inputs(spec, seed=0):
+    rng = np.random.default_rng(seed)
+    return {inp.name: (rng.integers(0, inp.bound, inp.shape).astype(np.int32) if inp.kind == "index"
+                       else rng.uniform(-1, 1, inp.shape).astype(np.float32)) for inp in spec.inputs}
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ["elementwise", "matvec", "float4", "embed"])
+def test_the_gpu_runs_the_proved_ptx(name, monkeypatch, no_reader):
+    import cupy as cp
+    src, spec = VALID[name]
+    pv = ptx_admit.verify_cuda(spec, src)
+    assert pv.ok, pv.reason
+
+    def recompile(*args, **kwargs):
+        raise AssertionError("the CUDA was compiled a second time")
+    monkeypatch.setattr(cp, "RawModule", recompile)
+    run = gpu.GpuProgram(src, spec, **ptx_admit.gpu_arguments(pv))
+    assert run.ptx_sha256 == pv.ptx_sha256 and run.ptx_loader
+    inputs = _inputs(spec)
+    got = run(inputs)
+    want = core.run(spec, {n: a.astype(np.float64) if a.dtype.kind == "f" else a for n, a in inputs.items()})
+    for out in spec.outputs:
+        np.testing.assert_allclose(got[out].reshape(want[out].shape), want[out], rtol=2e-5, atol=2e-6)
+    # `resident` launches through raw parameter blocks built from the PTX module's functions
+    assert run.direct is not None
+    kept = run.resident(inputs)
+    for out in spec.outputs:
+        np.testing.assert_allclose(kept[out].download(want[out].shape, np.float32), want[out], rtol=2e-5, atol=2e-6)
+
+
+@needs_gpu
+def test_compile_admits_and_runs_exact_ptx_end_to_end(monkeypatch, no_reader):
+    """lm.compile with a cached candidate: admitted through its PTX and run from it on the GPU."""
+    def square(x):
+        return x * x
+
+    x = lm.tensor([2.0, -3.0, 0.5])
+    first = lm.compile(square, model="test/model", effort="high")
+    first(x)
+    directory = Path(first.last.dir)
+    (directory / "candidate.cu").write_text(square_cu(3))
+    loaded = []
+    load = gpu.load_ptx
+    monkeypatch.setattr(gpu, "load_ptx", lambda cp, text: loaded.append(text) or load(cp, text))
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    compiled = lm.compile(square, model="test/model", effort="high")
+    np.testing.assert_allclose(compiled(x).numpy(), [4, 9, 0.25], rtol=1e-6)
+    assert compiled.status == "verified", compiled.last.detail
+    assert "PTX-proven" in compiled.last.detail
+    ptx = (directory / "candidate.ptx").read_text()
+    manifest = json.loads((directory / "ptx_manifest.json").read_text())
+    assert loaded == [ptx] and manifest["ptx_sha256"] == hashlib.sha256(ptx.encode()).hexdigest()
+    assert "ptx: proved" in (directory / "report.txt").read_text()
+
+
+@needs_gpu
+def test_compile_refuses_a_wrong_candidate_without_the_reader(monkeypatch, no_reader):
+    def square(x):
+        return x * x
+
+    x = lm.tensor([2.0, -3.0])
+    first = lm.compile(square, model="test/model", effort="high")
+    first(x)
+    directory = Path(first.last.dir)
+    (directory / "candidate.cu").write_text(square_cu(2).replace("x[i] * x[i]", "x[i] + x[i]"))
+    monkeypatch.setenv("LEMMA_DEVICE", "gpu")
+    with pytest.raises(verify.Rejected, match="candidate not proven: PTX"):
+        lm.compile(square, model="test/model", effort="high")(x)
+    assert not (directory / "candidate.ptx").exists()
+
+
+def test_the_agent_check_proves_the_ptx(no_reader):
+    inputs = _inputs(SCALE_SPEC)
+    expected = core.run(SCALE_SPEC, inputs)
+    assert agent_workspace.check_source(SCALE_SPEC, (inputs, expected), SCALE).startswith("PASS. PTX proved")
+    with pytest.raises(ValueError, match="candidate not proven: PTX"):
+        agent_workspace.check_source(SCALE_SPEC, (inputs, expected), WRONG["wrong constant"][0])
+
+
+def test_only_a_verdict_proved_in_this_process_reaches_the_gpu(monkeypatch, no_reader):
+    pv = ptx_admit.verify_cuda(SCALE_SPEC, SCALE)
+    assert ptx_admit.gpu_arguments(pv)["ptx_sha256"] == pv.ptx_sha256
+    forged = ptx_admit.PtxVerdict(**{**pv.__dict__, "ptx": pv.ptx + "\n", "ptx_sha256": ptx_admit.sha256(pv.ptx + "\n")})
+    with pytest.raises(ValueError, match="not proved in this process"):
+        ptx_admit.gpu_arguments(forged)
+    with pytest.raises(ValueError, match="not admitted"):
+        ptx_admit.gpu_arguments(ptx_admit.verify_cuda(SCALE_SPEC, WRONG["wrong constant"][0]))
+    monkeypatch.setattr(ptx_admit, "_PROVED", {})
+    with pytest.raises(ValueError, match="not proved in this process"):
+        ptx_admit.gpu_arguments(pv)
+
+
+def test_the_prover_patch_is_scoped_to_the_ptx_gate(monkeypatch, no_reader):
+    """The prototype's untrusted proof-search tweak is in place only while PTX is proved:
+    default-mode proofs in the same process keep the stock search."""
+    import sys
+    from lemma import autoprove
+    stock = autoprove._Prover.peel
+    seen = []
+    real = ptx_admit._verify
+    monkeypatch.setattr(ptx_admit, "_verify", lambda *a: seen.append(autoprove._Prover.peel) or real(*a))
+    assert ptx_admit.verify_cuda(MATVEC_SPEC, MATVEC).ok
+    assert seen == [sys.modules["prover_patch"].peel_all]
+    assert autoprove._Prover.peel is stock is sys.modules["prover_patch"]._peel

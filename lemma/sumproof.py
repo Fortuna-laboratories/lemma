@@ -1,7 +1,7 @@
 """Instantiate checked reduction identities on unfolded, alpha-aligned IR."""
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import replace
 
 from . import core, normal, prove
@@ -119,11 +119,117 @@ def proof(left: core.Expr, right: core.Expr, emitter: prove._Emitter) -> str | N
 def unrolled(left, right, axes, prover):
     """Prove a small fixed sum equal to its explicitly added terms."""
     for s, other, reverse in ((left, right, False), (right, left, True)):
-        if isinstance(s, core.Sum) and isinstance(other, core.Add):
-            term = _unrolled_sum(s, other, axes, prover)
+        if isinstance(s, (core.Sum, core.Add)) and isinstance(other, core.Add):
+            term = _unrolled_among(s, other, axes, prover)
+            if term is None and isinstance(s, core.Sum):
+                term = _unrolled_sum(s, other, axes, prover)
             if term is not None:
                 return prover.sym(s, other, term) if reverse else term
     return None
+
+
+def _unrolled_among(x, other, axes, prover):
+    """`x` is a sum over a literal number of terms N, or that sum added to other terms; `other`
+    is the same terms written out at the literal positions 0 .. N - 1, in any order and
+    grouping: a kernel whose loops nvcc unrolled, a sum over 128 hidden units written as
+    eight unrolled blocks of 16 next to the bias. Each literal is its value (`lit_`), so
+    the sum at the numeral N computes to its terms at numerals, and those are the terms at
+    the program's literals one by one; then the two sides are the same terms in another
+    order (`Lem.sum_permutation`). Every prefix and step is a local definition, so the
+    proof grows with N, not with N squared. Return the proof of {x == other}, or None."""
+    sums = [t for t in normal._summands(x)
+            if isinstance(t, core.Sum) and isinstance(t.size, int) and 2 <= t.size <= prove.LITERALS]
+    if len(sums) != 1:
+        return None
+    s = sums[0]
+    n = s.size
+    source = [t for t in normal._summands(x) if t is not s and t != core.ZERO]
+    if s.init != core.ZERO:
+        source.append(s.init)
+    target = [t for t in normal._summands(other) if t != core.ZERO]
+    # fail fast: the written-out side has one term for each position and each other term
+    if len(target) != len(source) + n:
+        return None
+    if any(f"lit_{i}" not in prover.known for i in range(1, n + 1)):
+        return None
+    depth = int(s.var[1:]) if s.var[:1] == "j" and s.var[1:].isdigit() else None
+    hole = "UNROLLED_INDEX"
+
+    def at(index):
+        """The term at `index`, its own binders named as the other side names them."""
+        term = core.subst(s.body, {s.var: index})
+        return term if depth is None else normal._rename(term, depth)
+
+    terms = [at(core.IConst(i)) for i in range(n)]
+    if Counter(terms + source) != Counter(target):
+        return None
+    em, render = prover.emitter, prover.render
+    template = render(at(core.IVar(hole)))
+    body, init = render(s.body), render(s.init)
+    fun = f"~(+{s.var} => {body})"
+    # the sum at the numeral n computes to num_n; num_k is prefix p_k with its terms at
+    # numerals, step e_k proves {num_k == p_k}
+    lines = [f"+uo_p0 = {init}", "+uo_n0 = uo_p0"]
+    previous = None
+    for i in range(n):
+        raw, opaque = template.replace(hole, f"{i}n"), render(terms[i])
+        lines.append(f"+uo_p{i + 1} = add(uo_p{i}, {opaque})")
+        lines.append(f"+uo_n{i + 1} = add(uo_n{i}, {raw})")
+        prefix = None if previous is None else (
+            f"Equal.cong(R, R, u => add(u, {raw}), uo_n{i}, uo_p{i}, {previous})")
+        element = None
+        if raw != opaque:
+            if template.replace(hole, em.i(core.IConst(i))) != opaque:
+                return None
+            lit = f"Equal.sym(Nat, {em.i(core.IConst(i))}, {i}n, lit_{i})"
+            element = (f"Equal.cong(Nat, R, h => add(uo_p{i}, {template.replace(hole, 'h')}), "
+                       f"{i}n, {em.i(core.IConst(i))}, {lit})")
+        if prefix is None and element is None:
+            step = None
+        elif prefix is None:
+            step = element
+        elif element is None:
+            step = prefix
+        else:
+            step = (f"Equal.trans(R, uo_n{i + 1}, add(uo_p{i}, {raw}), uo_p{i + 1}, {prefix}, {element})")
+        if step is not None:
+            lines.append(f"+uo_e{i + 1} = {step}")
+            previous = f"uo_e{i + 1}"
+    whole = f"P.sum(~R, ~add, ~({init}), {fun}, {n}n)"
+    size = (f"Equal.cong(Nat, R, uo_m => P.sum(~R, ~add, ~({init}), {fun}, uo_m), "
+            f"{em.i(core.IConst(n))}, {n}n, lit_{n})")
+    # {s == p_n}: to the numeral n, by computation to num_n, then term by term
+    unrolled_s = size if previous is None else f"Equal.trans(R, {render(s)}, {whole}, uo_p{n}, {size}, {previous})"
+    # the side with the sum written out, in its own grouping
+    plain = s.init
+    for t in terms:
+        plain = core.Add(plain, t)
+
+    def replaced(e):
+        if e is s:
+            return plain
+        if isinstance(e, core.Add):
+            return core.Add(replaced(e.a), replaced(e.b))
+        return e
+
+    def context(e):
+        """`e` as Bend text with the sum `s` as the hole u."""
+        if e is s:
+            return "u"
+        if isinstance(e, core.Add):
+            return f"add({context(e.a)}, {context(e.b)})"
+        return render(e)
+
+    expanded = replaced(x)
+    lift = unrolled_s if x is s else (
+        f"Equal.cong(R, R, u => {context(x)}, {render(s)}, uo_p{n}, {unrolled_s})")
+    order = _sum_permutation(expanded, other, render)
+    if order is None:
+        return None
+    lines.append(f"+uo_lift = {lift}")
+    lines.append(f"+uo_order = {order}")
+    lines.append(f"Equal.trans(R, {render(x)}, {render(expanded)}, {render(other)}, uo_lift, uo_order)")
+    return prover.named(x, other, axes, "\n  ".join(lines))
 
 
 def _unrolled_sum(s, other, axes, prover):

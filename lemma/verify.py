@@ -358,12 +358,18 @@ class Verdict:
         self.launches = 0
         self.certificate = None      # the proof to cache beside the candidate, if any
         self.claim = None
+        self.ptx = None              # LEMMA_PTX_VERIFY=1: the proved PTX artifact (`ptx_admit.PtxVerdict`)
 
 
 def prove_text(spec, d, src, lines) -> Verdict:
     """The gate: read `src` back into equations and ask Bend to derive that they equal
     `spec`. The artifacts a reader wants (candidate.lm, LAWS.bend, PROOF.skeleton.bend,
-    CLAIM.bend) are written to `d` when given, and a PROOF.bend there is replayed."""
+    CLAIM.bend) are written to `d` when given, and a PROOF.bend there is replayed.
+
+    With LEMMA_PTX_VERIFY=1 the text is not read back at all: NVRTC compiles it and its PTX
+    is proved instead (`_prove_ptx`). There is no fallback to the reader."""
+    if os.environ.get("LEMMA_PTX_VERIFY") == "1":
+        return _prove_ptx(spec, d, src, lines)
     v = Verdict()
     plan = None
     try:
@@ -442,6 +448,37 @@ def prove_text(spec, d, src, lines) -> Verdict:
     return v
 
 
+def _prove_ptx(spec, d, src, lines) -> Verdict:
+    """The gate under LEMMA_PTX_VERIFY=1: NVRTC compiles `src` once and Bend derives a claim
+    for every store of the PTX it emits (`ptx_admit`). Admitted, the cache entry `d` records
+    candidate.ptx, ptx_manifest.json and CLAIM.bend; refused, it records none of them."""
+    from . import ptx_admit
+    v = Verdict()
+    pv = ptx_admit.verify_cuda(spec, src)
+    v.ptx = pv
+    where = f" (sha256 {pv.ptx_sha256[:16]}, {pv.arch})" if pv.ptx_sha256 else ""
+    lines.append(f"ptx: {pv.stage}{where}: {pv.reason}" + (" [cached in this process]" if pv.cached else ""))
+    if not pv.ok:
+        if d:
+            ptx_admit.forget(d)
+        v.stage = "front-end" if pv.stage in ("compile", "parse", "lower", "bind") else "prove"
+        prefix = "candidate rejected by the front-end" if v.stage == "front-end" else "candidate not proven"
+        v.detail = f"{prefix}: PTX {pv.stage}: {pv.reason}"
+        v.rejection = (f"The CUDA was compiled by NVRTC ({' '.join(pv.nvrtc_options)}) and its PTX was checked "
+                       f"instead of the CUDA text. It stopped at the {pv.stage} stage:\n{pv.reason}")
+        return v
+    # The proof is about the spec's own equations: the program that runs off the GPU is the spec.
+    v.cand, v.plan, v.launches = spec, pv.plan, len(pv.plan.launches)
+    if d:
+        try:
+            ptx_admit.save(d, pv, spec.text(), src)
+            _write(os.path.join(d, "CLAIM.bend"), pv.claim)
+        except OSError as e:
+            lines.append(f"  could not record the proved PTX: {e}")
+    v.ok, v.stage, v.detail, v.claim = True, "proved", pv.reason, pv.claim
+    return v
+
+
 def _candidate(kernel, d, src, device, lines) -> str | None:
     v = prove_text(kernel.ir, d, src, lines)
     if not v.ok:
@@ -451,6 +488,10 @@ def _candidate(kernel, d, src, device, lines) -> str | None:
         return
     kernel.candidate = v.cand
     where = "gpu" if device != "cpu" and gpu.available() else "cpu"
+    if v.ptx is not None:
+        _install(kernel, v.cand, where, lines, f"PTX-proven candidate, {v.launches} kernels", source=src,
+                 plan=v.plan, ptx=v.ptx)
+        return v.certificate
     _install(kernel, v.cand, where, lines, f"proven candidate, {v.launches} kernels", source=src, plan=v.plan)
     return v.certificate
 
@@ -521,14 +562,20 @@ def _inlined(p, name, given, depth=6):
     return core.Def(d.name, d.vars, d.shape, expand(d.body, {}, depth))
 
 
-def _install(kernel, prog, where, lines, what, *, source, plan=None) -> None:
+def _install(kernel, prog, where, lines, what, *, source, plan=None, ptx=None) -> None:
     """Install the proved candidate `prog`. On the GPU it runs as `source`, the exact
     text the LLM wrote, that was lifted and proved: Lemma has no CUDA of its own to run
     instead. The proof covers the run only as far as the front-end reads that text the
-    way NVRTC compiles it. `plan` holds the launches a candidate chose for itself."""
+    way NVRTC compiles it. `plan` holds the launches a candidate chose for itself.
+
+    With `ptx` (LEMMA_PTX_VERIFY=1) the GPU loads that proved PTX, checked against its
+    digest, and nothing is compiled from `source` again."""
     try:
         if where == "gpu":
             launches = {} if plan is None else {"plan": plan}
+            if ptx is not None:
+                from . import ptx_admit
+                launches = ptx_admit.gpu_arguments(ptx)
             run = gpu.GpuProgram(source, prog, **launches)
             # A tensor's array is never written after it is made: the same array is the same value.
             run.immutable_inputs = True

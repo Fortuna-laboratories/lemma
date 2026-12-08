@@ -376,6 +376,36 @@ def from_iexpr(e, R: Ranges) -> Poly:
 
 
 def canonical(expr, R: Ranges):
-    """Every index expression and sum bound of a Lemma expression in this module's normal form."""
+    """Every index expression and sum bound of a Lemma expression in this module's normal form.
+
+    A reduction's own variable is ranged over [0, size - 1] in its body (size an upper
+    bound of the size under R where it is an index expression), so `j // 28` and `j % 28`
+    of a sum's j have a normal form. Sound: the body is only ever read at those j; when
+    the size may be 0 the body is never read and any range will do. The variable shadows
+    an outer one of the same name inside the body only, as Lemma's scoping does."""
     from lemma import core
-    return core.map_index(expr, lambda x: to_iexpr(from_iexpr(x, R)))
+
+    def idx(x, R):
+        return to_iexpr(from_iexpr(x, R))
+
+    def walk(e, R):
+        if isinstance(e, core.Reduction):
+            if isinstance(e.size, int):
+                size, hi = e.size, e.size - 1
+            else:
+                p = from_iexpr(e.size, R)
+                size, hi = core.literal(to_iexpr(p)), R.of(p)[1] - 1
+            body = walk(e.body, R.narrowed({e.var: (0, max(hi, 0))}))
+            return type(e)(e.var, size, body, walk(e.init, R))
+        if isinstance(e, (core.Add, core.Mul)):
+            return type(e)(walk(e.a, R), walk(e.b, R))
+        if isinstance(e, core.Neg):
+            return core.Neg(walk(e.a, R))
+        if isinstance(e, core.Fn):
+            return core.Fn(e.name, walk(e.a, R))
+        if isinstance(e, core.Select):
+            return core.Select(idx(e.i, R), idx(e.j, R), walk(e.a, R), walk(e.b, R))
+        if isinstance(e, core.Scan):
+            return core.Scan(walk(e.base, R), walk(e.step, R))
+        return core.map_index(e, lambda x: idx(x, R))     # leaves: Const, Read, Rand, Prev
+    return walk(expr, R)

@@ -118,6 +118,10 @@ class _Normalizer:
                 z, pz = self.decided(y)
                 return (y, p) if pz is None else (z, self.trans(x, y, z, p, pz))
             y, p = self.ring(x, y, p, axes)
+            if isinstance(y, core.Add):
+                z, pz = self.collect(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
             if isinstance(y, core.Add) and self.unshifted:
                 z, pz = self.rotations(y, axes)
                 if pz is None:
@@ -231,7 +235,8 @@ class _Normalizer:
         known = {n for n, _ in self.prover.laws.declarations}
         for base, template, members in _runs(terms):
             b = len(members)
-            if any(f"lit_{j}" not in known for j in range(1, b + 1)):
+            # `lit_` reaches past SMALL for `sumproof.unrolled` only: this proof grows with b squared
+            if b > prove.SMALL or any(f"lit_{j}" not in known for j in range(1, b + 1)):
                 continue
             new, p = self._gathered(y, terms, base, template, members, axes)
             if p is not None:
@@ -369,6 +374,54 @@ class _Normalizer:
                         return self._fold(x, a, b, rest, name, self.products[name], axes)
         return x, None
 
+    def collect(self, y, axes):
+        """`y` is a sum in normal form. Two of its terms that are one term u scaled by the
+        constants a and b (a term with no constant factor is u * 1) whose sum is a constant c
+        of the programs (`ca_`, stated by `prove` in exact arithmetic) are the one term u * c:
+        x + x, which nvcc writes for x * 2.0f, is x * 2. Only ever collects, so each step
+        leaves one term fewer. Return the new form and its proof, or (y, None)."""
+        if not hasattr(self, "sums"):
+            known = {n for n, _ in self.prover.laws.declarations}
+            self.sums = {(a, b): (name, c) for name, a, b, c in prove.constant_sums(self.em) if name in known}
+        if not self.sums:
+            return y, None
+        terms = _summands(y)
+        split = [_scaled(t) for t in terms]
+        for i in range(len(terms)):
+            for j in range(i + 1, len(terms)):
+                (ka, u), (kb, v) = split[i], split[j]
+                if u != v:
+                    continue
+                for a, b in ((ka, kb), (kb, ka)):
+                    if (a, b) in self.sums:
+                        name, c = self.sums[a, b]
+                        rest = [t for k, t in enumerate(terms) if k not in (i, j)]
+                        return self._collected(y, u, a, b, c, name, rest, axes)
+        return y, None
+
+    def _collected(self, y, u, a, b, c, name, rest, axes):
+        rd = self.render
+        pair = core.Add(core.Mul(u, a), core.Mul(u, b))
+        grouped = core.Add(pair, _chain(rest)) if rest else pair
+        p = None
+        if grouped != y:
+            steps = algebra.proof(y, grouped, rd)
+            if steps is None:
+                return y, None
+            p = self.prover.named(y, grouped, axes, steps)
+        joined, scaled = core.Mul(u, core.Add(a, b)), core.Mul(u, c)
+        # u a + u b = u (a + b) (`distrib`) = u c (`ca_`)
+        undo = f"Equal.sym(R, {rd(joined)}, {rd(pair)}, distrib({rd(u)}, {rd(a)}, {rd(b)}))"
+        fold = f"Equal.cong(R, R, w => mul({rd(u)}, w), {rd(core.Add(a, b))}, {rd(c)}, {name})"
+        step = f"Equal.trans(R, {rd(pair)}, {rd(joined)}, {rd(scaled)}, {undo}, {fold})"
+        after = scaled
+        if rest:
+            after = core.Add(scaled, _chain(rest))
+            step = f"Equal.cong(R, R, w => add(w, {rd(_chain(rest))}), {rd(pair)}, {rd(scaled)}, {step})"
+        p = self.trans(y, grouped, after, p, step)
+        z, pz = self.norm(after, axes)
+        return z, self.trans(y, after, z, p, pz)
+
     def reciprocal(self, r, axes):
         """`r` is 1 / c for a constant c. Where the programs also hold the constant k = 1 / c
         (x / 2 against x * 0.5), it is k: from c * (1 / c) = 1 and c * k = 1 (both `cm_`),
@@ -447,7 +500,8 @@ class _Normalizer:
         em, known, render = self.em, self.prover.known, self.render
         terms = _summands(y)
         n = len(terms)
-        if n < 2 or f"lit_{n}" not in known or n not in em.sid or not {f"lo_{n}", f"mm_{n}", f"mp_{n}"} <= known:
+        if (n < 2 or n > prove.SMALL or f"lit_{n}" not in known or n not in em.sid
+                or not {f"lo_{n}", f"mm_{n}", f"mp_{n}"} <= known):
             return y, None
         for v, (bound, below) in list(self.prover.facts.items()):
             if bound != IConst(n):
@@ -556,29 +610,25 @@ class _Normalizer:
         if any(t.size != b or t.var != var for t in terms) or f"lit_{b}" not in known:
             return y, None
         mark = IVar("%block")
-        template, offsets = None, []
-        for t in terms:
+        template, offsets, first = None, [], None
+        # Every other term against the first, by position: two equal terms (s + s, which nvcc
+        # writes for s * 2) read no different block, so they are not a partition into blocks.
+        for t in terms[1:]:
             pairs = []
             tpl = _block_template(terms[0].body, t.body, mark, pairs, var)
-            if t is terms[0]:
-                continue
-            if tpl is None or len({a for a, _ in pairs}) > 1 or len({c for _, c in pairs}) > 1:
+            if tpl is None or not pairs or len({a for a, _ in pairs}) > 1 or len({c for _, c in pairs}) > 1:
                 return y, None
             if template is None:
-                template = tpl
+                template, first = tpl, pairs[0][0]
             elif tpl != template:
                 return y, None
-            offsets.append(pairs[0][1] if pairs else None)
-        if template is None:
-            return y, None
-        first = []
-        _block_template(terms[0].body, terms[1].body, mark, first, var)
-        holes = [first[0][0]] + offsets
+            offsets.append(pairs[0][1])
+        holes = [first] + offsets
         found = [_block_offset(h, var) for h in holes]
         if None in found or sorted(found) != [k * b for k in range(m)]:
             return y, None
         total = m * b
-        if total not in em.sid or f"lit_{total}" not in known:
+        if total > prove.SMALL or total not in em.sid or f"lit_{total}" not in known:
             return y, None
         blk = "blk"
 
@@ -669,7 +719,7 @@ class _Normalizer:
         while isinstance(x, IBin) and x.op == "+" and isinstance(x.b, IConst):
             consts.append(x.b.value)
             x = x.a
-        if x != IVar(v) or not consts or any(f"lit_{c}" not in known for c in consts):
+        if x != IVar(v) or not consts or any(c > prove.SMALL or f"lit_{c}" not in known for c in consts):
             return s, None
         consts.reverse()
         # rewrite each size to its literal, then reassociate: v + c1 + c2 = v + (c1 + c2)
@@ -1817,6 +1867,17 @@ def _is_exp(x) -> bool:
 
 def _has_exp(x) -> bool:
     return any(_is_exp(f) for f in _factors(x))
+
+
+def _scaled(t):
+    """(k, u) where the term `t` is u * k, k a constant atom (`prove.constant_value`): its
+    first constant factor, or 1 where it has none."""
+    factors = _factors(t)
+    for k, f in enumerate(factors):
+        if prove.constant_value(f) is not None:
+            rest = factors[:k] + factors[k + 1:]
+            return f, (_product(rest) if rest else core.ONE)
+    return core.ONE, t
 
 
 def _factors(x) -> list:

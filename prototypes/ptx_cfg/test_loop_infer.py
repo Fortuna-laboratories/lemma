@@ -8,7 +8,12 @@ The loop driver's paths: a loop only the threads below a guard reach (and no CTA
 in or after it), a loop no thread reaches, loops one after another, and integer trees over
 few points (constants, short counters) evaluated exactly. Shared-memory phase invariants
 are expressions over `vc.ELEM`: a function that answers by the syntax of the element
-expression is refused."""
+expression is refused.
+
+Wave 3: scratch buffers read and written by launches with loops (every read over every
+(trip, thread) box, every writer a (trip, thread) pair); a reduction's own variable ranged
+over its size wherever vc substitutes into it; shared memory a barrier-free loop leaves
+(`Loop.stored`); loops inside loops (two levels)."""
 import dataclasses
 import os
 import unittest
@@ -656,9 +661,8 @@ def ranged_canonical(e, R):
 
 class DigitIndexedLoops(unittest.TestCase):
     """The row sum with x read as an image, x[b, j // 28, j % 28]: the proposer fits the
-    digits, but vc.verify cannot yet put j // 28 of the sum's own variable in normal form
-    (ints.canonical gives it no range), so the proposal is withheld with that reason
-    rather than handed to vc.verify to fail on."""
+    digits, and vc.verify puts j // 28 of the sum's own variable in normal form (a
+    reduction's variable ranged over its size, in `ints.canonical` and `vc._subst_expr`)."""
 
     def image_rowsum(self):
         b = IVar("b")
@@ -667,9 +671,11 @@ class DigitIndexedLoops(unittest.TestCase):
         k, _, launch = rowsum()
         return k, spec, launch
 
-    def test_withheld_until_ints_canonical_ranges_a_reduction_variable(self):
-        with self.assertRaisesRegex(infer_loops.NoProposal, "ints.canonical gives no range"):
-            proposed(*self.image_rowsum())
+    def test_proposed_and_checked_now_that_a_reduction_variable_is_ranged(self):
+        # no KeyError on j0: vc forms every VC; Bend does not derive the digit sum's step yet
+        k, spec, launch = self.image_rowsum()
+        (lp,) = proposed(k, spec, launch)
+        self.assertRegex(check(k, spec, launch, [lp]), r"^(proved|bend: )")
 
     def test_proposed_once_it_does(self):
         import ints
@@ -678,6 +684,344 @@ class DigitIndexedLoops(unittest.TestCase):
         (acc,) = lp.floats.values()
         self.assertEqual(lp.trips, 49)
         self.assertEqual(acc.body.idx[1:], (IBin("//", IVar(acc.var), IConst(28)), IBin("%", IVar(acc.var), IConst(28))))
+
+
+# --- wave 3: scratch buffers with loops, reduction variables, shared memory a loop leaves,
+# --- loops inside loops ---------------------------------------------------------------------
+
+def cuda(source, spec):
+    """Each launch of a CUDA source (its `// lemma: launch` lines), compiled by NVRTC and
+    bound as the parity harness binds it: (kernel, spec, launch, scratch shapes)."""
+    import cupy
+    import run_parity as parity
+    from lemma import clang
+    options = ["--std=c++14", "--gpu-architecture=compute_120",
+               "-I" + str(Path(cupy.cuda.get_cuda_path()) / "include")]
+    decls = dict(parity.SIGNATURE.findall(clang.strip_comments(source)))
+    text, symbols = parity.compile_ptx(source, decls, options)
+    kernels = ptx.read_module(text)
+    launches = parity.bind(source, kernels, symbols, decls, spec)
+    return [(kernels[l.entry], spec, dict(grid=(l.grid,), block=(l.block,), names=l.args), l.scratch)
+            for l in launches]
+
+
+def fixtures():
+    import sys
+    sys.path.insert(0, str(HERE.parents[1] / "tests"))
+    import test_kernels
+    return test_kernels
+
+
+def measured(source, spec):
+    """(stages passed, claims, first refusal) of a source through the parity harness."""
+    import cupy
+    import run_parity as parity
+    from parity_cases import Case
+    options = ["--std=c++14", "--gpu-architecture=compute_120",
+               "-I" + str(Path(cupy.cuda.get_cuda_path()) / "include")]
+    r = parity.measure(Case("wave3", source, "Inline tests", lambda: spec, True), options, 60)
+    return r.passed, r.claims, r.reason
+
+
+class ScratchWithLoops(unittest.TestCase):
+    """A scratch buffer read inside a loop, or written by a launch with loops: every read is
+    checked over every (trip, thread) box, every writer is a (trip, thread) pair."""
+
+    def test_sized_reads_its_scratch_buffer_in_a_loop(self):
+        # turn's loop (one trip after a straight-line head of four at n = 5) adds
+        # part[j] + part[n + j], each the value halves stored
+        k = fixtures()
+        self.assertEqual(measured(k.SIZED, k.sized_spec(5)), (4, 3, ""))
+
+    def sized_with(self, change):
+        """SIZED through `verify_launches`, its one-trip remainder loop's proposal changed."""
+        k = fixtures()
+        spec = k.sized_spec(5)
+        launches = cuda(k.SIZED, spec)
+        real = vc._proposed_loops
+
+        def lying(*a, **kw):
+            return [change(lp) if lp.trips == 1 else lp for lp in real(*a, **kw)]
+        with unittest.mock.patch.object(vc, "_proposed_loops", lying):
+            try:
+                reps = vc.verify_launches(spec, [(kk, l["grid"], l["block"], l["names"]) for kk, _, l, _ in launches],
+                                          timeout=120, scratch=launches[0][3])
+            except Unknown as exc:
+                return f"vc: {exc}"
+        bad = [n for rep in reps for n, r, _, _ in rep.result if not (r.ok and r.claim)]
+        return "proved" if not bad else f"bend: {bad}"
+
+    def test_a_one_trip_loop_whose_way_out_is_read_on_its_own(self):
+        self.assertEqual(self.sized_with(lambda lp: lp), "proved")
+
+    def test_a_lie_about_the_way_out_of_a_one_trip_loop_is_refused(self):
+        # true at m = 0 (entry), wrong at m = 1 (what follows the loop reads)
+        def ints(lp):
+            r = next(r for r in lp.ints if not r.startswith("%rd"))
+            return dataclasses.replace(lp, ints={**lp.ints, r: lp.ints[r] + const(3) * var(lp.var)})
+
+        def floats(lp):
+            (r, acc), = lp.floats.items()
+            return dataclasses.replace(lp, floats={r: dataclasses.replace(acc, size=IBin("+", acc.size, IVar(lp.var)))})
+        self.assertRegex(self.sized_with(ints), r"vc: .*exit: ")
+        self.assertRegex(self.sized_with(floats), r"bend: .*'exit_")
+
+    def test_a_read_of_an_unwritten_element_in_a_loop_is_refused(self):
+        # halves runs one block: part[n + j] is never written
+        k = fixtures()
+        src = k.SIZED.replace("launch halves grid 2 block n", "launch halves grid 1 block n")
+        passed, _, reason = measured(src, k.sized_spec(5))
+        self.assertEqual(passed, 3)
+        self.assertIn("scratch buffer part", reason)
+
+    def test_the_parts_writer_proves_what_it_stores(self):
+        # PARTS launch 1: loops storing shared memory, then the scratch buffer `part`
+        k = fixtures()
+        (k1, spec, launch, scratch), _ = cuda(k.PARTS, k.product_spec())
+        stage = vc.stage_spec(spec, [], [i.name for i in spec.inputs])
+        loops = vc._proposed_loops(k1, stage, launch["grid"], launch["block"], launch["names"], {}, scratch)
+        self.assertTrue(any(lp.stored for lp in loops))
+        rep = vc.verify(k1, stage, loops=loops, timeout=120, scratch_out=scratch, **launch)
+        self.assertEqual(set(rep.scratch), {"part"})
+        self.assertTrue(rep.result and all(r.ok and r.claim for _, r, _, _ in rep.result))
+
+    def writer(self, element, trips=2):
+        """`_collect_scratch` over a store of `element` at every (trip, thread) of 2 trips of
+        4 threads, into an 8-element scratch buffer."""
+        from ints import Ranges
+        from symbolic import F
+        R = Ranges({"tx": (0, 3), "m": (0, trips - 1)})
+        path = infer_loops.symbolic.Path("h", "h", {}, [], [("global", "s", element, F(Read("x", (IVar("tx"),))))])
+        taken = [(path, [{"tx": (0, 3), "m": (0, trips - 1)}])]
+        return vc._collect_scratch(taken, {"s": (8,)}, {"s": (8,)}, [("tx", 4), ("m", trips)], R, "w"), R
+
+    def test_a_writer_is_a_trip_and_a_thread(self):
+        out, _ = self.writer(var("m") * const(4) + var("tx"))
+        self.assertEqual(out["s"].vars, ("tx", "m"))
+
+    def test_two_trips_storing_one_element_are_refused(self):
+        with self.assertRaisesRegex(Unknown, "more than one thread|at most once"):
+            self.writer(var("tx"))
+
+    def test_a_read_over_every_trip_is_checked_against_the_writers(self):
+        # the reader reads 4 m + tx over m in 0..1: written by 2 trips, not by 1
+        from symbolic import Path
+        for trips, ok in ((2, True), (1, False)):
+            with self.subTest(trips=trips):
+                out, R = self.writer(var("m") * const(4) + var("tx"), trips)
+                Rr = R.narrowed({"m": (0, 1)})
+                f = var("m") * const(4) + var("tx")
+                try:
+                    _, site, sigma = out["s"].at(f, Rr)
+                except Unknown:
+                    self.assertFalse(ok)
+                    continue
+                reader = Path("h", "h", {}, [], [], gathers=[("s", f, site, sigma)])
+                rep = vc.Report()
+                if ok:
+                    vc._check_scratch_reads([(reader, [{"tx": (0, 3), "m": (0, 1)}])], out, [("tx", 4)], Rr, rep)
+                else:
+                    with self.assertRaisesRegex(Unknown, "not of an element exactly one thread"):
+                        vc._check_scratch_reads([(reader, [{"tx": (0, 3), "m": (0, 1)}])], out, [("tx", 4)], Rr, rep)
+
+
+class ReductionVariables(unittest.TestCase):
+    """`vc._subst_expr` ranges a reduction's own variable over its size in its body, so a
+    digit of it (j // 28) has a normal form, and renames the binder apart from what it
+    substitutes in."""
+
+    IMAGE = Sum("j", 784, Read("x", (IVar("b"), IBin("//", J, IConst(28)), IBin("%", J, IConst(28)))))
+
+    def test_a_digit_of_a_reduction_variable(self):
+        from ints import Ranges
+        out = vc._subst_expr(self.IMAGE, {"b": var("bx") + const(1)}, Ranges({"bx": (0, 6), "b": (0, 7)}))
+        self.assertEqual(out.var, "j")
+        self.assertEqual(out.body.idx[1:], (IBin("//", J, IConst(28)), IBin("%", J, IConst(28))))
+        self.assertEqual(vc._index_vars(out), {"bx"})
+
+    def test_the_binder_is_renamed_apart_from_what_is_substituted(self):
+        from ints import Ranges
+        out = vc._subst_expr(self.IMAGE, {"b": var("j")}, Ranges({"j": (0, 7), "b": (0, 7)}))
+        self.assertNotEqual(out.var, "j")
+        self.assertEqual(out.body.idx[0], J)                      # the free j, not the binder
+        self.assertEqual(vc._index_vars(out), {"j"})
+
+    def test_a_scratch_value_with_a_digit_sum_is_carried(self):
+        # a writer's value that is itself such a sum, read through the solved writer
+        from ints import Ranges
+        R = Ranges({"tx": (0, 7)})
+        site = vc._Site(var("tx"), Sum("j", 784, Read("x", (IVar("tx"), IBin("//", J, IConst(28)), IBin("%", J, IConst(28))))),
+                        [{"tx": (0, 7)}], (("tx", 8),))
+        s = vc._Scratch("s", 8, [site], (("tx", 8),), R, "w")
+        value, _, _ = s.at(var("tx"), Ranges({"tx": (0, 7)}))
+        self.assertEqual(value.body.idx[1:], (IBin("//", J, IConst(28)), IBin("%", J, IConst(28))))
+
+
+STORE_LOOP = """// lemma: launch f grid 2 block 4
+__global__ void f(float* y, const float* x) {
+    __shared__ float s[8];
+    for (int e = threadIdx.x; e < 8; e += 4) s[e] = x[blockIdx.x * 8 + e];
+    __syncthreads();
+    y[blockIdx.x * 4 + threadIdx.x] = s[threadIdx.x] + s[threadIdx.x + 4];
+}
+"""
+
+
+def store_loop_spec():
+    b, t = IVar("b"), IVar("t")
+    return Program([Input("x", (2, 8))], [Def("y", ("b", "t"), (2, 4), core.Add(
+        Read("x", (b, t)), Read("x", (b, IBin("+", t, IConst(4))))))], ["y"])
+
+
+class SharedMemoryALoopLeaves(unittest.TestCase):
+    """`Loop.stored`: a loop without a barrier stores a shared array across (trip, thread),
+    and the threads read it after the barrier that follows. Its contents are an expression
+    over `vc.ELEM` and the block; vc checks every store against them, one (trip, thread)
+    writer per element, and every later read through them."""
+
+    def kernel(self, source=STORE_LOOP):
+        ((k, spec, launch, _),) = cuda(source, store_loop_spec())
+        return k, spec, launch
+
+    def test_proved(self):
+        self.assertEqual(measured(STORE_LOOP, store_loop_spec()), (4, 2, ""))
+
+    def test_the_proposal(self):
+        (lp,) = proposed(*self.kernel())
+        (buf, contents), = lp.stored.items()
+        self.assertEqual(lp.shared, {})
+        self.assertEqual(vc._index_vars(contents), {vc.ELEM, "bx"})
+
+    def honest(self):
+        k, spec, launch = self.kernel()
+        (lp,) = proposed(k, spec, launch)
+        return k, spec, launch, lp
+
+    def test_a_missing_barrier_is_refused(self):
+        # what the loop leaves is readable only after a barrier: a load in its own phase is not
+        k, spec, launch, lp = self.honest()
+        k2, spec2, launch2 = self.kernel(STORE_LOOP.replace("    __syncthreads();\n", ""))
+        self.assertRegex(check(k2, spec2, launch2, [lp]), r"vc: a load of .* in phase 0, for which no invariant")
+
+    def test_duplicate_writers_are_refused(self):
+        # thread pairs store one element (s[e / 2]): no contents solve for it, so the kernel's
+        # own proposal is given the correct kernel's contents; no (trip, thread) numbering
+        # stores the array once
+        k, spec, launch, lp = self.honest()
+        k2, spec2, launch2 = self.kernel(STORE_LOOP.replace("s[e] = x", "s[e / 2] = x"))
+        with unittest.mock.patch.object(infer_loops, "_stored_contents", lambda *a, **kw: dict(lp.stored)):
+            (own,) = proposed(k2, spec2, launch2)
+        self.assertRegex(check(k2, spec2, launch2, [own]), r"vc: .*what the loop at .* leaves: .*one to one")
+
+    def test_a_trip_count_that_depends_on_the_thread_is_refused(self):
+        # e < 7: threads 0..2 store two elements, thread 3 one (s[7] is never written)
+        k, spec, launch, lp = self.honest()
+        k2, spec2, launch2 = self.kernel(STORE_LOOP.replace("e < 8", "e < 7"))
+        self.assertRegex(check(k2, spec2, launch2, [lp]), r"vc: .*a thread-dependent trip count")
+
+    def test_contents_that_are_not_what_is_stored_are_refused(self):
+        # the tile transposed: x[b, (ELEM + 4) % 8], not x[b, ELEM]
+        k, spec, launch, lp = self.honest()
+        (buf, contents), = lp.stored.items()
+        shifted = core.subst(contents, {vc.ELEM: IBin("%", IBin("+", IVar(vc.ELEM), IConst(4)), IConst(8))})
+        self.assertRegex(check(k, spec, launch, [dataclasses.replace(lp, stored={buf: shifted})]), r"^(vc|bend): ")
+
+    def test_contents_that_name_a_thread_or_the_trip_are_refused(self):
+        k, spec, launch, lp = self.honest()
+        (buf, contents), = lp.stored.items()
+        for v in ("tx", lp.var):
+            with self.subTest(v=v):
+                lie = core.subst(contents, {vc.ELEM: IBin("+", IVar(vc.ELEM), IBin("*", IConst(0), IVar(v)))})
+                lie = core.Add(lie, Sum("q", 1, core.Mul(core.Const(0.0), Read("x", (IVar("bx"), IVar(v))))))
+                self.assertRegex(check(k, spec, launch, [dataclasses.replace(lp, stored={buf: lie})]),
+                                 rf"vc: the phase 0 invariant of {buf} names .*{v}")
+
+    def test_contents_for_a_loop_with_a_barrier_are_refused(self):
+        k, spec, launch = mm()
+        (lp,) = proposed(k, spec, launch)
+        lie = dataclasses.replace(lp, stored={"_ZZ2mmE1a": Read("A", (IConst(0), IVar(vc.ELEM)))})
+        self.assertRegex(check(k, spec, launch, [lie]), r"vc: .*has a barrier or phase invariants")
+
+    def test_contents_of_an_array_the_loop_does_not_store_are_refused(self):
+        k, spec, launch, lp = self.honest()
+        (buf, contents), = lp.stored.items()
+        self.assertRegex(check(k, spec, launch, [dataclasses.replace(lp, stored={buf: contents, "y": contents})]),
+                         r"vc: .*not a shared array")
+
+
+class NestedLoops(unittest.TestCase):
+    """A loop inside another: its entry, step, way out and stores checked at every trip of
+    the outer loop (the outer trip variable in scope), its trip a writer coordinate of the
+    outer loop's phase invariants. The tiled products with a tile of registers."""
+
+    def kernel(self, name="REGISTERS", edit=None):
+        k = fixtures()
+        src = getattr(k, name)
+        if edit:
+            assert edit[0] in src, edit[0]
+            src = src.replace(*edit)
+        ((kern, spec, launch, _),) = cuda(src, k.product_spec())
+        return kern, spec, launch
+
+    def test_registers_and_padded_prove(self):
+        k = fixtures()
+        for name in ("REGISTERS", "PADDED"):
+            with self.subTest(name=name):
+                self.assertEqual(measured(getattr(k, name), k.product_spec()), (4, 14, ""))
+
+    def test_the_proposal(self):
+        loops = proposed(*self.kernel())
+        outer = next(lp for lp in loops if lp.shared)
+        inner = [lp for lp in loops if lp is not outer]
+        self.assertEqual((outer.trips, sorted(outer.shared)), (3, [1]))
+        self.assertEqual(sorted(lp.trips for lp in inner), [4, 4])
+        self.assertTrue(all(lp.var.startswith(outer.var + "_") for lp in inner))
+
+    def lie(self, change):
+        k, spec, launch = self.kernel()
+        loops = proposed(k, spec, launch)
+        outer = next(lp for lp in loops if lp.shared)
+        inner = [lp for lp in loops if lp is not outer]
+        return check(k, spec, launch, [outer, change(inner[0], outer), inner[1]])
+
+    def test_a_wrong_inner_trip_count_is_refused(self):
+        for d in (-1, 1):
+            with self.subTest(d=d):
+                self.assertRegex(self.lie(lambda lp, o: dataclasses.replace(lp, trips=lp.trips + d)), r"^vc: ")
+
+    def test_a_wrong_inner_invariant_is_refused(self):
+        def bump(lp, o):
+            r = next(iter(lp.ints))
+            return dataclasses.replace(lp, ints={**lp.ints, r: lp.ints[r] + const(4)})
+        self.assertRegex(self.lie(bump), r"vc: entry: .* at \$L__BB")
+
+    def test_an_inner_invariant_that_ignores_the_outer_trip_is_refused(self):
+        # the inner loop's registers at outer trip 0, claimed for every outer trip
+        def frozen(lp, o):
+            return dataclasses.replace(lp, ints={r: ints_at(p, o.var) for r, p in lp.ints.items()})
+        self.assertRegex(self.lie(frozen), r"vc: entry: ")
+
+    def test_the_inner_and_outer_variables_clash(self):
+        self.assertRegex(self.lie(lambda lp, o: dataclasses.replace(lp, var=o.var)),
+                         r"vc: the loop at .* names its trip .*already a variable")
+
+    def test_a_missing_barrier_in_the_outer_loop_is_refused(self):
+        # the loads of the tiles in the phase their inner loops store them in
+        k, spec, launch = self.kernel()
+        loops = proposed(k, spec, launch)
+        k2, spec2, launch2 = self.kernel(edit=("        __syncthreads();\n        for (int q", "        for (int q"))
+        self.assertRegex(check(k2, spec2, launch2, loops), r"vc: a load of .*zs in phase 0, for which no invariant")
+
+
+def ints_at(p, v):
+    """p with v at 0 (an index polynomial that forgets the outer trip)."""
+    from ints import Poly
+    out = const(0)
+    for mono, c in p.terms:
+        if any(a.kind == "var" and a.name == v for a in mono):
+            continue
+        out = out + Poly.of({mono: c})
+    return out
 
 
 if __name__ == "__main__":
