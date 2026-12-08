@@ -226,7 +226,7 @@ class Terms:
         return I(self._fit(r, ty, w), w)
 
     def setp_flags(self, cmp, ty, a, b, flags):
-        raise Unknown(f"setp.{cmp}.{'.'.join(flags)}.{ty}: a flushed comparison has no real reading")
+        raise Unknown(f"setp.{cmp}.{'.'.join(flags)}.{ty}: a flushed float comparison has no real reading")
 
     def setp(self, cmp, ty, a, b):
         if ty in sem.FLOATS:
@@ -304,15 +304,6 @@ class Terms:
             if tuple(mods) not in ((), ("rn",)):
                 raise Unknown(f"cvt.{'.'.join((*mods, to, frm))}")
             return self.as_float(a, frm)
-        if to in sem.FLOATS and frm not in sem.FLOATS and tuple(mods) == ("rn",):
-            # an integer constant the float format holds exactly: that real number
-            c = a.p.const() if isinstance(a, I) else None
-            exact = {"f32": 1 << 24, "f64": 1 << 53, "f16": 1 << 11, "bf16": 1 << 8}[to]
-            if c is not None:
-                c = self._fit(a.p, frm, sem.WIDTH[frm]).const()
-                if abs(c) <= exact:
-                    return F(Const(float(c)))
-            raise Unknown(f"cvt.rn.{to}.{frm} of an integer that is not a constant {to} holds exactly")
         if to in sem.FLOATS or frm in sem.FLOATS:
             raise Unknown(f"cvt.{to}.{frm}")
         if not isinstance(a, I):

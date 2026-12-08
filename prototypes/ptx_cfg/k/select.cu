@@ -25,3 +25,21 @@ extern "C" __global__ void normalise(float* ret, const float* w, const float* to
     if (good) x = sqrtf(w[i]) / denom;
     ret[i] = x;
 }
+
+// the other relations, each choosing between two loaded values
+extern "C" __global__ void select_lt(float* ret, const float* x, const float* y, const float* a, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ret[i] = x[i] < y[i] ? a[i] : b[i];
+}
+extern "C" __global__ void select_ge(float* ret, const float* x, const float* y, const float* a, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ret[i] = x[i] >= y[i] ? a[i] : b[i];
+}
+extern "C" __global__ void select_eq(float* ret, const float* x, const float* y, const float* a, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ret[i] = x[i] == y[i] ? a[i] : b[i];
+}
+extern "C" __global__ void select_ne(float* ret, const float* x, const float* y, const float* a, const float* b) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ret[i] = x[i] != y[i] ? a[i] : b[i];
+}

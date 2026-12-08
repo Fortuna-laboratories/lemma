@@ -136,6 +136,12 @@ SELECT_CASES = [
     ("select_gt", "x > y ? a : b", bc.select_spec, {}, True),
     ("fire", "(s - 1 > 0) ? 1 : 0", bc.fire_spec, {}, True),
     ("normalise", "t > 0 ? sqrt(w) / max(t, FLT_MIN) : u  (a diamond)", bc.normalise_spec, {}, True),
+    ("select_lt", "x < y ? a : b", bc.relation_spec, {"rel": "lt"}, True),
+    ("select_eq", "x == y ? a : b", bc.relation_spec, {"rel": "eq"}, True),
+    # right specs that Lemma's proof writer cannot show equal: it does not derive b = 1 - (1 - b)
+    # (BACKUP_REPORT.md, false negative 4). Expected refused until the prover improves.
+    ("select_ge", "x >= y ? a : b  (prover false negative)", bc.relation_spec, {"rel": "ge"}, False),
+    ("select_ne", "x != y ? a : b  (prover false negative)", bc.relation_spec, {"rel": "ne"}, False),
     ("select_gt", "WRONG spec: arms swapped", bc.select_spec, {"flip": True}, False),
     ("select_gt", "WRONG spec: >= for >", bc.select_spec, {"ge": True}, False),
     ("fire", "WRONG spec: threshold 0.5", bc.fire_spec, {"threshold": 0.5}, False),

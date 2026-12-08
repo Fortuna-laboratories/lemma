@@ -64,7 +64,19 @@ def normalise_spec(swap=False, tiny=FLT_MIN):
                    [Def("ret", ("i",), (N,), body)], ["ret"])
 
 
+def relation_spec(rel, flip=False):
+    """ret[i] = rel(x[i], y[i]) ? a[i] : b[i] for rel in lt, ge, eq, ne, its mask written from
+    `>` alone: x < y is y > x, x >= y is not y > x, x == y is neither x > y nor y > x."""
+    x, y, a, b = (at(n, i) for n in "xyab")
+    no = lambda c: Add(ONE, Neg(c))
+    eq = Mul(no(gt(x, y)), no(gt(y, x)))
+    c = {"lt": gt(y, x), "ge": no(gt(y, x)), "eq": eq, "ne": no(eq)}[rel]
+    body = where(c, b, a) if flip else where(c, a, b)
+    return Program([Input(n, (N,)) for n in "xyab"], [Def("ret", ("i",), (N,), body)], ["ret"])
+
+
 NAMES = {
+    **{f"select_{rel}": ("ret", "x", "y", "a", "b") for rel in ("lt", "ge", "eq", "ne")},
     "select_gt": ("ret", "x", "y", "a", "b"),
     "fire": ("ret", "s"),
     "normalise": ("ret", "w", "tot", "uniform"),

@@ -212,7 +212,9 @@ class RealReadingTest(unittest.TestCase):
     def test_exact_reciprocals_and_constant_integers(self):
         self.assertEqual(self.dom.fop("rcp", [F(Const(4.0))], ("rn",)).e, Const(0.25))
         self.assertEqual(self.dom.fop("rcp", [F(Const(3.0))], ("rn",)).e, Fn("recip", Const(3.0)))
-        self.assertEqual(self.dom.cvt("f32", "u32", I(ints.const(100), 32), ("rn",)).e, Const(100.0))
+        with self.assertRaises(ints.Unknown):                               # integer to real: fragment.Lane only
+            self.dom.cvt("f32", "u32", I(ints.const(100), 32), ("rn",))
+        self.assertEqual(fragment.Lane().cvt("f32", "u32", I(ints.const(100), 32), ("rn",)).e, Const(100.0))
         self.assertEqual(self.dom.fop("max", [F(Const(2.0)), F(Const(1.0))]).e, Const(2.0))
 
 
@@ -247,9 +249,16 @@ $L__BB0_2:
 
 class DiamondTest(unittest.TestCase):
     def test_float_conditions_never_reach_path_conditions(self):
-        k = ptx.read(SELECT, "normalise")
-        rep = vc.verify(k, bc.normalise_spec(), grid=(2,), block=(4,), names=bc.names(k), loops=[])
-        self.assertTrue(all(r.ok and r.claim for _, r, _, _ in rep.result))
+        for name in ("normalise", "select_gt", "select_eq"):
+            k = ptx.read(SELECT, name)
+            R = ints.Ranges({"tx": (0, 3), "bx": (0, 1), **{"@" + n: (1 << 32, 1 << 44) for n in bc.NAMES[name]}})
+            ids = {"%ctaid.x": I(ints.var("bx"), 32), "%ntid.x": I(ints.const(4), 32), "%tid.x": I(ints.var("tx"), 32)}
+            params = {p: I(ints.var("@" + n), 64) for (p, _), n in zip(k.params, bc.NAMES[name])}
+            shapes = {n: (8,) if n not in ("tot", "uniform") else (1,) for n in bc.NAMES[name]}
+            paths = symbolic.explore(k, k.entry, {}, set(),
+                                     lambda: symbolic._Mem(k, ids, params, shapes, R, symbolic.Terms(R)))
+            self.assertEqual(len(paths), 1, name)                # the diamond joined: one path to ret
+            self.assertTrue(all(isinstance(p, P) for path in paths for p, _ in path.conds))
 
     def test_an_arm_with_a_store_refuses(self):
         k = ptx.read(DIAMOND_ARM_STORES)
@@ -257,13 +266,16 @@ class DiamondTest(unittest.TestCase):
         with self.assertRaisesRegex(ints.Unknown, "side with an effect"):
             vc.verify(k, spec, grid=(1,), block=(4,), names={"d_param_0": "ret", "d_param_1": "x"}, loops=[])
 
-    def test_a_join_with_two_entries_refuses(self):
-        text = DIAMOND_ARM_STORES.replace("\tst.global.b32 \t[%rd7], %r2;\n$L__BB0_2:",
-                                          "\tadd.f32 \t%r3, %r2, %r2;\n$L__BB0_3:\n\tadd.f32 \t%r3, %r3, %r2;\n"
-                                          "\t@%p1 bra \t$L__BB0_3;\n$L__BB0_2:")
+    def test_a_side_with_a_second_entry_refuses(self):
+        # the fall-through side is also the target of an integer branch earlier on: it is
+        # not the diamond's own block, so its registers cannot be joined as a selection
+        text = DIAMOND_ARM_STORES.replace(
+            "\tmov.b32 \t%r3, 0f00000000;\n",
+            "\tmov.b32 \t%r3, 0f00000000;\n\tsetp.eq.s32 \t%p0, %r1, 99;\n\t@%p0 bra \t$L__BB0_9;\n").replace(
+            "\tst.global.b32 \t[%rd7], %r2;\n$L__BB0_2:", "$L__BB0_9:\n\tadd.f32 \t%r3, %r2, %r2;\n$L__BB0_2:")
         k = ptx.read(text)
         spec = bc.Program([bc.Input("x", (4,))], [bc.Def("ret", ("i",), (4,), bc.at("x", bc.i))], ["ret"])
-        with self.assertRaises(ints.Unknown):
+        with self.assertRaisesRegex(ints.Unknown, "is not one block into"):
             vc.verify(k, spec, grid=(1,), block=(4,), names={"d_param_0": "ret", "d_param_1": "x"}, loops=[])
 
 

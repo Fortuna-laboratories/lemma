@@ -1,6 +1,6 @@
 # Scacchi's binned backup kernel in PTX: first slice
 
-**Verdict.** All three instantiations of `backup_kernel` now parse, and every instruction lowers to the canonical micro-op layer: 3,018 of 3,018 non-jump sites for K = 9. Float comparisons, `selp` and short float-guarded diamonds now have a reading over the reals. With it, three small kernels built from the backup's patterns prove end to end through `vc.verify` and Bend. Inside the real `backup_kernel<9>` PTX, one fragment is proved: the stage-2 normalisation, `w[v] = tot > 0 ? wv[v] / max(tot, FLT_MIN) : 1 / max(nv, 1)`, for all 32 lanes, from stated entry registers. **The whole kernel is not proved.** It is refused at its launch ABI, and every later stage has a named blocker (see the roadmap).
+**Verdict.** All three instantiations of `backup_kernel` now parse, and every instruction lowers to the canonical micro-op layer: 3,018 of 3,018 non-jump sites for K = 9. Float comparisons, `selp` and short float-guarded diamonds now have a reading over the reals. With it, small kernels built from the backup's patterns prove end to end through `vc.verify` and Bend: `>` (`selp` and a two-sided diamond), `<`, `==`, a spike `x > 0 ? 1 : 0`, and a one-sided diamond. `>=` and `!=` read correctly but are refused by a false negative of Lemma's proof writer (it cannot derive `b = 1 − (1 − b)`). Inside the real `backup_kernel<9>` PTX, one fragment is proved: the stage-2 normalisation, `w[v] = tot > 0 ? wv[v] / max(tot, FLT_MIN) : 1 / max(nv, 1)`, for all 32 lanes, from stated entry registers. **The whole kernel is not proved.** It is refused at its launch ABI, and every later stage has a named blocker (see the roadmap).
 
 **Correction to the premise.** The kernel has zero atomics, as stated. It is not free of warp shuffles. Each entry has **45 `shfl.sync`** (25 butterfly, 15 down, 5 index), **6 `vote.sync.ballot`** and **15 `bar.warp.sync`**:
 
@@ -22,7 +22,7 @@ The result is still deterministic (nothing depends on scheduling), but a proof n
   - K = 0 (the generic entry): 64 registers, 24 B spill.
   - No CTA barriers anywhere.
 
-The small kernels `k/select.cu` → `k/select.ptx` (SHA-256 `b7ae0a5f…450f`) use the same nvcc and flags, without the XLA include paths.
+The small kernels `k/select.cu` → `k/select.ptx` (SHA-256 `02e86dd0…d418`) use the same nvcc and flags, without the XLA include paths.
 
 ```bash
 cd /home/sacco/github/lemma-ptx-backup/prototypes/ptx_cfg
@@ -69,7 +69,7 @@ py=/home/sacco/github/lemma/.venv/bin/python
 
 Every entry has `.maxntid 256` and seven pointer parameters. It also has two by-value aggregates, `Dims` (24 B) and `Offsets` (80 B), read with `ld.param.b32 [param+k]`. Each warp carves its region from the dynamic `extern __shared__` buffer at `smem + wid * warp_floats`.
 
-Of the 87 `selp` sites in K = 9, 60 have the shape `selp.b32 R, 1, 0, p`: an integer 0/1 made from a predicate. Stage 3 sums those into a rank, and stage 5 into the count `cnt`. The rest choose a float.
+Of the 87 `selp` sites in K = 9, 64 are `selp.b32` and 23 `selp.f32`. 60 of the `selp.b32` have the shape `selp.b32 R, 1, 0, p`, an integer 0/1 made from a predicate; 4 are `selp.b32 R, R, R, R`. 45 of the 64 `selp.b32` take a predicate defined directly by a float `setp`. In the source, 0/1 integers from float comparisons are summed into stage 3's rank and stage 5's count `cnt`; the sites were not attributed one by one.
 
 ### Opcodes (K = 9 / K = 65 / K = any)
 
@@ -141,12 +141,13 @@ Further accepted forms:
 
 **Concrete runner (`Bits`).** It now computes `popc` and float → integer conversion: rounding in the given mode, clamping to the destination range, and NaN → 0.
 
-**Bit-exact word domain (`bounded.Words`).** It refuses four things explicitly instead of recording them under a wrong law name:
+**Bit-exact word domain (`bounded.Words`).** It refuses three things explicitly instead of recording them under a wrong law name:
 
 - `popc`, which has no word law;
 - float → integer `cvt`, which would have been recorded without its rounding mode;
-- `setp.*.f64`;
 - `selp` on an undecided predicate.
+
+`setp.*.f64` is refused too, by the inherited `Bits.setp` ("f64 comparison in the concrete runner").
 
 The last one fixes a latent bug: `Bits.select` would have returned the first operand for a symbolic byte predicate, because a `Term` is truthy. `CollectiveGraph` only ever reached `selp` with decided predicates, so no earlier result changes.
 
@@ -154,7 +155,7 @@ The last one fixes a latent bug: `Bits.select` would have returned the first ope
 
 - **Float comparisons are 0/1 reals built from `step(x) = [x > 0]` alone (`FP`).** `a > b` is `step(a - b)`, `a < b` is `step(b - a)`, `a ≥ b` is `1 - step(b - a)` and `a ≤ b` is `1 - step(a - b)`. `a == b` is `(1 - step(a - b))(1 - step(b - a))`, and `a != b` is one minus that.
   - Unordered forms (`leu`, …) read as the ordered ones, because no real is NaN.
-  - Flush-to-zero comparisons still refuse. A flushed subnormal flips the outcome rather than perturbing a value. The pin in `test_uop.py` is unchanged.
+  - Flush-to-zero comparisons still refuse ("a flushed float comparison has no real reading", which the parity harness still files under "Float predicates"). A flushed subnormal flips the outcome rather than perturbing a value. The pin in `test_uop.py` is unchanged.
   - Predicate `not`, `and`, `or` and `xor` are arithmetic on the indicators.
 - **`selp` on a float predicate is the real `b + ind·(a − b)`.**
   - `x > 0 ? 1 : 0` is exactly `step(x)`, which is how lif's spec writes the spike.
@@ -167,11 +168,10 @@ The last one fixes a latent bug: `Bits.select` would have returned the first ope
   - Both sides run on copies of the registers. A register that differs at the join becomes the real selection. One that only one side defines, or that cannot be joined, is unavailable afterwards.
   - Float predicates never enter `path.conds`, which `vc` evaluates over thread grids. Any other shape of float-guarded branch refuses.
   - A branch on a register that holds no comparison now raises `Unknown` rather than an `AttributeError`. A constant predicate (`mov.pred %p, 0`) is decided.
-- **An integer constant becomes a real (`cvt.rn.f32.u32` of `nv`) only if the format holds it exactly:** |n| ≤ 2²⁴ for f32. A computed integer still refuses.
-  - The pin in `test_uop.py` moved from "constant 3 refuses" to "a variable integer, a constant above 2²⁴ and `cvt.rz` refuse; constant 3 is 3.0".
+- **Integer to real stays refused in `Terms`**, as `test_uop.py` pins (unchanged from `6e62b28`).
 - **Exact reciprocals and constant maxima are folded into Lemma's normal form.** `rcp`/`div` by a constant whose reciprocal is exactly a number (a power of two) becomes that constant, as `core.normalize_def` folds it. The maximum of two constants becomes the constant.
 
-**Fragment executor (`fragment.py`, new).** It runs a stretch of a real kernel for one lane. Integers are concrete bit patterns computed by `Bits`, and every integer branch is decided. Floats are reals. Float branches go through `symbolic.diamond`. Shared memory is a map of concrete byte addresses, and loading an address the hypotheses do not define refuses. Global memory, parameters, collectives and CTA barriers before the stop also refuse.
+**Fragment executor (`fragment.py`, new).** It runs a stretch of a real kernel for one lane. Integers are concrete bit patterns computed by `Bits`, and every integer branch is decided. A concrete integer becomes a real (`cvt.rn.f32.u32` of `nv`) only if the format holds it exactly (|n| ≤ 2²⁴ for f32); this lives in `fragment.Lane`, not in `Terms`. Floats are reals. Float branches go through `symbolic.diamond`. Shared memory is a map of concrete byte addresses, and loading an address the hypotheses do not define refuses. Global memory, parameters, collectives and CTA barriers before the stop also refuse.
 
 ## What parses, lowers and proves
 
@@ -183,10 +183,12 @@ The last one fixes a latent bug: `Bits.select` would have returned the first ope
 | `k/select.cu` `select_gt` (`x > y ? a : b`, nvcc emits a two-sided diamond) | `a float comparison` | **PROVED**, 0.9 s |
 | `k/select.cu` `fire` (`(s - 1 > 0) ? 1 : 0`, `setp` + `selp`) | `a float comparison` | **PROVED**, 0.6 s |
 | `k/select.cu` `normalise` (`t > 0 ? sqrt(w) / max(t, FLT_MIN) : u`, one-sided diamond) | `a float comparison` | **PROVED**, 0.7 s |
+| `k/select.cu` `select_lt`, `select_eq` (`setp.geu` / `setp.neu` + diamond) | `a float comparison` | **PROVED** |
+| `k/select.cu` `select_ge`, `select_ne` (`setp.ltu` / `setp.eq` + diamond) | `a float comparison` | Refused: correct reading, prover false negative 4 |
 | `backup_kernel<9>` stage-2 fragment, nv = 5 / 100 (A = 128) | (unreadable) | **PROVED** (fragment claim), 5 / 100 distinct Bend claims, 0.8 s / 14.4 s |
 | lif (`examples/.lemma/lif-2f31af185510`, parity harness) | default and fast: `a float comparison` | default: `cycle at $L__BB0_6 without a cutpoint invariant`; fast: `setp.gt.ftz.f32: a flushed comparison has no real reading` |
 
-The three `select.cu` kernels run on 2 blocks of 4 threads, one Bend claim per store. Each spec is written as the mask `c·a + (1 − c)·b`, a different spelling from the reader's `b + c·(a − b)`, so Bend has to show the two equal.
+The "Before" column was measured by running the same cases on a `git archive 6e62b28` copy. The `select.cu` kernels run on 2 blocks of 4 threads, one Bend claim per store. Each spec is written as the mask `c·a + (1 − c)·b`, a different spelling from the reader's `b + c·(a − b)`, so Bend has to show the two equal.
 
 **lif advances one stage.** Its comparison now reads, as `step(s + (−1))`, which is exactly its spec. Its next blocker is the runtime-`n` recurrence loop, 16× unrolled. It needs a cutpoint invariant, which the parity harness does not supply. The fast-math build emits `setp.gt.ftz.f32`, which stays refused by choice. Reading it as the plain comparison would be consistent with how `.ftz` arithmetic is already read. **That decision is Francesco's.**
 
@@ -220,7 +222,7 @@ The three `select.cu` kernels run on 2 blocks of 4 threads, one Bend claim per s
 
 **Spec mutations, refused by Bend.**
 
-- `select_gt`: arms swapped; `≥` for `>`. The two differ only at `x == y`, and Bend still refuses.
+- `select_gt`: arms swapped; `≥` for `>`. The `≥` spec has the double-complement shape of false negative 4, so its refusal alone does not show that Bend tells `≥` from `>`; the PTX mutation `setp.leu → setp.ltu` below, checked against the correct spec, does.
 - `fire`: threshold 0.5.
 - `normalise`: arms swapped; `max(t, 0)` for `max(t, FLT_MIN)`.
 - Fragment: arms swapped; `max(tot, 0)`; `wv[2]` stored where `wv[3]` belongs.
@@ -258,6 +260,10 @@ The three `select.cu` kernels run on 2 blocks of 4 threads, one Bend claim per s
 2. **Recip of a power of two.** A claim containing `recip(2.0)` that core's normalizer has not folded crashes `prove.check` with `KeyError: 0.5` in `prove.py:252`: the constant table is built before the reciprocal is folded. The reader and the backup spec now emit the folded constant, as `core.normalize_def` does.
 3. **Several claims in one program.** Several closed claims with equal bodies (`S.wv[v]` and `S.w[vlist[v]]`) in one `vc._flat` program make Bend reject the proof of the first. One program per claim, which is what `vc.verify` does, proves them. The fragment driver also proves each distinct (stored, spec) pair once.
 
+4. **Double complement.** The proof writer does not derive `b = 1 − (1 − b)`, nor `s·b = (1 − (1 − s))·b`. A mask spec of `x >= y` or `x != y` (`c = 1 − step(…)`, then `(1 − c)·b`) has exactly that shape, so `select_ge` and `select_ne` are refused although the PTX side is the right real (printed got/want agree as polynomials). `test_backup.py` pins both as expected refusals so an improvement to the prover shows up.
+
+`PARITY_REPORT.md` was not re-measured. Float comparisons and `selp` now get further across the corpus, so its first-blocker tables are stale; `run_parity.py --update-report` (about 15 min) refreshes them.
+
 ## Regression
 
 All twelve PTX scripts and the two new ones ran one at a time from this worktree on 2026-12-08. Times are wall-clock seconds including process start; every exit code is 0.
@@ -279,7 +285,7 @@ All twelve PTX scripts and the two new ones ran one at a time from this worktree
 | `test_backup.py` (new) | 41.5 | 24 tests |
 | `run_backup.py` (new) | 8.1 | 3 kernels + fragment proved, 7 wrong specs refused |
 
-After the run, a last hardening landed: `not.pred` of a constant predicate is decided, and of a non-predicate refuses cleanly instead of raising `AttributeError`. `test_uop.py`, `test_backup.py`, `run_rowsum.py`, `run_all.py` and `run_backup.py` were re-run on the final tree and pass (0.1 / 40.9 / 1.6 / 16.7 / 7.7 s).
+A follow-up then removed the integer-to-real branch from `Terms` (restoring the `test_uop.py` pin), added the `<`, `>=`, `==`, `!=` kernels and tightened two diamond tests. On that final tree `test_uop.py`, `test_backup.py` (24 tests), `run_backup.py`, `run_rowsum.py`, `run_all.py`, `run_mm.py` and `test_parity.py` were re-run and pass (0.1 / 44.9 / 11.8 / 1.6 / 16.2 / 7.9 / 26.8 s). Before that, a hardening landed: `not.pred` of a constant predicate is decided, and of a non-predicate refuses cleanly instead of raising `AttributeError`. `test_uop.py`, `test_backup.py`, `run_rowsum.py`, `run_all.py` and `run_backup.py` were re-run on the final tree and pass (0.1 / 40.9 / 1.6 / 16.7 / 7.7 s).
 
 ## Roadmap
 
