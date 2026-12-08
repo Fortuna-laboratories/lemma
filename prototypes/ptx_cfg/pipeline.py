@@ -209,6 +209,17 @@ class Dom(Bits):
         return self.wrap(v, w)
 
     def _wrap(self, x, w):
+        """The w-bit result of a ring operation: the unsigned pattern when the exact value
+        stays in one wrap interval over the box, else the exact value as a representative
+        modulo 2**w (only ring operations and low-bit masks may use it; `_canon` pins it)."""
+        x = low(x)
+        if isinstance(x, int):
+            return self.wrap(x, w)
+        lo, hi = x.bounds(self.box)
+        b = lo >> w
+        return low(x - (b << w)) if hi >> w == b else x
+
+    def _canon(self, x, w):
         x = low(x)
         if isinstance(x, int):
             return self.wrap(x, w)
@@ -218,17 +229,18 @@ class Dom(Bits):
         return low(x - (b << w))
 
     def _num(self, x, ty):
+        """The integer a register holds, read as ty: the representative shifted by a multiple
+        of 2**w into [0, 2**w) (unsigned) or [-2**(w-1), 2**(w-1)) (signed), one shift for the
+        whole box, or a refusal when the value depends on a wrap."""
         if isinstance(x, int):
             return self.num(x, ty)
         require(isinstance(x, Lin), f"operand {x!r} of a {ty} integer op")
         w = WIDTH[ty]
-        if ty not in SIGNED:
-            return x
+        bias = 1 << (w - 1) if ty in SIGNED else 0
         lo, hi = x.bounds(self.box)
-        if hi < 1 << (w - 1):
-            return x
-        require(lo >= 1 << (w - 1), f"symbolic sign of {x} at {w} bits")
-        return x - (1 << w)
+        b = (lo + bias) >> w
+        require((hi + bias) >> w == b, f"symbolic value may wrap at {w} bits: {x}")
+        return low(x - (b << w))
 
     def iop(self, name, ty, args, mods=()):
         require(not mods, "integer modifiers")
@@ -237,7 +249,10 @@ class Dom(Bits):
         w = WIDTH[ty]
         if any(isinstance(a, Ptr) for a in args):
             return self._ptr(name, ty, args)
-        n = [self._num(a, ty) for a in args]
+        require(all(isinstance(a, (int, Lin)) for a in args), f"operands of {name}.{ty}")
+        # ring operations agree modulo 2**w on any representative
+        # (constants centred in the signed range: the smallest congruent coefficient)
+        n = [lift(a) if isinstance(a, Lin) else self.signed(self.wrap(a, w), w) for a in args]
         if name == "add":
             return self._wrap(lift(n[0]) + n[1], w)
         if name == "sub":
@@ -247,17 +262,19 @@ class Dom(Bits):
         if name == "not":
             return self._wrap(-lift(n[0]) - 1, w)
         if name == "mul":
-            a, b = n
+            a, b = (low(v) for v in n)
             require(isinstance(a, int) or isinstance(b, int), "product of two symbolic integers")
             x, k = (b, a) if isinstance(a, int) else (a, b)
             return self._wrap(lift(x).scale(k), w)
         if name == "shl":
             require(isinstance(n[1], int), "symbolic shift amount")
             return self._wrap(lift(n[0]).scale(1 << min(n[1], w)), w)
-        x, k = n[0], (n[1] if len(n) > 1 else None)
+        x, k = (low(v) for v in n) if len(n) > 1 else (low(n[0]), None)
         if name in ("and", "or", "xor") and isinstance(x, int):
             x, k = k, x
         require(isinstance(k, int), f"{name} of two symbolic integers")
+        if name not in ("and", "or", "xor"):
+            x = self._num(x, ty)          # shifts, division, min/max need the exact value
         x = lift(x)
         p = min(pow2_dividing(x), w)
         lowbits = x.const % (1 << p)      # bits below p do not depend on any variable
@@ -272,18 +289,30 @@ class Dom(Bits):
         elif name in ("or", "xor") and self.wrap(k, w) < 1 << p and in_range:
             new = lowbits | k if name == "or" else lowbits ^ k
             return low(x - lowbits + new)
-        elif name == "shr" and k <= p and in_range or (name == "shr" and k <= p and ty in SIGNED):
-            return low(mk({v: c >> k for v, c in x.terms}, x.const >> k))
-        elif name in ("div", "rem") and k > 0 and lo >= 0 and all(c % k == 0 for _, c in x.terms):
-            if name == "div":
-                return low(mk({v: c // k for v, c in x.terms}, x.const // k))
-            return x.const % k
+        elif name == "shr" and 0 <= k < w and (in_range or ty in SIGNED):
+            # logical shift of an in-range pattern, or arithmetic shift of a signed value: floor
+            return self._floordiv(x, 1 << k)
+        elif name in ("div", "rem") and k > 0 and lo >= 0:
+            # non-negative dividend: truncation is floor
+            quot = self._floordiv(x, k)
+            return quot if name == "div" else low(x - lift(quot).scale(k))
         elif name == "min" or name == "max":
             d = (x - k).bounds(self.box)
             if d[0] >= 0 or d[1] <= 0:
                 pick = (d[1] <= 0) == (name == "min")
                 return self._wrap(x if pick else k, w)
         raise Refused(f"{name}.{ty} of the symbolic integer {x}")
+
+    def _floordiv(self, x, d):
+        """floor(x / d) for an exact affine x: with each coefficient c = h d + l (0 <= l < d),
+        floor(x / d) = sum h v + floor((sum l v + const) / d), affine when that last floor is
+        one number over the whole box (as for nvcc's magic-multiply division)."""
+        x = lift(x)
+        h = {v: c // d for v, c in x.terms}
+        rest = mk({v: c % d for v, c in x.terms}, x.const)
+        lo, hi = bounds(rest, self.box)
+        require(lo // d == hi // d, f"floor division by {d} of {x} is not affine over the box")
+        return low(mk(h, lo // d))
 
     def mulhi(self, ty, a, b):
         """mul.hi.u32/s32 with one constant operand: exact when the carry into the high
@@ -963,6 +992,7 @@ class Report:
     stages: int
     k_tiles: int
     trips: int
+    body_runs: int = 0                              # loop-body executions the proof took
     python: list = field(default_factory=list)     # Python-checked facts
     claims: list = field(default_factory=list)     # (name, derived, trivial, reason)
     seconds: float = 0.0
@@ -987,7 +1017,8 @@ def _gate(job):
     return name, bool(res.ok and res.claim is not None), res.reason[:300]
 
 
-def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, workers=None, bend=True):
+def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, workers=None, bend=True,
+           tamper=None):
     """Prove the pipelined kernel equal to `spec` for `k_tiles` K-tiles of 16.
 
     params: PTX parameter -> int or a buffer name (pointer). names: buffer -> spec tensor."""
@@ -1019,12 +1050,14 @@ def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, 
     # 1. prologue: entry to the loop head (k = 0)
     m0, th = fresh(dict(cta_box))
     require(m0.run(th, kernel.entry, False) == "head", "the K loop is never entered")
+    require(not m0.mem.stores, "a global store before the K loop")
     entry = snapshot(th, m0.mem, live)
     # 2. proposer (untrusted): concrete trips k = 1 .. 3S - 1, fitted per residue
     samples = {0: entry}
     k, T = 0, None
     while k < 3 * S - 1:
         res = m0.run(th, head, True)
+        rep.body_runs += 1
         k += 1
         if res == "ret":
             T = k
@@ -1032,6 +1065,8 @@ def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, 
         samples[k] = snapshot(th, m0.mem, live)
     require(T is None, f"the loop ran {T} trips; the proposer needs at least {3 * S} (K-tiles >= {4 * S - 1})")
     tmpl = {r: fit_state(samples[r + S], samples[r + 2 * S], 1, 2) for r in range(S)}
+    if tamper is not None:          # tests: a lying proposal must be refused by the checks below
+        tamper(tmpl)
     # trip count: the loop runs while the predicate holds; the exit run finds it exactly
     T = k_tiles - S + 1
     require(T >= 3 * S, f"K-tiles {k_tiles}: at least {4 * S - 1} for an {S}-stage pipeline")
@@ -1051,6 +1086,8 @@ def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, 
         floats = set()
         load_state(m, instantiate(tmpl[r], Lin.var("q")), th, floats)
         require(m.run(th, head, True) == "head", f"residue {r}: the trip left the loop")
+        rep.body_runs += 1
+        require(not m.mem.stores, f"residue {r}: a global store inside the K loop")
         nxt = (r + 1) % S
         after = snapshot(th, m.mem, live)
         check_state(after, instantiate(tmpl[nxt], Lin.var("q") + (1 if nxt == 0 else 0)), f"step r={r}")
@@ -1065,6 +1102,7 @@ def verify(kernel, spec, *, stages, k_tiles, block, grid, params, sizes, names, 
     floats = set()
     load_state(m, instantiate(tmpl[r_last], q_last), th, floats)
     require(m.run(th, head, True) == "ret", "the last trip did not leave the loop")
+    rep.body_runs += 1
     m.mem.shared.finish()
     rep.python.append("exit: last trip + drain retire every cp.async group (no undrained group at ret)")
     by_cut, maps = map_outputs(m.mem.stores, spec_outs, launch)
@@ -1367,7 +1405,7 @@ def spec_for(kd, M, N, K, wrong=None):
 
 
 def check(name, *, M=64, N=32, k_tiles=16, arch="compute_120", defines=(), wrong_spec=None, bend=True,
-          workers=None):
+          workers=None, tamper=None):
     """Compile kernel `name` (with mutation `defines`) and verify it at the launch
     grid = (N / 16, M / 32), block 64, K = 16 * k_tiles."""
     kd = KERNELS[name]
@@ -1381,7 +1419,7 @@ def check(name, *, M=64, N=32, k_tiles=16, arch="compute_120", defines=(), wrong
     sizes.update({n: rows[r] * K * 2 for n, r in kd.inputs})
     spec = spec_for(kd, M, N, K, wrong_spec)
     return verify(kernel, spec, stages=kd.stages, k_tiles=k_tiles, block=64, grid=(N // 16, M // 32),
-                  params=params, sizes=sizes, names={}, bend=bend, workers=workers)
+                  params=params, sizes=sizes, names={}, bend=bend, workers=workers, tamper=tamper)
 
 
 if __name__ == "__main__":
