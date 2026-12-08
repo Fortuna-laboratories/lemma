@@ -147,6 +147,9 @@ class RealReadingTest(unittest.TestCase):
             self.assertEqual(self.run_one(spelling, "%a", "%b"), Max(symbolic.MAX_VAR, 1, y, x))
         self.assertEqual(self.run_one("max.f32", "%a", ("f32", 0)), Fn("relu", x))
         self.assertEqual(self.run_one("max.ftz.f32", ("f32", 0), "%a"), Fn("relu", x))
+        # an integer constant the format holds exactly is that real number
+        three = {"%k": symbolic.I(ints.const(3), 32)}
+        self.assertEqual(self.run_one("cvt.rn.f32.s32", "%k", regs=three), Const(3.0))
 
     def test_what_has_no_real_reading_refuses(self):
         integer = symbolic.I(ints.const(3), 32)
@@ -156,7 +159,9 @@ class RealReadingTest(unittest.TestCase):
             ("add.rz.f32", ("%a", "%b"), None),               # directed rounding
             ("cvt.rz.f32.f32", ("%a",), None),
             ("cvt.sat.f32.f32", ("%a",), None),               # a clamp, not the identity
-            ("cvt.rn.f32.s32", ("%a",), {"%a": integer}),     # integer to real
+            ("cvt.rn.f32.s32", ("%a",), {"%a": symbolic.I(ints.var("tx"), 32)}),   # a computed integer to real
+            ("cvt.rn.f32.s32", ("%a",), {"%a": symbolic.I(ints.const((1 << 24) + 1), 32)}),  # not exact in f32
+            ("cvt.rz.f32.s32", ("%a",), {"%a": integer}),     # only round-to-nearest
             ("cvt.rn.f16.f32", ("%a",), {"%a": symbolic.I(ints.var("tx"), 32)}),  # computed integer bits
             ("add.ftz.f32", ("%a", "%b"), {"%b": symbolic.I(ints.var("tx"), 32)}),   # a float bit trick
             ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(0x7F800000), 32)}),  # infinity
