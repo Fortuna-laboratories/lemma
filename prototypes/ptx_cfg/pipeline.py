@@ -1444,4 +1444,5 @@ if __name__ == "__main__":
             print(f"  bend    {cname:14s} derived={ok}{' (both sides identical)' if trivial else ''}"
                   f"{'' if ok else '  ' + why}")
         print(f"{name}: {'PROVED' if rep.proved else 'NOT PROVED'}  S={rep.stages} K-tiles={rep.k_tiles} "
-              f"trips={rep.trips} Bend claims derived={rep.derived}/{len(rep.claims)} {rep.seconds:.1f}s")
+              f"trips={rep.trips} body-runs={rep.body_runs} Bend claims derived={rep.derived}/{len(rep.claims)} "
+              f"{rep.seconds:.1f}s")
