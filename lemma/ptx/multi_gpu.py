@@ -73,15 +73,20 @@ def bind(source, kernels, symbols, decls, spec):
     if found is None:
         raise ParityError("no `// lemma: ranks N` line: not a module on several GPUs")
     n, sharded, peers = found
+    flags = directives.flags(source)
     known = {m.start() for r in (clang._LAUNCH, clang._SIZE, directives._RANKS, directives._SHARDED,
-                                 directives._PEER) for m in r.finditer(source)}
+                                 directives._PEER, directives._FLAG) for m in r.finditer(source)}
     for m in clang._DIRECTIVE.finditer(source):
         if m.start() not in known:
-            raise ParityError(f"`{m[0].strip()}` is not a launch, size, ranks, sharded or peer line "
+            raise ParityError(f"`{m[0].strip()}` is not a launch, size, ranks, sharded, peer or flag line "
                               "(a module on several GPUs has no scratch or update lines yet)")
     if clang._UPDATE.search(source):
         raise ParityError("in-place update lines are not read on several GPUs")
     names = {i.name for i in spec.inputs} | {d.name for d in spec.defs}
+    for name in sorted(flags):
+        if name in names:
+            raise ParityError(f"flag buffer {name} is a spec tensor")
+    epoch_of = {ep: name for name, (_, _, ep) in flags.items() if ep is not None}
     for name in sorted(sharded):
         if name not in names:
             raise ParityError(f"sharded {name} is not a spec tensor")
@@ -115,9 +120,17 @@ def bind(source, kernels, symbols, decls, spec):
             if not m:
                 raise ParityError(f"cannot bind CUDA parameter {decl}")
             cname = m[1]
+            elem = " ".join(re.sub(r"\b(?:const|__restrict__)\b|\*", "", decl[:m.start()]).split())
             if "*" not in decl:
                 if cname in peers:
                     raise ParityError(f"peer line on {cname}, a parameter of {name} that is not a pointer")
+                if cname in epoch_of:
+                    # the epoch: one variable over every call (vc.Epoch), never a constant
+                    if cname in sizes or elem not in ("unsigned", "unsigned int") or ty not in ("u32", "b32"):
+                        raise ParityError(f"epoch {cname} of {epoch_of[cname]} is `{decl.strip()}`, not a by-value "
+                                          "`unsigned` parameter")
+                    args[param] = vc.Epoch(epoch_of[cname])
+                    continue
                 if cname in sizes and ty in ("s32", "u32", "b32"):
                     args[param] = sizes[cname]
                     continue
@@ -126,15 +139,25 @@ def bind(source, kernels, symbols, decls, spec):
                 raise ParityError(f"pointer {cname} has PTX type {ty}")
             buf, rank = peers.get(cname, (cname, IVar(directives.DEVICE_VAR)))
             used.add(cname)
+            if buf in flags:
+                # a flag buffer: split by rank (the peer line's, else its own), 32-bit
+                # unsigned flags, no spec tensor (no element type of a tensor contract)
+                if elem not in ("unsigned", "unsigned int") or decl.count("*") != 1:
+                    raise ParityError(f"flag buffer {buf} is passed as `{decl.strip()}`, not `unsigned*`")
+                ranks[param] = rank
+                args[param] = buf
+                continue
             if buf not in names:
                 raise ParityError(f"buffer {buf} is neither a spec input nor a spec definition")
             if buf in sharded:
                 ranks[param] = rank
             args[param] = buf
-            elem = " ".join(re.sub(r"\b(?:const|__restrict__)\b|\*", "", decl[:m.start()]).split())
             if types.setdefault(buf, elem) != elem:
                 raise ParityError(f"{buf} is passed as two element types")
-        out.append((rp.Launch(entry_of[name], grid, block, args, types), vc.Devices(n, ranks)))
+        for flag, (_, _, ep) in flags.items():
+            if flag in args.values() and ep is not None and vc.Epoch(flag) not in args.values():
+                raise ParityError(f"{name} takes flag buffer {flag}, but not its epoch {ep}")
+        out.append((rp.Launch(entry_of[name], grid, block, args, types), vc.Devices(n, ranks, dict(flags))))
     unused = sorted(set(peers) - used)
     if unused:
         raise ParityError(f"peer line on {', '.join(unused)}, which no launched kernel takes as a pointer")
@@ -144,10 +167,14 @@ def bind(source, kernels, symbols, decls, spec):
 def check_launches(kernels, spec, bound, timeout):
     """Proof 1: the launches against the sharded program, by `vc` and Bend. The number of
     Bend-derived claims of each launch."""
+    flagged = any(d.flags for _, d in bound)
     for kernel in kernels.values():
         for b in kernel.blocks.values():
             for ins in b.instrs:
-                rp.lower(ins)
+                if flagged and ins.op not in rp.CONTROL:
+                    lower_ptx.lower(ins)      # flag accesses and fences too: read by the VC (symbolic._Mem)
+                else:
+                    rp.lower(ins)
     launches = [l for l, _ in bound]
     types = rp.buffer_types(launches)
     for buf, ty in types.items():
