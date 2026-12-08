@@ -297,6 +297,7 @@ def prove_texts(reference: str, candidate: str, bounds: dict[str, int] | None = 
 # cannot reach the proof, which reads the text the process prints, and nothing of it runs here
 # but that text, compiled by XLA.
 _LOWER = r"""
+from contextlib import nullcontext
 import importlib.util, inspect, json, sys
 class NoLemma:
     # Lemma may be installed in this Python (pip install lemma-ml): the candidate still
@@ -308,52 +309,62 @@ sys.meta_path.insert(0, NoLemma())
 spec = json.load(open(sys.argv[2]))
 import jax, jax.numpy as jnp
 jax.config.update("jax_enable_x64", False)
-module_spec = importlib.util.spec_from_file_location("candidate", sys.argv[1])
-module = importlib.util.module_from_spec(module_spec)
-module_spec.loader.exec_module(module)
-fn = getattr(module, "candidate", None)
-if fn is None:
-    raise SystemExit("candidate.py defines no function named candidate")
-params = list(inspect.signature(fn).parameters)
-shapes = {name: (shape, kind) for name, shape, kind in spec}
-names = [p if p in shapes else p + "_" for p in params]
-missing = [p for p, n in zip(params, names) if n not in shapes]
-if missing:
-    raise SystemExit(f"candidate takes {missing}, which the spec has no input for; its inputs are {sorted(shapes)}")
-structs = [jax.ShapeDtypeStruct(shapes[n][0], jnp.float32 if shapes[n][1] == "real" else jnp.int32) for n in names]
+mesh = None
+if len(sys.argv) > 5:
+    sizes, axes, types = json.loads(sys.argv[5])
+    mesh = jax.make_mesh(tuple(sizes), tuple(axes),
+                         axis_types=tuple(jax.sharding.AxisType[t] for t in types))
 platform = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
-with jax.default_matmul_precision("highest"):
-    traced = jax.jit(fn, keep_unused=True).trace(*structs)
-    # for the target platform, on the CPU: lowering needs no device, so a busy GPU cannot fail it
-    text = (traced.lower(lowering_platforms=(platform,)) if platform else traced.lower()).as_text()
+with jax.sharding.set_mesh(mesh) if mesh is not None else nullcontext():
+    module_spec = importlib.util.spec_from_file_location("candidate", sys.argv[1])
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    fn = getattr(module, "candidate", None)
+    if fn is None:
+        raise SystemExit("candidate.py defines no function named candidate")
+    params = list(inspect.signature(fn).parameters)
+    shapes = {name: (shape, kind) for name, shape, kind in spec}
+    names = [p if p in shapes else p + "_" for p in params]
+    missing = [p for p, n in zip(params, names) if n not in shapes]
+    if missing:
+        raise SystemExit(f"candidate takes {missing}, which the spec has no input for; its inputs are {sorted(shapes)}")
+    structs = [jax.ShapeDtypeStruct(shapes[n][0], jnp.float32 if shapes[n][1] == "real" else jnp.int32) for n in names]
+    with jax.default_matmul_precision("highest"):
+        traced = jax.jit(fn, keep_unused=True).trace(*structs)
+        # for the target platform, on the CPU: lowering needs no device, so a busy GPU cannot fail it
+        text = (traced.lower(lowering_platforms=(platform,)) if platform else traced.lower()).as_text()
 json.dump({"params": params, "text": text}, open(sys.argv[3], "w"))
 """
 
 
-def target_platform() -> str:
-    """The platform JAX lowers for on its default device: cuda, rocm, cpu, tpu."""
-    import jax
-    device = jax.devices()[0]
+def target_platform(device=None) -> str:
+    """The platform JAX lowers for on a device (the default if omitted): cuda, rocm, cpu, tpu."""
+    if device is None:
+        import jax
+        device = jax.devices()[0]
     if device.platform == "gpu":
         return "rocm" if "rocm" in device.client.platform_version.lower() else "cuda"
     return device.platform
 
 
 def lower_source(source: str, spec: Program, timeout: float = 300,
-                 platform: str | None = None) -> tuple[str, list[str]]:
+                 platform: str | None = None, *, mesh=None) -> tuple[str, list[str]]:
     """Python source defining `candidate(...)` in JAX, lowered in a separate process at the
     spec's shapes: the StableHLO text and the spec input each argument is. The process uses
-    the CPU only and lowers for `platform` (by default the platform JAX runs on here)."""
-    platform = platform or target_platform()
+    the CPU only and lowers for `platform` on a CPU stand-in for the optional target mesh."""
+    platform = platform or target_platform(mesh.devices.flat[0] if mesh is not None else None)
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         (work / "candidate.py").write_text(source)
         (work / "spec.json").write_text(json.dumps([(i.name, list(i.shape), i.kind) for i in spec.inputs]))
         env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false", PYTHONPATH="", JAX_PLATFORMS="cpu")
+        command = [sys.executable, "-I", "-c", _LOWER, str(work / "candidate.py"),
+                   str(work / "spec.json"), str(work / "out.json"), platform]
+        if mesh is not None:
+            env["JAX_NUM_CPU_DEVICES"] = str(mesh.size)
+            command.append(json.dumps((mesh.axis_sizes, mesh.axis_names, [t.name for t in mesh.axis_types])))
         try:
-            run = subprocess.run([sys.executable, "-I", "-c", _LOWER, str(work / "candidate.py"),
-                                  str(work / "spec.json"), str(work / "out.json"), platform],
-                                 cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
+            run = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             raise verify.Rejected(f"lowering the candidate took more than {timeout:.0f} s") from e
         if run.returncode != 0 or not (work / "out.json").exists():
@@ -383,6 +394,73 @@ def compile_text(text: str, numpy: bool = True):
         arrays = [jax.device_put(a, device) for a in args]
         results = executable.execute_sharded(arrays).disassemble_into_single_device_arrays()
         return tuple(np.asarray(r[0]) if numpy else r[0] for r in results)
+
+    return run
+
+
+def compile_mesh_text(text: str, mesh):
+    """Load exactly the checked StableHLO on an ordered, single-host mesh."""
+    import jax
+    from jax._src import compiler as jax_compiler
+    from jax._src.lib import xla_client
+    from jax._src.sharding_impls import GSPMDSharding
+    from jaxlib.mlir import ir
+
+    devices = tuple(mesh.devices.flat)
+    backend = devices[0].client
+    if mesh.is_multi_process or any(d.client != backend for d in devices):
+        raise verify.Rejected("the candidate needs one fully addressable mesh on the same backend")
+
+    module, context = stablehlo.parse(text)
+    with context:
+        attrs = module.operation.attributes
+        if "mhlo.num_partitions" not in attrs or ir.IntegerAttr(attrs["mhlo.num_partitions"]).value != mesh.size:
+            raise verify.Rejected(f"the candidate was not lowered for {mesh.size} partitions")
+        declared = {stablehlo._mesh(op.attributes["mesh"]) for op in module.body.operations
+                    if op.operation.name == "sdy.mesh"}
+        if declared != {mesh.shape_tuple}:
+            raise verify.Rejected(f"the candidate's declared mesh does not match {mesh.shape_tuple}")
+
+        has_manual = False
+
+        def find_manual(op):
+            nonlocal has_manual
+            has_manual = op.name == "sdy.manual_computation"
+            return ir.WalkResult.INTERRUPT if has_manual else ir.WalkResult.ADVANCE
+
+        module.operation.walk(find_manual)
+        if not has_manual:
+            raise verify.Rejected("the multi-device candidate must use shard_map")
+        main = next(op for op in module.body.operations if op.operation.name == "func.func"
+                    and ir.StringAttr(op.attributes["sym_name"]).value == "main")
+        block = main.regions[0].blocks[0]
+        argument_count = len(block.arguments)
+        shapes = tuple(stablehlo._type(v.type)[1] for v in block.operations[len(block.operations) - 1].operands)
+        options = jax_compiler.get_compile_options(1, mesh.size, device_assignment=[devices], backend=backend)
+        try:
+            executable = jax_compiler.backend_compile_and_load(
+                backend, module, xla_client.DeviceList(devices), options, [])
+        except jax.errors.JaxRuntimeError as e:
+            raise verify.Rejected(f"XLA could not compile the candidate on this mesh: {e}") from e
+
+    if tuple(executable.local_devices()) != devices:
+        raise verify.Rejected("XLA did not keep the candidate's device order")
+    inputs = executable.get_parameter_shardings() or ()
+    outputs = executable.get_output_shardings() or ()
+    if len(inputs) != argument_count or len(outputs) != len(shapes):
+        raise verify.Rejected("XLA did not report all of the candidate's input and output shardings")
+
+    def sharding(proto):
+        return GSPMDSharding(devices, xla_client.HloSharding.from_proto(proto))
+
+    in_shardings = tuple(map(sharding, inputs))
+    out_shardings = tuple(map(sharding, outputs))
+
+    def run(*args):
+        arrays = jax.device_put(tuple(args), in_shardings)
+        shards = executable.execute_sharded(arrays).disassemble_into_single_device_arrays()
+        return tuple(jax.make_array_from_single_device_arrays(shape, placement, parts)
+                     for shape, placement, parts in zip(shapes, out_shardings, shards, strict=True))
 
     return run
 
@@ -486,14 +564,18 @@ def jit_text(text: str):
     return runner
 
 
-def prove_source(spec: Program, source: str, numpy: bool = True) -> Proved:
+def prove_source(spec: Program, source: str, numpy: bool = True, *, mesh=None) -> Proved:
     """Prove JAX source (a function named `candidate`) equal to the spec, and compile the
-    StableHLO that was proved (with `numpy=False`, as a jitted function that leaves the
-    results on the device)."""
-    text, params = lower_source(source, spec)
+    StableHLO that was proved (with `numpy=False`, leaving the results on the device).
+    A concrete mesh uses the eager sharded executable instead of the single-device runner."""
+    text, params = lower_source(source, spec, mesh=mesh)
     program, result = _check_text(spec, text, params, "candidate")
     _runs_at_float32(text, "candidate", spec, params)
-    return Proved(text, program, result, params, compile_text(text) if numpy else jit_text(text))
+    if mesh is not None:
+        executable = compile_mesh_text(text, mesh)
+    else:
+        executable = compile_text(text) if numpy else jit_text(text)
+    return Proved(text, program, result, params, executable)
 
 
 def install(kernel, candidate) -> Proved:
@@ -553,6 +635,10 @@ What is refused: comparisons of floats (jnp.where(x > 0, ...), abs, sign, jax.nn
 silu on a GPU, which branch on the sign: write 1 / (1 + jnp.exp(-x)) instead), tanh, sin, cos,
 power, concatenating or padding floats, constant arrays with different elements, custom calls,
 loops whose length depends on data, reductions starting from another value than 0 or -inf.
+A loop may carry values that read each other one way, as online softmax over tiles of keys keeps
+a running maximum m, a sum l and an output o that read m: start m at a score (s[:, 0]), not at
+-inf, which is not a real; rescale by jnp.exp(m - m_new), not 1 / jnp.exp(m_new - m); use tiles
+whose size divides the number of keys.
 Equality is over the reals: keep every constant and every division as the spec has them
 (x / n where it divides, x * c where it multiplies by c). Reassociating sums, reordering
 products and fusing operations are all fine.

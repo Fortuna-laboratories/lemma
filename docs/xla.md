@@ -78,6 +78,14 @@ with results put back in the original pytree. `step.wait()` waits for pi, and
 proved again in a later process before they run. Without a model, only saved candidates
 are used. A function whose StableHLO is not read stays `jax.jit`'s, with a warning.
 
+An eager FP32 call inside `jax.sharding.set_mesh(mesh)` can install a saved `shard_map`
+candidate on a concrete, single-host mesh. On the first call, `status()` shows where to save
+`candidate.py` for that specialization. A fresh wrapper lowers that source on a virtual CPU
+mesh of the same shape, checks it with Bend, and compiles the checked StableHLO for the
+ordered devices of the actual mesh. Candidates refused by Bend or incompatible with that
+mesh leave the reference in use. Pi does not generate candidates on a mesh yet. On the
+mesh, JAX transformations such as `grad` and `jit` use the original function.
+
 ## Two JAX functions, no Lemma function
 
 `lemma equiv` proves two JAX programs equal to each other. Neither side is a Lemma program.
@@ -252,9 +260,12 @@ Read: partition_id (axis_index), collective_permute
 as a cyclic shift along one axis (ppermute), all_to_all, a
 shard_map over some of the mesh's axes, loops inside and around a shard_map. Not read: other
 permutations (and devices a permute leaves without a source), parts of a mesh axis, unreduced
-(partial-sum) shardings. `xla.compile_text`
-runs on one device: an annotated module runs there, a shard_map module is refused by XLA, so
-running a proved program on several devices is not done here.
+(partial-sum) shardings. `xla.compile_text` still runs on one device. To try multi-device
+execution through `lemma.jax.jit`, run the example on six virtual CPU devices:
+
+```bash
+PYTHONPATH=. LEMMA_STRICT=1 python examples/sharding/run_verified.py
+```
 
 ## What is trusted
 
@@ -280,7 +291,7 @@ identity. Rounding is not what the proof is about.
 | Layout | broadcast_in_dim, reshape, transpose, slice, dynamic_slice, concatenate (only to build the index vectors of a lookup) |
 | Reductions | reduce with add or maximum, dot_general, convolution (VALID, one group, any layout, stride and kernel dilation), reduce_window with add or maximum (pooling, VALID) |
 | Lookups | gather, dynamic_update_slice, scatter (adding, or one overwrite) |
-| Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`) |
+| Control | func.call (inlined), while as a counted loop (`fori_loop`, `scan`); a value the loop carries may read another, one way (a running sum reading a running maximum) |
 
 Indices are natural numbers with an interval. An index input of the spec ranges over
 `[0, bound)`. That lets the reader decide JAX's negative-index fix-up, and check that XLA's

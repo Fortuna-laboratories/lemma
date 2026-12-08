@@ -56,6 +56,7 @@ class Specialization:
     perm: list[int] = field(default_factory=list)
     indices: list = field(default_factory=list)
     in_tree: object = None
+    mesh: object = None
 
 
 PROMPT_HEAD = """The correctness reference below (spec.lm) is not Lemma code: it was read from the
@@ -85,18 +86,19 @@ class Jitted:
         if kwargs:
             return self.jitted(*args, **kwargs)
         leaves, tree = jax.tree.flatten(args)
+        mesh = _mesh()
         # Everything a lowering depends on: the pytree, each leaf's shape, dtype and sharding,
         # the mesh in context (abstract and concrete) and the configuration JAX traces with. A
         # program proved in one context is never reused in another.
-        key = (tree, tuple((x.shape, x.dtype, _placement(x)) if hasattr(x, "dtype")
+        key = (tree, tuple((x.shape, x.dtype, _placement(x, mesh)) if hasattr(x, "dtype")
                            else (np.shape(x), type(x)) for x in leaves),
-               jax.sharding.get_abstract_mesh(), _mesh(), _config())
+               jax.sharding.get_abstract_mesh(), mesh, _config())
         s = self.specs.get(key)
         if s is None:
             with self.lock:
                 s = self.specs.get(key)
                 if s is None:
-                    s = self.specs[key] = self._specialize(args)
+                    s = self.specs[key] = self._specialize(args, mesh)
         run = s.run
         if run is None:
             return self.jitted(*args)
@@ -110,19 +112,24 @@ class Jitted:
                 raise IndexError(f"argument {name}: values must be in [0, {bound})")
         return jax.tree.unflatten(s.out_tree, run(*leaves))
 
-    def _specialize(self, args) -> Specialization:
+    def _specialize(self, args, mesh) -> Specialization:
         import jax
-        if not jax.sharding.get_abstract_mesh().empty or _mesh() is not None or any(
-                _placement(x) is not None for x in jax.tree.leaves(args)):
-            # proved candidates are lowered and run on one device; a mesh changes what the
-            # function means, so it is not reused there
-            return Specialization("", None, note="stays jax.jit's: a mesh or a multi-device argument "
-                                               "(lemma.jax.jit installs candidates on one device only)")
+        leaves = jax.tree.leaves(args)
+        placements = [_placement(x, mesh) for x in leaves]
+        if mesh is None:
+            if not jax.sharding.get_abstract_mesh().empty or any(p is not None for p in placements):
+                return Specialization("", None, note="stays jax.jit's: no concrete mesh for a multi-device call")
+        else:
+            devices = set(mesh.devices.flat)
+            if mesh.size < 2 or mesh.is_multi_process or any(
+                    p is not None and p.device_set != devices for p in placements):
+                return Specialization("", None, note="stays jax.jit's: the mesh must be local, with committed inputs "
+                                                     "on the same devices")
         with jax.default_matmul_precision("highest"):
             lowered = jax.jit(self.fn, keep_unused=True).lower(*args)
         # with locations: each argument's is its pytree path, which names it
         text = lowered.as_text(debug_info=True)
-        s = Specialization(text, lowered.out_tree, lowered=lowered, in_tree=jax.tree.structure(args))
+        s = Specialization(text, lowered.out_tree, lowered=lowered, in_tree=jax.tree.structure(args), mesh=mesh)
         try:
             s.reference, s.params = xla.read_reference(text, self.bounds)
         except stablehlo.Reject as e:
@@ -135,7 +142,7 @@ class Jitted:
         # every argument the reference reads as numbers, and every result, must be float32
         dtype = lambda x: jax.dtypes.canonicalize_dtype(x.dtype if hasattr(x, "dtype") else np.asarray(x).dtype)
         kinds = [s.reference.input(n).kind for n in s.params]
-        numbers = [dtype(x) for x, k in zip(jax.tree.leaves(args), kinds, strict=True) if k == "real"]
+        numbers = [dtype(x) for x, k in zip(leaves, kinds, strict=True) if k == "real" or mesh is not None]
         numbers += [dtype(x) for x in jax.tree.leaves(lowered.out_info)]
         stored = sorted({str(d) for d in numbers if d != np.float32})
         if stored:
@@ -145,15 +152,22 @@ class Jitted:
             return s
         # named by the program read, not the text: the text carries source locations, which
         # change with every caller
-        digest = hashlib.sha256((s.reference.text() + repr(s.params)).encode()).hexdigest()[:16]
+        cache_key = s.reference.text() + repr(s.params)
+        if mesh is not None:
+            assignment = tuple((d.platform, d.id) for d in mesh.devices.flat)
+            cache_key += repr((mesh.shape_tuple, mesh.axis_types, assignment, placements))
+        digest = hashlib.sha256(cache_key.encode()).hexdigest()[:16]
         s.directory = verify._cache_base(self.fn) / "jax" / f"{self.fn.__name__}-{digest}"
         saved = s.directory / "candidate.py"
         if saved.is_file():
             try:
-                self._install(s, xla.prove_source(s.reference, saved.read_text(), numpy=False))
+                self._install(s, xla.prove_source(s.reference, saved.read_text(), numpy=False, mesh=mesh))
                 return s
             except verify.Rejected as e:
-                s.note = f"the saved candidate is not proved again: {e}"
+                s.note = f"stays jax.jit's: the saved candidate was refused ({e})"
+        if mesh is not None:
+            s.note = s.note or f"stays jax.jit's: no saved candidate for this mesh at {saved}"
+            return s
         if self.options is None:
             s.note = s.note or "stays jax.jit's: no proved candidate, and no model to ask"
             return s
@@ -168,8 +182,21 @@ class Jitted:
         s.perm = [s.params.index(name) for name in proved.params]       # candidate argument -> leaf
         s.indices = [(k, i.name, i.bound) for k, i in enumerate(s.reference.input(n) for n in s.params)
                      if i.kind == "index"]
-        s.note = f"runs a candidate Bend proved equal ({proved.result.reason})"
-        s.run = self._differentiable(s, proved.executable)   # the last step: calls switch here
+        if s.mesh is None:
+            s.note = f"runs a candidate Bend proved equal ({proved.result.reason})"
+            s.run = self._differentiable(s, proved.executable)
+            return
+
+        import jax
+        shardings = tuple(out.sharding for out in jax.tree.leaves(s.lowered.out_info))
+
+        def run(*leaves):
+            values = proved.executable(*[leaves[k] for k in s.perm])
+            return tuple(jax.device_put(value, sharding) if sharding is not None else value
+                         for value, sharding in zip(values, shardings, strict=True))
+
+        s.note = f"runs a candidate Bend proved equal on {s.mesh.size} devices ({proved.result.reason})"
+        s.run = run                                 # the last step: calls switch here
 
     def _differentiable(self, s: Specialization, executable):
         """The proved executable over the flattened arguments, with the user's own function as
@@ -294,11 +321,12 @@ class Jitted:
         return [s.note for s in self.specs.values()]
 
 
-def _placement(x):
-    """A leaf's sharding when it spans several devices, else None: an array on one device, a
-    NumPy array and a tracer of either specialize alike."""
+def _placement(x, mesh=None):
+    """On a mesh, committed single-device arguments also affect eligibility."""
     try:
         sharding = x.sharding
+        if mesh is not None and x.committed:
+            return sharding
         return sharding if len(sharding.device_set) > 1 else None
     except Exception:                                     # noqa: BLE001 (tracers, NumPy)
         return None

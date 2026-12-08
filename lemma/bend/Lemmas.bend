@@ -171,6 +171,31 @@ def neg_add(R, add, mul, neg, zero, add_assoc, add_comm, add_zero, add_neg, dist
   %Equal.sym(R, add(ns, zero), ns, add_zero(ns)) : {ns == _ : R}
   {==}
 
+# Distribute a minus sign using multiplication by negative one.
+def times_negative_one(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~zero: R, ~one: R,
+    ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+    ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+    ~unit: @x: R -> {add(x, zero) == x : R}, ~inv: @x: R -> {add(x, neg(x)) == zero : R},
+    ~dist: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R},
+    ~mc: @x: R -> @y: R -> {mul(x, y) == mul(y, x) : R}, ~mu: @x: R -> {mul(x, one) == x : R},
+    +x: R) -> {mul(neg(one), x) == neg(x) : R}:
+  Equal.trans(R, mul(neg(one), x), mul(x, neg(one)), neg(x), mc(neg(one), x),
+    Equal.trans(R, mul(x, neg(one)), neg(mul(x, one)), neg(x),
+      mul_neg(~R, ~add, ~mul, ~neg, ~zero, ~assoc, ~comm, ~unit, ~inv, ~dist, x, one),
+      Equal.cong(R, R, u => neg(u), mul(x, one), x, mu(x))))
+
+def neg_sum(~R: Data, ~add: R -> R -> R, ~mul: R -> R -> R, ~neg: R -> R, ~zero: R, ~one: R,
+    ~assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R},
+    ~comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R},
+    ~unit: @x: R -> {add(x, zero) == x : R}, ~inv: @x: R -> {add(x, neg(x)) == zero : R},
+    ~dist: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R},
+    ~mc: @x: R -> @y: R -> {mul(x, y) == mul(y, x) : R}, ~mu: @x: R -> {mul(x, one) == x : R},
+    +a: R, +b: R) -> {neg(add(a, b)) == add(neg(a), neg(b)) : R}:
+  %times_negative_one(~R, ~add, ~mul, ~neg, ~zero, ~one, ~assoc, ~comm, ~unit, ~inv, ~dist, ~mc, ~mu, add(a, b)) : {_ == add(neg(a), neg(b)) : R}
+  %times_negative_one(~R, ~add, ~mul, ~neg, ~zero, ~one, ~assoc, ~comm, ~unit, ~inv, ~dist, ~mc, ~mu, a) : {mul(neg(one), add(a, b)) == add(_, neg(b)) : R}
+  %times_negative_one(~R, ~add, ~mul, ~neg, ~zero, ~one, ~assoc, ~comm, ~unit, ~inv, ~dist, ~mc, ~mu, b) : {mul(neg(one), add(a, b)) == add(mul(neg(one), a), _) : R}
+  dist(neg(one), a, b)
+
 # Move an initial accumulator outside a sum, by induction on its length.
 law sum_init:
   for ~R: Data

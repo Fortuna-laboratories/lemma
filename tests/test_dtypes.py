@@ -427,11 +427,14 @@ def test_jax_x64_mode_is_read_too():
 
 # -- constants -----------------------------------------------------------------------------------
 
-def test_a_constant_is_the_real_it_stands_for_whatever_type_wrote_it():
+def test_a_constant_is_the_number_the_program_stores():
     from lemma.core import real_literal as literal
-    assert literal(0.1) == literal(float(np.float32(0.1))) == literal(0.10009765625) == 0.1   # bf16's 0.1
-    assert literal(1 - 0.999) == 0.001 and literal(0.125) == 0.125
-    assert literal(1 / 48 ** 0.5) == literal(float(np.float32(1 / 48 ** 0.5)))
+    tenth = float(np.float32(0.1))                       # float's 0.1, which Lemma runs with
+    assert literal(0.1) == literal(tenth) == tenth       # a double is read as float, as it runs
+    assert literal(0.10009765625) == 0.10009765625       # bfloat16's 0.1: another number
+    assert literal(float(np.float16(0.1))) == float(np.float16(0.1)) != tenth
+    assert literal(1 - 0.999) == float(np.float32(1 - 0.999)) and literal(0.125) == 0.125
+    assert core.literal_text(tenth) == "0.1" and core.literal_text(literal(1e-6)) == "1e-06"
     for v in (0.1, 1 / 3, 1e-8, -128.0, 3.0, 1e40):
         assert literal(literal(v)) == literal(v)
 
@@ -445,9 +448,64 @@ def test_a_literal_without_the_f_is_the_same_real():
         assert prog.text() == core.normalize(tenth).text()
 
 
-def test_stablehlo_constants_of_any_type_are_the_same_real():
+@pytest.mark.parametrize("scale,rounded", [(1 / 1024, 0.00098), (1 / 64, 0.0156),
+                                         (-1 / 32, -0.0312), (4096, 4100)])
+def test_exact_binary_scales_keep_their_value(scale, rounded):
+    assert core.real_literal(scale) == core.real_literal(float(np.float32(scale))) == scale
+    assert core.real_literal(float(np.float32(rounded))) != scale
+
+
+@pytest.mark.parametrize("value,shortest", [(768, 770), (1536, 1540), (3072, 3070), (11008, 11000),
+                                            (3 / 1024, 0.00293), (1.0078125, 1.01), (1 / 1024, 0.00098)])
+def test_a_constant_is_not_the_bfloat16_decimal_it_happens_to_equal(value, shortest):
+    """Each value is a bfloat16 number, and `shortest` the shortest decimal that rounds to it
+    in bfloat16: read as such, a scale by 770 was the same constant as a scale by 768."""
+    assert core.real_literal(value) == value
+    assert core.real_literal(shortest) != value
+
+
+def test_every_float_reads_back_as_itself():
+    rng = np.random.default_rng(0)
+    bits = rng.integers(0x00800000, 0x7F000000, size=4000, dtype=np.uint32)
+    floats = [float(x) for x in np.concatenate([bits, bits | 0x80000000]).view(np.float32)]
+    assert all(core.real_literal(v) == v for v in floats)
+    texts = [core.literal_text(v) for v in floats]
+    assert len(set(texts)) == len(set(floats))
+    assert all(core.real_literal(float(t)) == v for t, v in zip(texts, floats))
+
+
+@pytest.mark.parametrize("rounding", [core._bfloat16, lambda v: float(np.float16(v))])
+def test_a_narrow_constant_is_its_exact_value(rounding):
+    rng = np.random.default_rng(1)
+    for v in rng.normal(scale=100, size=2000):
+        stored = rounding(float(v))
+        assert core.real_literal(stored) == stored
+
+
+@needs_clang
+@needs_bend
+@pytest.mark.parametrize("scale,written,wrong", [(1 / 1024, "0.0009765625", "0.00098"),
+                                                 (768.0, "768.0", "770.0")])
+def test_a_rounded_coefficient_is_rejected(scale, written, wrong, monkeypatch):
+    """Granite's RMS scale, and a width whose shortest bfloat16 decimal is another float."""
+    monkeypatch.setenv("LEMMA_STRICT", "1")
+    spec = core.normalize(Program([Input("x", (8,))], [
+        Def("ret", ("i",), (8,), Mul(Read("x", (IVar("i"),)), Const(scale)))], ["ret"]))
+    def lifted(text):
+        src = ("// lemma: launch f grid 1 block 8\n__global__ void f(float* ret, const float* x) "
+               f"{{ int i = threadIdx.x; ret[i] = x[i] * {text}f; }}")
+        return kernels.lift(src, spec)[0]
+    accepted = prove.check(spec, lifted(written))
+    assert accepted.ok and accepted.claim
+    assert not prove.check(spec, lifted(wrong)).ok
+
+
+def test_stablehlo_constants_are_the_numbers_they_store():
     jax, jnp, _, xla = _xla()
-    read = lambda dtype: xla.read_reference(jax.jit(lambda x: (x.astype(dtype) * dtype(0.1)).astype(jnp.float32))
-                                            .lower(jax.ShapeDtypeStruct((4,), jnp.float32)).as_text())[0].text()
+    def read(dtype, c):
+        f = jax.jit(lambda x: (x.astype(dtype) * dtype(c)).astype(jnp.float32))
+        return xla.read_reference(f.lower(jax.ShapeDtypeStruct((4,), jnp.float32)).as_text())[0].text()
+    assert "* 0.1\n" in read(jnp.float32, 0.1)
+    assert "* 0.100097656\n" in read(jnp.bfloat16, 0.1)      # bfloat16 stores 0.10009765625
     for dtype in (jnp.float32, jnp.bfloat16, jnp.float16):
-        assert "* 0.1\n" in read(dtype)
+        assert "* 768.0\n" in read(dtype, 768.0)

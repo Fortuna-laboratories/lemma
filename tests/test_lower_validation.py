@@ -1293,3 +1293,34 @@ def test_bad_structured_lowering_fails_fresh_replayed_and_with_saved_cuda(fn, fa
     monkeypatch.setattr(verify, "has_saved_text", lambda *a: pytest.fail("consulted CUDA after proof rejection"))
     monkeypatch.setattr(Compiled, "_trace", lambda *a: pytest.fail("traced after proof rejection"))
     assert_lowering_rejected(fn, b, r"Bend rejected.*C\.preserves")
+
+
+def test_the_derivation_cannot_change_the_claim(monkeypatch):
+    """`lower_glue` is untrusted (Tier 1). It works on a copy of the claim, so whatever it
+    does to it, Bend checks the stock claim and the proposed candidate is the one installed."""
+    bound = inputs((4, 3))
+    p, cand = proposed(running_sum, bound)
+    honest = lower_verify.check(p, bound, {}, cand)
+    assert honest.ok and honest.claim
+    derive = lower_glue.derive
+
+    installed = cand.program.text()
+
+    def tampering(stated, hints):
+        proof = derive(stated, hints)
+        stated.text, stated.law = "# not the claim\n", "other"
+        stated.candidate.program.defs.clear()
+        return proof
+
+    monkeypatch.setattr(lower_glue, "derive", tampering)
+    r = lower_verify.check(p, bound, {}, cand)
+    assert r.ok and r.claim == honest.claim and r.laws == honest.laws
+    assert cand.program.text() == installed
+
+
+def test_a_crash_in_the_derivation_is_a_missing_proof(monkeypatch):
+    bound = inputs((4, 3))
+    p, cand = proposed(running_sum, bound)
+    monkeypatch.setattr(lower_glue, "derive", lambda stated, hints: [][0])
+    r = lower_verify.check(p, bound, {}, cand)
+    assert not r.ok and r.claim is None and r.reason.startswith("no loop-lowering derivation")

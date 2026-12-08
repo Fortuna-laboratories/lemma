@@ -87,6 +87,7 @@ three.
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 import re
@@ -176,7 +177,8 @@ class Laws:
     solved: dict = field(default_factory=dict)
     binders: dict[str, list[str]] = field(default_factory=dict)
     # Recurrences in lockstep: tensor -> (the spec's definition, the candidate's), where the
-    # candidate's has been given the spec's name. `renamed` is that renaming, new -> old.
+    # candidate's has been given the spec's name. `renamed` is that renaming, and the
+    # structural alignment's, new (spec) -> old (candidate).
     lockstep: dict = field(default_factory=dict)
     renamed: dict[str, str] = field(default_factory=dict)
     # Recurrences in lockstep laid out otherwise in the candidate: tensor -> (the spec's index
@@ -1039,7 +1041,16 @@ def lockstep_pair(mine: Def, theirs: Def, mapped=None) -> tuple[Def, Def]:
     return mine, theirs
 
 
-def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
+def _alignment(spec, cand, taken=()):
+    """Candidate tensor -> spec tensor matches, or nothing if the walk cannot finish."""
+    from . import recur
+    try:
+        return recur.align(spec, cand, taken=taken)
+    except RecursionError:
+        return {}
+
+
+def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True, aligned=None):
     """State the intermediate laws, with options to reproduce older certificate interfaces."""
     from . import recur
 
@@ -1054,9 +1065,21 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     shaped = recur.reshape(spec, cand, pairs)
     pairs.update({mine: theirs for mine, (theirs, _, _) in shaped.items()})
     maps = {theirs: (f, m) for theirs, f, m in shaped.values()}
+    # Intermediates matched by structure (`recur.align`) become common tensors, like a
+    # recurrence pair. Only when no tensor matches by name; Bend rejects a wrong match.
+    private = {d.name for d in spec.defs} - set(spec.outputs)
+    named = any(d.name in private for d in cand.defs)
+    if cuts and not named:
+        taken = set(pairs) | set(pairs.values())
+        if aligned is None:
+            aligned = _alignment(spec, cand, taken=taken)
+        else:
+            aligned = {cn: sn for cn, sn in aligned.items() if cn not in taken and sn not in taken}
+    else:
+        aligned = {}
     laid_out = recur.flatten(recur.rename(cand, pairs))[0]      # the candidate's own indices
-    cand = recur.rename(cand, pairs, maps)
-    em = _Emitter(spec, cand, cuts, also=set(pairs.values()), bounded=bounded)
+    cand = recur.rename(cand, {**pairs, **aligned}, maps)
+    em = _Emitter(spec, cand, cuts, also=set(pairs.values()) | set(aligned.values()), bounded=bounded)
     solved = {}
     lockstep = {name: (spec.get(name), cand.get(name)) for name in pairs.values()}
     (spec, found), (cand, also) = recur.flatten(spec), recur.flatten(cand)
@@ -1193,7 +1216,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     return Laws("\n".join(out) + "\n", names + [f"eq_{n}" for n in todo], identical, params, vars, PRE + hyps,
                 proof_header=_CUTS_MARK if cuts else "", bounds=bounds, sizes=tuple(em.sid),
                 flat=(spec, cand), solved=solved, binders=binders, lockstep=lockstep,
-                renamed={new: old for old, new in pairs.items()}, maps=maps,
+                renamed={new: old for old, new in {**pairs, **aligned}.items()}, maps=maps,
                 laid_out=recur.flatten(laid_out)[0] if maps else None,
                 reference_blocks_added=bool(reference_only))
 
@@ -1563,12 +1586,12 @@ def _overlay_laws_obj(data: dict) -> Laws | None:
 
 
 def _symbolic_overlay(overlay, spec, cand, cuts, lemmas, timeout, *,
-                      proof=None, bounded=True, reference_blocks=True) -> Result:
+                      proof=None, bounded=True, reference_blocks=True, aligned=None) -> Result:
     """Run Tier 1 overlay Python in an isolated child process and check the returned
     Bend files against the parent's own trusted CLAIM.bend."""
     data = prover_overlay.run_flat_prover(
         overlay, spec, cand, cuts=cuts, timeout=timeout, proof=proof, bounded=bounded,
-        reference_blocks=reference_blocks,
+        reference_blocks=reference_blocks, aligned=aligned,
     )
     l = _overlay_laws_obj(data)
     if not data.get("ok") or l is None:
@@ -1624,7 +1647,7 @@ def strict(result: Result) -> Result:
     return result
 
 
-def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts, *, overlay=None):
+def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts, *, overlay=None, aligned=None):
     """Check a saved proof against its obligations. Every route derives the current claim."""
     cuts_modes = (False, True) if has_cuts else (False,)
     if proof.startswith(_CUTS_MARK):
@@ -1638,10 +1661,12 @@ def _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts, *, overla
             remaining = max(0.0, deadline - time.monotonic())
             if overlay is not None:
                 verdict = _symbolic_overlay(overlay, spec, cand, cuts, lemmas, remaining, proof=proof,
-                                            bounded=bounded, reference_blocks=reference_blocks)
+                                            bounded=bounded, reference_blocks=reference_blocks,
+                                            aligned=aligned if cuts else None)
             else:
                 laws = (public if reference_blocks and bounded and not cuts else
-                        _laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks))
+                        _laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks,
+                              aligned=aligned if cuts else None))
                 verdict = _checked(laws, proof, lemmas, remaining, (spec, cand), cuts)
             if verdict.ok or verdict.reason == "bend timed out":
                 return verdict
@@ -1677,7 +1702,12 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
     try:
         spec, cand = _proof_programs(spec, cand)
         private = {d.name for d in spec.defs} - set(spec.outputs)
-        has_cuts = any(d.name in private for d in cand.defs)
+        named_cuts = any(d.name in private for d in cand.defs)
+
+        def alignment():
+            # Only after the ordinary proof failed, and only when no tensor matches by name.
+            return {} if named_cuts else _alignment(spec, cand)
+
         overlay = prover_overlay.prover_dir()
         if overlay is not None:
             _claim(spec, cand)  # validate trusted claim in parent before invoking overlay
@@ -1689,12 +1719,16 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
             if proof is not None:
                 if proof.startswith(pointwise.MARK):
                     return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-                return _replay_flat(spec, cand, proof, lemmas, timeout, None, has_cuts, overlay=overlay)
+                matched = alignment() if proof.startswith(_CUTS_MARK) else {}
+                return _replay_flat(spec, cand, proof, lemmas, timeout, None, named_cuts,
+                                    overlay=overlay, aligned=matched)
             result = _symbolic_overlay(overlay, spec, cand, False, lemmas, remaining())
             if result.ok or result.reason in ("bend is not installed", "bend timed out"):
                 return result
-            if has_cuts:
-                modular = _symbolic_overlay(overlay, spec, cand, True, lemmas, remaining())
+            matched = alignment()
+            if named_cuts or matched:
+                modular = _symbolic_overlay(overlay, spec, cand, True, lemmas, remaining(),
+                                            aligned=matched)
                 if modular.ok:
                     return modular
             return result
@@ -1703,7 +1737,8 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
         if proof is not None:
             if proof.startswith(pointwise.MARK):
                 return _finite(pointwise.Problem(spec, cand).laws, proof, lemmas, timeout)
-            return _replay_flat(spec, cand, proof, lemmas, timeout, public, has_cuts)
+            matched = alignment() if proof.startswith(_CUTS_MARK) else {}
+            return _replay_flat(spec, cand, proof, lemmas, timeout, public, named_cuts, aligned=matched)
         if not public.names:
             return _checked(public, "", lemmas, timeout, (spec, cand))
 
@@ -1715,10 +1750,12 @@ def _check(spec, cand, proof, lemmas, timeout, invariant) -> Result:
         result = _symbolic(spec, cand, public, False, lemmas, remaining())
         if result.ok or result.reason in ("bend is not installed", "bend timed out"):
             return result
-        if has_cuts:
+        matched = alignment()
+        if named_cuts or matched:
             # Optional helper claims can split a large proof. A failed
             # correspondence never becomes a reason to reject the candidate.
-            modular = _symbolic(spec, cand, _laws(spec, cand, cuts=True), True, lemmas, remaining())
+            modular = _symbolic(spec, cand, _laws(spec, cand, cuts=True, aligned=matched),
+                                True, lemmas, remaining())
             if modular.ok:
                 return modular
         if any(isinstance(d.body, core.Scan) for d in spec.defs + cand.defs):
@@ -1771,7 +1808,8 @@ def row_loops(spec, cand, hints, proof: str | None = None, timeout: float = 600)
             proof = str(data.get("glue_text") or "")
         else:
             try:
-                proof = ROW_MARK + loop_glue.derive(stated, hints)
+                # untrusted (Tier 1): a copy, so it cannot change the claim Bend checks
+                proof = ROW_MARK + loop_glue.derive(copy.deepcopy(stated), hints)
             except (source.Unsupported, RecursionError, KeyError, TypeError, AttributeError, AssertionError):
                 return None
     bad = screen(proof, _ROW_IMPORTS, "import ./CLAIM.bend as C")
@@ -1842,7 +1880,8 @@ def _checked(l: Laws, proof: str, lemmas, timeout, pair=None, cuts=False, *, glu
     if pair:
         if glue_text is None:
             from . import glue
-            derived = glue.flat(*pair, l, stated, cuts=cuts)
+            # untrusted (Tier 1): a copy, so it cannot change the claim Bend checks
+            derived = glue.flat(*pair, l, copy.deepcopy(stated), cuts=cuts)
         else:
             derived = glue_text
         files["CLAIM.bend"] = stated.text

@@ -281,13 +281,17 @@ def _invoke_worker(flag: str, overlay: Path, payload: bytes, timeout: float) -> 
 
 
 def run_flat_prover(overlay: Path, spec, cand, *, cuts: bool, timeout: float,
-                    proof: str | None = None, bounded: bool = True, reference_blocks: bool = True) -> dict:
+                    proof: str | None = None, bounded: bool = True, reference_blocks: bool = True,
+                    aligned: dict[str, str] | None = None) -> dict:
     """Run Tier 1 flat proof synthesis (or glue for a replay proof) in an isolated child.
 
     The parent receives ONLY plain JSON strings (`laws_text`, `proof_text`, `glue_text`)
-    and verifies them against its own `CLAIM.bend` using Bend.
+    and verifies them against its own `CLAIM.bend` using Bend. `aligned` is the
+    candidate-to-spec tensor mapping the parent already found, so the child need not
+    walk the programs again.
     """
-    payload = pickle.dumps((spec, cand, bool(cuts), proof, bool(bounded), bool(reference_blocks)),
+    payload = pickle.dumps((spec, cand, bool(cuts), proof, bool(bounded), bool(reference_blocks),
+                            dict(aligned or {})),
                            protocol=pickle.HIGHEST_PROTOCOL)
     return _invoke_worker("--worker-flat", overlay, payload, timeout)
 
@@ -318,7 +322,7 @@ def _load_overlay_modules_in_worker(overlay: Path) -> None:
 
 
 def _worker_flat(overlay: Path) -> int:
-    spec, cand, cuts, proof, bounded, reference_blocks = pickle.loads(sys.stdin.buffer.read())
+    spec, cand, cuts, proof, bounded, reference_blocks, aligned = pickle.loads(sys.stdin.buffer.read())
     # Redirect any accidental prints from user edits in `.lemma/prover/` to stderr
     # so stdout remains strictly clean JSON.
     with contextlib.redirect_stdout(sys.stderr):
@@ -327,7 +331,8 @@ def _worker_flat(overlay: Path) -> int:
         from . import autoprove, glue
 
         try:
-            l = prove._laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks)
+            l = prove._laws(spec, cand, cuts=cuts, bounded=bounded, reference_blocks=reference_blocks,
+                            aligned=aligned or None)
         except Exception as e:
             out = {"ok": False, "reason": str(e)}
         else:

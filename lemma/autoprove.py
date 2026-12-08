@@ -150,7 +150,62 @@ class _Prover:
             del self.helpers[checkpoint:]
         return (algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
                 or self.blocked(left, right, axes) or self.appended(left, right, axes)
-                or self.shifted_one(left, right, axes))
+                or self.shifted_one(left, right, axes) or self.exchanged(left, right, axes))
+
+    def exchanged(self, left, right, axes):
+        """Sums nested the other way round on each side: sum over k of (sum over j of f) * g
+        against sum over j of h * (sum over k of e), as in (a @ b) @ c against a @ (b @ c).
+        Each side becomes one double sum (`double`), and the left one is exchanged."""
+        a, b = self.double(left, axes), self.double(right, axes)
+        if a is None or b is None:
+            return None
+        (outer, pa), (other, pb) = a, b
+        if (outer.size, outer.body.size) != (other.body.size, other.size):
+            return None
+        k, j, term = outer.var, outer.body.var, outer.body.body
+        swapped = normal._rename(core.Sum(j, outer.body.size, core.Sum(k, outer.size, term)),
+                                 normal._Normalizer.depth(axes))
+        rest = self.body(swapped, other, axes)
+        if rest is None:
+            return None
+        em = self.emitter
+        swap = (f"Lem.sum_swap(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
+                f"~(+{k} => +{j} => {self.render(term)}), {em.i(core.size_expr(outer.size))}, "
+                f"{em.i(core.size_expr(outer.body.size))})")
+        proof = self.chain([left, outer, swapped, other, right], [pa, swap, rest, self.sym(right, other, pb)])
+        return self.named(left, right, axes, proof)
+
+    def double(self, s, axes):
+        """`s` is a sum from zero whose term is a product holding one sum from zero: the
+        double sum with the other factors moved into the inner one (`sum_scale`), and the
+        proof. None for any other `s`."""
+        from . import algebra
+
+        if not (isinstance(s, core.Sum) and s.init == core.ZERO and isinstance(s.size, int)):
+            return None
+        factors = normal._factors(s.body)
+        sums = [i for i, x in enumerate(factors)
+                if isinstance(x, core.Sum) and x.init == core.ZERO and isinstance(x.size, int)]
+        if len(sums) != 1 or len(factors) < 2:
+            return None
+        inner = factors[sums[0]]
+        k = normal._product(factors[:sums[0]] + factors[sums[0] + 1:])
+        grouped = core.Mul(k, inner)
+        regroup = None
+        if grouped != s.body:
+            steps = algebra.proof(s.body, grouped, self.render)
+            if steps is None:
+                return None
+            regroup = self.named(s.body, grouped, axes + [s.var], steps)
+        moved = core.Sum(inner.var, inner.size, core.Mul(k, inner.body))
+        em = self.emitter
+        scale = (f"Lem.sum_scale(~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib, "
+                 f"~(+{inner.var} => {self.render(inner.body)}), {em.i(core.size_expr(inner.size))}, "
+                 f"{self.render(k)})")
+        term = self.chain([s.body, grouped, moved], [regroup, self.sym(moved, grouped, scale)])
+        p = (f"Lem.sum_cong(~R, ~add, ~(c(0n)), ~(+{s.var} => {self.render(s.body)}), "
+             f"~(+{s.var} => {self.render(moved)}), ~(+{s.var} => {term}), {em.i(core.size_expr(s.size))})")
+        return core.Sum(s.var, s.size, moved), p
 
     def _normalize(self, left, right, axes):
         key = (left, right, tuple(axes), self.normalization_scope())
@@ -973,7 +1028,53 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
     right = expander.expand(core.Def(tensor, d.vars, d.shape, over(d.body.step)))
     if left == right:
         return "{==}"
-    return prover.body(left, right, list(d.vars)) or "{==}"
+    computed, back = _max_of_one(right, prover)
+    if back is None:
+        return prover.body(left, right, list(d.vars)) or "{==}"
+    if recur._same(left, computed):
+        return back
+    there = prover.body(left, computed, list(d.vars))
+    if there is None:
+        return "{==}"
+    r = prover.render
+    return f"Equal.trans(R, {r(left)}, {r(computed)}, {r(right)}, {there}, {back})"
+
+
+def _max_of_one(right, prover):
+    """A running maximum written as the maximum of one term from the row before, as XLA
+    writes max(m, e) (`recur`): a maximum over n(1) terms is the one over 1n (`lit_1`),
+    which computes to e + relu(m - e). Return `right` with every such maximum written so,
+    and the proof that it equals `right`; or (right, None)."""
+    if "lit_1" not in prover.known:
+        return right, None
+    k = "one_"
+    found = []
+
+    def walk(e, size):
+        if isinstance(e, core.Max) and e.size == 1:
+            found.append(e)
+            body = core.subst(walk(e.body, size), {e.var: core.IConst(0)})
+            init = walk(e.init, size)
+            if size is None:
+                return core.Add(body, core.Fn("relu", core.Add(init, core.Neg(body))))
+            return replace(e, size=size, init=init, body=walk(e.body, size))
+        if isinstance(e, (core.Add, core.Mul)):
+            return type(e)(walk(e.a, size), walk(e.b, size))
+        if isinstance(e, (core.Neg, core.Fn)):
+            return replace(e, a=walk(e.a, size))
+        if isinstance(e, core.Reduction):
+            return replace(e, init=walk(e.init, size), body=walk(e.body, size))
+        if isinstance(e, core.Select):
+            return replace(e, a=walk(e.a, size), b=walk(e.b, size))
+        return e
+
+    computed = walk(right, None)
+    if not found:
+        return right, None
+    over_k = prover.render(walk(right, core.IVar(k)))
+    n1 = prover.emitter.i(core.IConst(1))
+    # {right at 1n == right at n(1)}: the left side computes to `computed`
+    return computed, f"Equal.cong(Nat, R, {k} => {over_k}, 1n, {n1}, Equal.sym(Nat, {n1}, 1n, lit_1))"
 
 
 def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prover: _Prover) -> str:

@@ -331,7 +331,7 @@ class _Normalizer:
             return x, None
         factors = _factors(x)
         exps = [f for f in factors if _is_exp(f)]
-        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _has_exp(f.body)]
+        sums = [f for f in factors if isinstance(f, core.Sum) and f.init == core.ZERO and _holds_exp(f.body)]
         if exps and sums:
             return self.absorb(x, factors, exps, sums[0], axes)
         if len(exps) < 2:
@@ -595,40 +595,63 @@ class _Normalizer:
         return z, self.trans(y, total, z, proof, pz)
 
     def blocks(self, y, axes):
-        """`y` is a sum of m sums of b terms each, one term read at positions c + r, r < b, for
-        the offsets c = 0, b, ..., (m - 1) b: the sum of that term over m * b positions
-        (`Lem.sum_append`, by the literals' values `lit_`). A sum over devices of each one's
-        block, read on one device, is written so. Return it and the proof, or (y, None)."""
+        """`y` is a sum of m sums of literal sizes, one term read at positions c + r, r below the
+        block's size, each block starting where the one before it ends: the sum of that term over
+        all their positions (`Lem.sum_append`, by the literals' values `lit_`). A sum over devices
+        of each one's block, read on one device, is written so, and so is attention over tiles of
+        keys once the first tiles have been joined. Return it and the proof, or (y, None)."""
         em, known, render = self.em, self.prover.known, self.render
         terms = _summands(y)
         m = len(terms)
         if m < 2:
             return y, None
-        if not all(isinstance(t, core.Sum) and t.init == core.ZERO and isinstance(t.size, int) for t in terms):
+        # a block of one term is no longer a sum (core.normalize): it is that term, read at a literal
+        sums = [t for t in terms if isinstance(t, core.Sum)]
+        if not sums or not all(t.init == core.ZERO and isinstance(t.size, int) for t in sums):
             return y, None
-        b, var = terms[0].size, terms[0].var
-        if any(t.size != b or t.var != var for t in terms) or f"lit_{b}" not in known:
+        ref, var = sums[0], sums[0].var
+        if any(t.var != var or f"lit_{t.size}" not in known for t in sums):
             return y, None
+        terms = [ref] + [t for t in terms if t is not ref]
+        inner = int(var[1:]) + 1 if var[:1] == "j" and var[1:].isdigit() else 0
+
+        def summed(t):
+            # a bare term names its binders from the top; under the sum they start one deeper
+            return t.body if isinstance(t, core.Sum) else _rename(t, inner)
+
+        def length(t):
+            return t.size if isinstance(t, core.Sum) else 1
+
         mark = IVar("%block")
-        template, offsets, first = None, [], None
+        template, offsets = None, []
         # Every other term against the first, by position: two equal terms (s + s, which nvcc
         # writes for s * 2) read no different block, so they are not a partition into blocks.
         for t in terms[1:]:
             pairs = []
-            tpl = _block_template(terms[0].body, t.body, mark, pairs, var)
+            tpl = _block_template(ref.body, summed(t), mark, pairs, var)
             if tpl is None or not pairs or len({a for a, _ in pairs}) > 1 or len({c for _, c in pairs}) > 1:
                 return y, None
             if template is None:
-                template, first = tpl, pairs[0][0]
+                template = tpl
             elif tpl != template:
                 return y, None
             offsets.append(pairs[0][1])
-        holes = [first] + offsets
-        found = [_block_offset(h, var) for h in holes]
-        if None in found or sorted(found) != [k * b for k in range(m)]:
+        if template is None:
             return y, None
-        total = m * b
-        if total > prove.SMALL or total not in em.sid or f"lit_{total}" not in known:
+        first = []
+        _block_template(ref.body, summed(terms[1]), mark, first, var)
+        if not first or None in offsets:
+            return y, None
+        holes = [first[0][0]] + offsets
+        found = [_block_offset(h, var) if isinstance(t, core.Sum) else _literal(h) for t, h in zip(terms, holes)]
+        if None in found:
+            return y, None
+        # each block starts where the one before it ends
+        starts = sorted(zip(found, (length(t) for t in terms)))
+        if [c for c, _ in starts] != [sum(n for _, n in starts[:k]) for k in range(m)]:
+            return y, None
+        total = sum(length(t) for t in terms)
+        if total not in em.sid or f"lit_{total}" not in known:
             return y, None
         blk = "blk"
 
@@ -637,11 +660,24 @@ class _Normalizer:
                 "BLOCKHOLE", text)
 
         fun = f"~(+{blk} => {f(blk)})"
-        nb = em.i(IConst(b))
-        # each block as P.sum over b literal terms at literal offsets
+        # each block as P.sum over its literal number of terms at a literal offset
         literal = {}
         for t, hole, c in zip(terms, holes, found):
+            b = length(t)
             lit_sum = (f"P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(f'Nat.add({c}n, {var})' if c else var)}), {b}n)")
+            if not isinstance(t, core.Sum):
+                # the term is f at its literal, and a sum of one term computes to 0 + f(c)
+                lit = _literal_proof(hole, em, known)
+                if lit is None:
+                    return y, None
+                at_c = f(f"{c}n")
+                read = f"Equal.cong(Nat, R, h => {f('h')}, {em.i(hole)}, {c}n, {lit})"
+                unit = f"Equal.sym(R, add({at_c}, c(0n)), {at_c}, add_zero({at_c}))"
+                swap = f"add_comm({at_c}, c(0n))"
+                one = (f"Equal.trans(R, {at_c}, add({at_c}, c(0n)), {lit_sum}, {unit}, {swap})")
+                literal[c] = (t, lit_sum, f"Equal.trans(R, {render(t)}, {at_c}, {lit_sum}, {read}, {one})")
+                continue
+            nb = em.i(IConst(b))
             size = (f"Equal.cong(Nat, R, n_ => P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(em.i(hole))}), n_), "
                     f"{nb}, {b}n, lit_{b})")
             proof = size
@@ -661,8 +697,8 @@ class _Normalizer:
                 mid = f"P.sum(~R, ~add, ~(c(0n)), ~(+{var} => {f(em.i(hole))}), {b}n)"
                 proof = f"Equal.trans(R, {render(t)}, {mid}, {lit_sum}, {size}, {point})"
             literal[c] = (t, lit_sum, proof)
-        # in the order of the offsets, appended: sum over kb, then the next b
-        ordered = [literal[k * b][0] for k in range(m)]
+        # in the order of the offsets, appended: the sum so far, then the next block
+        ordered = [literal[c][0] for c, _ in starts]
         left = ordered[0]
         for t in ordered[1:]:
             left = core.Add(left, t)
@@ -672,12 +708,12 @@ class _Normalizer:
         proof = self.prover.named(y, left, axes, order) if order != "{==}" and order else None
         acc_text, acc_proof = literal[0][1], literal[0][2]
         current = render(ordered[0])
-        for k in range(1, m):
-            t, lit_sum, p_k = literal[k * b]
+        for c, b in starts[1:]:
+            t, lit_sum, p_k = literal[c]
             # (acc + term) with both literal: Lem.sum_append backwards
-            joined = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {(k + 1) * b}n)"
+            joined = f"P.sum(~R, ~add, ~(c(0n)), {fun}, {c + b}n)"
             app = (f"Equal.sym(R, {joined}, add({acc_text}, {lit_sum}), Lem.sum_append(~R, ~add, ~(c(0n)), "
-                   f"~add_assoc, ~add_zero, {fun}, {k * b}n, {b}n))")
+                   f"~add_assoc, ~add_zero, {fun}, {c}n, {b}n))")
             before = f"add({current}, {render(t)})"
             both = (f"Equal.trans(R, {before}, add({acc_text}, {render(t)}), add({acc_text}, {lit_sum}), "
                     f"Equal.cong(R, R, u => add(u, {render(t)}), {current}, {acc_text}, {acc_proof}), "
@@ -1909,6 +1945,11 @@ def _scaled(t):
     return core.ONE, t
 
 
+def _holds_exp(x) -> bool:
+    """Its terms hold an exponential, or it is a sum from zero, as of tiles, whose terms do."""
+    return _has_exp(x) or (isinstance(x, core.Sum) and x.init == core.ZERO and _holds_exp(x.body))
+
+
 def _factors(x) -> list:
     """The factors of a product, left to right."""
     return _factors(x.a) + _factors(x.b) if isinstance(x, core.Mul) else [x]
@@ -1957,9 +1998,16 @@ def proof(left, right, axes, prover) -> str | None:
         checkpoint = len(prover.helpers)
         a, pa = normalizer.norm(left, list(axes))
         b, pb = normalizer.norm(right, list(axes))
-        if a == b:
+        # the same up to the names of the variables they bind: Bend reads them as one term
+        if a == b or _alpha(a, b):
             if pb is not None:
                 pb = f"Equal.sym(R, {prover.render(right)}, {prover.render(b)}, {pb})"
             return normalizer.trans(left, a, right, pa, pb) or "{==}"
         del prover.helpers[checkpoint:]
     return None
+
+
+def _alpha(a, b) -> bool:
+    """`a` and `b` differ at most in the names of the variables they bind."""
+    from . import recur
+    return recur._same(a, b)

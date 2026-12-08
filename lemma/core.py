@@ -521,7 +521,7 @@ def pi(e: IExpr, prec: int = 0) -> str:
 
 def pe(e: Expr, prec: int = 0) -> str:
     if isinstance(e, Const):
-        return repr(e.value) if e.value >= 0 else f"({e.value!r})"
+        return literal_text(e.value) if e.value >= 0 else f"({literal_text(e.value)})"
     if isinstance(e, Read):
         return f"{e.tensor}[{', '.join(pi(x) for x in e.idx)}]"
     if isinstance(e, Add):
@@ -936,7 +936,7 @@ def normalize(p: Program) -> Program:
     """Unit-axis clean-up, applied to every program before it is compared:
     an index into an axis of size 1 is 0, a variable ranging over one value
     is 0, a sum over one value is its body, and `select(i == i, a, b)` is a.
-    Constants are the reals they stand for, whatever type wrote them (`real_literal`), and the
+    Constants are the numbers the program stores, exactly (`real_literal`), and the
     reciprocal of a power of two is the constant it is (`x / 8` is `x * 0.125`; `x / 3` stays a division).
     Index expressions are written as polynomials in one fixed order
     (`ipoly`), by rewrites that hold for every natural number."""
@@ -962,40 +962,37 @@ def _bfloat16(v: float) -> float:
     return float(np.array(bits, dtype=np.uint32).view(np.float32))
 
 
-# Floating types from the narrowest, each as the rounding from a double into it.
-_LADDER = (_bfloat16, lambda v: float(np.float16(v)), lambda v: float(np.float32(v)))
-
-
 @lru_cache(maxsize=65536)
 def real_literal(value) -> float:
-    """The real a constant stands for, the same whatever floating type held it: the shortest
-    decimal that rounds to the same number as `value` in a floating type that holds `value`
-    exactly (bfloat16, half or float), or in float when none does (a double, such as Python's
-    1 - 0.999). So 0.1 in Python, 0.1f in CUDA (0.100000001490...) and 0.1 in bfloat16
-    (0.10009765625) are all 0.1, 0.0010000000000000009 is 0.001, and 1/8 is 0.125.
-    Programs carry no number types: a constant is a real, and the precision that wrote it
-    down is not part of what it means. Returned as the double nearest that decimal, which
-    this function maps to itself."""
+    """The real a constant stands for: the number the program stores, exactly. Every number of
+    a binary floating type is an integer times a power of two (768 is 3 * 2^8), the same number
+    in whichever type holds it, so bfloat16's, half's and float's 768 are one real, and float's
+    1/1024 is 2^-10. A double, such as Python's 0.1 or CUDA's 0.1 without the f, is rounded to
+    float first, as Lemma runs it, so it is the same real as 0.1f. bfloat16 stores 0.1 as
+    0.10009765625, another real: the programs multiply by different numbers. Two different
+    stored numbers are never one real, and the real is the number the program runs with."""
     v = float(value)
     if not math.isfinite(v):
         raise ValueError(f"constant {value!r} is not a finite real")
     if v == 0.0:
         return 0.0
-    best = None
-    with np.errstate(over="ignore"):
-        for k, rounding in enumerate(_LADDER):
-            if rounding(v) != v and k < len(_LADDER) - 1:
-                continue                        # this type does not hold the value
-            target = rounding(v)
-            if not math.isfinite(target) or target == 0.0:
-                return v                        # past float's range: the number itself
-            for digits in range(1, 18):
-                d = float(f"{target:.{digits}g}")
-                if rounding(d) == target:
-                    if best is None or digits < best[0]:
-                        best = (digits, d)
-                    break
-    return best[1]
+    with np.errstate(over="ignore", under="ignore"):
+        stored = float(np.float32(v))
+    if not math.isfinite(stored) or stored == 0.0:
+        return v                                # past float's range: the number itself
+    return stored
+
+
+def literal_text(v: float) -> str:
+    """A constant as program text: the shortest decimal that rounds to it in float (0.1 for
+    float's 0.1), so two different floats are never written alike and the text reads back as
+    the same constant. Another number is written out in full."""
+    if math.isfinite(v) and v != 0.0 and float(np.float32(v)) == v:
+        for digits in range(1, 10):
+            d = float(f"{v:.{digits}g}")
+            if float(np.float32(d)) == v:
+                return repr(d)
+    return repr(v)
 
 
 def float32_literal(value):
