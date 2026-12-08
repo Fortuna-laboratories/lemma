@@ -131,13 +131,33 @@ class LitTerms(symbolic.Terms):
             if isinstance(x, I) and m.w == 32 and low > 0 and m.word == WORD - (1 << low):
                 lo, hi = self.R.of(x.p)
                 if 0 <= lo and hi < T31:       # a & -2^k on a non-negative int: its multiple of 2^k
-                    p = ints.div(x.p, 1 << low, self.R) * ints.const(1 << low)
+                    q = self._magic_field(x, low)
+                    p = (q if q is not None else ints.div(x.p, 1 << low, self.R)) * ints.const(1 << low)
                     return self._keep(I(self._fit(p, ty, 32), 32, ("and", tree(x), m.word)))
         if name_ in ("add", "mul") and ty in ("s32", "u32", "b32") and n == 2:
             out = self._negative_word(name_, ty, args)
             if out is not None:
                 return out
         raise symbolic.Unknown(NEGATIVE)
+
+    def _magic_field(self, x, low):
+        """y // d when x is a shifted product's high word shifted left by s < low, (((y m)
+        >> 32) << s), so that x // 2^low is ((y m) // 2^32) // 2^(low - s) and Magic.bend's
+        premises hold at S = 2^(32 + low - s) (decode's mix: `mul.hi.u32 bx, -1840700269;
+        shl 4; and -64` is 64 (bx // 7)); bitproof._magic_quotient proves the same. None
+        for another shape."""
+        from bitproof import SMALL
+        t = x.t
+        if not (t and t[0] == "wrap" and t[1][0] == "shl" and t[1][1] in self.shifted):
+            return None
+        y, m, W = self.shifted[t[1][1]]
+        c, D = 1 << t[1][2], 1 << low
+        if not D > c:
+            return None
+        d = magic(W * (D // c), m, self.R.of(y)[1] + 1)
+        if d is None or d - 1 > SMALL:
+            return None
+        return ints.div(y, d, self.R)
 
     def _negative_word(self, name_, ty, args):
         """`mul.lo q, -k` (kept, a Pending, for the add after it: lower_ptx splits mad so)
@@ -210,6 +230,13 @@ class LitTerms(symbolic.Terms):
             r = self._inserted(*(x.p for x in args))
             if r is not None:                  # bitproof._or_inserted proves the sum
                 out = I(self._fit(r, ty, sem.WIDTH[ty]), sem.WIDTH[ty])
+        if (name_ == "and" and len(args) == 2 and isinstance(args[0], symbolic.IOr) and isinstance(out, I)
+                and isinstance(args[1], I) and args[1].p.const() is not None):
+            # an overlapping or under a mask of several runs whose two masked parts have
+            # disjoint bits (symbolic.Terms._deferred_iop): its value is certified from
+            # the instructions, `(a | b) & M`, by bitproof (f_andor, f_andshl, f_andlow)
+            o = args[0]
+            return self._keep(I(out.p, out.w, ("and", ("or", tree(o.a), tree(o.b)), args[1].p.const())))
         if (not isinstance(out, I) or name_ in ("min", "max")
                 or any(isinstance(x, (symbolic.IMinMax, symbolic.IOr)) for x in args)):
             # kept apart for a comparison (its operands carry their own trees), or the one

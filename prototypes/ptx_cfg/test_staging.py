@@ -9,9 +9,10 @@
   flat gate as one `sum[k:n]` / `max[k:n]` when `fold_sums.check` finds its terms are
   exactly the instances, never otherwise.
 * An output read back by the launch that writes it (`symbolic._Mem.global_raw`): only for a
-  launch of one CTA without loops, across a barrier, from the one thread that stored each
-  element; multi-CTA, a missing barrier, an uninitialized element, a wrong read and a
-  non-coherent load are refused.
+  launch of one CTA, across a barrier, from the one thread that stored each element;
+  multi-CTA, a missing barrier, an uninitialized element, a wrong read and a non-coherent
+  load are refused. With loops (all without a barrier) it reads the spec's definition,
+  every store before every load (`vc._ReadBack`, tested in test_wave4_vc.py).
 * Shared memory after a loop: derived as in a launch without loops when nothing before the
   loop's way out passed a barrier or touched shared memory; a store by the one thread a
   guard admits (`if (i == 0) s[0] = ...`) is read as that thread's.

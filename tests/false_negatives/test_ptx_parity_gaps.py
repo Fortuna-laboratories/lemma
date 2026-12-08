@@ -474,3 +474,86 @@ def test_a_long_sum_written_out_in_blocks_derives():
 def test_a_wrong_long_written_out_sum_is_refused():
     assert not derives(*_hidden_sum(order=[0] + list(range(1, 72))[:-1] + [1]))   # a term repeated
     assert not derives(*_hidden_sum(order=list(range(71))))                       # a term short
+
+
+# -- recurrences (`core.Scan`): gated, lif (examples/.lemma/{gated,lif}-*/spec.lm) ---------
+#
+# The PTX VC states a loop that carries a recurrence's row in a register in terms of the
+# spec's recurrence `t1`. What Bend derives today:
+#
+#   * a candidate whose own recurrence steps as the spec's does (lockstep, `recur.pair`)
+#     and whose store is one step over its row: derives (below);
+#   * a store that reads `t1` at a row the claim must reach by unrolling the recurrence:
+#     `t1[m + 1] == step(t1[m])`, `t1[16 m + 16] == step^16(t1[16 m])`, the entry
+#     `t1[0] == h`. The law (`eq_ret`) these become reads `t1` as an opaque tensor, and
+#     takes no hypothesis that ties one row of it to the next: no Tier-1 derivation can
+#     close it. Unrolling needs the recurrence's base and step equations as hypotheses
+#     of the laws that read it (`prove._laws`, trusted), so these stay expected failures.
+
+from lemma.core import IBin, Prev, Scan  # noqa: E402
+
+M, Cr, Rr = IVar("m"), IVar("c"), IVar("r")
+ROWS, CHANNELS = 64, 4
+
+
+def _rec_inputs(kind):
+    if kind == "gated":
+        return [Input("x", (ROWS, CHANNELS)), Input("a", (ROWS, CHANNELS)), Input("h", (CHANNELS,))]
+    return [Input("x", (ROWS, CHANNELS)), Input("v", (CHANNELS,))]
+
+
+def _rec_step(kind, prev, row, wrong=False):
+    """gated: a[row, c] * prev + x[row, c]; lif: 0.9 prev + x[row, c] - step(prev - 1)."""
+    x = Read("a" if wrong and kind == "gated" else "x", (row, Cr))
+    if kind == "gated":
+        return Add(Mul(Read("a", (row, Cr)), prev), x)
+    keep = Const(0.8 if wrong else 0.9)
+    return Add(Add(Mul(keep, prev), x), Neg(step(Add(prev, Const(-1.0)))))
+
+
+def _recurrence(kind, name="t1", wrong=False):
+    base = Read("h" if kind == "gated" else "v", (Cr,))
+    return Def(name, ("r", "c"), (ROWS + 1, CHANNELS), Scan(base, _rec_step(kind, Prev((Cr,)), Rr, wrong)))
+
+
+def _rows(e, unroll, k):
+    return IBin("+", IBin("*", IConst(unroll), e), IConst(k)) if k else IBin("*", IConst(unroll), e)
+
+
+@pytest.mark.parametrize("kind", ["gated", "lif"])
+def test_a_store_one_step_over_a_recurrence_in_lockstep_derives(kind):
+    """ret[m] = step(t1[m]) against a candidate that carries its own recurrence s, stepping
+    as t1 does, and stores one step over its row m."""
+    spec = Program(_rec_inputs(kind), [_recurrence(kind), Def("ret", ("m", "c"), (ROWS, CHANNELS),
+                                                              _rec_step(kind, Read("t1", (M, Cr)), M))], ["ret"])
+    cand = Program(_rec_inputs(kind), [_recurrence(kind, "s"), Def("ret", ("m", "c"), (ROWS, CHANNELS),
+                                                                   _rec_step(kind, Read("s", (M, Cr)), M))], ["ret"])
+    assert derives(spec, cand)
+
+
+@pytest.mark.parametrize("kind", ["gated", "lif"])
+def test_a_recurrence_that_steps_otherwise_is_refused(kind):
+    spec = Program(_rec_inputs(kind), [_recurrence(kind), Def("ret", ("m", "c"), (ROWS, CHANNELS),
+                                                              _rec_step(kind, Read("t1", (M, Cr)), M))], ["ret"])
+    cand = Program(_rec_inputs(kind), [_recurrence(kind, "s", wrong=True), Def(
+        "ret", ("m", "c"), (ROWS, CHANNELS), _rec_step(kind, Read("s", (M, Cr)), M))], ["ret"])
+    assert not derives(spec, cand)
+
+
+def _unrolled(kind, unroll, k):
+    """spec: ret[m] = t1[unroll m + k + 1]; candidate: k + 1 steps over t1[unroll m]."""
+    rows = ROWS // unroll
+    e = Read("t1", (_rows(M, unroll, 0), Cr))
+    for j in range(k + 1):
+        e = _rec_step(kind, e, _rows(M, unroll, j))
+    spec_body = Read("t1", (_rows(M, unroll, k + 1), Cr))
+    return (Program(_rec_inputs(kind), [_recurrence(kind), Def("ret", ("m", "c"), (rows, CHANNELS), spec_body)], ["ret"]),
+            Program(_rec_inputs(kind), [_recurrence(kind), Def("ret", ("m", "c"), (rows, CHANNELS), e)], ["ret"]))
+
+
+@pytest.mark.xfail(strict=True, reason="unrolling a recurrence needs its step equation as a hypothesis "
+                                       "of the laws that read it (prove._laws, trusted)")
+@pytest.mark.parametrize("kind, unroll, k", [("gated", 1, 0), ("lif", 1, 0), ("gated", 16, 15), ("gated", 16, 5)],
+                         ids=["gated-1x", "lif-1x", "gated-16x", "gated-16x-store-5"])
+def test_a_recurrence_unrolled_k_steps_derives(kind, unroll, k):
+    assert derives(*_unrolled(kind, unroll, k))

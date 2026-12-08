@@ -204,39 +204,99 @@ def fit(terms: list[Expr], var: str) -> Expr | None:
     """A body over `var` whose instances 0 .. n - 1 may be `terms`: one skeleton, and each
     index constant that varies is a function of the rank k of the term, either affine,
     b + a*k, or a digit of a mixed-radix numbering, b + a*(((k + o) // d) % e) (the `% e`
-    or the `// d` may be absent: x[k // 28, k % 28], w[c, k // 5 % 5, k % 5]). The rank is
-    the order of the first index constant that differs between every two terms, else the
-    order of all the varying constants, compared left to right. None if the terms do not
-    look like that. Unchecked: see `check`."""
+    or the `// d` may be absent: x[k // 28, k % 28], w[c, k // 5 % 5, k % 5]), or two
+    digits of it, b + s1*((k + o) // d) + s2*((k + o) % d) (x[128 * (k // 4) + k % 4]).
+    The rank is the order of the first index constant that differs between every two
+    terms, else the order of all the varying constants, compared left to right. None if
+    the terms do not look like that. Unchecked: see `check`. The first of `fits`."""
+    return next(fits(terms, var), None)
+
+
+def fits(terms: list[Expr], var: str, unit: int | None = None):
+    """The bodies `fit` may guess, best first (each unchecked: see `check`). With `unit`, the
+    terms come in groups of `unit` (the trips of a loop: group g is to be the instances
+    unit g .. unit g + unit - 1), and a rank the groups reveal is tried as well: when the
+    first group's values of the distinguishing constant form a grid b + s_a x + s_b y
+    (x < X, y < Y, X Y = unit), the order of (x, y), with x the digit that runs on across
+    groups (pq[r * 128 + p] summed over c in 8 rows of 128: p = k // 8, c = k % 8)."""
     shapes = [_skeleton(t) for t in terms]
     skel = shapes[0][0]
     if any(s != skel for s, _ in shapes):
-        return None
+        return
     rows = [c for _, c in shapes]
     varying = [p for p in range(len(rows[0])) if len({r[p] for r in rows}) > 1]
     if not varying:
-        return None
+        return
     distinct = [p for p in varying if len({r[p] for r in rows}) == len(rows)]
+    orders = []
     if distinct:
-        rows.sort(key=lambda r: r[distinct[0]])
+        orders.append(sorted(rows, key=lambda r: r[distinct[0]]))
+        if unit and 1 < unit < len(rows) and len(rows) % unit == 0:
+            key = _grid_rank([r[distinct[0]] for r in rows[:unit]])
+            if key is not None:
+                try:
+                    orders.append(sorted(rows, key=lambda r: key(r[distinct[0]])))
+                except ValueError:
+                    pass
     else:
-        rows.sort(key=lambda r: tuple(r[p] for p in varying))
+        orders.append(sorted(rows, key=lambda r: tuple(r[p] for p in varying)))
     k = IVar(var)
-    fills = []
-    for p in range(len(rows[0])):
-        if p not in varying:
-            fills.append(IConst(rows[0][p]))
-            continue
-        f = _fit_digit([r[p] for r in rows], k)
-        if f is None:
-            return None
-        fills.append(f)
-    return _fill(skel, fills)
+    seen = []
+    for order in orders:
+        fills = []
+        for p in range(len(order[0])):
+            if p not in varying:
+                fills.append(IConst(order[0][p]))
+                continue
+            f = _fit_digit([r[p] for r in order], k)
+            if f is None:
+                break
+            fills.append(f)
+        else:
+            body = _fill(skel, fills)
+            if body not in seen:
+                seen.append(body)
+                yield body
+
+
+def _grid_rank(vals: list[int]):
+    """When `vals` (one group's values) are a grid b + s_a x + s_b y, x < X, y < Y, s_b >= s_a X
+    (no two points alike): a key giving any value v >= b of that lattice its rank (x, y),
+    x unbounded (the digit that runs on across groups). Raises ValueError, from the key,
+    for a value off the lattice. None if `vals` is not such a grid with X, Y > 1."""
+    S = sorted(vals)
+    if len(set(S)) != len(S) or len(S) < 4:
+        return None
+    b, s_a = S[0], S[1] - S[0]
+    X = 1
+    while X < len(S) and S[X] == b + s_a * X:
+        X += 1
+    if X == len(S) or len(S) % X:
+        return None
+    s_b, Y = S[X] - b, len(S) // X
+    if s_a <= 0 or s_b < s_a * X or Y < 2:
+        return None
+    if set(S) != {b + s_a * x + s_b * y for x in range(X) for y in range(Y)}:
+        return None
+
+    def key(v):
+        if v < b or (v - b) % s_b % s_a:
+            raise ValueError("off the lattice")
+        y, x = divmod(v - b, s_b)
+        # a value past the group's rows (y >= Y) is a later x: the x digit runs on
+        x, y = x // s_a + X * (y // Y), y % Y
+        return (x, y)
+    return key
 
 
 def _fit_digit(vals: list[int], k: IExpr) -> IExpr | None:
     """An index expression in `k` whose value at k = 0 .. n - 1 is `vals`: b + a*k, or
-    b + a*(((k + o) // d) % e), each part present only when needed; None if neither."""
+    b + a*(((k + o) // d) % e), each part present only when needed, or two digits
+    (`_fit_two_digits`); None if none of these."""
+    return _fit_one_digit(vals, k) or _fit_two_digits(vals, k)
+
+
+def _fit_one_digit(vals: list[int], k: IExpr) -> IExpr | None:
     b, a = vals[0], vals[1] - vals[0]
     if a > 0 and b >= 0 and all(v == b + a * i for i, v in enumerate(vals)):
         return core.iadd(core.imul(k, IConst(a)), IConst(b))
@@ -290,6 +350,40 @@ def _fit_digit(vals: list[int], k: IExpr) -> IExpr | None:
     if e:
         x = IBin("%", x, IConst(e))
     return core.iadd(core.imul(x, IConst(a)), IConst(base))
+
+
+def _fit_two_digits(vals: list[int], k: IExpr) -> IExpr | None:
+    """b + s1*((k + o) // d) + s2*((k + o) % d), whose value at k = 0 .. n - 1 is `vals`
+    (128 * (k // 4) + k % 4: 0, 1, 2, 3, 128, 129, ...), every part a natural, d >= 2,
+    s1, s2 > 0; or None. Within a run of d ranks the values step by s2; between runs by s1
+    (s1 - (d - 1) s2 at the seam)."""
+    n = len(vals)
+    if n < 3:
+        return None
+    steps = [y - x for x, y in zip(vals, vals[1:])]
+    s2 = Counter(steps).most_common(1)[0][0]
+    seams = [i + 1 for i, s in enumerate(steps) if s != s2]
+    if s2 <= 0 or not seams:
+        return None
+    if len(seams) > 1:
+        d = seams[1] - seams[0]
+        if any(y - x != d for x, y in zip(seams, seams[1:])):
+            return None
+    else:
+        d = max(seams[0], n - seams[0])
+    if d < 2 or seams[0] > d:
+        return None
+    o = (d - seams[0]) % d
+    base = vals[0] - s2 * o
+    s1 = vals[seams[0]] - base if seams[0] < n else None
+    if base < 0 or not s1 or s1 <= 0:
+        return None
+    if any(base + s1 * ((i + o) // d) + s2 * ((i + o) % d) != v for i, v in enumerate(vals)):
+        return None
+    x = core.iadd(k, IConst(o))
+    hi = core.imul(IBin("//", x, IConst(d)), IConst(s1))
+    lo = core.imul(IBin("%", x, IConst(d)), IConst(s2))
+    return core.iadd(core.iadd(hi, lo), IConst(base))
 
 
 def norm_index(e: Expr) -> Expr:

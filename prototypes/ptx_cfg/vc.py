@@ -506,7 +506,38 @@ def stage_spec(spec: Program, outs, held) -> Program:
             raise Unknown(f"intermediate buffer {out} has no definition in the spec")
         body = d.body if isinstance(d.body, core.Scan) else inline(spec, d.body, set(held))
         defs.append(Def(out, d.vars, d.shape, body))
-    return Program(inputs, defs, list(outs))
+    return Program(inputs, _recurrences(spec, defs, held, outs) + defs, list(outs))
+
+
+def _recurrences(spec: Program, exprs, held, have=()) -> list:
+    """The recurrences (`core.Scan` definitions, which `inline` keeps as reads) that the
+    expressions `exprs` (definitions' bodies too) read, directly or through each other,
+    other than the tensors `held` (inputs here) and `have` (defined here already): each
+    with its row 0 and step inlined down to the spec's inputs, `held` and other
+    recurrences, in the spec's order (each after the recurrences it reads). Definitions
+    only, never outputs: a claim that reads `t1[16 * m, c]` (a loop invariant, or a spec
+    claim that reads the recurrence) is about the spec's own tensor, which the flat gate
+    is given on both sides (`_flat`)."""
+    import itertools
+    held, have = set(held), set(have)
+    found, bodies, todo = set(), {}, []
+
+    def look(e):
+        if isinstance(e, Def):
+            e = e.body
+        core.map_reads(e, lambda r: todo.append(r.tensor) or r, lambda r: r)
+    for e in exprs:
+        look(e)
+    counter = itertools.count()
+    while todo:
+        name = todo.pop()
+        d = spec.get(name)
+        if name in found or name in held or name in have or d is None or not isinstance(d.body, core.Scan):
+            continue
+        found.add(name)
+        bodies[name] = core.Scan(inline(spec, d.body.base, held, counter), inline(spec, d.body.step, held, counter))
+        look(bodies[name])
+    return [Def(d.name, d.vars, d.shape, bodies[d.name]) for d in spec.defs if d.name in found]
 
 
 def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch=None):
@@ -1007,6 +1038,74 @@ def _reroll(e, fresh):
     return go(e)
 
 
+def _merge_sums(e, temps, vars_, shape_):
+    """`e` with each `sum[k:a](T[..., k, ...])`, T a named intermediate (`temps`) whose body
+    is `sum[j:b](g)` and that the sum reads at k in place of one of its variables v (its
+    other indices free of k), replaced by `sum[r:a*b](g at v = r // b, j = r % b)`; None
+    when there is none.
+
+    Sound: T at an index is T's definition there (`T` is the PTX side's name for it, and
+    the claim's program defines it so), and (k, j) -> b k + j maps 0..a-1 x 0..b-1 one to
+    one onto 0..ab-1, so the two sums add the same terms (over the reals, in any order).
+    The indices are put in normal form over the new variable's range with their digits
+    rejoined (`_rejoin`: 16 (r // 16) + r % 16 is r)."""
+    import itertools
+    defs = {d.name: d for d in temps}
+    rng = {v: (0, n - 1) for v, n in zip(vars_, shape_)}
+    fresh = _fresh_names(e, *[d.body for d in temps])
+    hit = [False]
+    counter = itertools.count(1 << 21)
+
+    def merge(x, bound):
+        if not (isinstance(x, core.Sum) and isinstance(x.size, int) and x.init == core.Const(0.0)
+                and isinstance(x.body, core.Read) and x.body.tensor in defs):
+            return None
+        d = defs[x.body.tensor]
+        inner = d.body
+        if not (isinstance(inner, core.Sum) and isinstance(inner.size, int) and inner.init == core.Const(0.0)):
+            return None
+        k, idx = x.var, x.body.idx
+        at = [i for i, ix in enumerate(idx) if ix == IVar(k)]
+        if len(at) != 1 or any(k in _index_vars(core.Read("_", (ix,))) for i, ix in enumerate(idx) if i != at[0]):
+            return None
+        a, b = x.size, inner.size
+        if a > d.shape[at[0]]:                              # the read of T in bounds, as the gate checks it
+            return None
+        body = _fresh(inner, counter)                       # binders apart from what goes in
+        j, g = body.var, body.body
+        g = core.subst(g, {v: (IVar(k) if i == at[0] else ix) for i, (v, ix) in enumerate(zip(d.vars, idx))})
+        r = fresh()
+        Rin = Ranges({**rng, **bound, k: (0, a - 1), j: (0, b - 1)})
+        Rout = Ranges({**rng, **bound, r: (0, a * b - 1)})
+        try:
+            sub = {k: ints.div(var(r), b, Rout), j: ints.mod(var(r), b, Rout)}
+            g = _subst_ranged(g, sub, Rin, Rout, rejoin=True)
+        except (Unknown, KeyError):
+            return None
+        if {k, j} & _index_vars(g):
+            return None
+        hit[0] = True
+        return core.Sum(r, a * b, g)
+
+    def go(x, bound):
+        m = merge(x, bound)
+        if m is not None:
+            return m
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(go(x.a, bound), go(x.b, bound))
+        if isinstance(x, core.Neg):
+            return core.Neg(go(x.a, bound))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, go(x.a, bound))
+        if isinstance(x, core.Select):
+            return core.Select(x.i, x.j, go(x.a, bound), go(x.b, bound))
+        if isinstance(x, core.Reduction) and isinstance(x.size, int):
+            return type(x)(x.var, x.size, go(x.body, {**bound, x.var: (0, max(x.size - 1, 0))}), go(x.init, bound))
+        return x
+    out = go(e, {})
+    return out if hit[0] else None
+
+
 def _fresh_names(*exprs):
     """A source of variable names that no expression of `exprs` mentions, free or bound."""
     import itertools
@@ -1137,9 +1236,47 @@ def _nested(taken, d):
     return any(r[0] <= d.phase for path, _ in taken for r in path.reads)
 
 
-def _phased(path):
-    """Whether a path passes a barrier, or stores or loads shared memory."""
-    return bool(path.log) or any(st[0] == "bar" or st[0].startswith("shared@") for st in path.stores)
+def _phased(path, outputs=()):
+    """Whether a path passes a barrier, or stores or loads shared memory (a store of one of
+    the global buffers `outputs`, which a one-CTA launch logs, does not count)."""
+    return (any(not (kind == "st" and buf in outputs) for _, buf, kind in path.log)
+            or any(st[0] == "bar" or st[0].startswith("shared@") for st in path.stores))
+
+
+class _ReadBack:
+    """Phase contents (`_Mem.shared_inv`) with, in every phase, each output of a one-CTA
+    launch with loops: its spec definition at the element read (`verify` checks that every
+    store of it is before every load, and claims what each store stores)."""
+
+    def __init__(self, base, outputs):
+        self.base, self.outputs = base, outputs
+
+    def get(self, phase, default=None):
+        got = self.base.get(phase) if self.base is not None else None
+        return {**(got or {}), **self.outputs}
+
+
+class _definition_at:
+    """What a load of an output read back reads at flat element f (a Poly), through the
+    derived-contents protocol of `_Mem._phased` (`at`): `d`'s body at f's multi-index, its
+    reduction variables renamed apart, each index in normal form where it has one (an index
+    tensor's read, `y[s] == label`, is kept as it is). Its reads are marked READBACK: no
+    writer to check (`_check_derived` skips them; `verify` checks the phases)."""
+
+    phase = -1
+
+    def __init__(self, d: Def, shape):
+        self.d, self.shape = d, tuple(shape)
+
+    def at(self, f: Poly, R):
+        import itertools
+        x = ints.to_iexpr(f)
+        idx = core.unflat_index(x, self.shape) if len(self.shape) != 1 else (x,)
+        body = core.subst(_fresh(self.d.body, itertools.count()), dict(zip(self.d.vars, idx)))
+        return core.map_index(body, lambda i: _canonical_or_same(i, R)), READBACK, {}
+
+
+READBACK = "read back"
 
 
 def _check_barriers(taken, rep):
@@ -1182,6 +1319,8 @@ def _check_derived(taken, derived, thread_vars, shapes, R, rep):
                 raise Unknown(f"{buf}: the stores of phase {d.phase} changed once later phases were derived")
     for path, boxes in taken:
         for ph, buf, f, k, sigma in path.reads:
+            if k == READBACK:            # an output's definition (`_ReadBack`), not derived
+                continue
             d = derived[ph][buf]
             site = d.sites[k]
             for v in d.block_vars:
@@ -1267,6 +1406,18 @@ def _rejoin(p: Poly, R) -> Poly:
     while True:
         d = out.d()
         for mono, k in d.items():
+            # a digit joined to the digits below it, for naturals Q (X = Q // b, b = 1: Q):
+            #   a * ((Q // (b * a)) % r) + X % a = X % (a * r)
+            #   a * (Q // (b * a)) + X % a = X
+            hit = _join_digit(mono, k, d, R) if len(mono) == 1 else None
+            if hit is not None:
+                out = out - hit[0] + hit[1]
+                break
+        else:
+            mono = None
+        if mono is not None:
+            continue
+        for mono, k in d.items():
             if len(mono) != 1 or mono[0].kind == "var":
                 continue
             a = mono[0]
@@ -1287,6 +1438,221 @@ def _rejoin(p: Poly, R) -> Poly:
             return out
 
 
+def _numbering(e: Poly, names, n_of):
+    """The digits of a mixed-radix numbering `e` (its constant term aside): (coefficient,
+    how many values the digit takes) for each term that is a variable of `names`, or one
+    of v // c, v % c, over its range (`n_of[v]` values from 0). None when `e` is not such
+    a sum, or a digit's span reaches past the next coefficient (digits that overlap)."""
+    out = []
+    for mono, c in e.terms:
+        if mono == ():
+            continue
+        a = mono[0] if len(mono) == 1 else None
+        if a is None or c <= 0:
+            return None
+        if a.kind == "var" and a.name in names:
+            n = n_of[a.name]
+        elif (a.kind in ("div", "mod") and len(a.arg.terms) == 1 and a.arg.terms[0][1] == 1
+              and len(a.arg.terms[0][0]) == 1 and a.arg.terms[0][0][0].kind == "var"
+              and a.arg.terms[0][0][0].name in names):
+            nv = n_of[a.arg.terms[0][0][0].name]
+            n = (nv - 1) // a.c + 1 if a.kind == "div" else min(a.c, nv)
+        else:
+            return None
+        out.append((c, n))
+    out.sort()
+    for (c, n), (c2, _) in zip(out, out[1:]):
+        if c * n > c2:
+            return None
+    return out
+
+
+def _fit_index(polys, points):
+    """Integer coefficients beta with polys[k] = polys[0] + sum_j beta_j (points[k][j] -
+    points[0][j]) for every k, the differences constants; None when there are none."""
+    from fractions import Fraction
+    diffs = []
+    for p in polys:
+        d = (p - polys[0]).const()
+        if d is None:
+            return None
+        diffs.append(d)
+    nj = len(points[0])
+    rows = [[Fraction(points[k][j] - points[0][j]) for j in range(nj)] + [Fraction(diffs[k])]
+            for k in range(len(polys))]
+    beta, r = [Fraction(0)] * nj, 0
+    pivots = []
+    for col in range(nj):                       # Gaussian elimination, exact
+        piv = next((i for i in range(r, len(rows)) if rows[i][col] != 0), None)
+        if piv is None:
+            continue
+        rows[r], rows[piv] = rows[piv], rows[r]
+        rows[r] = [x / rows[r][col] for x in rows[r]]
+        for i in range(len(rows)):
+            if i != r and rows[i][col] != 0:
+                rows[i] = [a - rows[i][col] * b for a, b in zip(rows[i], rows[r])]
+        pivots.append((r, col))
+        r += 1
+    for r_, col in pivots:
+        beta[col] = rows[r_][-1]
+    if any(x.denominator != 1 for x in beta):
+        return None
+    beta = [int(x) for x in beta]
+    for k in range(len(polys)):                 # every equation, exactly
+        if sum(b * (points[k][j] - points[0][j]) for j, b in enumerate(beta)) != diffs[k]:
+            return None
+    return beta
+
+
+def _family(sites, thread_vars, R, buf):
+    """Store sites that differ only in a constant: one site over the writer's variables and
+    site digits. `acc[a][b]` stored at `base + 16 a + 2 b` for a, b in 0..1 (an unrolled
+    tile of outputs in each thread) is four sites whose offsets fill the gaps of the
+    base's mixed radix; as one site at `base + 16 _s1 + 2 _s0` the element read solves
+    for the site digits as for the thread (`_invert`), and the value is the four values'
+    common form, each constant index that differs between them an affine function of the
+    digits (`_fit_index`).
+
+    Returns (site, the digit variables with their sizes, R with them ranged) or None. The
+    site's boxes are each original site's boxes at its digits; its element at each site's
+    digits is that site's element, and its value there, in canonical form, that site's
+    value: checked here, so the site is the original stores renamed, nothing more (which
+    thread stores which element is unchanged, as is the at-most-once check over them)."""
+    if len(sites) < 2:
+        return None
+    names = {v for v, _ in thread_vars}
+    n_of = dict(thread_vars)
+    base = Poly.of({m: c for m, c in sites[0].e.terms if m != ()})
+    offsets = [sites[k].e.d().get((), 0) for k in range(len(sites))]
+    if any(Poly.of({m: c for m, c in st.e.terms if m != ()}) != base for st in sites):
+        return None
+    digits = _numbering(base, names, n_of)
+    if digits is None:
+        return None
+    gaps, cur = [], 1                           # the positions the base leaves free
+    for c, n in digits:
+        if c > cur:
+            if c % cur:
+                return None
+            gaps.append((cur, c // cur))
+        cur = c * n
+    points = []
+    for off in offsets:
+        pt = [(off // g) % r for g, r in gaps]
+        if off < 0 or sum(x * g for x, (g, _) in zip(pt, gaps)) != off:
+            return None
+        points.append(tuple(pt))
+    if len(set(points)) != len(points):
+        return None
+    used = [j for j in range(len(gaps)) if len({pt[j] for pt in points}) > 1]
+    taken = names | set(R.r)
+    svars = []
+    for j in used:
+        k = 0
+        while f"_s{j}_{k}" in taken:
+            k += 1
+        svars.append((f"_s{j}_{k}", gaps[j][1]))
+    gaps = [gaps[j] for j in used]
+    points = [tuple(pt[j] for j in used) for pt in points]
+    Rs = R.narrowed({v: (0, n - 1) for v, n in svars})
+    S = [var(v) for v, _ in svars]
+    element = base + const(offsets[0] - sum(x * g for x, (g, _) in zip(points[0], gaps)))
+    for x, (g, _) in zip(S, gaps):
+        element = element + const(g) * x
+
+    def fit(xs):
+        """One index expression for the sites' `xs`, over the digits."""
+        try:
+            ps = [ints.from_iexpr(x, Rs) for x in xs]
+        except (Unknown, KeyError):
+            raise Unknown("index")
+        if all(p == ps[0] for p in ps):
+            return xs[0]
+        beta = _fit_index(ps, points)
+        if beta is None:
+            raise Unknown("index")
+        p = ps[0]
+        for b, x, x0 in zip(beta, S, points[0]):
+            p = p + const(b) * (x - const(x0))
+        return ints.to_iexpr(p)
+
+    def common(es):
+        e0 = es[0]
+        if any(type(e) is not type(e0) for e in es):
+            raise Unknown("shape")
+        if isinstance(e0, (core.Const, core.Prev)):
+            if any(e != e0 for e in es):
+                raise Unknown("shape")
+            return e0
+        if isinstance(e0, core.Read):
+            if any(e.tensor != e0.tensor or len(e.idx) != len(e0.idx) for e in es):
+                raise Unknown("shape")
+            return core.Read(e0.tensor, tuple(fit([e.idx[i] for e in es]) for i in range(len(e0.idx))))
+        if isinstance(e0, (core.Add, core.Mul)):
+            return type(e0)(common([e.a for e in es]), common([e.b for e in es]))
+        if isinstance(e0, core.Neg):
+            return core.Neg(common([e.a for e in es]))
+        if isinstance(e0, core.Fn):
+            if any(e.name != e0.name for e in es):
+                raise Unknown("shape")
+            return core.Fn(e0.name, common([e.a for e in es]))
+        if isinstance(e0, core.Select):
+            return core.Select(fit([e.i for e in es]), fit([e.j for e in es]),
+                               common([e.a for e in es]), common([e.b for e in es]))
+        raise Unknown("shape")          # reductions (bound variables), Rand, ...
+    try:
+        value = common([st.value for st in sites])
+    except Unknown:
+        return None
+    for st, pt in zip(sites, points):       # the family at each site's digits is that site
+        at = {v: const(x) for (v, _), x in zip(svars, pt)}
+        try:
+            same_e = _sub_poly(element, at, R) == st.e
+            mine = ints.canonical(core.subst(value, {v: IConst(x) for (v, _), x in zip(svars, pt)}), R)
+            same_v = mine == ints.canonical(st.value, R)
+        except (Unknown, KeyError):
+            return None
+        if not (same_e and same_v):
+            return None
+    boxes = [{**b, **{v: (x, x) for (v, _), x in zip(svars, pt)}} for st, pt in zip(sites, points) for b in st.boxes]
+    tv = tuple(thread_vars) + tuple(svars)
+    return _Site(element, value, boxes, tv), tuple(svars), Rs
+
+
+def _join_digit(mono, k, d, R):
+    """For `_rejoin`: the term k * mono, a digit `(Q // c) % r` or `Q // c` of a natural Q,
+    and the digit below it in `d` (c = b * a: `(Q // b) % a`, with coefficient k / a),
+    as (both terms, their sum as one term) by the identities of floor division and
+    remainder: a * ((Q // (b a)) % r) + (Q // b) % a = (Q // b) % (a r), and
+    a * (Q // (b a)) + (Q // b) % a = Q // b. None when no such pair is in `d`."""
+    hi = mono[0]
+    if hi.kind == "mod" and _one_atom(hi.arg) is not None and _one_atom(hi.arg).kind == "div":
+        q, r = _one_atom(hi.arg), hi.c
+    elif hi.kind == "div":
+        q, r = hi, None
+    else:
+        return None
+    Q, c = q.arg, q.c
+    for a in range(2, c + 1):
+        if c % a or k % a:
+            continue
+        b, kk = c // a, k // a
+        try:
+            x = ints.div(Q, b, R) if b > 1 else Q
+            low = ints.mod(x, a, R)
+        except Unknown:
+            continue
+        key = _one_atom(low)
+        if key is None or d.get((key,), 0) != kk:
+            continue
+        try:
+            joined = ints.mod(x, a * r, R) if r is not None else x
+        except Unknown:
+            continue
+        return Poly.of({mono: k, (key,): kk}), const(kk) * joined
+    return None
+
+
 class _Scratch:
     """What a scratch buffer holds after the one launch that writes it: at element j, the
     value the one thread that stored j stored, read through that thread's variables solved
@@ -1299,6 +1665,43 @@ class _Scratch:
         self.vars = tuple(v for v, _ in thread_vars)
         self.owner = None           # per element, the site that stores it (small writers only)
         self.reader = None          # the reading launch's thread variables, set by verify
+        self.family = None          # (site, digit variables, R): the sites as one (`_family`)
+
+    def site(self, k):
+        """Store site k; k = len(sites) is the family of all of them (`_family`)."""
+        return self.family[0] if k == len(self.sites) and self.family else self.sites[k]
+
+    def vars_of(self, k):
+        """The writer variables site k's element and value are over."""
+        if k == len(self.sites) and self.family:
+            return self.vars + tuple(v for v, _ in self.family[1])
+        return self.vars
+
+    def _solve_family(self, f, R):
+        """The writer's variables and site digits with the family's element at them = f,
+        exactly (as an identity of polynomials, digits rejoined); else None."""
+        if not self.family:
+            return None
+        site, svars, Rs = self.family
+        names = self.vars_of(len(self.sites))
+        try:
+            sigma = _invert(site.e, f, names, R)
+        except Unknown:
+            return None
+        for v in names:
+            pinned = {b[v] for b in site.boxes if v in b}
+            if v not in sigma and len(pinned) == 1 and all(b.get(v) is not None for b in site.boxes):
+                lo, hi = next(iter(pinned))
+                if lo == hi:
+                    sigma = {**sigma, v: const(lo)}
+        if set(sigma) != set(names):
+            return None
+        try:
+            if _rejoin(_sub_poly(site.e, sigma, R), R) != _rejoin(_sub_poly(f, {}, R), R):
+                return None
+        except Unknown:
+            return None
+        return sigma
 
     def solve(self, k, f, R):
         """The writer's thread variables, as polynomials over the reader's, with element
@@ -1356,13 +1759,25 @@ class _Scratch:
                 found.append((k, self.solve(k, f, R)))
             except Unknown:
                 continue
+        def exact(k, sg):
+            try:
+                return _rejoin(_sub_poly(self.sites[k].e, sg, R), R) == _rejoin(_sub_poly(f, {}, R), R)
+            except Unknown:
+                return False
+        if self.family and not (len(found) == 1 and exact(*found[0])) and \
+                len([1 for k, sg in found if exact(k, sg)]) != 1:
+            # no one site is exactly the element read: the sites as one, their digits
+            # solved from the element as the thread's are (an interleaved tile of outputs)
+            sigma = self._solve_family(f, R)
+            if sigma is not None:
+                k = len(self.sites)
+                value = _subst_ranged(self.family[0].value, sigma, self.family[2], R, rejoin=True)
+                free = _index_vars(value) - set(R.r)
+                if free:
+                    raise Unknown(f"scratch buffer {self.buf}: the value read at {f} still names {sorted(free)}")
+                return value, k, sigma
         if len(found) > 1:
             # several sites solve: keep those whose element at the solved writer is f itself
-            def exact(k, sg):
-                try:
-                    return _rejoin(_sub_poly(self.sites[k].e, sg, R), R) == _rejoin(_sub_poly(f, {}, R), R)
-                except Unknown:
-                    return False
             found = [(k, sg) for k, sg in found if exact(k, sg)] or found
         env = self._reader_env() if len(found) > 1 else None
         if len(found) > 1 and env is not None and _launch_size(self.thread_vars) <= ENUM_CAP:
@@ -1439,6 +1854,7 @@ def _collect_scratch(taken, outs, shapes, thread_vars, R, name):
             if (count > 1).any():
                 raise Unknown(f"scratch buffer {buf}: {int((count > 1).sum())} elements are stored by more "
                               "than one thread (duplicate writers)")
+        contents.family = _family(sites, thread_vars, R, buf)
         out[buf] = contents
     return out
 
@@ -1452,13 +1868,13 @@ def _check_scratch_reads(taken, scratch_in, thread_vars, R, rep):
     for path, boxes in taken:
         for buf, f, k, sigma in path.gathers:
             d = scratch_in[buf]
-            site = d.sites[k]
+            site, wvars = d.site(k), d.vars_of(k)
 
             def inside(b, f=f, size=d.size):
                 lo, hi = R.narrowed(b).of(f)
                 return True if 0 <= lo and hi < size else False if hi < 0 or lo >= size else None
-            ok = all(set(sigma) == set(d.vars) and
-                     _reads_from(site.boxes, sigma, f, site.e, R, b, d.vars, extra=inside)
+            ok = all(set(sigma) == set(wvars) and
+                     _reads_from(site.boxes, sigma, f, site.e, R, b, wvars, extra=inside)
                      for b in _as_dicts(boxes, thread_vars))
             rep.int_checks.append((f"each read of scratch {buf} at {f} is the one store of launch {d.launch} "
                                    f"by thread {sigma}", d.why, ok))
@@ -1554,10 +1970,25 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     cuts = set(heads) | _cycle_heads(kernel)
     outputs = set(spec.outputs)
 
-    # One CTA and no loop: `bar.sync` orders every thread's global accesses as it does its
-    # shared ones, so an output stored in one phase may be read back in a later one, its
-    # contents derived as a shared array's are. Across CTAs no barrier orders them: refused.
+    # One CTA: `bar.sync` orders every thread's global accesses as it does its shared ones,
+    # so an output stored in one phase may be read back in a later one. Without loops its
+    # contents are derived as a shared array's are. With loops (all without a barrier, so
+    # the launch has one phase numbering) it reads the spec's own definition of the output
+    # at the element (`_ReadBack`): every store of it is a claim that it stores exactly
+    # that, every element is stored exactly once, and every store is in a phase before
+    # every load (checked below), so each element read holds its definition, as a later
+    # launch reads what an earlier one proved. Across CTAs no barrier orders them: refused.
     one_cta = all(n == 1 for n in grid)
+    readback = {}
+    # a one-CTA launch with loops logs its global stores (`global_raw`): an output's or a
+    # scratch buffer's store does not stage shared memory (`_phased`)
+    quiet = (outputs | set(scratch_out)) if loops and one_cta else set()
+    if loops and one_cta:
+        for p, _ in kernel.params:
+            buf = names[p]
+            if isinstance(buf, str) and buf in outputs and buf not in readback and \
+                    not isinstance(spec.get(buf).body, core.Scan):
+                readback[buf] = _definition_at(spec.get(buf), shapes[buf])
 
     def mem(phase=0, held=None):
         """The memory of an exploration that starts in `phase` (one numbering for the whole
@@ -1567,18 +1998,21 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
         m.index_bounds, m.elements = index, elements
         m.scratch, m.scratch_out = scratch_in, frozenset(scratch_out)
-        m.global_raw = one_cta and not loops
+        m.global_raw = one_cta
         m.phase = phase
         if held:
             m.shared_inv = {ph: {buf: fn for buf, (fn, sp) in held.items() if ph > sp}
                             for ph in range(phase, phase + nbar + 1)}
+        if readback:
+            m.shared_inv = _ReadBack(m.shared_inv, readback)
         return m
 
     tv = tuple(v for v, _ in thread_vars)
     tshape = tuple(n for _, n in thread_vars)
     staged = []                        # per path explored before a loop's way out: whether it passed a phase
     derived_paths = {}                 # id -> path, for the paths whose shared stores _check_derived covers
-    sites = []                         # (buffer, element Poly, vars, shapes, value, site id)
+    sites = []                         # (buffer, element Poly, vars, shapes, value, site id, box, as run)
+    plain = set()                      # float VCs whose PTX side is the value the path computed, as is
 
     shared_sites = []                  # (phase, array, element, vars, shape, value, invariant)
     stored_sites = []                  # (loop, phase, array, element, vars, shape, value, contents)
@@ -1627,7 +2061,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     val = F(_subst_expr(val.e, sub, R, Rb))
                 else:
                     val = F(ints.canonical(core.subst(val.e, {kk: ints.to_iexpr(v) for kk, v in sub.items()}), Rb))
-            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", box))
+            sites.append((buf, e, vars_, shape_, val, f"{path.start}->{path.end}#{k}", box, sub is None))
 
     # entry ------------------------------------------------------------------------------
     # The threads that take each path are decided symbolically, as boxes over the launch
@@ -1667,7 +2101,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     scratch_taken = []
     if loops:
         entry_paths = symbolic.explore(kernel, kernel.entry, {}, cuts, mem)
-        staged.extend(_phased(p) for p in entry_paths)
+        staged.extend(_phased(p, quiet) for p in entry_paths)
     else:
         # Without loops the shared arrays need no invariant: each phase's contents are
         # derived from the stores of the phase before, one phase at a time, exploring again
@@ -1728,6 +2162,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             def dmem():
                 m = mem()
                 m.shared_inv, m.derive = derived, pending
+                if readback:
+                    m.shared_inv = _ReadBack(derived, readback)
                 return m
             paths = symbolic.explore(kernel, start, regs, cuts, dmem)
             if any(p.end != "ret" for p in paths):
@@ -1859,6 +2295,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             for i, (vars_, shape_, sub, _) in enumerate(parts):
                 nm = name if len(parts) == 1 else f"{name}_box{i}"
                 if sub is None:
+                    plain.add(nm)
                     rep.float_vcs.append((nm, lead_vars + vars_, lead_shape + shape_, got, want))
                     continue
                 Rb = R.narrowed({**{v: (0, n - 1) for v, n in zip(vars_, shape_)}, **(lead_ranges or {})})
@@ -2084,7 +2521,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             runs = _iterations(path.conds, lp, R, thread_vars, runners)
             if runs:                                    # none: no iteration of any thread takes it
                 body.append((path, runs))
-        staged.extend(_phased(p) for p, _ in body)
+        staged.extend(_phased(p, quiet) for p, _ in body)
         for path, runs in body:         # a trip's path at the iterations that take it, every thread running it
             scratch_taken.append((path, [{**full_rng, **rng, lp.var: run} for _, _, _, rng in parts for run in runs]))
         around = [p for p, _ in body if p.end == lp.head]
@@ -2255,6 +2692,25 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         if not ok:
             raise Unknown(f"{buf} is loaded and stored in phase {ph} (no barrier between a store and a load)")
 
+    # outputs read back (one CTA, loops): every loop without a barrier (one phase numbering),
+    # every store of the output before every load of it
+    back = sorted({buf for (ph, buf), kinds in phase_table.items() if buf in readback and "ld" in kinds})
+    if back:
+        bad = sorted(lp.head for lp in loops if lp.head not in flat_loops)
+        rep.int_checks.append((f"{', '.join(back)} read back: no loop has a barrier", bad, not bad))
+        if bad:
+            raise Unknown(f"{back[0]} is read back by a launch with a loop with barriers ({bad[0]}), whose phases "
+                          "are its own (not in this driver)")
+        for buf in back:
+            st = [ph for (ph, b), kinds in phase_table.items() if b == buf and "st" in kinds]
+            ld = [ph for (ph, b), kinds in phase_table.items() if b == buf and "ld" in kinds]
+            ok = bool(st) and max(st) < min(ld)
+            rep.int_checks.append((f"{buf} read back: every store (phases {sorted(set(st))}) before every load "
+                                   f"(phases {sorted(set(ld))})", "phase table", ok))
+            if not ok:
+                raise Unknown(f"{buf} is read back in phase {min(ld)}, but stored in phase "
+                              f"{max(st) if st else 'none'} (a load before a store, or no barrier between them)")
+
     # scratch buffers with loops: over every (trip, thread) box of every path ---------------
     if loops and (scratch_in or scratch_out):
         trip_vars = [(lp.var, lp.trips) for lp in loops]
@@ -2266,7 +2722,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             rep.scratch = _collect_scratch(taken_t, scratch_out, shapes, list(thread_vars) + trip_vars, R, kernel.name)
 
     # stores: values ---------------------------------------------------------------------
-    for buf, e, vars_, shape_, val, site, box in sites:
+    for buf, e, vars_, shape_, val, site, box, as_run in sites:
         if buf in scratch_in:
             raise Unknown(f"scratch buffer {buf} is stored by a second launch (an earlier launch wrote it)")
         if buf not in outputs:
@@ -2282,6 +2738,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             # a box of the threads on a guarded path: the spec's own index arithmetic,
             # (v + 16) % 16 or v // 8, in the box's normal form too, as the PTX side is
             want = core.map_index(want, lambda x, Rb=m.R: _canonical_or_same(x, Rb))
+        if as_run:
+            plain.add(f"store_{len(rep.stores)}")
         rep.float_vcs.append((f"store_{len(rep.stores)}", vars_, shape_, val.e, want))
         rep.stores.append((buf, e, vars_, shape_, site))
 
@@ -2310,6 +2768,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         raise Unknown(str(exc)) from exc
 
     # floats: one flat gate call ---------------------------------------------------------
+    rep.float_vcs = _cut_at_claims(rep.float_vcs, plain, rep)
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
     if temps is not None:
@@ -2403,6 +2862,19 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 r = attempt(_faithful(g), _faithful(want), [Def(d.name, d.vars, d.shape, _faithful(d.body)) for d in ts],
                             ("each binary32 constant is the decimal that names it (core.real_literal, exact "
                              "in binary32)", "vc._faithful"))
+                res = r or res
+                if res and res[0].ok and res[0].claim:
+                    break
+        if not (res and res[0].ok and res[0].claim):
+            # Still not: a sum taken as partial sums (`sum[k:8](ps[k])`, each partial sum a
+            # named intermediate `ps[k] = sum[j:16](g)`), against the spec's one sum over
+            # all 128 terms. As one sum (`_merge_sums`), as computed and rerolled.
+            for g, ts in ((got, rep.temps), rerolled()):
+                merged = _merge_sums(g, ts, vars_, shape_)
+                if merged is None:
+                    continue
+                r = attempt(merged, want, ts, ("a sum of partial sums, each a named intermediate, is one sum over "
+                                               "their terms (k, j) -> b k + j", "vc._merge_sums"))
                 res = r or res
                 if res and res[0].ok and res[0].claim:
                     break
@@ -2557,18 +3029,196 @@ def _enumerated(stores, size, R, why):
     return True, f"enumerated at this shape ({why})"
 
 
+def _unroll(got, want, recs, vars_, shape_):
+    """The claim got = want with each read of a recurrence (`recs`: name -> its `core.Scan`
+    definition) at row P + k, for k above the least row P + k0 that the claim reads at the
+    same P and other indices, replaced by its definition: the step at row P + k - 1, with
+    the row before read as `t[P + k - 1, ...]`, again until row P + k0. A read at a constant
+    row is taken down to row 0, the recurrence's row 0. So `t1[16 * m + 16, c]` is sixteen
+    steps of `t1[16 * m, c]`, which both sides then read as the spec's tensor.
+
+    Definitional, as `inline` is: row r + 1 of `recur(row 0: base; row v0 + 1: step)` is
+    step at v0 = r. Applied only where the claim's variables (each over 0 .. n - 1) keep
+    the row read in 1 .. rows - 1 (row 0 in 0 .. 0); a read under a reduction, or at a
+    row that is not a polynomial of the claim's variables, is left as it is."""
+    if not recs:
+        return got, want
+    if (_bound(got) | _bound(want)) & set(vars_):
+        return got, want            # a reduction binds a claim variable's name: no row is read as it
+    Rv = Ranges({v: (0, n - 1) for v, n in zip(vars_, shape_)})
+    least = {}
+
+    def key(r):
+        if r.tensor not in recs or not r.idx:
+            return None
+        try:
+            p = ints.from_iexpr(r.idx[0], Rv)
+            lo, hi = Rv.of(p)
+        except (Unknown, KeyError):
+            return None
+        k = p.const()
+        base = p - const(p.d().get((), 0))
+        return (r.tensor, base, r.idx[1:]), p.d().get((), 0), (lo, hi), k is not None
+
+    def look(r):
+        got_k = key(r)
+        if got_k is not None:
+            g, k, _, _ = got_k
+            least[g] = min(least.get(g, k), k)
+        return r
+    for e in (got, want):
+        core.map_reads(e, look, lambda x: x)
+    memo = {}
+    import itertools
+    counter = itertools.count(1 << 20)          # apart from the claim's own `_r<k>` names
+
+    def unfold(r, depth=0):
+        got_k = key(r)
+        if got_k is None or depth > 4096:
+            return r
+        g, k, (lo, hi), pure = got_k
+        d = recs[r.tensor]
+        rows = d.shape[0]
+        if pure and k == 0:                         # row 0: the recurrence's row 0
+            sub = dict(zip(d.vars[1:], r.idx[1:]))
+            return core.subst(_fresh(d.body.base, counter), {d.vars[0]: IConst(0), **sub})
+        if not pure and k <= least.get(g, k):
+            return r
+        if not (1 <= lo and hi <= rows - 1):
+            return r
+        if r in memo:
+            return memo[r]
+        row = ints.to_iexpr(ints.from_iexpr(r.idx[0], Rv) - const(1))
+        sub = {d.vars[0]: row, **dict(zip(d.vars[1:], r.idx[1:]))}
+        # reduction variables renamed apart first: the row and indices substituted in are
+        # over the claim's variables, and a binder must not capture them
+        step = _map_prev(core.subst(_fresh(d.body.step, counter), sub), lambda x: core.Read(r.tensor, (row, *x.idx)))
+        out = core.map_reads(step, lambda x: unfold(x, depth + 1), lambda x: x)
+        memo[r] = out
+        return out
+
+    def top(x):
+        return unfold(x)
+    return (core.map_reads(got, top, lambda x: x), core.map_reads(want, top, lambda x: x))
+
+
+def _bound(e) -> set:
+    """The variables the reductions in `e` bind."""
+    out = set()
+
+    def go(x):
+        if isinstance(x, core.Reduction):
+            out.add(x.var)
+        for f in getattr(x, "__dataclass_fields__", ()):
+            y = getattr(x, f)
+            if isinstance(y, core.Expr):
+                go(y)
+    go(e)
+    return out
+
+
+def _map_prev(e, f):
+    """`e` with every `core.Prev` replaced by f(prev)."""
+    if isinstance(e, core.Prev):
+        return f(e)
+    if isinstance(e, (core.Const, core.Read, core.Rand)):
+        return e
+    if isinstance(e, (core.Add, core.Mul)):
+        return type(e)(_map_prev(e.a, f), _map_prev(e.b, f))
+    if isinstance(e, core.Neg):
+        return core.Neg(_map_prev(e.a, f))
+    if isinstance(e, core.Fn):
+        return core.Fn(e.name, _map_prev(e.a, f))
+    if isinstance(e, core.Select):
+        return core.Select(e.i, e.j, _map_prev(e.a, f), _map_prev(e.b, f))
+    if isinstance(e, core.Reduction):
+        return type(e)(e.var, e.size, _map_prev(e.body, f), _map_prev(e.init, f))
+    raise Unknown(f"a recurrence step holds a {type(e).__name__}")
+
+
+def _cut_at_claims(vcs, plain, rep):
+    """Each claim past the flat gate's budget with every subterm of its PTX side that is,
+    as computed (the same value object), the PTX side of another claim replaced by that
+    claim's spec side. A state carried through an unrolled loop and stored at every row
+    (`s = 0.9 * s + x[t] - step(s - 1)`, read twice a row) is a tree that doubles each row;
+    cut at each store, every claim is one row.
+
+    Sound as rewriting by an equality that is itself a claim, every one of which must be
+    derived: claim j is used in claim i only over the same variables, on a box no larger
+    than j's, and either its PTX side is a proper subterm of i's (strictly smaller), or
+    the two are one value and j is a store, i not (a step claim whose register is the
+    last row stored). That order is well-founded, so no claim is proved from itself. Only
+    claims whose PTX side is the path's value as is (`plain`: no box substitution, which
+    would rename the variables) take part."""
+    over = [i for i, v in enumerate(vcs)
+            if v[0] in plain and max(_terms(v[3], {}), _terms(v[4], {})) > MAX_CLAIM_TERMS]
+    if not over:
+        return vcs
+    by_id = {}
+    for j, (name, vars_, shape_, got, want) in enumerate(vcs):
+        if name in plain:
+            by_id.setdefault(id(got), []).append((j, name.startswith("store_"), tuple(vars_), tuple(shape_), want))
+    out = list(vcs)
+    for i in over:
+        name, vars_, shape_, got, want = vcs[i]
+        mine, used = name.startswith("store_"), set()
+
+        def source(x, top):
+            for j, store, v, s, w in by_id.get(id(x), ()):
+                if j == i or v != tuple(vars_) or any(a < b for a, b in zip(s, shape_)):
+                    continue
+                if top and not (store and not mine):
+                    continue
+                used.add(vcs[j][0])
+                return w
+            return None
+        memo = {}
+
+        def go(x, top=False):
+            if id(x) in memo:
+                return memo[id(x)]
+            w = source(x, top)
+            if w is not None:
+                r = w
+            elif isinstance(x, (core.Add, core.Mul)):
+                r = type(x)(go(x.a), go(x.b))
+            elif isinstance(x, core.Neg):
+                r = core.Neg(go(x.a))
+            elif isinstance(x, core.Fn):
+                r = core.Fn(x.name, go(x.a))
+            elif isinstance(x, core.Select):
+                r = core.Select(x.i, x.j, go(x.a), go(x.b))
+            else:
+                r = x               # leaves, and reductions (a bound variable could capture)
+            memo[id(x)] = r
+            return r
+        new = go(got, True)
+        if used:
+            out[i] = (name, vars_, shape_, new, want)
+            rep.int_checks.append((f"{name}: its PTX side read through the claims {sorted(used)} (cut at each "
+                                   "claim's value; every claim is derived)", "vc._cut_at_claims", True))
+    return out
+
+
 def _flat(spec, vcs, timeout, share=False, temps=()):
     defs_a, defs_b, earlier = [], [], []
     vcs = sorted(vcs, key=lambda v: not v[0].startswith("store"))     # stores first: steps reuse them
+    recs = {d.name: d for d in spec.defs if isinstance(d.body, core.Scan)}
+    vcs = [(n, v, s, *_unroll(g, w, recs, v, s)) for n, v, s, g, w in vcs]
     for name, vars_, shape_, got, want in vcs:
         defs_a.append(Def(name, tuple(vars_), tuple(shape_), want))
         body = _shared(got, [(n, v, g) for n, v, s, g in earlier
                              if v == tuple(vars_) and all(a >= b for a, b in zip(s, shape_))]) if share else got
         defs_b.append(Def(name, tuple(vars_), tuple(shape_), body))
         earlier.append((name, tuple(vars_), tuple(shape_), got))
-    a = Program(list(spec.inputs), defs_a, [d.name for d in defs_a])
+    # the spec's recurrences a claim reads (`stage_spec` carries them, never as outputs):
+    # the same definitions on both sides, before the claims, so `t1[16 * m, c]` in a loop
+    # invariant or in the spec's own claim is the spec's tensor on each side
+    rec = _recurrences(spec, [*defs_a, *defs_b, *temps], {i.name for i in spec.inputs},
+                       {d.name for d in [*defs_a, *defs_b, *temps]})
+    a = Program(list(spec.inputs), [*rec, *defs_a], [d.name for d in defs_a])
     # the PTX side's named intermediates (`_Temps`) before the claims; unread ones are dead
-    b = Program(list(spec.inputs), [*temps, *defs_b], [d.name for d in defs_b])
+    b = Program(list(spec.inputs), [*rec, *temps, *defs_b], [d.name for d in defs_b])
     os.environ["LEMMA_STRICT"] = "1"
     patch = sys.modules.get("prover_patch")
     if patch is not None:

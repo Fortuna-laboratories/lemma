@@ -13,6 +13,16 @@ _DIRECT = 1 << 22                    # an input of this many elements is not mir
 _ABSENT = object()
 _NUMBER = object()                   # in a launch's argument list: an `int` passed by value, not a buffer
 _UPDATED = object()                  # ... an input that the launches update in place: its storage is set per call
+_CAST = object()                     # ... a buffer of another element type (`_Typed`): its storage is fixed
+
+# Element types an exact-PTX launch (`LEMMA_PTX_VERIFY=1`) may store a buffer as, besides
+# float and int, by the CUDA name the proof's buffer contract certified
+# (`symbolic.buffer_contract`): kind, the numpy type that holds the bits.
+# bfloat16 has no numpy type; its 16 bits are held as uint16 (`_to_bf16`, `_from_bf16`).
+TYPED = {"half": ("real", np.float16), "__half": ("real", np.float16), "double": ("real", np.float64),
+         "__nv_bfloat16": ("real", np.uint16),
+         "signed char": ("index", np.int8), "unsigned char": ("index", np.uint8),
+         "short": ("index", np.int16), "unsigned short": ("index", np.uint16)}
 
 
 class Consumed(RuntimeError):
@@ -233,6 +243,89 @@ def as_index(values: Resident, bound: int) -> ResidentIndex:
     return ResidentIndex(out, 0, values.n, cp.cuda.get_current_stream(), bound)
 
 
+# Not part of any proof either: the conversions between the 32-bit elements this launcher
+# keeps (`_Packed`, `Resident`) and a buffer a proved PTX kernel stores in another type.
+# float to bfloat16 rounds to nearest, ties to even, as __float2bfloat16_rn; a NaN stays a
+# (quiet) NaN. bfloat16 to float is exact.
+_conversions = {}
+
+
+def _converter(name: str):
+    import cupy as cp
+    if name not in _conversions:
+        if name == "to_bf16":
+            _conversions[name] = cp.ElementwiseKernel(
+                "float32 x", "uint16 y",
+                "unsigned int b = __float_as_uint(x);"
+                "y = (b & 0x7fffffffu) > 0x7f800000u ? (unsigned short)((b >> 16) | 0x40u)"
+                " : (unsigned short)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);",
+                "lemma_to_bf16")
+        else:
+            _conversions[name] = cp.ElementwiseKernel(
+                "uint16 x", "float32 y", "y = __uint_as_float(((unsigned int)x) << 16);", "lemma_from_bf16")
+    return _conversions[name]
+
+
+class _Typed:
+    """The buffers of an exact-PTX launch stored in another element type than float or int
+    (`TYPED`), each in a device array of its own. An input is converted into it from the
+    32-bit elements the launcher holds before the launches; an output is converted out of
+    it into the results after them; a scratch buffer is only ever the kernels'.
+
+    A real input reaches the kernel rounded once, from float32: as every real reaches the
+    GPU in this launcher. An index input is an integer below its bound, which the type is
+    checked to hold, so it converts exactly."""
+
+    def __init__(self, cp, typed: dict, sizes: dict, inputs: dict, outputs: set):
+        self.cp = cp
+        self.arrays, self.kinds, self.into, self.out_of = {}, {}, [], []
+        for name, ty in typed.items():
+            kind, dtype = TYPED[ty]
+            self.kinds[name] = ty
+            self.arrays[name] = cp.empty(max(sizes[name], 1), dtype=dtype)
+            inp = inputs.get(name)
+            if inp is not None:
+                if (inp.kind == "index") != (kind == "index"):
+                    raise NotImplementedError(f"input {name} is {'indices' if inp.kind == 'index' else 'numbers'}, "
+                                              f"and the kernels store it as {ty}")
+                if kind == "index":
+                    info = np.iinfo(dtype)
+                    if inp.bound is None or inp.bound > int(info.max) + 1:
+                        raise NotImplementedError(f"index input {name} has bound {inp.bound}, "
+                                                  f"which {ty} does not hold")
+                self.into.append(name)
+            elif kind != "real":
+                raise NotImplementedError(f"buffer {name} is stored as {ty}: only an index input may be")
+            elif name in outputs:
+                self.out_of.append(name)
+
+    def ptr(self, name: str) -> int:
+        return self.arrays[name].data.ptr
+
+    def put(self, name: str, source) -> None:
+        """Convert the 32-bit elements of an input (a CuPy array) into its typed array."""
+        dst = self.arrays[name][:source.size]
+        if self.kinds[name] == "__nv_bfloat16":
+            _converter("to_bf16")(source, dst)
+        else:
+            dst[...] = source.astype(dst.dtype)
+
+    def get(self, name: str, target) -> None:
+        """Convert an output's typed elements into `target` (a float32 CuPy array)."""
+        src = self.arrays[name][:target.size]
+        if self.kinds[name] == "__nv_bfloat16":
+            _converter("from_bf16")(src, target)
+        else:
+            target[...] = src.astype(np.float32)
+
+
+def _device(cp, ptr: int, n: int, dtype):
+    """n elements of `dtype` at a device address, as a CuPy array that does not own them."""
+    dtype = np.dtype(dtype)
+    memory = cp.cuda.UnownedMemory(ptr, max(n, 1) * dtype.itemsize, None)
+    return cp.ndarray((n,), dtype=dtype, memptr=cp.cuda.MemoryPointer(memory, 0))
+
+
 def _admit(expected: tuple, given: Resident) -> None:
     """Whether a tensor already on the device may be read in place as an input, expected as
     (name, kind, size, bound): the same kind and size, and, for indices, inside the bound
@@ -358,13 +451,18 @@ class GpuProgram:
         # earlier call left it.
         self.updates = {source: out for out, source in plan.updates.items()} if plan is not None else {}
         held = plan.elements if plan is not None else cuda.elements(src)
-        stored = {b: t for b, t in held.items() if t not in ("float", "int")}
+        # An exact-PTX launch may also store buffers as the types its proof certified
+        # (`TYPED`); they get arrays of their own (`_Typed`). The CUDA reader's plans keep
+        # float and int buffers only.
+        typed = {b: t for b, t in held.items() if exact and t in TYPED}
+        stored = {b: t for b, t in held.items() if t not in ("float", "int") and b not in typed}
         if stored:
             # The proof reads every floating type as reals; this launcher's memory holds
             # float and int elements only, and another type's kernel would read its bytes
             # as other numbers.
             raise NotImplementedError(
-                "the launcher allocates float and int buffers only; this CUDA stores "
+                ("the launcher allocates float, int, " + ", ".join(sorted(TYPED)) + " buffers only"
+                 if exact else "the launcher allocates float and int buffers only") + "; this CUDA stores "
                 + ", ".join(f"{b} as {t}" for b, t in sorted(stored.items()))
                 + " (it is proved over the reals all the same)")
         if plan is not None:
@@ -399,6 +497,11 @@ class GpuProgram:
         read = {r for _, args, *_ in self.launches for r in args if isinstance(r, str)} | set(prog.outputs)
         self.inputs = [i for i in prog.inputs if i.name in read and i.name not in self.updates]
         self.updated = {i.name: core._size(i.shape) for i in prog.inputs if i.name in self.updates}
+        if set(typed) & set(self.updated):
+            raise NotImplementedError("an input updated in place is a float buffer: "
+                                      + ", ".join(f"{b} is {typed[b]}" for b in sorted(set(typed) & set(self.updated))))
+        sizes = {**{i.name: core._size(i.shape) for i in prog.inputs}, **produced}
+        self.typed = _Typed(cp, typed, sizes, {i.name: i for i in self.inputs}, set(prog.outputs)) if typed else None
         self.reals = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind != "index"}, np.float32,
                              direct={i.name for i in self.inputs if core._size(i.shape) >= _DIRECT})
         self.indices = _Packed(cp, {i.name: core._size(i.shape) for i in self.inputs if i.kind == "index"}, np.int32)
@@ -409,6 +512,8 @@ class GpuProgram:
         self.pending = None          # an event after the last uploads `resident` queued from the host mirror
         buffers = {**self.reals.views, **self.indices.views, **self.scratch.views, **self.results.views}
         # An updated input has no view here: `__call__` fills in the one of the call (None until then).
+        if self.typed is not None:
+            buffers.update(self.typed.arrays)       # the kernels see a typed buffer's own array
         self.calls = [(kernel, (grid,), (block,),
                        tuple(np.int32(a) if not isinstance(a, str) else None if a in self.updated else buffers[a]
                              for a in args), args)
@@ -430,7 +535,8 @@ class GpuProgram:
             where[name] = (None, off)
         self.arguments = [(kernel, (grid,), (block,),
                            tuple((None, _NUMBER, a) if not isinstance(a, str) else
-                                 (a, _UPDATED, self.fresh[a]) if a in self.updated else (a, *where[a]) for a in args))
+                                 (a, _UPDATED, self.fresh[a]) if a in self.updated else
+                                 (a, _CAST, self.typed.ptr(a)) if a in typed else (a, *where[a]) for a in args))
                           for _, args, kernel, grid, block in self.launches]
         self.direct = self._parameter_blocks()
 
@@ -457,6 +563,8 @@ class GpuProgram:
             for k, (name, pack, off) in enumerate(args):
                 if pack is _NUMBER:
                     values[k] = off      # an `int`, by value: the driver reads its four bytes from this slot
+                elif pack is _CAST:
+                    values[k] = off      # a typed buffer's own array: it does not move
                 elif pack is _UPDATED:
                     moving.append((k, name, _UPDATED))
                 elif pack is None:
@@ -482,11 +590,18 @@ class GpuProgram:
             own = self.cp.empty(max(self.fresh_total, 1), dtype=np.float32)
             for name, n in self.updated.items():
                 self._bring(inputs[name], own.data.ptr + self.fresh[name] * 4, n, name)
+        if self.typed is not None:
+            for name in self.typed.into:
+                pack = self.indices if name in self.indices.sizes else self.reals
+                self.typed.put(name, pack.views[name])
         for kernel, grid, block, views, names in self.calls:
             if own is not None:
                 views = tuple(own[self.fresh[a]:self.fresh[a] + self.updated[a]] if v is None else v
                               for v, a in zip(views, names))
             kernel(grid, block, views)
+        if self.typed is not None:
+            for name in self.typed.out_of:
+                self.typed.get(name, self.results.views[name])
         self.pending = None
         if stream.ptr:
             stream.synchronize()         # only the default stream makes the copy below wait
@@ -543,6 +658,13 @@ class GpuProgram:
         def updated_at(name):
             return found[name] if name in alone else after + self.fresh[name] * 4
 
+        if self.typed is not None:
+            for name in self.typed.into:
+                pack = self.indices if name in self.indices.sizes else self.reals
+                n = pack.sizes[name]
+                self.typed.put(name, _device(cp, found[name], n, pack.dtype) if name in found
+                               else pack.views[name])
+
         if self.direct is not None:
             launch, ensure_context, blocks = self.direct
             if ensure_context is not None:
@@ -556,11 +678,16 @@ class GpuProgram:
         else:
             for kernel, grid, block, args in self.arguments:
                 kernel(grid, block, tuple(np.int32(off) if pack is _NUMBER else
+                                          np.uint64(off) if pack is _CAST else
                                           np.uint64(updated_at(a) if pack is _UPDATED else
                                                     found[a] if a in found else
                                                     base + off * 4 if pack is None else
                                                     pack.device.data.ptr + off * pack.dtype.itemsize)
                                           for a, pack, off in args))
+        if self.typed is not None:
+            for name in self.typed.out_of:
+                off = self.results.offset[name]
+                self.typed.get(name, out[off:off + self.results.sizes[name]])
         self.pending = stream.record()   # nothing waited for the uploads: the next one must
         results = {name: Resident(out, off, self.results.sizes[name], stream)
                    for name, off in self.results.offset.items()}

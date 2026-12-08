@@ -56,6 +56,14 @@ How a loop is read, for one launch (every size is a number here):
   9. A running sum whose trips add whole sums (`s += a + b`) is proposed as the sum of
      those, when the spec sums such a body; and terms that fit no body alone may continue
      the sum the value on entry already is (one short trip after an unrolled head).
+ 10. A float register that is neither holds a row of a recurrence of the spec (`recur`, a
+     `core.Scan` def) when each trip applies its step U times (`_fit_recur`, the step
+     matched with + and * as multisets): `d[base + U m, *idx]`, idx the thread's indices
+     its reads bind, base the row the first trip starts from. The value on entry must be
+     d's base (row 0) or a row of d (an earlier loop's way out) with the steps up to base
+     applied (a straight-line head). The index of a summed term may also be two digits of
+     its rank (`fold_sums.fits`: 128 (j // 4) + j % 4), or ranked by the trips (each trip
+     a grid of rows: j // 8 + 128 (j % 8)), each guess checked trip by trip.
 """
 from __future__ import annotations
 
@@ -65,7 +73,7 @@ from collections import Counter
 import numpy as np
 
 from lemma import core
-from lemma.core import Add, Const, IBin, IConst, IVar, Max, Read, Sum
+from lemma.core import Add, Const, IBin, IConst, IVar, Max, Mul, Read, Sum
 import fold_sums
 import ints
 import literal
@@ -922,14 +930,13 @@ def _fit_reduction(kind, terms_per_trip, j, ks=None):
             if _mentions(terms[0], j):
                 return None, 0, None
             return terms[0], U, norm
-        body = fold_sums.fit(terms, j)
-        if body is None:
-            continue
-        body = _strip0(body)
-        if j in fold_sums._names(body, inner_only=True):
-            return None, 0, None
-        if all(_adds(body, j, U * k, trip, norm) for k, trip in zip(ks, per)):
-            return body, U, norm
+        # each guess, best first (the groups of U terms reveal a permuted rank: `fits`)
+        for body in fold_sums.fits(terms, j, unit=U):
+            body = _strip0(body)
+            if j in fold_sums._names(body, inner_only=True):
+                return None, 0, None
+            if all(_adds(body, j, U * k, trip, norm) for k, trip in zip(ks, per)):
+                return body, U, norm
     return None, 0, None
 
 
@@ -952,13 +959,254 @@ def _fold_init(init, terms_per_trip, j, norm=fold_sums.close, shape=None):
     if not lead or _placeholders(init):
         return None
     terms = [norm(t) for t in lead] + flat
-    body = fold_sums.fit(terms, j)
-    if body is None:
+    for body in fold_sums.fits(terms, j):
+        body = _strip0(body)
+        if _adds(body, j, 0, terms, norm):
+            return body, len(lead)
+    return None
+
+
+# --- a value carried as a recurrence of the spec (`recur`, a `core.Scan` def) --------------
+
+MAX_PEEL = 4096           # applications of a step peeled off one value at most
+
+
+def _scans(spec):
+    """The recurrences of the spec: defs whose body is a `Scan` (row axis first)."""
+    return [d for d in spec.defs if isinstance(d.body, core.Scan) and d.vars]
+
+
+def _f32_eq(a, b) -> bool:
+    """Two constants that name one binary32 value (the PTX side holds 0.9 as its f32).
+    Untrusted: `vc` compares the claim's constants by its own rules."""
+    return a == b or float(np.float32(a)) == float(np.float32(b))
+
+
+def _ac_items(e, cls):
+    """The operands of the maximal tree of `cls` (Add or Mul) at e, left to right."""
+    out, stack = [], [e]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, cls):
+            stack += (x.b, x.a)
+        else:
+            out.append(x)
+    return out
+
+
+def _ac_same(a, b) -> bool:
+    """a and b are one value up to the order and grouping of their sums and products."""
+    if a is b or a == b:
+        return True
+    for cls in (Add, Mul):
+        if isinstance(a, cls) and isinstance(b, cls):
+            xs, ys = _ac_items(a, cls), _ac_items(b, cls)
+            if len(xs) != len(ys):
+                return False
+            for x in xs:
+                i = next((i for i, y in enumerate(ys) if _ac_same(x, y)), None)
+                if i is None:
+                    return False
+                ys.pop(i)
+            return True
+    return False
+
+
+class _Unify:
+    """Matches a step (or base) of a recurrence, a template over the def's variables, against
+    a concrete value: sums and products as multisets (+ and * are associative and commutative
+    over the reals), constants as binary32, `Prev` matching any value (one value for all of
+    them). Binds the row variable, the other axes' variables (index expressions) and the
+    value the step was applied to. Untrusted: a match only shapes a proposal."""
+
+    def __init__(self, row, rest):
+        self.row, self.rest = row, tuple(rest)
+
+    def run(self, t, e, binds=None):
+        return self.expr(t, e, dict(binds or {}))
+
+    def expr(self, t, e, b):
+        if isinstance(t, core.Prev):
+            return self.prev(t, e, b)
+        if isinstance(t, Const):
+            return b if isinstance(e, Const) and _f32_eq(t.value, e.value) else None
+        if isinstance(t, Read):
+            if not isinstance(e, Read) or e.tensor != t.tensor or len(e.idx) != len(t.idx):
+                return None
+            for ti, ei in zip(t.idx, e.idx):
+                b = self.index(ti, ei, b)
+                if b is None:
+                    return None
+            return b
+        if isinstance(t, (Add, Mul)):
+            if not isinstance(e, type(t)):
+                return None
+            return self.bag(_ac_items(t, type(t)), _ac_items(e, type(t)), b, type(t))
+        if isinstance(t, core.Neg):
+            return self.expr(t.a, e.a, b) if isinstance(e, core.Neg) else None
+        if isinstance(t, core.Fn):
+            return self.expr(t.a, e.a, b) if isinstance(e, core.Fn) and e.name == t.name else None
+        return b if t == e else None
+
+    def prev(self, t, e, b):
+        if tuple(t.idx) != tuple(IVar(v) for v in self.rest):
+            return None                     # the row before at other indices: not one register
+        if "\0prev" in b:
+            return b if _ac_same(b["\0prev"], e) else None
+        return {**b, "\0prev": e}
+
+    def bag(self, ts, es, b, cls):
+        """Each template operand matched to a distinct operand of e (backtracking); a `Prev`
+        among them, matched last, takes the rest: one operand, or (the value the step was
+        applied to is itself a tree of `cls`, flattened into this one) several."""
+        wild = [t for t in ts if isinstance(t, core.Prev)]
+        if len(wild) > 1 or (len(es) != len(ts) and not wild) or len(es) < len(ts):
+            return None
+        ts = [t for t in ts if not isinstance(t, core.Prev)] + wild
+        return self._bag(ts, list(es), b, cls)
+
+    def _bag(self, ts, es, b, cls):
+        if not ts:
+            return b if not es else None
+        t, rest = ts[0], ts[1:]
+        if isinstance(t, core.Prev) and not rest:
+            if not es:
+                return None
+            value = es[0]
+            for x in es[1:]:
+                value = cls(value, x)
+            return self.prev(t, value, b)
+        for i, e in enumerate(es):
+            got = self.expr(t, e, b)
+            if got is not None:
+                got = self._bag(rest, es[:i] + es[i + 1:], got, cls)
+                if got is not None:
+                    return got
         return None
-    body = _strip0(body)
-    if not _adds(body, j, 0, terms, norm):
+
+    def index(self, t, e, b):
+        if isinstance(t, IVar) and (t.name == self.row or t.name in self.rest):
+            if t.name in b:
+                return b if b[t.name] == e else None
+            return {**b, t.name: e}
+        if isinstance(t, IConst):
+            e = fold_sums.close_i(e)
+            return b if isinstance(e, IConst) and e.value == t.value else None
+        if isinstance(t, IBin):
+            if not isinstance(e, IBin) or e.op != t.op:
+                return None
+            b = self.index(t.a, e.a, b)
+            return None if b is None else self.index(t.b, e.b, b)
+        return b if t == e else None
+
+
+def _row_of(b, row):
+    """The row a match bound, as a number, or None."""
+    x = b.get(row)
+    x = fold_sums.close_i(x) if x is not None else None
+    return x.value if isinstance(x, IConst) else None
+
+
+def _peel(u, d, e):
+    """e as the step of recurrence d applied once: (the value it was applied to, the row, the
+    other axes' bindings), or None."""
+    b = u.run(d.body.step, e)
+    if b is None or "\0prev" not in b:
         return None
-    return body, len(lead)
+    r = _row_of(b, u.row)
+    if r is None:
+        return None
+    return b["\0prev"], r, {v: b[v] for v in u.rest if v in b}
+
+
+def _peel_all(u, d, e, stop):
+    """Peel the step off e until `stop(x)`: the rows, innermost first, the bindings, and the
+    value reached. None if a step does not match, or the bindings of two steps differ."""
+    rows, binds = [], {}
+    while not stop(e):
+        if len(rows) >= MAX_PEEL:
+            return None
+        got = _peel(u, d, e)
+        if got is None:
+            break
+        e, r, b = got
+        for v, x in b.items():
+            if binds.setdefault(v, x) != x:
+                return None
+        rows.append(r)
+    return rows[::-1], binds, e
+
+
+def _fit_recur(spec, r, init, outs, kss, mvar):
+    """The invariant of a float register carried as a recurrence of the spec: on entry to
+    trip m it holds row base + U m of `d` (a `Scan` def) at the thread's indices `idx`, read
+    as `d[base + U m, *idx]`. Each trip read must apply d's step U times to the value it
+    entered with (the placeholder), at rows base + U k .. base + U k + U - 1; the value on
+    entry must be d's base at idx, or a row of d itself (an earlier loop's way out), with
+    the steps of rows 0 (or that row) .. base - 1 applied to it (a straight-line head).
+    None if no recurrence of the spec gives that. Untrusted: `vc.verify` checks entry, step
+    and exit as for any proposal."""
+    place = _place(r).e
+    for d in _scans(spec):
+        u = _Unify(d.vars[0], d.vars[1:])
+        rows_per, binds = [], {}
+        for o in outs:
+            got = _peel_all(u, d, o.e, lambda x: x == place)
+            if got is None or got[2] != place or not got[0]:
+                break
+            rows, b, _ = got
+            if any(binds.setdefault(v, x) != x for v, x in b.items()):
+                break
+            rows_per.append(rows)
+        else:
+            if not rows_per:
+                continue
+            U, base = len(rows_per[0]), rows_per[0][0]
+            if any(rows != list(range(base + U * k, base + U * k + U)) for k, rows in zip(kss, rows_per)):
+                continue
+            entry = _recur_entry(u, d, init, base, binds)
+            if entry is None:
+                continue
+            idx = tuple(entry[v] for v in d.vars[1:])
+            m = IVar(mvar)
+            row = IBin("*", IConst(U), m) if U != 1 else m
+            row = IBin("+", row, IConst(base)) if base else row
+            return Read(d.name, (row,) + idx)
+    return None
+
+
+def _recur_entry(u, d, init, base, binds):
+    """The bindings of d's other axes on entry, when `init` is row `base` of d: its step
+    peeled off down to d's base (rows 0 .. base - 1), or down to a read of d at a row
+    (an earlier loop's way out). None if not."""
+    def anchored(x):
+        return isinstance(x, Read) and x.tensor == d.name
+    got = _peel_all(u, d, init, anchored)
+    if got is None:
+        return None
+    rows, b, e = got
+    for v, x in b.items():
+        if binds.setdefault(v, x) != x:
+            return None
+    if anchored(e):
+        r0 = fold_sums.close_i(e.idx[0])
+        if not isinstance(r0, IConst) or len(e.idx) != len(d.vars):
+            return None
+        for v, x in zip(d.vars[1:], e.idx[1:]):
+            if binds.setdefault(v, x) != x:
+                return None
+        start = r0.value
+    else:
+        b0 = u.run(core.subst(d.body.base, {d.vars[0]: IConst(0)}), e, binds)
+        if b0 is None or "\0prev" in b0:
+            return None
+        binds = {v: x for v, x in b0.items() if v != d.vars[0]}
+        start = 0
+    if rows != list(range(start, start + len(rows))) or start + len(rows) != base:
+        return None
+    if any(v not in binds for v in d.vars[1:]):
+        return None
+    return binds
 
 
 def _fresh(spec, base="j"):
@@ -1084,7 +1332,13 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
             if all(p is not None for p in per):
                 break
         else:
-            raise NoProposal(f"loop at {head}: {r} is neither a running sum nor a running maximum")
+            # a recurrence of the spec (`recur`): the register holds one of its rows
+            rec = _fit_recur(L.spec, r, init, outs, kss, mvar)
+            if rec is None:
+                raise NoProposal(f"loop at {head}: {r} is neither a running sum nor a running maximum, "
+                                 "nor a recurrence of the spec")
+            floats_inv[r] = rec
+            continue
         shape = None                  # the skeleton of a whole term, when the trips add whole sums
         if kind == "sum" and _spec_groups(L.spec):
             spine = [_spine_terms(o.e, r) for o in outs]

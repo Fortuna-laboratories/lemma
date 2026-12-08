@@ -11,8 +11,10 @@ a Bend proof that the two are equal, using only
   signed multiplier, its dividend added back), `f_sub`, `f_divdiv`, `f_divsmall`, `f_lo`,
   `f_floor`, `f_qr`, `f_srem`/`f_sdiv`/`f_urem`/`f_udiv` (rem and div by a positive
   constant), `f_orins` (a bit field inserted between two parts of the other operand of
-  an or) and `f_aneg`/`f_mneg` (x plus the word of a negative immediate -k, times q, is
-  sub(x, k q) where k q <= x); all are tested in `schemas.py`;
+  an or), `f_aneg`/`f_mneg` (x plus the word of a negative immediate -k, times q, is
+  sub(x, k q) where k q <= x), `f_andor` (and distributes over or), `f_andshl` ((y 2^s) &
+  m = (y & (m >> s)) 2^s), `f_andlow` (x < 2^n -> x & m = x & (m % 2^n)) and `f_cancel`
+  ((x c) // (D c) = x // D, stated at c and D c); all are tested in `schemas.py`;
 * facts about the constants above CALC (Bend counts in unary, and its stack holds a
   proof term's nesting and such a count together): each one checked here, in Python, on
   the numbers before it is stated, as Lemma's `sz_` facts are, and regenerated from its
@@ -86,6 +88,8 @@ SCHEMAS = {
         f"{{Nat.is_lt(0n, b) == True{{}} : Bool}} -> {{Nat.is_lt(b, {w.k(top)}) == True{{}} : Bool}} -> "
         f"{{io({code}n, a, b) == io({0 if op.endswith('div') else 1}n, a, b) : Nat}}"))(op, code, top)
        for op, code, top in (("srem", 11, 1 << 31), ("sdiv", 12, 1 << 31), ("urem", 13, 1 << 32), ("udiv", 14, 1 << 32))},
+    # and distributes over or, bit by bit
+    "f_andor": lambda w: "@a: Nat -> @b: Nat -> @m: Nat -> {io(2n, io(3n, a, b), m) == io(3n, io(2n, a, m), io(2n, b, m)) : Nat}",
     "f_divdiv": lambda w: "@x: Nat -> @b: Nat -> @c: Nat -> {io(0n, io(0n, x, b), c) == io(0n, x, Nat.mul(b, c)) : Nat}",
     "f_divsmall": lambda w: "@x: Nat -> @b: Nat -> {Nat.is_lt(x, b) == True{} : Bool} -> {io(0n, x, b) == 0n : Nat}",
     "f_lo": lambda w: "@r: Nat -> @b: Nat -> {Nat.is_lt(r, b) == True{} : Bool} -> {io(1n, r, b) == r : Nat}",
@@ -152,6 +156,17 @@ class Writer:
                          f"@x: Nat -> @y: Nat -> @b: Nat -> {{Nat.is_lt(y, {K1}) == True{{}} : Bool}} -> "
                          f"{{Nat.is_lt(b, {self.k(1 << j)}) == True{{}} : Bool}} -> "
                          f"{{{lhs} == Nat.add(Nat.mul(x, {K2}), Nat.add(Nat.mul(b, {K1}), y)) : Nat}}", True)
+
+    def andlow_fact(self, n, mask):
+        """f_andlow at n, mask: x < 2^n -> x & mask = x & (mask % 2^n)."""
+        return self.fact(f"f_andlow{n}_{mask}", f"@x: Nat -> {{Nat.is_lt(x, {self.k(1 << n)}) == True{{}} : Bool}} -> "
+                         f"{{io(2n, x, {self.k(mask)}) == io(2n, x, {self.k(mask & ((1 << n) - 1))}) : Nat}}", True)
+
+    def andshl_fact(self, s, mask):
+        """f_andshl at s, mask: (y 2^s) & mask = (y & (mask >> s)) 2^s."""
+        P = self.k(1 << s)
+        return self.fact(f"f_andshl{s}_{mask}", f"@y: Nat -> {{io(2n, Nat.mul(y, {P}), {self.k(mask)}) == "
+                         f"Nat.mul(io(2n, y, {self.k(mask >> s)}), {P}) : Nat}}", True)
 
     def low_fact(self, j):
         """f_low at a mask above CALC: x & (2^j - 1) = x % 2^j."""
@@ -351,44 +366,17 @@ class Writer:
             proof = self._trans(t, ("shr", a, k), out, inner, step)
             return self._shifted(t, a, k, out, proof)
         if op == "and":
-            a, pa = self.eliminate(t[1])
             mask = t[2]
-            low = (mask & -mask).bit_length() - 1
-            run = mask >> low
-            if mask <= 0 or run & (run + 1):
-                raise NoProof(f"mask {mask:#x} is not one run of bits")
-            j = run.bit_length()
-            inner = self._cong1(lambda v: f"io(2n, {v}, {self.k(mask)})", t[1], a, pa)
-            # above CALC: the schema's instance at these constants (2^k already spelled as a
-            # literal or an opaque constant), so Bend computes no power
-            big = max(mask, 1 << (low + j)) > CALC
-            if low == 0:
-                q = a
-                out = ("mod", a, 1 << j)
-                step = f"{self.low_fact(j)}({self.r(a)})" if big else f"f_low({self.r(a)}, {j}n)"
-            else:
-                q = ("div", a, 1 << low)
-                out = ("mul", ("mod", q, 1 << j), ("c", 1 << low))
-                step = f"{self.field_fact(low, j)}({self.r(a)})" if big else f"f_field({self.r(a)}, {low}n, {j}n)"
             try:
-                B, pB = self.bound(q)
+                a, pa = self.eliminate(t[1])
+                out, step = self._mask(a, mask)
             except NoProof:
-                B = None
-            if B is not None and B <= 1 << j:
-                # the mod is idle (f_lo): x & (2^j - 1) 2^low on a value below 2^(low + j)
-                # is its multiple of 2^low; x & -2^low on a non-negative int is too
-                mid = out
-                lo = (f"{self.schema('f_lo')}({self.r(q)}, {self.k(1 << j)}, "
-                      f"{self.below(self.r(q), B, pB, 1 << j)})")
-                if low == 0:
-                    out = q
-                    step = f"Equal.trans(Nat, {self.r(('and', a, mask))}, {self.r(mid)}, {self.r(out)}, {step}, {lo})"
-                else:
-                    out = ("mul", q, ("c", 1 << low))
-                    step = (f"Equal.trans(Nat, {self.r(('and', a, mask))}, {self.r(mid)}, {self.r(out)}, {step}, "
-                            f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(1 << low)}), {self.r(mid[1])}, {self.r(q)}, {lo}))")
-            elif (1 << j) - 1 > SMALL:
-                raise NoProof("a mask above SMALL whose remainder is not idle")
+                if t[1][0] != "or" or _one_run(mask):
+                    raise
+                # an or whose bits overlap, under a mask of several runs (route's
+                # `(32 tx | tx) & 0x7C1F`): distributed, each part masked, then joined
+                return self._and_or(t)
+            inner = self._cong1(lambda v: f"io(2n, {v}, {self.k(mask)})", t[1], a, pa)
             return out, self._trans(t, ("and", a, mask), out, inner, step)
         if op == "or":
             a, pa = self.eliminate(t[1])
@@ -451,6 +439,150 @@ class Writer:
             except NoProof:
                 return self._wrap_negative(t)
         return self._wrap_sext(t, raw)
+
+    def _mask(self, a, mask):
+        """(out, proof of {a & mask == out}) for an arithmetic term a: one run of bits by
+        f_low or f_field (the remainder dropped where it is idle), several by
+        `_mask_runs`."""
+        if mask <= 0:
+            raise NoProof(f"mask {mask:#x} is not one run of bits")
+        low = (mask & -mask).bit_length() - 1
+        run = mask >> low
+        if run & (run + 1):
+            return self._mask_runs(a, mask)
+        j = run.bit_length()
+        # above CALC: the schema's instance at these constants (2^k already spelled as a
+        # literal or an opaque constant), so Bend computes no power
+        big = max(mask, 1 << (low + j)) > CALC
+        if low == 0:
+            q = a
+            out = ("mod", a, 1 << j)
+            step = f"{self.low_fact(j)}({self.r(a)})" if big else f"f_low({self.r(a)}, {j}n)"
+        else:
+            q = ("div", a, 1 << low)
+            out = ("mul", ("mod", q, 1 << j), ("c", 1 << low))
+            step = f"{self.field_fact(low, j)}({self.r(a)})" if big else f"f_field({self.r(a)}, {low}n, {j}n)"
+        try:
+            B, pB = self.bound(q)
+        except NoProof:
+            B = None
+        if B is not None and B <= 1 << j:
+            # the mod is idle (f_lo): x & (2^j - 1) 2^low on a value below 2^(low + j)
+            # is its multiple of 2^low; x & -2^low on a non-negative int is too
+            mid = out
+            lo = (f"{self.schema('f_lo')}({self.r(q)}, {self.k(1 << j)}, "
+                  f"{self.below(self.r(q), B, pB, 1 << j)})")
+            if low == 0:
+                out = q
+                step = f"Equal.trans(Nat, {self.r(('and', a, mask))}, {self.r(mid)}, {self.r(out)}, {step}, {lo})"
+            else:
+                out = ("mul", q, ("c", 1 << low))
+                step = (f"Equal.trans(Nat, {self.r(('and', a, mask))}, {self.r(mid)}, {self.r(out)}, {step}, "
+                        f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(1 << low)}), {self.r(mid[1])}, {self.r(q)}, {lo}))")
+                magic = self._magic_quotient(q)
+                if magic is not None:
+                    # (high word 2^s) & -2^low: q is a magic division (decode's mix, bx / 7)
+                    q2, pq = magic
+                    out2 = ("mul", q2, ("c", 1 << low))
+                    step = (f"Equal.trans(Nat, {self.r(('and', a, mask))}, {self.r(out)}, {self.r(out2)}, {step}, "
+                            f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(1 << low)}), {self.r(q)}, {self.r(q2)}, {pq}))")
+                    out = out2
+        elif (1 << j) - 1 > SMALL:
+            raise NoProof("a mask above SMALL whose remainder is not idle")
+        return out, step
+
+    def _magic_quotient(self, q):
+        """(y // d, proof of {q == y // d}) when q is ((y m) // W) 2^s // D, a high word
+        shifted left and its low bits masked off (`and -2^low` after `shl`: decode's
+        `mul.hi.u32 bx, -1840700269; shl 4; and -64`, bx / 7): f_cancel to
+        ((y m) // W) // (D / 2^s), then Magic.bend's magic_hi where its premises hold
+        (literal.LitTerms._magic_field reads the same). None for another shape."""
+        from literal import magic
+        if not (q[0] == "div" and q[1][0] == "mul" and q[1][2][0] == "c"):
+            return None
+        x, c, D = q[1][1], q[1][2][1], q[2]
+        if not (c > 1 and D > c and D % c == 0 and x[0] == "div" and x[1][0] == "mul" and x[1][2][0] == "c"):
+            return None
+        y, m, W, P = x[1][1], x[1][2][1], x[2], D // c
+        try:
+            Y, pY = self.bound(y)
+        except NoProof:
+            return None
+        S = W * P
+        d = magic(S, m, Y)
+        if d is None or d - 1 > SMALL:
+            return None
+        e = m * d - S
+        q1 = ("div", x, P)
+        cancel = self.fact(f"f_cancel{c}_{D}", f"@x: Nat -> {{io(0n, Nat.mul(x, {self.k(c)}), {self.k(D)}) == "
+                           f"io(0n, x, {self.k(P)}) : Nat}}", True)
+        hs = self.k_mul(W, P) or "{==}"
+        facts = [self.schema(n) for n in ("f_floor", "f_qr", "f_divdiv")]
+        law = (f"Mg.magic_hi(~io, ~{facts[0]}, ~{facts[1]}, ~f_modlt, ~{facts[2]}, {self.k(m)}, {d - 1}n, "
+               f"{self.k(W)}, {self.k(P)}, {self.k(S)}, {self.k(e)}, {self.k(Y)}, {hs}, "
+               f"{self._magic_premises(m, d, S, e, Y)}, {self.r(y)}, {pY})")
+        q2 = ("div", y, d)
+        return q2, self._chain([q, q1, q2], [f"{cancel}({self.r(x)})", law])
+
+    def _mask_runs(self, a, mask):
+        """a & mask, mask of several runs of bits, down to one run: a product y 2^s masks
+        as (y & (mask >> s)) 2^s (f_andshl, the low s bits of the product are 0), and a
+        value below 2^n drops the mask's bits from n up (f_andlow)."""
+        r = self.r
+        if a[0] == "mul" and a[2][0] == "c" and a[2][1] > 1 and a[2][1] & (a[2][1] - 1) == 0:
+            y, P = a[1], a[2][1]
+            s = P.bit_length() - 1
+            M2 = mask >> s
+            if M2 == 0:
+                raise NoProof(f"mask {mask:#x} vanishes on a multiple of {P}")
+            mid = ("mul", ("and", y, M2), ("c", P))
+            o, p = self._mask(y, M2)
+            out = ("mul", o, ("c", P))
+            cong = f"Equal.cong(Nat, Nat, v => Nat.mul(v, {self.k(P)}), {r(('and', y, M2))}, {r(o)}, {p})"
+            return out, self._chain([("and", a, mask), mid, out], [f"{self.andshl_fact(s, mask)}({r(y)})", cong])
+        try:
+            B, pB = self.bound(a)
+        except NoProof:
+            raise NoProof(f"mask {mask:#x} is not one run of bits") from None
+        n = max(B - 1, 0).bit_length()            # a < B <= 2^n
+        M2 = mask & ((1 << n) - 1)
+        if M2 == mask:
+            raise NoProof(f"mask {mask:#x} is not one run of bits")
+        if M2 == 0:
+            raise NoProof(f"mask {mask:#x} vanishes on a value below {1 << n}")
+        o, p = self._mask(a, M2)
+        step = f"{self.andlow_fact(n, mask)}({r(a)}, {self.below(r(a), B, pB, 1 << n)})"
+        return o, self._chain([("and", a, mask), ("and", a, M2), o], [step, p])
+
+    def _and_or(self, t):
+        """(A | B) & M where A and B's bits overlap but A & M and B & M's do not:
+        (a | b) & M = (a & M) | (b & M) (f_andor), each part masked (`_mask`), then the
+        or of the parts eliminated as an addition."""
+        A, Bt, mask = t[1][1], t[1][2], t[2]
+        a, pa = self.eliminate(A)
+        b, pb = self.eliminate(Bt)
+        inner = self._cong1(lambda v: f"io(2n, {v}, {self.k(mask)})", t[1], ("or", a, b),
+                            self._cong2_or(A, Bt, a, b, pa, pb))
+        ma, mb = ("and", a, mask), ("and", b, mask)
+        x1, p1 = self._mask(a, mask)
+        x2, p2 = self._mask(b, mask)
+        out, p3 = self.eliminate(("or", x1, x2))
+        mid = ("and", ("or", a, b), mask)
+        step = self._chain([mid, ("or", ma, mb), ("or", x1, x2), out],
+                           [f"{self.schema('f_andor')}({self.r(a)}, {self.r(b)}, {self.k(mask)})",
+                            self._cong2_or(ma, mb, x1, x2, p1, p2), p3])
+        return out, self._trans(t, mid, out, inner, step)
+
+    def _chain(self, terms, proofs):
+        """A proof of terms[0] == terms[-1] from proofs of each consecutive equality (None:
+        the two are the same term)."""
+        acc = None
+        for i, p in enumerate(proofs):
+            if p is None:
+                continue
+            acc = p if acc is None else (f"Equal.trans(Nat, {self.r(terms[0])}, {self.r(terms[i])}, "
+                                         f"{self.r(terms[i + 1])}, {acc}, {p})")
+        return acc
 
     def _wrap_sext(self, t, raw):
         op = t[0]
@@ -1179,6 +1311,11 @@ class Writer:
 ZERO = ("c", 0)
 
 
+def _one_run(mask):
+    run = mask >> ((mask & -mask).bit_length() - 1) if mask > 0 else 0
+    return mask > 0 and not run & (run + 1)
+
+
 def facts(w: Writer):
     return [
     ("f_wrap", f"@x: Nat -> {{Nat.is_lt(x, {w.k(W32)}) == True{{}} : Bool}} -> {{io(7n, x, 0n) == x : Nat}}"),
@@ -1340,6 +1477,8 @@ def _checked_statement(name, tree, plain, bounds, proposal):
         bits = re.fullmatch(r"f_(orhi|or|shl|shr|low)(\d+)", fact)
         field = re.fullmatch(r"f_field(\d+)_(\d+)", fact)
         inserted = re.fullmatch(r"f_orins(l?)(\d+)_(\d+)", fact)
+        masked = re.fullmatch(r"f_and(low|shl)(\d+)_(\d+)", fact)
+        cancel = re.fullmatch(r"f_cancel(\d+)_(\d+)", fact)
         if arithmetic:
             op, a, b = arithmetic.groups()
             rule = {"add": w.k_add, "mul": w.k_mul, "lt": w.k_lt, "le": w.k_le}[op]
@@ -1357,6 +1496,15 @@ def _checked_statement(name, tree, plain, bounds, proposal):
             w.field_fact(int(field[1]), int(field[2]))
         elif inserted:
             w.orins_fact(int(inserted[2]), int(inserted[3]), not inserted[1])
+        elif masked and masked[1] == "low":
+            w.andlow_fact(int(masked[2]), int(masked[3]))
+        elif masked:
+            w.andshl_fact(int(masked[2]), int(masked[3]))
+        elif cancel:
+            c, D = int(cancel[1]), int(cancel[2])
+            if c < 1 or D % c:
+                raise NoProof(f"false bit certificate premise {fact}")
+            w.fact(fact, f"@x: Nat -> {{io(0n, Nat.mul(x, {w.k(c)}), {w.k(D)}) == io(0n, x, {w.k(D // c)}) : Nat}}", True)
         elif fact in SCHEMAS:
             w.schema(fact)
         else:

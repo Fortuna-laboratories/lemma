@@ -290,9 +290,19 @@ class Terms:
             if k is not None and k > 0:
                 lo_bit = (k & -k).bit_length() - 1
                 run = k >> lo_bit
+                o = args[0]
                 if not run & (run + 1):        # one run of bits
-                    o = args[0]
                     return IOr(self.iop("and", ty, [o.a, args[1]]), self.iop("and", ty, [o.b, args[1]]), w)
+                # several runs: (a | b) & M = (a & M) | (b & M), and where those two have
+                # disjoint bits, their sum (route's `(32 tx | tx) & 0x7C1F`, nvcc's
+                # 1024 (tx // 32) + tx % 32 for tx < 1024). literal.LitTerms keeps the
+                # instruction tree, bitproof proves it (f_andor, f_andshl, f_andlow)
+                for x in (o.a, o.b, args[1]):
+                    self._fit(x.p, ty, w)
+                if all(self.R.of(x.p)[0] >= 0 for x in (o.a, o.b)):
+                    s = disjoint_sum(mask_poly(o.a.p, k, self.R), mask_poly(o.b.p, k, self.R), self.R)
+                    if s is not None:
+                        return I(self._fit(s, ty, w), w)
         return None
 
     def iop(self, name, ty, args, mods=()):
@@ -334,15 +344,8 @@ class Terms:
             width = run.bit_length()
             r = ints.mod(ints.div(x, 1 << lo_bit, R), 1 << width, R) * const(1 << lo_bit)
         elif name == "or":
-            for x, y in ((p[0], p[1]), (p[1], p[0])):
-                lo, hi = R.of(y)
-                if lo < 0:
-                    continue
-                k = max(hi, 0).bit_length()
-                if divides(1 << k, x):
-                    r = x + y
-                    break
-            else:
+            r = disjoint_sum(p[0], p[1], R)
+            if r is None:
                 if all(R.of(x)[0] >= 0 for x in p):
                     return IOr(args[0], args[1], w)       # overlapping bits: for a comparison only
                 raise Unknown(f"or of {p} that is not an addition")
@@ -524,6 +527,41 @@ class Terms:
 
 def divides(c, p):
     return ints.divides(c, p)
+
+
+def disjoint_sum(x, y, R):
+    """x | y as x + y when one operand is a natural below 2^k and the other a multiple of
+    2^k (their bits are disjoint), or None."""
+    for a, b in ((x, y), (y, x)):
+        lo, hi = R.of(b)
+        if lo < 0:
+            continue
+        if divides(1 << max(hi, 0).bit_length(), a):
+            return a + b
+    return None
+
+
+def bit_runs(k):
+    """The runs of one bits of k > 0, low first, as (lowest bit, width)."""
+    out, i = [], 0
+    while k >> i:
+        if not (k >> i) & 1:
+            i += 1
+            continue
+        j = i
+        while (k >> j) & 1:
+            j += 1
+        out.append((i, j - i))
+        i = j
+    return out
+
+
+def mask_poly(p, k, R):
+    """p & k for a natural p: the sum of its fields at the runs of k (disjoint bits)."""
+    out = const(0)
+    for lo, width in bit_runs(k):
+        out = out + ints.mod(ints.div(p, 1 << lo, R), 1 << width, R) * const(1 << lo)
+    return out
 
 
 @dataclass

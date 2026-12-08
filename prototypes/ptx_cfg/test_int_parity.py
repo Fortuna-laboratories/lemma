@@ -561,4 +561,85 @@ except symbolic.Unknown as exc:
     assert "do not decide" in str(exc), exc
 assert dom.select(dom.setp("lt", "u32", i3, dom.iconst(2048, 32)), dom.iconst(1, 32), dom.iconst(0, 32)).p == ints.const(1)
 print("  refused in Python: selp 1, 0 on tid + 1024 < 1536; decided on tid + 1024 < 2048")
+
+# -- 16. An overlapping or under a mask of two runs (attend_decode launch 7, fast) ---------
+# route's router index `e * 1024 + c * 32 + r` (e = tx / 32, r = tx % 32): nvcc writes
+# (tx << 5 | tx) & 0x7C1F for all 1024 threads, after the barrier and outside any guard.
+# The or's bits overlap (tx bit 5 meets 32 tx bit 5 for tx >= 32), but under the mask its
+# two parts do not: (32 tx) & 0x7C1F is 1024 (tx // 32) (f_andshl), tx & 0x7C1F is tx % 32
+# for tx < 1024 (f_andlow), and (a | b) & M = (a & M) | (b & M) (f_andor)
+print("an overlapping or under a mask of several runs (attend_decode launch 7, fast):")
+route_ptx = ("shl.b32 %r140, %r1, 5", "or.b32 %r141, %r140, %r1", "and.b32 %r142, %r141, 31775",
+             "mul.wide.u32 %rd16, %r142, 4")
+R9 = ints.Ranges({"tx": (0, 1023)})
+dom = literal.LitTerms(R9)
+regs = {"%r1": I(ints.var("tx"), 32, ("var", "tx"))}
+for s_ in route_ptx:
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+want = ints.div(ints.var("tx"), 32, R9) * ints.const(1024) + ints.mod(ints.var("tx"), 32, R9)
+assert regs["%r142"].p == want, regs["%r142"].p
+route_t = ("and", ("or", ("wrap", ("shl", tx, 5)), tx), 31775)
+assert regs["%r142"].t == route_t, regs["%r142"].t             # the instructions, not the polynomial
+assert any(c.term == route_t for c in bp.check_symbolic(dom, 120))   # regenerated statement, VC's polynomial
+text, plain = proved("route", route_t, {"tx": 1024})
+assert all(f in text for f in ("f_andor:", "f_andshl5_31775:", "f_andlow10_31775:"))
+for v in range(1024):
+    assert bp.evaluate(plain, {"tx": v}) == (v // 32) * 1024 + v % 32
+refused_by_bend(tamper(text, "== Nat.add(Nat.mul(Nat.mul(io(0n, tx, 32n), 32n), 32n), io(1n, tx, 32n)) : Nat}",
+                       "== Nat.add(Nat.mul(Nat.mul(io(0n, tx, 32n), 32n), 32n), io(1n, tx, 64n)) : Nat}"),
+                "(32 tx | tx) & 0x7C1F claimed as 1024 (tx // 32) + tx % 64")
+# f_andlow is stated at its constants: the premise x < 1024 widened to x < 2048 is no longer
+# the statement check_symbolic regenerates from the fact's name
+weak = tamper(text, "f_andlow10_31775: @x: Nat -> {Nat.is_lt(x, 1024n)", "f_andlow10_31775: @x: Nat -> {Nat.is_lt(x, 2048n)")
+assert header_ok("route", route_t, {"tx": 1024}, text) and not header_ok("route", route_t, {"tx": 1024}, weak)
+print("  refused in Python: f_andlow10_31775 restated at x < 2048 (the regenerated statement differs)")
+# tx < 2048: bit 10 of tx meets bit 10 of 32 tx (tx bit 5) under the mask, so the parts
+# overlap; refused by the VC's integer domain and by the certificate writer
+assert any(bp.evaluate(route_t, {"tx": v}) != (v // 32) * 1024 + v % 32 for v in range(1024, 2048))
+for bound, mask, why in ((2048, 31775, "tx < 2048 (bit 10 overlaps)"), (1024, 0x7C3F, "mask 0x7C3F (bit 5 overlaps)")):
+    Rn = ints.Ranges({"tx": (0, bound - 1)})
+    dom = literal.LitTerms(Rn)
+    regs = {"%r1": I(ints.var("tx"), 32, ("var", "tx"))}
+    try:
+        for s_ in route_ptx[:2] + (f"and.b32 %r142, %r141, {mask}", route_ptx[3]):
+            sem.step(ptx.read_instruction(s_), regs, dom, None)
+        raise AssertionError(f"accepted (32 tx | tx) & {mask:#x} under {why}")
+    except symbolic.Unknown as exc:
+        assert "not an addition" in str(exc), exc
+    refused_in_python(("and", ("or", ("wrap", ("shl", tx, 5)), tx), mask), {"tx": bound}, "not one run", why)
+    assert any(bp.evaluate(("and", ("or", ("wrap", ("shl", tx, 5)), tx), mask), {"tx": v})
+               != (v * 32 & mask) + (v & mask) for v in range(bound))
+# The bare or (no mask): exact where tx < 32 (32 tx | tx = 33 tx), refused where tx < 64
+proved("or33", ("or", ("wrap", ("shl", tx, 5)), tx), {"tx": 32}, ("add", ("mul", tx, C(32)), tx))
+refused_in_python(("or", ("wrap", ("shl", tx, 5)), tx), {"tx": 64}, "not an addition", "32 tx | tx for tx < 64")
+
+# -- 17. A high word shifted left, its low bits masked off: a magic division (decode's mix) -
+# decode's `mix` (grid 14): g = blockIdx.x / 7 as `mul.hi.u32 bx, -1840700269` (4 bx // 7),
+# `shl 4`, `and -64`: 64 ((m bx // 2^32) 16 // 64) = 64 (m bx // 2^34), which is 64 (bx // 7)
+# by Magic.bend's magic_hi (S = 2^34, e = 5). Before, the index kept the literal 2454267027,
+# which Lemma's tensor prover refuses (an index literal past 2^31)
+print("a masked shifted high word (decode launch 5 mix, both modes):")
+mix_ptx = ("mul.hi.u32 %r3, %r1, -1840700269", "shl.b32 %r11, %r3, 4", "and.b32 %r12, %r11, -64")
+R10 = ints.Ranges({"bx": (0, 13)})
+dom = literal.LitTerms(R10)
+regs = {"%r1": I(ints.var("bx"), 32, ("var", "bx"))}
+for s_ in mix_ptx:
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+assert regs["%r12"].p == ints.div(ints.var("bx"), 7, R10) * ints.const(64), regs["%r12"].p
+mix_t = regs["%r12"].t
+assert any(c.term == mix_t and c.plain == ("mul", ("div", ("var", "bx"), 7), C(64)) for c in bp.check_symbolic(dom, 120))
+text, plain = proved("mix", mix_t, {"bx": 14}, ("mul", ("div", ("var", "bx"), 7), C(64)))
+assert "f_cancel16_64:" in text and "Mg.magic_hi" in text
+refused_by_bend(tamper(text, "== Nat.mul(io(0n, bx, 7n), 64n) : Nat}", "== Nat.mul(io(0n, bx, 6n), 64n) : Nat}"),
+                "((m bx // 2^32) 16) & -64 claimed as 64 (bx // 6)")
+# `and -32`: (m bx // 2^33) is 2 bx // 7, a division only for bx < 8 (Magic's premise e A <= S):
+# at 14 blocks no quotient is read, the product stays (and Bend still certifies that form)
+dom = literal.LitTerms(R10)
+regs = {"%r1": I(ints.var("bx"), 32, ("var", "bx"))}
+for s_ in mix_ptx[:2] + ("and.b32 %r12, %r11, -32",):
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+assert "2454267027" in str(regs["%r12"].p), regs["%r12"].p
+assert len(bp.check_symbolic(dom, 120)) == 3
+assert any(bp.evaluate(regs["%r12"].t, {"bx": v}) != 32 * (v // 4) for v in range(14))
+print("  refused a quotient: ((m bx // 2^32) 16) & -32 at bx < 14 (2 bx // 7 is no division there)")
 print("ok")

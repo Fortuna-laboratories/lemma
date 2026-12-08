@@ -36,6 +36,12 @@ SCHEMAS = {
     "f_shr31  shr(x, 31) = x // 2^31": lambda x: (x >> 31) == x // T31,
     "f_low    a & (2^k - 1) = a % 2^k": lambda a, k: (a & (2 ** k - 1)) == a % 2 ** k,
     "f_field  a & ((2^j-1) 2^i) = ((a // 2^i) % 2^j) 2^i": lambda a, i, j: (a & ((2 ** j - 1) * 2 ** i)) == ((a // 2 ** i) % 2 ** j) * 2 ** i,
+    # and over or, and a mask on a product by 2^s or a value below 2^n (several runs of
+    # bits: route's (32 tx | tx) & 0x7C1F). bitproof states f_andlow and f_andshl at their
+    # constants, checked in Python; f_andor is stated as is
+    "f_andor  (a | b) & m = (a & m) | (b & m)": lambda a, b, m: ((a | b) & m) == ((a & m) | (b & m)),
+    "f_andlow x < 2^n -> x & m = x & (m % 2^n)": lambda x, m, n: x >= 2 ** n or (x & m) == (x & (m % 2 ** n)),
+    "f_andshl (y 2^s) & m = (y & (m >> s)) 2^s": lambda y, m, s: ((y * 2 ** s) & m) == ((y & (m >> s)) * 2 ** s),
     "f_or     b < 2^k -> b | a 2^k = a 2^k + b": lambda a, b, k: b >= 2 ** k or (b | (a * 2 ** k)) == a * 2 ** k + b,
     "f_orhi   b < 2^k -> a 2^k | b = a 2^k + b": lambda a, b, k: b >= 2 ** k or ((a * 2 ** k) | b) == a * 2 ** k + b,
     "f_modlt  a % (b+1) < b+1": lambda a, b: a % (b + 1) < b + 1,
@@ -88,6 +94,14 @@ PREMISE = {
     "f_mneg": (lambda q, x, k: q * k <= x < W32,
                lambda: itertools.product([0, 1, 2, 27, 1 << 20], [0, 23, 3456, 3456 * 27 + 127, T31, W32 - 1],
                                          [1, 23, 3456, T31])),
+    # wide masks of several runs (route's 0x7C1F, a mask above SMALL, alternating bits)
+    "f_andor": (lambda a, b, m: True,
+                lambda: itertools.product(range(0, 1100, 7), [0, 1, 31, 33, 1023, 32 * 1023, W32 - 1],
+                                          [0x7C1F, 0x3E0, 0x55555555, 0xFFFF0F0F])),
+    "f_andlow": (lambda x, m, n: x < 2 ** n,
+                 lambda: itertools.product(range(0, 2100, 3), [0x7C1F, 0x55555555, 0xFFFF0F0F], [5, 10, 11, 31])),
+    "f_andshl": (lambda y, m, s: True,
+                 lambda: itertools.product(range(0, 1100, 3), [0x7C1F, 0x55555555, 0xFFFF0F0F], [1, 5, 10])),
     "f_sub": (lambda b, r: b + r < W32,
               lambda: itertools.product([0, 1, 895, 896, T31, W32 - 897, W32 - 2], [0, 1, 895, 896])),
 }

@@ -28,10 +28,13 @@ from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 from math import prod
 from pathlib import Path
+
+from . import directives   # the `// lemma:` grammar: no CUDA reader, no clang
 
 ENV = "LEMMA_PTX_VERIFY"
 PROTOTYPE = Path(__file__).resolve().parents[1] / "prototypes" / "ptx_cfg"
@@ -74,6 +77,7 @@ class PtxVerdict:
             "launches": [{"kernel": l.kernel, "entry": self.symbols.get(l.kernel), "grid": l.grid,
                           "block": l.block, "args": list(l.args)} for l in self.plan.launches] if self.plan else [],
             "elements": dict(self.plan.elements) if self.plan else {},
+            "updates": dict(self.plan.updates) if self.plan else {},     # output -> the input it is, in place
             "claims": sum(len(c) for c in self.claims),
             "int_checks": len(self.int_checks),
             "lemma_strict": "1",
@@ -183,10 +187,14 @@ def verify_cuda(spec, source: str, *, arch: str | None = None, options=None, tim
 
 def _verify(spec, source, v, timeout):
     rp, ptx, vc, ints, lower_ptx, symbolic, ParityError = _prototype()
-    from . import clang, kernels       # the `// lemma:` directive grammar only; no CUDA is read by it
+    from . import kernels              # the launch plan's types; no CUDA is read by it
 
     # 1. NVRTC: the PTX that is proved is the PTX that will be loaded.
-    decls = dict(rp.SIGNATURE.findall(clang.strip_comments(source)))
+    try:
+        decls = dict(rp.SIGNATURE.findall(directives.strip_comments(source)))
+    except directives.Reject as exc:
+        v.reason = str(exc)
+        return
     if not decls:
         v.reason = "no __global__ kernel in the text"
         return
@@ -224,14 +232,19 @@ def _verify(spec, source, v, timeout):
     # 3. Bind the launches the source states to PTX entries, and every buffer to a contract.
     v.stage = "bind"
     try:
-        launches = rp.bind(source, module, lowered, decls, spec)
+        updates = _updates(spec, source)
+        # The prototype binds no update line: it is given the text without them, and the
+        # launches it binds are then renamed for the proof (`_bind_updates`).
+        bound = rp.bind(directives._UPDATE.sub(lambda m: " " * len(m[0]), source) if updates else source,
+                        module, lowered, decls, spec)
+        launches = _bind_updates(bound, updates, lowered, decls)
         types = rp.buffer_types(launches)
         scratch = rp.scratch_shapes(launches)
         for buf, ty in types.items():
             inp = spec.input(buf)
             index = inp is not None and inp.kind == "index"
             symbolic.buffer_contract(buf, ty, index, inp.bound if index else None)
-    except (ParityError, clang.Reject, ints.Unknown) as exc:
+    except (ParityError, directives.Reject, ints.Unknown) as exc:
         v.reason = f"launch binding: {exc}"
         return
 
@@ -279,19 +292,91 @@ def _verify(spec, source, v, timeout):
         v.reason = "no store claims"
         return
 
-    # 5. The launch plan, as the launcher takes it: the source's names, the PTX's entries.
+    # 5. The launch plan, as the launcher takes it: the source's names, the PTX's entries. An
+    # output updated in place is no buffer of its own: the launches name the input whose
+    # memory it is (`plan.updates`, output -> input), as the CUDA reader's plans do.
     buffers = {}
     for buf in types:
-        if spec.input(buf) is not None:
+        if spec.input(buf) is not None or buf in updates:
             continue
         buffers[buf] = prod(scratch[buf]) if buf in scratch else prod(spec.shape_of(buf))
     v.plan = kernels.Plan(
-        launches=tuple(kernels.Launch(lowered[l.entry], l.grid, l.block, tuple(l.args.values())) for l in launches),
-        buffers=buffers, updates={}, elements=dict(types))
+        launches=tuple(kernels.Launch(lowered[l.entry], l.grid, l.block, tuple(l.args.values())) for l in bound),
+        buffers=buffers, updates=dict(updates), elements=rp.buffer_types(bound))
     v.claims, v.int_checks = tuple(claims), checks
     v.ok, v.stage = True, "proved"
     v.reason = f"PTX proved: {sum(map(len, claims))} derived claims, {len(checks)} integer checks"
     _PROVED[_key(spec, source, v)] = replace(v)
+
+
+def _updates(spec, source) -> dict:
+    """The `// lemma: update OUTPUT INPUT` lines of `source`, as output -> input, each
+    checked against the spec: OUTPUT is an output the spec defines, INPUT a real input of
+    the same shape that is not itself an output (its memory is the output's afterwards)."""
+    updates = directives.updates(source)
+    if updates and not directives._LAUNCH.search(source):
+        raise directives.Reject("an update line needs `// lemma: launch` lines")
+    for out, inp in updates.items():
+        where = f"update {out} {inp}"
+        if out not in spec.outputs or spec.get(out) is None or spec.input(out) is not None:
+            raise directives.Reject(f"{where}: {out} is not an output the spec defines")
+        source_input = spec.input(inp)
+        if source_input is None or source_input.kind == "index":
+            raise directives.Reject(f"{where}: {inp} is not a real input of the spec")
+        if inp in spec.outputs:
+            raise directives.Reject(f"{where}: {inp} is also an output, and would show the update")
+        if tuple(source_input.shape) != tuple(spec.shape_of(out)):
+            raise directives.Reject(f"{where}: {inp} has shape {tuple(source_input.shape)}, "
+                                    f"{out} {tuple(spec.shape_of(out))}")
+    return updates
+
+
+def _pointers(decl: str) -> dict:
+    """A kernel's pointer parameters, by name -> whether its elements may be written (no
+    `const` before the last `*`)."""
+    out = {}
+    for param in decl.split(","):
+        m = re.search(r"(\w+)\s*$", param)
+        if m and "*" in param:
+            out[m[1]] = not re.search(r"\bconst\b", param[:param.rindex("*")])
+    return out
+
+
+def _bind_updates(launches, updates, lowered, decls):
+    """The launches as the proof binds them, where an input is updated in place.
+
+    Memory named INPUT holds the input until the first launch that takes it through a
+    writable pointer stores into it; from that launch on it is OUTPUT. So the proof binds
+    the name to the input in the launches before that one, and to the output from that one
+    on. Which launch that is only picks the binding; the VC decides the rest, and refuses
+    a store into an input, a launch that reads a buffer it writes, a buffer written by two
+    launches, and an output it does not see written whole (`vc.verify_launches`). The
+    output's own name is never a parameter: it would be other memory at run time."""
+    if not updates:
+        return launches
+    renamed = {inp: out for out, inp in updates.items()}
+    first = {}
+    for k, launch in enumerate(launches):
+        kernel = lowered.get(launch.entry, launch.entry)
+        pointers = _pointers(decls[kernel])
+        for name in pointers:
+            if name in updates:
+                raise directives.Reject(f"launch of {kernel}: {name} is {updates[name]} updated in place, "
+                                        f"and is passed as {updates[name]}")
+        for inp in renamed:
+            if pointers.get(inp) and inp not in first:
+                first[inp] = k
+    missing = [inp for inp in renamed if inp not in first]
+    if missing:
+        raise directives.Reject(f"no launch takes {', '.join(missing)} through a writable pointer to update it in place")
+    out = []
+    for k, launch in enumerate(launches):
+        swap = {inp: o for inp, o in renamed.items() if k >= first[inp]}
+        if swap:
+            launch = replace(launch, args={p: swap.get(b, b) if isinstance(b, str) else b for p, b in launch.args.items()},
+                              types={swap.get(b, b): t for b, t in launch.types.items()})
+        out.append(launch)
+    return out
 
 
 def save(directory: str, verdict: PtxVerdict, spec_text: str = "", source: str = "") -> None:

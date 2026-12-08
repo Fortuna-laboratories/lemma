@@ -335,5 +335,104 @@ class DigitFitTest(unittest.TestCase):
                          Read("z", (IBin("+", IBin("//", TX, IConst(8)), IConst(2)),)))
 
 
+# --- wave 4: two digits of the rank (a float4 per lane, 128 apart a trip), and a rank only
+# --- the trips reveal (a sum over shared rows, each row itself a sum) -------------------------
+
+def float4(k, row=IConst(23)):
+    """w[4 tx + 128 (k // 4) + k % 4] * z[23, ...]: four neighbours a trip, 128 apart."""
+    at = IBin("+", IBin("*", IConst(4), TX), IConst(128 * (k // 4) + k % 4))
+    return Mul(Read("w", (at,)), Read("z", (row, at)))
+
+
+def lattice(v):
+    """q[bx, v] * t[tx, v]: a term of pq[r * 128 + p] summed over its 8 rows c."""
+    return Mul(Read("q", (IVar("bx"), IConst(v))), Read("t", (TX, IConst(v))))
+
+
+def trips(n_trips=4, per=32, rows=8, stride=128):
+    """Trip k adds p in [per k, per k + per), each over the rows c: q[128 c + p]."""
+    return [[lattice(stride * c + p) for p in range(per * k, per * k + per) for c in range(rows)]
+            for k in range(n_trips)]
+
+
+def instances(body, var, start, n):
+    return sorted((fold_sums.close(core.subst(body, {var: IConst(start + i)})) for i in range(n)), key=str)
+
+
+class TwoDigitTest(unittest.TestCase):
+    J = IVar("j")
+
+    def test_two_digits_fit_exactly(self):
+        f = fold_sums._fit_digit([128 * (j // 4) + j % 4 for j in range(32)], self.J)
+        self.assertEqual(f, IBin("+", IBin("*", IBin("//", self.J, IConst(4)), IConst(128)),
+                                 IBin("%", self.J, IConst(4))))
+        g = fold_sums._fit_digit([5 + 128 * ((j + 1) // 4) + 3 * ((j + 1) % 4) for j in range(30)], self.J)
+        for j in range(30):
+            self.assertEqual(fold_sums.close_i(core.subst_i(g, {"j": IConst(j)})),
+                             IConst(5 + 128 * ((j + 1) // 4) + 3 * ((j + 1) % 4)))
+
+    def test_a_float4_sum_folds_and_checks(self):
+        terms = [fold_sums.close(float4(k)) for k in range(32)]
+        body = fold_sums.fit(terms, "j")
+        self.assertIsNotNone(body)
+        self.assertTrue(fold_sums.check(terms, "j", 32, body))
+        e = unrolled(float4, n=32, lanes=4)
+        got, lengths = fold_sums.fold(e)
+        self.assertEqual(lengths, [32])
+        x = np.random.default_rng(3).standard_normal((24, 2048)).astype(np.float32)
+        d = core.Def("y", ("tx",), (4,), got)
+        want = core.Def("y", ("tx",), (4,), e)
+        env = {"z": x, "w": x[0]}
+        np.testing.assert_allclose(core.evaluate(d, env), core.evaluate(want, env), rtol=1e-4)
+
+    def test_a_wrong_stride_at_one_seam_is_refused(self):
+        vals = [128 * (j // 4) + j % 4 for j in range(32)]
+        vals[12:16] = [v - 1 for v in vals[12:16]]           # trip 3 starts at 383, not 384
+        self.assertIsNone(fold_sums._fit_digit(vals, self.J))
+        terms = [fold_sums.close(float4(k)) for k in range(32)]
+        terms[13] = fold_sums.close(Mul(Read("w", (IBin("+", IBin("*", IConst(4), TX), IConst(400)),)),
+                                        Read("z", (IConst(23), IBin("+", IBin("*", IConst(4), TX), IConst(400))))))
+        body = fold_sums.fit(terms, "j")
+        self.assertFalse(body is not None and fold_sums.check(terms, "j", 32, body))
+        unchanged(self, unrolled(lambda k: terms[k], n=32, lanes=4))
+
+    def test_a_missing_or_repeated_term_is_refused(self):
+        terms = [fold_sums.close(float4(k)) for k in range(32)]
+        for bad in (terms[:13] + terms[14:], terms[:13] + [terms[12]] + terms[14:]):
+            with self.subTest(n=len(bad)):
+                body = fold_sums.fit(bad, "j")
+                self.assertFalse(body is not None and fold_sums.check(bad, "j", len(bad), body))
+
+    def test_negative_or_degenerate_digits_are_refused(self):
+        self.assertIsNone(fold_sums._fit_two_digits([3, 2, 1, 0, 131, 130, 129, 128], self.J))
+        self.assertIsNone(fold_sums._fit_two_digits([0, 1], self.J))
+        self.assertIsNone(fold_sums._fit_two_digits([0, 1, 2, 3, 4], self.J))      # affine: one digit's job
+
+    def test_the_trips_reveal_a_permuted_rank(self):
+        per = trips()
+        flat = [t for trip in per for t in trip]
+        bodies = list(fold_sums.fits(flat, "j", unit=256))
+        # by value the rank is j itself (q[j]): one sum, but not trip by trip
+        self.assertEqual(bodies[0], lattice(0).__class__(Read("q", (IVar("bx"), self.J)), Read("t", (TX, self.J))))
+        hi = IBin("+", IBin("//", self.J, IConst(8)), IBin("*", IBin("%", self.J, IConst(8)), IConst(128)))
+        self.assertIn(Mul(Read("q", (IVar("bx"), hi)), Read("t", (TX, hi))), bodies)
+        good = [b for b in bodies
+                if all(instances(b, "j", 256 * k, 256) == sorted(trip, key=str) for k, trip in enumerate(per))]
+        self.assertEqual(len(good), 1)
+        self.assertEqual(good[0].a.idx[1], hi)
+        for b in bodies:                                    # every guess is still one sum of them all
+            self.assertTrue(fold_sums.check(flat, "j", len(flat), b))
+
+    def test_no_permuted_rank_without_a_grid(self):
+        per = trips()
+        per[0][5] = lattice(1000)                            # trip 0 is not a grid any more
+        flat = [t for trip in per for t in trip]
+        for b in fold_sums.fits(flat, "j", unit=256):
+            self.assertFalse(all(instances(b, "j", 256 * k, 256) == sorted(trip, key=str)
+                                 for k, trip in enumerate(per)))
+        self.assertIsNone(fold_sums._grid_rank([0, 1, 2, 3, 128, 129, 130, 999]))
+        self.assertIsNone(fold_sums._grid_rank(list(range(8))))           # one row: no second digit
+
+
 if __name__ == "__main__":
     unittest.main()

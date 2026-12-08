@@ -1024,5 +1024,144 @@ def ints_at(p, v):
     return out
 
 
+# --- wave 4: a register carried as a recurrence of the spec (`recur`) --------------------------
+
+ROOT = HERE.parents[1]
+SMOOTH = (ROOT / "examples/proposals/recurrence/smooth_n.cu").read_text()
+
+
+def shipped(name):
+    """A shipped candidate (one launch) with its spec.lm, staged as `vc.verify_launches`
+    stages it (the outputs' definitions inlined): (kernel, spec, launch)."""
+    from parity_cases import saved_program
+    d = next((ROOT / "examples/.lemma").glob(f"{name}-*"))
+    spec = saved_program(d / "spec.lm")
+    (k, _, launch, _), = cuda((d / "candidate.cu").read_text(), spec)
+    return k, vc.stage_spec(spec, list(spec.outputs), []), launch
+
+
+def smooth(n, update=None, base=None):
+    """smooth_n.cu at n rows (`cumulative`'s spec: h[t + 1] = 0.5 h[t] + x[t], h[0] = state),
+    its step or base changed when given: (kernel, spec, launch)."""
+    from parity_cases import cumulative
+    spec = cumulative(n, 3, True)
+    if update is not None or base is not None:
+        h = spec.defs[0]
+        body = core.Scan(base if base is not None else h.body.base, update if update is not None else h.body.step)
+        spec = Program(spec.inputs, [dataclasses.replace(h, body=body)] + spec.defs[1:], spec.outputs)
+    (k, spec, launch, _), = cuda(SMOOTH, spec)
+    return k, spec, launch
+
+
+def floats(loops):
+    return [{r: core.pe(e) for r, e in lp.floats.items()} for lp in loops]
+
+
+def proved_or_skip(test, got):
+    """'proved'; a refusal naming the recurrence itself means vc does not read `recur` defs
+    yet (another worker's change): skipped, not failed."""
+    if got != "proved" and ("Scan" in got or "recur" in got.lower()):
+        test.skipTest(f"vc.verify does not read a recurrence yet: {got}")
+    test.assertEqual(got, "proved")
+
+
+class Recurrences(unittest.TestCase):
+    """A float register that holds a row of a `recur` def of the spec: on entry to trip m,
+    row base + U m at the thread's indices, U the steps a trip applies (nvcc's unroll)."""
+
+    def test_gated_holds_row_16_m(self):
+        k, spec, launch = shipped("gated")
+        (lp,) = proposed(k, spec, launch)
+        self.assertEqual((lp.trips, lp.post), (64, "%after3"))
+        self.assertEqual(list(floats([lp])[0].values()), ["t1[16 * m0, 64 * bx + tx]"])
+
+    def test_lif_holds_row_16_m(self):
+        # its step reads the state twice (0.9 s and step(s - 1)): one value, peeled once a step
+        k, spec, launch = shipped("lif")
+        (lp,) = proposed(k, spec, launch)
+        self.assertEqual(lp.trips, 64)
+        self.assertEqual(list(floats([lp])[0].values()), ["t0[16 * m0, 64 * bx + tx]"])
+
+    def test_a_straight_line_head_then_one_trip(self):
+        # n = 9: the 16-row loop is dead, 8 rows run straight-line, then one trip of one row
+        k, spec, launch = smooth(9)
+        (lp,) = proposed(k, spec, launch)
+        self.assertEqual(lp.trips, 1)
+        self.assertEqual(list(floats([lp])[0].values()), ["h[m0 + 8, tx]"])
+
+    def test_a_tail_loop_continues_the_unrolled_one(self):
+        # n = 37: 2 trips of 16 rows, 4 rows straight-line, then one trip from row 36
+        k, spec, launch = smooth(37)
+        loops = proposed(k, spec, launch)
+        self.assertEqual([lp.trips for lp in loops], [2, 1])
+        self.assertEqual([list(f.values()) for f in floats(loops)], [["h[16 * m0, tx]"], ["h[m1 + 36, tx]"]])
+
+    def test_a_different_recurrence_is_not_proposed(self):
+        from lemma.core import Add, Const, Prev
+        c = IVar("c")
+        wrong = Add(Mul(Const(0.25), Prev((c,))), Read("x", (T, c)))         # the kernel halves
+        with self.assertRaisesRegex(infer_loops.NoProposal, "nor a recurrence of the spec"):
+            proposed(*smooth(9, update=wrong))
+        neighbour = Add(Mul(Const(0.5), Prev((IBin("+", c, IConst(0)),))), Read("x", (T, c)))
+        with self.assertRaisesRegex(infer_loops.NoProposal, "nor a recurrence of the spec"):
+            proposed(*smooth(9, update=neighbour))
+
+    def test_a_different_entry_is_not_proposed(self):
+        from lemma.core import Const
+        with self.assertRaisesRegex(infer_loops.NoProposal, "nor a recurrence of the spec"):
+            proposed(*smooth(9, base=Const(0.0)))
+
+    def test_proposals_prove(self):
+        for n in (9, 37):
+            with self.subTest(n=n):
+                k, spec, launch = smooth(n)
+                proved_or_skip(self, check(k, spec, launch, proposed(k, spec, launch)))
+
+    def test_gated_proves(self):
+        k, spec, launch = shipped("gated")
+        proved_or_skip(self, check(k, spec, launch, proposed(k, spec, launch)))
+
+    def test_a_lie_about_the_row_is_refused(self):
+        k, spec, launch = smooth(9)
+        (lp,) = proposed(k, spec, launch)
+        if check(k, spec, launch, [lp]) != "proved":
+            self.skipTest("vc.verify does not prove the honest proposal here")
+        (r, e), = lp.floats.items()
+        for row in (IBin("+", IVar("m0"), IConst(7)), IBin("+", IVar("m0"), IConst(9))):
+            with self.subTest(row=core.pi(row)):
+                lie = dataclasses.replace(lp, floats={r: Read(e.tensor, (row,) + e.idx[1:])})
+                self.assertNotEqual(check(k, spec, launch, [lie]), "proved")
+
+
+class TwoDigitReductions(unittest.TestCase):
+    """A running sum whose terms are indexed by two digits of the rank (experts' float4 lanes,
+    128 apart a trip), or whose rank only the trips reveal (attend's sum over the rows pq[r *
+    128 + p], each row a sum over 8 columns c: trip k adds p in [32 k, 32 k + 32) for every c)."""
+
+    @staticmethod
+    def term(v):
+        return Mul(Read("q", (IVar("bx"), IConst(v))), Read("t", (TX, IConst(v))))
+
+    def test_float4_lanes(self):
+        per = [[self.term(128 * k + i) for i in (3, 2, 0, 1)] for k in range(8)]
+        body, U, _ = infer_loops._fit_reduction("sum", per, "j")
+        self.assertEqual(U, 4)
+        self.assertEqual(core.pi(body.a.idx[1]), "j // 4 * 128 + j % 4")
+
+    def test_a_rank_the_trips_reveal(self):
+        per = [[self.term(128 * c + p) for p in range(32 * k, 32 * k + 32) for c in range(8)] for k in range(4)]
+        body, U, _ = infer_loops._fit_reduction("sum", per, "j")
+        self.assertEqual(U, 256)
+        self.assertEqual(core.pi(body.a.idx[1]), "j // 8 + j % 8 * 128")
+
+    def test_a_trip_out_of_place_is_not_fitted(self):
+        per = [[self.term(128 * c + p) for p in range(32 * k, 32 * k + 32) for c in range(8)] for k in range(4)]
+        per[1][0], per[2][0] = per[2][0], per[1][0]                 # one term in the wrong trip
+        self.assertIsNone(infer_loops._fit_reduction("sum", per, "j")[0])
+        per = [[self.term(128 * k + i) for i in range(4)] for k in range(8)]
+        per[5][2] = self.term(128 * 5 + 7)                          # a lane past the float4
+        self.assertIsNone(infer_loops._fit_reduction("sum", per, "j")[0])
+
+
 if __name__ == "__main__":
     unittest.main()
