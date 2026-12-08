@@ -1014,7 +1014,9 @@ RELEASE_PATTERNS = "st.release.sys, or fence.sc.sys / fence.acq_rel.sys right be
 Memory = _Mem
 
 
-_ARM_EFFECTS = ("st", "bar", "bra", "ret", "exit", "shfl", "vote", "cp", "mma", "ldmatrix", "atom", "red")
+# (`fence` / `membar`: a flag event the memory records for the path, not for one side)
+_ARM_EFFECTS = ("st", "bar", "bra", "ret", "exit", "shfl", "vote", "cp", "mma", "ldmatrix", "atom", "red",
+                "fence", "membar")
 
 
 def _arm(kernel, label, branch, join):
