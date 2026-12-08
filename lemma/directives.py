@@ -5,6 +5,19 @@
     // lemma: size NAME INPUT AXIS             a by-value `int` parameter: INPUT's extent on AXIS
     // lemma: update OUTPUT INPUT              OUTPUT is INPUT's memory, updated in place
 
+Several GPUs, synchronized by the host between launches (PTX gate only):
+
+    // lemma: ranks N                         every launch runs on ranks u0 = 0 .. N - 1
+    // lemma: sharded NAME                    NAME's leading axis splits into N blocks, rank
+                                              u0 holding block u0 (a pointer to NAME is to
+                                              the launching rank's block)
+    // lemma: peer PARAM [BUFFER] rank R      pointer parameter PARAM is rank R's block of
+                                              sharded BUFFER (default: the buffer PARAM names)
+
+R is an index expression over the launching rank u0, the device variable of the shard_map
+reader (docs/xla.md): digits, `u0`, `+ * // %` and parentheses, e.g. `(u0+1)%2`. A load
+through a peer pointer is an ordinary `ld.global` on that rank's memory.
+
 A number in a launch or shape line is written without spaces: digits, the name of a
 size, and + - * / with parentheses (`size_value`).
 
@@ -27,6 +40,12 @@ _LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_
 _SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
 _SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
 _UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+_RANKS = re.compile(r"//[ \t]*lemma:[ \t]*ranks[ \t]+(\d+)[ \t]*$", re.M)
+_SHARDED = re.compile(r"//[ \t]*lemma:[ \t]*sharded[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+_PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)(?:[ \t]+([A-Za-z_]\w*))?[ \t]+rank[ \t]+"
+                   r"([\w+*/%()]+)[ \t]*$", re.M)
+_DEVICE_LINE = re.compile(r"//[ \t]*lemma:[ \t]*(?:rank|shard|peer)[^\n]*$", re.M)
+DEVICE_VAR = "u0"
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
 
 
@@ -116,3 +135,107 @@ def updates(src: str) -> dict[str, str]:
             raise Reject(f"`{m[0].strip()}`: {m[1]} or {m[2]} is already in an update line")
         out[m[1]] = m[2]
     return out
+
+
+def rank_expr(text: str, n: int, who: str):
+    """The rank a `// lemma: peer` line names, as a Lemma index expression over the
+    launching rank u0: digits, `u0`, `+ * // %` and parentheses (natural numbers: no `-`).
+    Checked to name a rank below n for every u0 below n."""
+    from lemma.core import IBin, IConst, IVar
+    tokens = re.findall(r"\d+|u0|//|[+*%()]", text)
+    if "".join(tokens) != text:
+        raise Reject(f"{who}: `{text}` is not a rank over {DEVICE_VAR} (digits, {DEVICE_VAR}, + * // % and parentheses)")
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def atom():
+        nonlocal pos
+        t = peek()
+        if t is None:
+            raise Reject(f"{who}: `{text}` ends too early")
+        pos += 1
+        if t == "(":
+            v = total()
+            if peek() != ")":
+                raise Reject(f"{who}: `{text}` has an unclosed parenthesis")
+            pos += 1
+            return v
+        if t.isdigit():
+            return IConst(int(t))
+        if t == DEVICE_VAR:
+            return IVar(DEVICE_VAR)
+        raise Reject(f"{who}: `{t}` in `{text}` is not a number or {DEVICE_VAR}")
+
+    def product():
+        nonlocal pos
+        v = atom()
+        while peek() in ("*", "//", "%"):
+            op = tokens[pos]
+            pos += 1
+            w = atom()
+            if op != "*" and not (isinstance(w, IConst) and w.value > 0):
+                raise Reject(f"{who}: `{text}` divides by something other than a positive number")
+            v = IBin(op, v, w)
+        return v
+
+    def total():
+        nonlocal pos
+        v = product()
+        while peek() == "+":
+            pos += 1
+            v = IBin("+", v, product())
+        return v
+
+    value = total()
+    if pos != len(tokens):
+        raise Reject(f"{who}: `{text}` is not a rank over {DEVICE_VAR}")
+
+    def at(e, u):
+        if isinstance(e, IConst):
+            return e.value
+        if isinstance(e, IVar):
+            return u
+        a, b = at(e.a, u), at(e.b, u)
+        return {"+": a + b, "*": a * b, "//": a // b, "%": a % b}[e.op]
+    for u in range(n):
+        if not 0 <= at(value, u) < n:
+            raise Reject(f"{who}: rank `{text}` is {at(value, u)} on rank {u}, outside 0 .. {n - 1}")
+    return value
+
+
+def devices(src: str):
+    """The `// lemma: ranks / sharded / peer` lines: None without a ranks line, else
+    (N, sharded buffer names, {parameter: (buffer, rank expression over u0)}). A sharded
+    or peer line without a ranks line, two ranks lines, a parameter in two peer lines or a
+    peer line on a buffer that is not sharded is refused."""
+    lines = [m[0].strip() for m in _DEVICE_LINE.finditer(src)]
+    known = {m[0].strip() for r in (_RANKS, _SHARDED, _PEER) for m in r.finditer(src)}
+    for line in lines:
+        if line not in known:
+            raise Reject(f"`{line}` is not a ranks, sharded or peer line")
+    counts = _RANKS.findall(src)
+    if not counts:
+        if lines:
+            raise Reject(f"`{lines[0]}` without a `// lemma: ranks N` line")
+        return None
+    if len(counts) > 1:
+        raise Reject("more than one `// lemma: ranks` line")
+    n = int(counts[0])
+    if n < 2:
+        raise Reject(f"`// lemma: ranks {n}`: a launch on several GPUs needs at least 2 ranks")
+    sharded = set()
+    for m in _SHARDED.finditer(src):
+        if m[1] in sharded:
+            raise Reject(f"`{m[0].strip()}`: {m[1]} is already sharded")
+        sharded.add(m[1])
+    peers = {}
+    for m in _PEER.finditer(src):
+        param, buf = m[1], m[2] or m[1]
+        if param in peers:
+            raise Reject(f"`{m[0].strip()}`: {param} is already in a peer line")
+        if buf not in sharded:
+            raise Reject(f"`{m[0].strip()}`: {buf} is not sharded, so it has no block on rank {m[3]}")
+        peers[param] = (buf, rank_expr(m[3], n, f"peer {param}"))
+    return n, sharded, peers

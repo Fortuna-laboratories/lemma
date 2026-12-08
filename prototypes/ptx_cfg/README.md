@@ -20,6 +20,12 @@ For the compiled CUDA corpus, the parity harness measures whole-module parsing,
 instruction lowering, concrete launches and Bend claims with both NVRTC math
 modes. [Scorecard and source-reader retirement checklist](PARITY_REPORT.md)
 
+Kernels on two GPUs that read a peer's memory, with the host synchronizing between
+launches, prove with the rank as one more symbolic thread coordinate, u0 (the shard_map
+reader's device variable): a Megatron row-parallel MLP half and a 2-rank all-reduce at
+Llama-8B's MLP shape, with wrong peer pairings and missing partials refused by Bend.
+[Directives, results and open questions](MULTI_GPU_REPORT.md)
+
 The cutpoint verifier's integer checks are symbolic over boxes of threads: a guarded
 launch with shared memory and a scratch buffer costs the same at 32 threads as at 67
 million. Three CUDA-core convolutions prove (3x3 stride 1, 5x5 stride 2 with a halo,

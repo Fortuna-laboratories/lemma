@@ -37,6 +37,63 @@ from symbolic import F, I, P
 import threads
 
 
+# The device variable of a launch on several GPUs, named as the shard_map reader names a
+# mesh coordinate (`stablehlo.define_on_devices`, docs/xla.md): u0 is the rank.
+DEVICE_VAR = "u0"
+
+
+def grid_var(v: str) -> bool:
+    """A thread coordinate that tells CTAs apart: the grid's, and the device's (each rank's
+    CTAs are distinct CTAs, which share no memory a barrier orders)."""
+    return v.startswith("b") or v == DEVICE_VAR
+
+
+@dataclass(frozen=True)
+class Devices:
+    """One kernel launched on every rank `u0 < n`, with the host synchronizing the ranks
+    before the launch and after it (events or a device sync): no flag, fence or wait in
+    the kernel. It is verified as one launch whose threads have one more coordinate, u0.
+
+    `ranks` maps a pointer parameter to the rank whose memory it points at, an index
+    expression over u0 (`// lemma: peer`), and every other pointer parameter bound to a
+    sharded buffer to u0 itself. A sharded buffer (`// lemma: sharded`) is one spec tensor
+    whose leading axis splits into n equal blocks, rank r holding block r: the parameter's
+    address is the buffer's base plus r blocks. A rank's own definition is a tensor with
+    the rank as its leading axis (u0, blocks of one), as the shard_map reader writes it.
+    Every other buffer is replicated: one tensor, the same values on every rank."""
+    n: int
+    ranks: dict = field(default_factory=dict)     # parameter -> core.IExpr over u0
+
+
+def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, params):
+    """Add the device coordinate u0 to a launch's threads and move each sharded pointer
+    parameter to the slice of the rank it points at."""
+    if devices is None:
+        return
+    if devices.n < 2:
+        raise Unknown(f"a launch on {devices.n} ranks")
+    if DEVICE_VAR in ranges:
+        raise Unknown(f"{DEVICE_VAR} is already a variable of the launch")
+    ranges[DEVICE_VAR] = (0, devices.n - 1)
+    thread_vars.insert(0, (DEVICE_VAR, devices.n))
+    R = Ranges(ranges)
+    pointers = {p for p, _ in kernel.params if isinstance(names[p], str)}
+    for p, rank in devices.ranks.items():
+        if p not in pointers:
+            raise Unknown(f"rank of {p}, which is not a pointer parameter of {kernel.name}")
+        buf = names[p]
+        shape = shapes[buf]
+        if not shape or shape[0] % devices.n:
+            raise Unknown(f"{p} points at one rank's block of {buf}, but {buf}'s leading axis (shape {shape}) "
+                          f"does not split into {devices.n} blocks")
+        r = ints.from_iexpr(rank, R)
+        lo, hi = R.of(r)
+        if lo < 0 or hi >= devices.n:
+            raise Unknown(f"the rank of {p}, {ints.to_iexpr(r) if lo >= 0 else r}, may leave 0 .. {devices.n - 1}")
+        stride = math.prod(shape) // devices.n * nbytes(buf)
+        params[p] = I(var("@" + buf) + r * const(stride), 64)
+
+
 @dataclass
 class Loop:
     head: str
@@ -550,7 +607,7 @@ def _recurrences(spec: Program, exprs, held, have=()) -> list:
     return [Def(d.name, d.vars, d.shape, bodies[d.name]) for d in spec.defs if d.name in found]
 
 
-def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch=None):
+def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch=None, devices=None):
     """An ordered sequence of launches, each `(kernel, grid, block, names)`, against one
     spec. Launch k is verified against `stage_spec`: it may read the spec's inputs and the
     buffers launches before it wrote (each proved to hold its spec definition in full),
@@ -565,8 +622,17 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     and its own claims then cover that computation; every element it reads is checked,
     thread by thread, to have that one writer. A scratch buffer is never a spec tensor, is
     read only after its writer launch, is written by one launch, and must be read by a
-    later launch: written and never read, its contents would leave the module unproved."""
+    later launch: written and never read, its contents would leave the module unproved.
+
+    `devices`, one `Devices` or None per launch: a launch on every rank at once (see
+    `Devices`). The host orders the launches, so a later launch reads what every rank's
+    earlier launch wrote, on its own rank or a peer's."""
     scratch = dict(scratch or {})
+    devices = list(devices) if devices is not None else [None] * len(launches)
+    if len(devices) != len(launches):
+        raise Unknown(f"{len(devices)} device bindings for {len(launches)} launches")
+    if any(d is not None for d in devices) and scratch:
+        raise Unknown("scratch buffers in a launch on several ranks")
     spec_names = {i.name for i in spec.inputs} | {d.name for d in spec.defs} | set(spec.outputs)
     for name in scratch:
         if name in spec_names:
@@ -574,7 +640,7 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     held = [i.name for i in spec.inputs]
     written, read = {}, set()          # scratch buffer -> contents; scratch buffers some launch read
     reports = []
-    for kernel, grid, block, names in launches:
+    for (kernel, grid, block, names), dev in zip(launches, devices):
         bufs = list(dict.fromkeys(b for b in names.values() if isinstance(b, str)))
         s_in = {b: written[b] for b in bufs if b in written}
         s_out = {b: scratch[b] for b in bufs if b in scratch and b not in written}
@@ -589,8 +655,8 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
         try:
             stage = stage_spec(spec, outs, [h for h in held if h in bufs or h in carried])
             rep = verify(kernel, stage, grid=grid, block=block, names=names, timeout=timeout,
-                         loops=_proposed_loops(kernel, stage, grid, block, names, s_in, s_out),
-                         types=types, scratch_in=s_in, scratch_out=s_out)
+                         loops=_proposed_loops(kernel, stage, grid, block, names, s_in, s_out, devices=dev),
+                         types=types, scratch_in=s_in, scratch_out=s_out, devices=dev)
         except Unknown as exc:
             if len(launches) == 1:
                 raise
@@ -611,7 +677,7 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     return reports
 
 
-def _proposed_loops(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
+def _proposed_loops(kernel, spec, grid, block, names, scratch_in, scratch_out=None, devices=None):
     """Cutpoint invariants for a kernel's loops, from the untrusted proposer: checked by
     `verify` exactly as hand-written ones. None proposed: `[]`, and `verify` refuses at
     the loop as before. A kernel without loops gets `[]` without asking."""
@@ -620,7 +686,7 @@ def _proposed_loops(kernel, spec, grid, block, names, scratch_in, scratch_out=No
         return []
     try:
         loops = infer_loops.propose(kernel, spec, grid=grid, block=block, names=names, scratch_in=scratch_in,
-                                    scratch_out=scratch_out)
+                                    scratch_out=scratch_out, devices=devices)
     except (infer_loops.NoProposal, Unknown) as exc:
         infer_loops.REFUSALS[kernel.name] = str(exc)
         return []
@@ -1418,7 +1484,7 @@ def _derive(taken, p, buf, thread_vars, shapes, R, temps=None, glob=False):
             if not ok:
                 raise Unknown(f"{buf}: a store of phase {q} outside [0, {size})")
     block_vars = tuple(v for v, _ in thread_vars if v.startswith("t"))
-    grid_vars = tuple(v for v, _ in thread_vars if v.startswith("b"))
+    grid_vars = tuple(v for v, _ in thread_vars if grid_var(v))
     ok, why = threads.injective([(s.e, s.boxes) for s in sites], block_vars, grid_vars, R)
     if not ok:
         _count_writers(sites, buf, q, size, thread_vars, why)
@@ -1434,8 +1500,8 @@ def _count_writers(sites, buf, q, size, thread_vars, why):
                       f"per block ({why}), and {_launch_size(thread_vars)} threads are too many to count")
     env = _thread_grid(thread_vars)
     tshape = tuple(n for _, n in thread_vars)
-    bvars = [v for v, _ in thread_vars if v.startswith("b")]
-    count = np.zeros(tuple(n for v, n in thread_vars if v.startswith("b")) + (size,), np.int64)
+    bvars = [v for v, _ in thread_vars if grid_var(v)]
+    count = np.zeros(tuple(n for v, n in thread_vars if grid_var(v)) + (size,), np.int64)
     for s in sites:
         mask = s.mask
         el = _eval_poly(s.e, env, tshape)[mask]
@@ -2138,7 +2204,7 @@ def _check_scratch_reads(taken, scratch_in, thread_vars, R, rep):
 
 
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None,
-           scratch_in=None, scratch_out=None, shared_temps=False):
+           scratch_in=None, scratch_out=None, shared_temps=False, devices=None):
     """`types`, when given, is each buffer's element type as the source declares it
     (`int`, `float`): an index input must be `int` memory and every other buffer `float`.
     `scratch_in` (name -> `_Scratch`) and `scratch_out` (name -> shape) are the scratch
@@ -2195,6 +2261,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for s, nbytes in kernel.shared.items():
         ranges["&" + s] = (0, 1 << 16)
         shapes[s] = (nbytes // 4,)
+    device_axis(devices, kernel, names, shapes, lambda b: elements[b].nbytes, ranges, thread_vars, params)
     for lp in loops:
         # one name per loop, none a thread variable, a buffer or the element variable: the
         # trip of a loop is a coordinate of its stores' writers, keyed by its name
@@ -2212,7 +2279,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     heads = {lp.head: lp for lp in loops}
     if len(heads) != len(loops):
         raise Unknown("two invariants for one loop head")
-    grid_vars = {v for v, _ in thread_vars if v.startswith("b")}
+    grid_vars = {v for v, _ in thread_vars if grid_var(v)}
     contents = {lp.head: phase_contents(lp.shared, {lp.var} | grid_vars) for lp in loops}
     # what a barrier-free loop leaves in shared memory: over the element and the block only
     # (never the loop's own trip, or a thread of the block: one element, one value)
@@ -2231,7 +2298,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # that, every element is stored exactly once, and every store is in a phase before
     # every load (checked below), so each element read holds its definition, as a later
     # launch reads what an earlier one proved. Across CTAs no barrier orders them: refused.
-    one_cta = all(n == 1 for n in grid)
+    one_cta = all(n == 1 for n in grid) and devices is None
     readback = {}
     # a one-CTA launch with loops logs its global stores (`global_raw`): an output's or a
     # scratch buffer's store does not stage shared memory (`_phased`)
