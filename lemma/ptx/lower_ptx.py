@@ -53,6 +53,14 @@ _TO_INTEGER = {("rni",), ("rzi",), ("rmi",), ("rpi",)}
 _TO_INTEGER_FTZ = {(r, "ftz") for r, in _TO_INTEGER}
 _SHFL_MODES = ("up", "down", "bfly", "idx")
 _FULL_MASK_OPERAND = (int, str)
+# Flag accesses (Op.SYNC_LOAD / SYNC_STORE / FENCE): their memory-model semantics and
+# scope, read only by the symbolic memory of a module with flag directives. Every scope is
+# lowered, so that the VC can name a scope that does not hold the peer GPU in its refusal.
+_SYNC_TYPES = ("u32", "b32", "s32")
+_SCOPES = ("cta", "gpu", "sys")
+_SYNC_SEMANTICS = {"ld": ("acquire", "relaxed", "volatile"), "st": ("release", "relaxed", "volatile")}
+_FENCES = {("fence", sem, scope): (sem, scope) for sem in ("sc", "acq_rel") for scope in _SCOPES}
+_FENCES.update({("membar", "cta"): ("sc", "cta"), ("membar", "gl"): ("sc", "gpu"), ("membar", "sys"): ("sc", "sys")})
 _PRIMITIVES = {
     "bar.sync": (Op.BARRIER, 1),
     "cp.async.cg.shared.global": (Op.ASYNC_COPY, 4),
@@ -81,7 +89,7 @@ def _product(ty, src, mode):
 def lower(ins):
     """Lower one parsed instruction. Branches and returns belong to the CFG."""
     expr = _expression(ins)
-    dst = None if expr.dtype == "void" or expr.op == Op.STORE else ins.args[0]
+    dst = None if expr.dtype == "void" or expr.op in (Op.STORE, Op.SYNC_STORE) else ins.args[0]
     return Statement(dst, expr, ins)
 
 
@@ -124,9 +132,23 @@ def _expression(ins):
     if any(isinstance(v, Pair) for v in a):
         raise Refused(f"a d|p destination outside shfl.sync: {ins}")
 
+    if ins.op in _FENCES and not a:
+        return UOp(Op.FENCE, "void", (), _FENCES[ins.op])
     ty = suffix[-1] if suffix else ""
     mods = tuple(suffix[:-1])
     src = a[1:]
+    if name in ("ld", "st") and len(a) == 2 and mods and mods[0] in _SYNC_SEMANTICS[name]:
+        # ld.acquire.sys.global.u32 r, [a]; st.release.sys.global.u32 [a], r; .relaxed with a
+        # scope; .volatile without one. 32-bit integers of global memory, one register.
+        semantics = mods[0]
+        scope, rest = ("", mods[1:]) if semantics == "volatile" else (mods[1] if len(mods) > 1 else None, mods[2:])
+        address, data = (a[1], a[0]) if name == "ld" else a
+        if (scope not in ("", *_SCOPES) or rest != ("global",) or ty not in _SYNC_TYPES
+                or not isinstance(address, Mem) or isinstance(data, (Mem, Vector, Pair))
+                or (name == "ld" and not isinstance(data, str))):
+            raise Refused(f"memory operands {ins}")
+        return UOp(Op.SYNC_LOAD if name == "ld" else Op.SYNC_STORE, ty, src if name == "ld" else a,
+                   (semantics, scope))
     if name in ("ld", "st") and len(a) == 2 and ty in _MEM_TYPES and mods:
         space, *quals = mods
         address, data = (a[1], a[0]) if name == "ld" else a

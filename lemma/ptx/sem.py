@@ -4,7 +4,7 @@ step is the PTX compatibility entry point. Memory hooks still receive the
 original instruction as site metadata for the existing per-launch checks.
 """
 from .lower_ptx import lower
-from .ptx import Vector
+from .ptx import Mem, Vector
 from .uop import Bits, FLOATS, Op, Refused, SIGNED, UOp, WIDTH
 
 
@@ -93,6 +93,22 @@ def execute(stmt, regs, dom, mem):
         mem.barrier(site)
     elif op in (Op.LDMATRIX, Op.MMA, Op.SHFL, Op.VOTE, Op.WARP_SYNC):
         raise Refused(f"warp rendezvous required for {site}")
+    elif op == Op.SYNC_LOAD:
+        # a flag is read only by the acquire of a recognized spin-wait (`waits`), which the
+        # symbolic explorer runs as one step; any other strong load is refused here
+        raise Refused(f"{site}: a flag load outside a recognized spin-wait "
+                      "(ld.acquire.sys.global.u32 r, [a]; setp.ne r, v; @p bra back to it)")
+    elif op in (Op.SYNC_STORE, Op.FENCE):
+        hook = getattr(mem, "sync_store" if op == Op.SYNC_STORE else "fence", None)
+        if hook is None:
+            raise Refused(f"{site}: a flag store or fence, which this memory does not model")
+        if op == Op.FENCE:
+            hook(site, *node.arg)
+        else:
+            if not isinstance(src[0], Mem):
+                raise Refused(f"memory operands {site}")
+            base = _base(src[0], regs, mem)
+            hook(site, base, src[0].offset, operand(src[1], regs, dom, ty), *node.arg)
     elif op in (Op.LOAD, Op.STORE):
         addr = src[0]
         space = node.arg[0]

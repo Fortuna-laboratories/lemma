@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE.parents[1]))
 from lemma import clang, core, directives, gpu, prove
 from . import ints
 from . import lower_ptx
+from .uop import Op
 from . import machine
 from .parity_cases import Case, ParityError, corpus
 from . import ptx
@@ -64,8 +65,14 @@ def compile_ptx(source, names, options):
 
 
 def lower(ins):
+    """Lower one instruction for the single-GPU gate: a flag access or fence (multi-GPU
+    step 2) is refused here, as it was before the flag micro-ops existed. Only a module
+    with flag directives reads them (`multi_gpu.check_launches`)."""
     if ins.op not in CONTROL:
-        lower_ptx.lower(ins)
+        stmt = lower_ptx.lower(ins)
+        if stmt.value.op in (Op.SYNC_LOAD, Op.SYNC_STORE, Op.FENCE):
+            raise lower_ptx.Refused(f"{ins.text}: a flag access or fence, outside a module with "
+                                    "`// lemma: flag` lines (multi_gpu.py)")
 
 
 def entry_bodies(text):

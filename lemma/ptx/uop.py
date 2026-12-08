@@ -61,6 +61,14 @@ class Op(str, Enum):
     SHFL = "shfl"            # shfl.sync.{up,down,bfly,idx}.b32, arg = (mode,)
     VOTE = "vote"            # vote.sync.ballot.b32 / vote.sync.{all,any,uni}.pred, arg = (mode,)
     WARP_SYNC = "warp_sync"  # bar.warp.sync: orders memory among the warp's lanes, not a CTA barrier
+    # Flag accesses between GPUs (multi-GPU step 2, MULTI_GPU_STEP2.md): a strong 32-bit
+    # integer load or store of global memory, arg = (semantics, scope), semantics one of
+    # acquire / release / relaxed / volatile (volatile has no scope: ""); and a fence,
+    # arg = (sc | acq_rel, scope). Only the symbolic memory of a module with flag
+    # directives reads them (`symbolic._Mem`, `waits`); every other executor refuses.
+    SYNC_LOAD = "sync_load"
+    SYNC_STORE = "sync_store"
+    FENCE = "fence"
 
 
 @dataclass(frozen=True, slots=True)
