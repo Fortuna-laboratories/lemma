@@ -116,6 +116,17 @@ holds the conditions and the call to the flat gate. `run_rowsum.py` runs the row
 `refused.py` shows what today's reader does with the 8 running sums. Run them from this
 directory with `PYTHONPATH=<repo>:.` and the repo's `.venv`.
 
+`infer_loops.py` (untrusted) proposes the invariants those scripts write by hand: it runs
+each loop one trip at a time from the registers that reach it, fits integer registers
+linear in the trip, takes the trip count from the trip that leaves, fits running sums and
+maxima to one body over all trips, and solves shared-memory phase contents from the one
+storing thread. `vc.verify_launches` passes the proposal to `vc.verify`, which checks it as
+it checks a hand-written one. `test_loop_infer.py` proves the row sum, the 8 running sums
+and the tiled product with proposed invariants, and shows wrong kernels (store before add,
+doubled, short, off by one trip, `max` for `add`, a missing barrier, a transposed tile) and
+lying proposals (T ± 1, a wrong stride or counter, an extra term, a doubled or `max`
+accumulator, a dropped register, swapped tiles) refused by `vc.verify` or Bend.
+
 ## Follow-up: the integer arithmetic in Bend
 
 `vc.verify` collects the literal terms during the normal cutpoint run. For each
