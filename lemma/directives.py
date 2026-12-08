@@ -14,6 +14,17 @@ Several GPUs, synchronized by the host between launches (PTX gate only):
     // lemma: peer PARAM [BUFFER] rank R      pointer parameter PARAM is rank R's block of
                                               sharded BUFFER (default: the buffer PARAM names)
 
+Several GPUs that synchronize inside a kernel through flags (MULTI_GPU_STEP2.md):
+
+    // lemma: flag NAME SIZE init N [epoch P]  NAME is a flag buffer, no spec tensor: SIZE
+                                              32-bit unsigned flags on each rank, split by
+                                              rank as a sharded buffer is, each N when the
+                                              module is called; with `epoch P`, the by-value
+                                              `unsigned` parameter P is above N and grows on
+                                              every call (the host resets the flags once)
+
+A peer line may name a flag buffer as it names a sharded one.
+
 R is an index expression over the launching rank u0, the device variable of the shard_map
 reader (docs/xla.md): digits, `u0`, `+ * // %` and parentheses, e.g. `(u0+1)%2`. A load
 through a peer pointer is an ordinary `ld.global` on that rank's memory.
@@ -44,7 +55,9 @@ _RANKS = re.compile(r"//[ \t]*lemma:[ \t]*ranks[ \t]+(\d+)[ \t]*$", re.M)
 _SHARDED = re.compile(r"//[ \t]*lemma:[ \t]*sharded[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
 _PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)(?:[ \t]+([A-Za-z_]\w*))?[ \t]+rank[ \t]+"
                    r"([\w+*/%()]+)[ \t]*$", re.M)
-_DEVICE_LINE = re.compile(r"//[ \t]*lemma:[ \t]*(?:rank|shard|peer)[^\n]*$", re.M)
+_FLAG = re.compile(r"//[ \t]*lemma:[ \t]*flag[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]+init[ \t]+(\d+)"
+                   r"(?:[ \t]+epoch[ \t]+([A-Za-z_]\w*))?[ \t]*$", re.M)
+_DEVICE_LINE = re.compile(r"//[ \t]*lemma:[ \t]*(?:rank|shard|peer|flag)[^\n]*$", re.M)
 DEVICE_VAR = "u0"
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
 
@@ -206,15 +219,16 @@ def rank_expr(text: str, n: int, who: str):
 
 
 def devices(src: str):
-    """The `// lemma: ranks / sharded / peer` lines: None without a ranks line, else
-    (N, sharded buffer names, {parameter: (buffer, rank expression over u0)}). A sharded
-    or peer line without a ranks line, two ranks lines, a parameter in two peer lines or a
-    peer line on a buffer that is not sharded is refused."""
+    """The `// lemma: ranks / sharded / peer / flag` lines: None without a ranks line, else
+    (N, sharded buffer names, {parameter: (buffer, rank expression over u0)}). A sharded,
+    peer or flag line without a ranks line, two ranks lines, a parameter in two peer lines
+    or a peer line on a buffer that is neither sharded nor a flag buffer is refused. The
+    flag buffers themselves: `flags`."""
     lines = [m[0].strip() for m in _DEVICE_LINE.finditer(src)]
-    known = {m[0].strip() for r in (_RANKS, _SHARDED, _PEER) for m in r.finditer(src)}
+    known = {m[0].strip() for r in (_RANKS, _SHARDED, _PEER, _FLAG) for m in r.finditer(src)}
     for line in lines:
         if line not in known:
-            raise Reject(f"`{line}` is not a ranks, sharded or peer line")
+            raise Reject(f"`{line}` is not a ranks, sharded or peer line, nor a flag line")
     counts = _RANKS.findall(src)
     if not counts:
         if lines:
@@ -225,6 +239,7 @@ def devices(src: str):
     n = int(counts[0])
     if n < 2:
         raise Reject(f"`// lemma: ranks {n}`: a launch on several GPUs needs at least 2 ranks")
+    flag_names = {m[1] for m in _FLAG.finditer(src)}
     sharded = set()
     for m in _SHARDED.finditer(src):
         if m[1] in sharded:
@@ -235,7 +250,35 @@ def devices(src: str):
         param, buf = m[1], m[2] or m[1]
         if param in peers:
             raise Reject(f"`{m[0].strip()}`: {param} is already in a peer line")
-        if buf not in sharded:
+        if buf not in sharded and buf not in flag_names:
             raise Reject(f"`{m[0].strip()}`: {buf} is not sharded, so it has no block on rank {m[3]}")
         peers[param] = (buf, rank_expr(m[3], n, f"peer {param}"))
     return n, sharded, peers
+
+
+def flags(src: str) -> dict:
+    """The `// lemma: flag NAME SIZE init N [epoch P]` lines, as NAME -> (SIZE, N, P or
+    None). SIZE is the number of 32-bit flags on each rank (at least one), N a 32-bit
+    unsigned value. A flag line needs a ranks line (`devices`); a name in two flag lines, a
+    flag buffer that is also sharded, or an epoch parameter of two flag buffers is refused."""
+    if devices(src) is None:
+        return {}
+    sharded = {m[1] for m in _SHARDED.finditer(src)}
+    out, epochs = {}, set()
+    for m in _FLAG.finditer(src):
+        name, size, init, epoch = m[1], int(m[2]), int(m[3]), m[4]
+        line = m[0].strip()
+        if name in out:
+            raise Reject(f"`{line}`: {name} is already a flag buffer")
+        if name in sharded:
+            raise Reject(f"`{line}`: {name} is sharded: a flag buffer is not a spec tensor")
+        if size < 1:
+            raise Reject(f"`{line}`: a flag buffer of no flags")
+        if init >= 1 << 32 or (epoch is not None and init == (1 << 32) - 1):
+            raise Reject(f"`{line}`: init {init} leaves no 32-bit value above it")
+        if epoch is not None:
+            if epoch in epochs:
+                raise Reject(f"`{line}`: {epoch} is already the epoch of another flag buffer")
+            epochs.add(epoch)
+        out[name] = (size, init, epoch)
+    return out
