@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from lemma.core import Add, Const, Fn, Max, Mul, Neg, Read
+from lemma.core import Add, Const, Fn, Max, Mul, Neg, Read, Select
+from lemma.core import exact_reciprocal as core_exact_reciprocal
 import ints
 from ints import Poly, Ranges, Unknown, const
 import sem
@@ -88,6 +89,65 @@ def _deferred(args):
             x.p                                  # raises its own refusal
 
 
+@dataclass(frozen=True)
+class FP:           # a float predicate: a real number that is 1 where it holds and 0 elsewhere
+    ind: object
+
+
+_ONE, _ZERO = Const(1.0), Const(0.0)
+
+
+def _not(x):
+    return _ZERO if x == _ONE else _ONE if x == _ZERO else Add(_ONE, Neg(x))
+
+
+def _diff(a, b):
+    return a if b == _ZERO else Add(a, Neg(b))
+
+
+def float_predicate(cmp, a, b):
+    """cmp(a, b) over the reals as a 0/1 indicator, through step(x) = [x > 0] alone:
+    a > b is step(a - b), a < b is step(b - a), a >= b is 1 - step(b - a), a <= b is
+    1 - step(a - b), a == b is (1 - step(a - b)) (1 - step(b - a)), and a != b one minus
+    that. The unordered forms (`leu`, ...) differ from these only at NaN, which no real is."""
+    from uop import UNORDERED
+    cmp = UNORDERED.get(cmp, cmp)
+    gt, lt = Fn("step", _diff(a, b)), Fn("step", _diff(b, a))
+    if cmp == "gt": return FP(gt)
+    if cmp == "lt": return FP(lt)
+    if cmp == "ge": return FP(_not(lt))
+    if cmp == "le": return FP(_not(gt))
+    eq = Mul(_not(gt), _not(lt))
+    if cmp == "eq": return FP(eq)
+    if cmp == "ne": return FP(_not(eq))
+    raise Unknown(f"float comparison {cmp}")
+
+
+def choose(ind, a, b):
+    """a where the 0/1 indicator is 1, b where it is 0: b + ind (a - b). (1, 0) is the
+    indicator itself, so `x > 0 ? 1 : 0` reads as step(x), as a spec writes it."""
+    if (a, b) == (_ONE, _ZERO):
+        return ind
+    if (a, b) == (_ZERO, _ONE):
+        return _not(ind)
+    if a == b:
+        return a
+    if isinstance(ind, Add) and ind.a == _ONE and isinstance(ind.b, Neg):
+        # choose(1 - x, a, b) is choose(x, b, a). The same real; this shape also keeps
+        # a factor (1 - x)(b - a) out of the claim, which Lemma's proof writer does not
+        # expand (a false negative, BACKUP_REPORT.md)
+        return choose(ind.b.a, b, a)
+    return Add(b, Mul(ind, _diff(a, b)))
+
+
+def recip(x):
+    """1/x in Lemma's normal form: the constant itself when x is a constant whose reciprocal
+    is exactly a number (a power of two, as core.normalize_def folds it), else recip(x)."""
+    if isinstance(x, Const) and (r := core_exact_reciprocal(x.value)) is not None:
+        return Const(r)
+    return Fn("recip", x)
+
+
 def _f32(bits):
     return float(np.uint32(bits).view(np.float32))
 
@@ -102,8 +162,11 @@ class Terms:
     Every floating type is read as the reals: f16, bf16, f32 and f64 arithmetic, the
     `.rn` rounding, `.ftz` subnormal flushing and the `.approx` hardware approximations
     all denote the exact real operation, and a float-to-float conversion is the
-    identity. What has no real reading refuses: directed rounding (a bit-trick signal),
-    rounding to an integer, saturation, comparisons, and base-2 exp/log (Lemma has no
+    identity. A float comparison is a 0/1 real indicator built from step (`FP`), and a
+    selection by one is the real `b + ind (a - b)`. What has no real reading refuses:
+    directed rounding (a bit-trick signal), rounding to an integer, saturation,
+    flush-to-zero comparisons (a subnormal flushed to zero changes the outcome, not just
+    the value), an integer chosen by a float comparison, and base-2 exp/log (Lemma has no
     exp2, and 2^x = exp(x ln 2) needs ln 2, which no binary constant is)."""
 
     float_types = sem.FLOATS
@@ -229,6 +292,10 @@ class Terms:
                 if all(R.of(x)[0] >= 0 for x in p):
                     return IOr(args[0], args[1], w)       # overlapping bits: for a comparison only
                 raise Unknown(f"or of {p} that is not an addition")
+        elif name == "popc":
+            k = p[0].const()
+            if k is None or k < 0: raise Unknown(f"popc.{ty} of a value that is not a constant")
+            r = const(bin(k).count("1"))
         elif name in ("min", "max", "div", "rem", "xor", "not"):
             if name == "div" and p[1].const():
                 r = ints.div(p[0], p[1].const(), R)
@@ -241,11 +308,13 @@ class Terms:
         return I(self._fit(r, ty, w), w)
 
     def setp_flags(self, cmp, ty, a, b, flags):
-        return self.setp(cmp, ty, a, b)
+        raise Unknown(f"setp.{cmp}.{'.'.join(flags)}.{ty}: a flushed float comparison has no real reading")
 
     def setp(self, cmp, ty, a, b):
         if ty in sem.FLOATS:
-            raise Unknown("a float comparison")
+            if not all(isinstance(x, (F, I)) for x in (a, b)):
+                raise Unknown(f"setp.{cmp}.{ty} of a predicate")
+            return float_predicate(cmp, self.as_float(a, ty).e, self.as_float(b, ty).e)
         flip = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
         if isinstance(b, (IMinMax, IOr)) and not isinstance(a, (IMinMax, IOr)) and cmp in flip:
             a, b, cmp = b, a, flip[cmp]
@@ -268,14 +337,60 @@ class Terms:
                 return P(cmp, a, b)
         raise Unknown(f"setp.{cmp}.{ty} of values that may wrap")
 
+    def decided(self, p):
+        """An integer predicate's truth when the ranges decide it for every value, else None."""
+        if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
+            return None
+        lo, hi = self.R.of(p.a.p - p.b.p)          # the exact difference, over every value
+        eq = True if lo == hi == 0 else False if hi < 0 or lo > 0 else None
+        v = {"eq": eq, "ne": None if eq is None else not eq,
+             "lt": True if hi < 0 else False if lo >= 0 else None,
+             "le": True if hi <= 0 else False if lo > 0 else None,
+             "gt": True if lo > 0 else False if hi <= 0 else None,
+             "ge": True if lo >= 0 else False if hi < 0 else None}.get(p.cmp)
+        if v is None:
+            return None
+        return (not v) if p.neg else bool(v)
+
     def select(self, p, a, b):
-        raise Unknown("selp")
+        """selp: a where p holds, b elsewhere. A float predicate chooses between two reals; an
+        integer predicate the ranges decide chooses one operand; an undecided integer equality
+        chooses between two reals as Lemma's Select. Anything else refuses."""
+        if isinstance(p, FP):
+            if not all(isinstance(x, (F, I)) for x in (a, b)):
+                raise Unknown("selp of a predicate")
+            def real(x):            # an integer register holds a float's bits: 32 or 64 of them
+                return self.as_float(x, "f64" if isinstance(x, I) and x.w == 64 else "f32")
+            try:
+                x, y = real(a), real(b)
+            except Unknown as exc:
+                raise Unknown(f"an integer chosen by a float comparison: {exc}") from exc
+            return F(choose(p.ind, x.e, y.e))
+        v = self.decided(p)
+        if v is not None:
+            return a if v else b
+        if (isinstance(p, P) and p.cmp in ("eq", "ne") and all(isinstance(x, I) for x in (p.a, p.b))
+                and all(isinstance(x, F) for x in (a, b))):
+            yes, no = (a, b) if (p.cmp == "eq") != p.neg else (b, a)
+            return F(Select(ints.to_iexpr(p.a.p), ints.to_iexpr(p.b.p), yes.e, no.e))
+        raise Unknown("selp on an integer predicate the ranges do not decide")
 
     def pred(self, name, *a):
         if name == "not" and len(a) == 1:
-            return negate(a[0])
+            if isinstance(a[0], FP):
+                return FP(_not(a[0].ind))
+            if isinstance(a[0], I) and a[0].p.const() in (0, 1):      # mov.pred %p, 0 then not
+                return I(const(1 - a[0].p.const()), 1)
+            if isinstance(a[0], (P, PB)):
+                return negate(a[0])
+            raise Unknown("not.pred of a value that is not a predicate")
         if name in ("and", "or") and len(a) == 2 and all(isinstance(x, (P, PB)) for x in a):
             return PB(name, tuple(a))
+        if name in ("and", "or", "xor") and len(a) == 2 and all(isinstance(x, FP) for x in a):
+            x, y = a[0].ind, a[1].ind
+            if name == "and": return FP(Mul(x, y))
+            if name == "or": return FP(_not(Mul(_not(x), _not(y))))
+            return FP(Add(Add(x, y), Neg(Add(Mul(x, y), Mul(x, y)))))
         raise Unknown(f"{name}.pred")
 
     def cvt(self, to, frm, a, mods=()):
@@ -310,9 +425,9 @@ class Terms:
         if name == "mul": return F(Mul(e[0], e[1]))
         if name in ("fma", "mad"): return F(Add(Mul(e[0], e[1]), e[2]))
         if name == "neg": return F(Neg(e[0]))
-        if name == "div": return F(Mul(e[0], Fn("recip", e[1])))
+        if name == "div": return F(Mul(e[0], recip(e[1])))
         if name == "sqrt": return F(Fn("sqrt", e[0]))
-        if name == "rcp": return F(Fn("recip", e[0]))
+        if name == "rcp": return F(recip(e[0]))
         if name == "rsqrt": return F(Fn("recip", Fn("sqrt", e[0])))
         if name == "max":
             # max(a, b) over the reals, in the form a spec writes it: a `Max` reduction of
@@ -324,6 +439,8 @@ class Terms:
             if tuple(mods) not in ((), ("ftz",)):
                 raise Unknown(f"max.{'.'.join(mods)}.{ty}")
             a, b = e
+            if isinstance(a, Const) and isinstance(b, Const):
+                return F(Const(max(a.value, b.value)))
             if b == Const(0.0):
                 return F(Fn("relu", a))
             if a == Const(0.0):
@@ -512,6 +629,69 @@ class _Mem:
         self.phase += 1
 
 
+_ARM_EFFECTS = ("st", "bar", "bra", "ret", "exit", "shfl", "vote", "cp", "mma", "ldmatrix", "atom", "red")
+
+
+def _arm(kernel, label, branch, join):
+    """The instructions of one side of a diamond: none when the side is the join itself,
+    else the one block `label`, entered only from the branch block and leaving only to the
+    join (by falling through or by an unconditional jump), with no store, barrier,
+    collective or other jump."""
+    if label == join:
+        return []
+    block = kernel.blocks[label]
+    into = [b.label for b in kernel.blocks.values() if label in b.succ]
+    body = list(block.instrs)
+    if body and body[-1].op[0] == "bra" and body[-1].guard is None and body[-1].args[0] == join:
+        body = body[:-1]
+    if block.succ != [join] or into != [branch] or label == kernel.entry:
+        raise Unknown(f"a branch on a float comparison whose side {label} is not one block into {join}")
+    for x in body:
+        if x.op[0] in _ARM_EFFECTS or x.guard:
+            raise Unknown(f"a branch on a float comparison over a side with an effect: {x}")
+    return body
+
+
+def diamond(kernel, block, ins, p, regs, dom, mem):
+    """`@p bra T` on a float predicate, as a short diamond: each side is empty or one block
+    of its own (`_arm`) and both meet at one join J (one-sided: the fall-through block falls
+    into J = T; two-sided: both T and the fall-through block lead to J). Both sides run on
+    their own copy of the registers; at J every register they leave different is the real
+    `select(taken, T side, fall-through side)`, and a register only one side defines, or
+    one no real selection can join, is unavailable. Returns J."""
+    if len(block.succ) != 2 or block.succ[0] != ins.args[0]:
+        raise Unknown(f"a branch on a float comparison that is not a short diamond: {ins}")
+    target, fall = block.succ
+    succ_fall = kernel.blocks[fall].succ
+    if succ_fall == [target]:
+        join = target
+    else:
+        join = kernel.blocks[target].succ[0] if kernel.blocks[target].succ else None
+        if join is None or succ_fall != [join]:
+            raise Unknown(f"a branch on a float comparison that is not a short diamond: {ins}")
+    sides = []
+    for label in (target, fall):
+        mine = dict(regs)
+        for x in _arm(kernel, label, block.label, join):
+            sem.step(x, mine, dom, mem)
+        sides.append(mine)
+    taken = FP(_not(p.ind)) if ins.negated else p      # where the jump to T is taken
+    yes, no = sides
+    joined = {}
+    for r in set(yes) & set(no):
+        a, b = yes[r], no[r]
+        if a == b:
+            joined[r] = a
+            continue
+        try:
+            joined[r] = dom.select(taken, a, b)
+        except Unknown:
+            pass                                           # cannot be joined: unavailable after J
+    regs.clear()
+    regs.update(joined)
+    return join
+
+
 def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     """Every path from `start` to the next cutpoint or `ret`, executing symbolically."""
     out = []
@@ -536,7 +716,15 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                     if ins.guard is None:
                         label = ins.args[0]
                         break
-                    p = regs[ins.guard]
+                    p = regs.get(ins.guard)
+                    if isinstance(p, FP):
+                        label = diamond(kernel, block, ins, p, regs, mem.dom, mem)
+                        break
+                    if isinstance(p, I) and p.p.const() in (0, 1):     # mov.pred %p, 0
+                        label = ins.args[0] if bool(p.p.const()) != ins.negated else block.succ[1]
+                        break
+                    if not isinstance(p, P):
+                        raise Unknown(f"a branch on {ins.guard}, which holds no comparison")
                     if ins.negated:
                         p = negate(p)
                     fall = block.succ[1] if len(block.succ) > 1 else None

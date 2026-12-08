@@ -54,6 +54,13 @@ class Op(str, Enum):
     ASYNC_WAIT = "async_wait"
     LDMATRIX = "ldmatrix"
     MMA = "mma"
+    POPC = "popc"
+    # Warp collectives: every lane of the member mask must meet at the same instruction.
+    # Their per-lane semantics (sem.shfl_sync, sem.vote_ballot) need a warp scheduler;
+    # a single-lane domain refuses them.
+    SHFL = "shfl"            # shfl.sync.{up,down,bfly,idx}.b32, arg = (mode,)
+    VOTE = "vote"            # vote.sync.ballot.b32 / vote.sync.{all,any,uni}.pred, arg = (mode,)
+    WARP_SYNC = "warp_sync"  # bar.warp.sync: orders memory among the warp's lanes, not a CTA barrier
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +143,7 @@ class Bits:
             if n[1] == 0: raise Refused("division by zero")
             q = abs(n[0]) // abs(n[1]); q = q if (n[0] >= 0) == (n[1] >= 0) else -q; r = n[0] - q * n[1]
         elif name == "mul": r = n[0] * n[1]
+        elif name == "popc": r = bin(self.wrap(args[0], w)).count("1")
         else:
             raise Refused(f"integer {name}")
         return self.wrap(r, w)
@@ -207,7 +215,18 @@ class Bits:
         if to == "f32":
             return self.bits(np.float32(self.num(a, frm)))
         if frm == "f32":
-            raise Refused("float to integer")
+            # cvt.{rni,rzi,rmi,rpi}.<int>.f32: round to an integer in the mode, clamp to the
+            # destination's range (saturation is the default for float to integer), NaN is 0
+            rnd = {("rni",): np.rint, ("rzi",): np.trunc, ("rmi",): np.floor, ("rpi",): np.ceil}.get(tuple(mods))
+            if rnd is None or to not in WIDTH or to in FLOATS or to == "pred":
+                raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the concrete runner")
+            x = self.f(a)
+            if np.isnan(x):
+                return 0
+            w = WIDTH[to]
+            lo, hi = (-(1 << (w - 1)), (1 << (w - 1)) - 1) if to in SIGNED else (0, (1 << w) - 1)
+            v = rnd(np.float64(x))          # exact: every binary32 value is a binary64 value
+            return self.wrap(int(min(max(v, lo), hi)), w)
         return self.wrap(self.num(a, frm), WIDTH[to])
 
     # floats -----------------------------------------------------------------------------

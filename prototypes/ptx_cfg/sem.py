@@ -91,7 +91,7 @@ def execute(stmt, regs, dom, mem):
         mem.async_step(site, regs)
     elif op == Op.BARRIER:
         mem.barrier(site)
-    elif op in (Op.LDMATRIX, Op.MMA):
+    elif op in (Op.LDMATRIX, Op.MMA, Op.SHFL, Op.VOTE, Op.WARP_SYNC):
         raise Refused(f"warp rendezvous required for {site}")
     elif op in (Op.LOAD, Op.STORE):
         addr = src[0]
@@ -174,3 +174,52 @@ def mma_bf16(ins, lanes, product):
         group, thread = divmod(lane, 4)
         for i, reg in enumerate(dst):
             regs[reg] = result[group + 8 * (i // 2)][thread * 2 + i % 2]
+
+
+FULL = 0xFFFFFFFF
+
+
+def _whole_warp(n, membermask):
+    if n != 32 or membermask != FULL:
+        raise Refused("a warp collective is modelled for a whole converged warp (membermask 0xffffffff) only")
+
+
+def shfl_sync(mode, a, b, c, membermask=FULL):
+    """`shfl.sync.mode.b32 d|p, a, b, c, membermask` over one converged warp, as the PTX ISA
+    states it. a[lane] is each lane's source value; b and c are the lane offset or index and
+    the clamp/segment word (an int for all lanes, or one per lane). Returns (d, p) per lane:
+    p says the source lane was in range; when it is not, a lane reads its own a."""
+    _whole_warp(len(a), membermask)
+    if mode not in ("up", "down", "bfly", "idx"):
+        raise Refused(f"shfl mode {mode}")
+    out = []
+    for lane in range(32):
+        bv = (b[lane] if isinstance(b, (list, tuple)) else b) & 0x1F
+        cv = c[lane] if isinstance(c, (list, tuple)) else c
+        clamp, seg = cv & 0x1F, (cv >> 8) & 0x1F
+        max_lane = (lane & seg) | (clamp & ~seg & 0x1F)
+        min_lane = lane & seg
+        if mode == "up":
+            j = lane - bv
+            ok = j >= max_lane
+        elif mode == "down":
+            j = lane + bv
+            ok = j <= max_lane
+        elif mode == "bfly":
+            j = lane ^ bv
+            ok = j <= max_lane
+        else:
+            j = min_lane | (bv & ~seg & 0x1F)
+            ok = j <= max_lane
+        out.append((a[j if ok else lane], int(ok)))
+    return out
+
+
+def vote_ballot(preds, membermask=FULL):
+    """`vote.sync.ballot.b32 d, p, membermask`: bit `lane` of d is lane's predicate. Every
+    lane of the warp receives the same word."""
+    _whole_warp(len(preds), membermask)
+    if any(p not in (0, 1) for p in preds):
+        raise Refused("ballot of a predicate that is not a concrete 0 or 1")
+    word = sum(p << lane for lane, p in enumerate(preds))
+    return [word] * 32

@@ -38,6 +38,8 @@ class Words(Bits):
         self.term = cache(lambda op, *args: Term(op, args))
 
     def iop(self, name, ty, args, mods=()):
+        if name == "popc":
+            raise Refused(f"popc.{ty} has no word law")
         if all(isinstance(a, int) for a in args):
             if name in ("div", "rem") and ty in sem.SIGNED and any(self.num(a, ty) < 0 for a in args):
                 raise Refused(f"negative operand of {name}.{ty}")
@@ -89,8 +91,17 @@ class Words(Bits):
             raise Refused(f"packed value or address in {name}.f32")
         return self.term(".".join((name, *mods, "f32")), *args)
 
+    def select(self, p, a, b):
+        # only a decided predicate chooses: a symbolic one (a byte test) joins in join_byte_branch
+        if not (isinstance(p, int) and p in (0, 1)):
+            raise Refused("selp on an undecided predicate in the word domain")
+        return a if p else b
+
     def cvt(self, to, frm, a, mods=()):
         if {to, frm} & {"f16", "f64"}:
+            raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the word domain")
+        if frm == "f32" and to != "f32" and "bf16" not in (to, frm):
+            # float to integer: the word laws record no rounding mode
             raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the word domain")
         if "bf16" in (to, frm):
             if not isinstance(a, (int, Term)):

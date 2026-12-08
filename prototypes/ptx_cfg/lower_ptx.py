@@ -1,7 +1,7 @@
 """Pure decoding of non-control instructions. Unknown spellings fail at lowering."""
 from functools import lru_cache
 
-from ptx import Mem, Vector
+from ptx import Mem, Pair, Vector
 from uop import FLOATS, Op, Refused, Statement, UOp, UNORDERED, WIDTH
 
 _INTS = {f"{sign}{w}" for sign in "us" for w in (16, 32, 64)}
@@ -43,6 +43,13 @@ _OTHER_FLOAT_MODES = {
 _FLOAT_MODES_BY_TYPE = {"f32": _FLOAT_MODES, "f16": _OTHER_FLOAT_MODES, "bf16": _OTHER_FLOAT_MODES,
                         "f64": {**_OTHER_FLOAT_MODES, "div": {("rn",)}}}
 _UNARY = ("abs", "neg", "sqrt", "rcp", "rsqrt", "ex2", "lg2")
+# Memory accesses may also move single bytes; `.b8` names no register type, so it is
+# accepted by ld/st only (a byte load zero-extends into its wider destination register).
+_MEM_TYPES = set(WIDTH) | {"b8"}
+# Float to integer: round to an integer in the given mode (cvt.rzi.s32.f32 is C's cast).
+_TO_INTEGER = {("rni",), ("rzi",), ("rmi",), ("rpi",)}
+_SHFL_MODES = ("up", "down", "bfly", "idx")
+_FULL_MASK_OPERAND = (int, str)
 _PRIMITIVES = {
     "bar.sync": (Op.BARRIER, 1),
     "cp.async.cg.shared.global": (Op.ASYNC_COPY, 4),
@@ -97,10 +104,27 @@ def _expression(ins):
             return UOp(op, "void", a)
         raise Refused(f"warp operands {ins}")
 
+    if ins.op == ("bar", "warp", "sync") and len(a) == 1 and isinstance(a[0], _FULL_MASK_OPERAND):
+        return UOp(Op.WARP_SYNC, "void", a)
+    if (name == "shfl" and len(ins.op) == 4 and ins.op[1] == "sync" and ins.op[2] in _SHFL_MODES
+            and ins.op[3] == "b32" and len(a) == 5 and isinstance(a[0], (str, Pair))
+            and all(isinstance(v, (int, str)) for v in a[1:])):
+        return UOp(Op.SHFL, "b32", a[1:], (ins.op[2],))
+    if name == "vote" and len(ins.op) == 4 and ins.op[1] == "sync" and len(a) == 3 and isinstance(a[0], str) \
+            and isinstance(a[1], str) and isinstance(a[2], _FULL_MASK_OPERAND):
+        if ins.op[2:] == ("ballot", "b32"):
+            return UOp(Op.VOTE, "b32", a[1:], ("ballot",))
+        if ins.op[2] in ("all", "any", "uni") and ins.op[3] == "pred":
+            return UOp(Op.VOTE, "pred", a[1:], (ins.op[2],))
+    if ins.op == ("popc", "b32") and len(a) == 2 and not isinstance(a[1], (Mem, Vector, Pair)):
+        return UOp(Op.POPC, "b32", a[1:])
+    if any(isinstance(v, Pair) for v in a):
+        raise Refused(f"a d|p destination outside shfl.sync: {ins}")
+
     ty = suffix[-1] if suffix else ""
     mods = tuple(suffix[:-1])
     src = a[1:]
-    if name in ("ld", "st") and len(a) == 2 and ty in WIDTH and mods:
+    if name in ("ld", "st") and len(a) == 2 and ty in _MEM_TYPES and mods:
         space, *quals = mods
         address, data = (a[1], a[0]) if name == "ld" else a
         if not isinstance(address, Mem) or space not in ("global", "shared", "param"):
@@ -124,13 +148,15 @@ def _expression(ins):
         to, rounding = mods[-1], mods[:-1]
         if (to in WIDTH and ty in WIDTH and (not rounding or
                 (rounding in _ROUND and to in FLOATS) or
-                (rounding == ("sat",) and to == ty == "f32"))):
+                (rounding == ("sat",) and to == ty == "f32") or
+                (rounding in _TO_INTEGER and ty in ("f32", "f64") and to not in FLOATS and to != "pred"))):
             return UOp(Op.CAST, to, src, (ty, *rounding))
     if ins.op == ("cvt", "rn", "bf16x2", "f32") and len(src) == 2:
         halves = tuple(UOp(Op.CAST, "bf16", (v,), ("f32", "rn")) for v in reversed(src))
         return UOp(Op.BITCAST, "b32", halves, ("pack",))
-    if name == "setp" and len(src) == 2 and ty == "f32" and mods and (
-            ((mods[0],) in _COMPARE or mods[0] in UNORDERED) and mods[1:] in ((), ("ftz",))):
+    if name == "setp" and len(src) == 2 and ty in ("f32", "f64") and mods and (
+            ((mods[0],) in _COMPARE or mods[0] in UNORDERED)
+            and mods[1:] in (((), ("ftz",)) if ty == "f32" else ((),))):
         return UOp(Op.CMP, "pred", src, (ty, *mods))
     if name == "setp" and len(src) == 2 and ty in WIDTH and ty not in FLOATS and mods in _COMPARE:
         return UOp(Op.CMP, "pred", src, (ty, mods[0]))

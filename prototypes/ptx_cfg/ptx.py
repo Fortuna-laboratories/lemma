@@ -29,6 +29,14 @@ class Vector:
 
 
 @dataclass(frozen=True)
+class Pair:
+    """`%r|%p`: a value register and a predicate register, the two destinations of
+    `shfl.sync` (the predicate says whether the source lane was in range)."""
+    reg: str
+    pred: str
+
+
+@dataclass(frozen=True)
 class Instr:
     op: tuple[str, ...]            # "add.s64" -> ("add", "s64")
     args: tuple                    # registers and symbols as str, immediates as int, float bits as ("f32", bits), Mem
@@ -94,14 +102,17 @@ def _alignment(token):
 def _operand(s: str):
     s = s.strip()
     if s.startswith("{"):
-        if not re.fullmatch(r"\{\s*%\w+(?:\s*,\s*%\w+)+\s*\}", s):
+        # `_` is the sink: that element of a destination vector is discarded
+        if not re.fullmatch(r"\{\s*(?:%\w+|_)(?:\s*,\s*(?:%\w+|_))+\s*\}", s):
             raise Unreadable(f"vector {s}")
-        return Vector(tuple(re.findall(r"%\w+", s)))
+        return Vector(tuple(re.findall(r"%\w+|(?<![\w%])_(?!\w)", s)))
     if s.startswith("["):
         m = re.fullmatch(r"\[([%\w$]+)(?:\+(-?\d+))?\]", s.replace(" ", ""))
         if not m:
             raise Unreadable(f"address {s}")
         return Mem(m.group(1), int(m.group(2) or 0))
+    if m := re.fullmatch(r"(%\w+)\|(%\w+)", s):
+        return Pair(m[1], m[2])
     if re.fullmatch(r"-?\d+", s):
         return int(s)
     if re.fullmatch(r"0[fF][0-9a-fA-F]{8}", s):
@@ -119,6 +130,11 @@ def read_instruction(stmt: str) -> Instr:
         raise Unreadable(stmt)
     neg, guard, op, rest = m.groups()
     args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})", rest)) if rest else ()
+    if any(isinstance(a, Vector) and "_" in a.regs for a in args[1:]) or (
+            args and isinstance(args[0], Vector) and "_" in args[0].regs and op.split(".")[0] != "mov"):
+        raise Unreadable(f"the sink `_` stands only in a destination vector of mov: {stmt}")
+    if any(isinstance(a, Pair) for a in args[1:]):
+        raise Unreadable(f"a d|p pair is a destination only: {stmt}")
     ins = Instr(tuple(op.split(".")), args, guard, neg == "!", stmt)
     if ins.op[0] == "bra" and (op not in ("bra", "bra.uni") or len(args) != 1 or not isinstance(args[0], str)):
         raise Unreadable(stmt)
