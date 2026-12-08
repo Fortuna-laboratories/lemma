@@ -349,11 +349,15 @@ class Terms:
                 if all(R.of(x)[0] >= 0 for x in p):
                     return IOr(args[0], args[1], w)       # overlapping bits: for a comparison only
                 raise Unknown(f"or of {p} that is not an addition")
+        elif name == "xor":
+            # exact on natural operands, bit by bit (ints.xor); a negative word (`not`, an
+            # xor with -1) has no natural reading and refuses there
+            r = ints.xor(p[0], p[1], R)
         elif name == "popc":
             k = p[0].const()
             if k is None or k < 0: raise Unknown(f"popc.{ty} of a value that is not a constant")
             r = const(bin(k).count("1"))
-        elif name in ("min", "max", "div", "rem", "xor", "not"):
+        elif name in ("min", "max", "div", "rem", "not"):
             if name == "div" and p[1].const():
                 r = ints.div(p[0], p[1].const(), R)
             elif name == "rem" and p[1].const():

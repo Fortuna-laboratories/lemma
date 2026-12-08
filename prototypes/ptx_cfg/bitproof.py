@@ -14,7 +14,11 @@ a Bend proof that the two are equal, using only
   an or), `f_aneg`/`f_mneg` (x plus the word of a negative immediate -k, times q, is
   sub(x, k q) where k q <= x), `f_andor` (and distributes over or), `f_andshl` ((y 2^s) &
   m = (y & (m >> s)) 2^s), `f_andlow` (x < 2^n -> x & m = x & (m % 2^n)) and `f_cancel`
-  ((x c) // (D c) = x // D, stated at c and D c); all are tested in `schemas.py`;
+  ((x c) // (D c) = x // D, stated at c and D c), and for `xor.b32` (code 15) `f_xorbits<k>`
+  (b < 2^k -> a ^ b is its bit expansion, 2^k (a // 2^k) + sum 2^i ((a // 2^i + b // 2^i)
+  % 2), stated at k <= 12), `f_xor_comm`, `f_xor_inv` ((a ^ b) ^ b = a), `f_xor_zero`,
+  `f_xor_self`, and `f_xor_lt`, `f_xor_shl`, `f_xor_add` (stated for hand-written laws,
+  test_bitproof.py); all are tested in `schemas.py`;
 * facts about the constants above CALC (Bend counts in unary, and its stack holds a
   proof term's nesting and such a count together): each one checked here, in Python, on
   the numbers before it is stated, as Lemma's `sz_` facts are, and regenerated from its
@@ -58,9 +62,11 @@ class NoProof(Exception):
 # ('mulhi', a, m): mul.hi.s32 of words a and m (m >= 2^31 is a negative multiplier)
 # ('sub', a, b): sub.s32, wrapping
 # ('srem' | 'sdiv' | 'urem' | 'udiv', a, b): rem/div.s32 and .u32 (C's truncating division)
+# ('xor', a, b, k, s): xor.b32 of naturals; k, s the shape literal.LitTerms proposes for
+#   the expansion (the smaller operand s, below 2^k), which the proof must establish
 
 CODE = {"div": 0, "mod": 1, "and": 2, "or": 3, "shl": 4, "shr": 5, "wrap": 7, "sext": 8, "mulhi": 9, "sub": 10,
-        "srem": 11, "sdiv": 12, "urem": 13, "udiv": 14}
+        "srem": 11, "sdiv": 12, "urem": 13, "udiv": 14, "xor": 15}
 DIVIDE = {"srem": ("mod", T31), "sdiv": ("div", T31), "urem": ("mod", WORD), "udiv": ("div", WORD)}
 
 # The schemas a law states only when it uses them (schemas.py tests each one).
@@ -96,7 +102,37 @@ SCHEMAS = {
     "f_floor": lambda w: ("@x: Nat -> @D: Nat -> @q: Nat -> {Nat.is_le(Nat.mul(q, D), x) == True{} : Bool} -> "
                           "{Nat.is_lt(x, Nat.mul(1n+q, D)) == True{} : Bool} -> {io(0n, x, D) == q : Nat}"),
     "f_qr": lambda w: "@k: Nat -> @b: Nat -> {Nat.add(Nat.mul(io(0n, k, 1n+b), 1n+b), io(1n, k, 1n+b)) == k : Nat}",
+    # xor: commutative, undone by its own operand, the identity at 0, 0 against itself;
+    # below a power of two with its operands; through a common shift; past the low k bits
+    "f_xor_comm": lambda w: "@a: Nat -> @b: Nat -> {io(15n, a, b) == io(15n, b, a) : Nat}",
+    "f_xor_inv": lambda w: "@a: Nat -> @b: Nat -> {io(15n, io(15n, a, b), b) == a : Nat}",
+    "f_xor_zero": lambda w: "@a: Nat -> {io(15n, a, 0n) == a : Nat}",
+    "f_xor_self": lambda w: "@a: Nat -> {io(15n, a, a) == 0n : Nat}",
+    "f_xor_lt": lambda w: ("@a: Nat -> @b: Nat -> @k: Nat -> {Nat.is_lt(a, Nat.pow(2n, k)) == True{} : Bool} -> "
+                           "{Nat.is_lt(b, Nat.pow(2n, k)) == True{} : Bool} -> "
+                           "{Nat.is_lt(io(15n, a, b), Nat.pow(2n, k)) == True{} : Bool}"),
+    "f_xor_shl": lambda w: ("@a: Nat -> @b: Nat -> @s: Nat -> {io(15n, Nat.mul(a, Nat.pow(2n, s)), Nat.mul(b, Nat.pow(2n, s))) "
+                            "== Nat.mul(io(15n, a, b), Nat.pow(2n, s)) : Nat}"),
+    "f_xor_add": lambda w: ("@a: Nat -> @c: Nat -> @b: Nat -> @k: Nat -> {Nat.is_lt(c, Nat.pow(2n, k)) == True{} : Bool} -> "
+                            "{Nat.is_lt(b, Nat.pow(2n, k)) == True{} : Bool} -> "
+                            "{io(15n, Nat.add(Nat.mul(a, Nat.pow(2n, k)), c), b) == "
+                            "Nat.add(Nat.mul(a, Nat.pow(2n, k)), io(15n, c, b)) : Nat}"),
 }
+
+
+def xor_expansion(a, b, k):
+    """The arithmetic of a ^ b for b < 2^k (ints.xor's expansion, f_xorbits<k>): the bits
+    (a // 2^i + b // 2^i) % 2 at 2^i, lowest first, then the part of a above them."""
+    def bit(i):
+        P = 1 << i
+        s = ("add", a, b) if i == 0 else ("add", ("div", a, P), ("div", b, P))
+        m = ("mod", s, 2)
+        return m if i == 0 else ("mul", m, ("c", P))
+    out = None
+    for i in range(k):
+        out = bit(i) if out is None else ("add", out, bit(i))
+    high = a if k == 0 else ("mul", ("div", a, 1 << k), ("c", 1 << k))
+    return high if out is None else ("add", out, high)
 
 
 class Writer:
@@ -210,6 +246,8 @@ class Writer:
             return f"io({CODE[op]}n, {self.r(t[1])}, {self.k(t[2])})"
         if op == "or":
             return f"io(3n, {self.r(t[1])}, {self.r(t[2])})"
+        if op == "xor":
+            return f"io(15n, {self.r(t[1])}, {self.r(t[2])})"
         if op in ("wrap", "sext"):
             return f"io({CODE[op]}n, {self.r(t[1])}, 0n)"
         if op == "mulhi":
@@ -431,6 +469,8 @@ class Writer:
             if ins is not None:
                 return ins
             raise NoProof(f"or of {self.r(a)} and {self.r(b)} that is not an addition")
+        if op == "xor":
+            return self._xor(t)
         if op == "wrap" and t[1][0] == "add" and t[1][1][0] == "mulhi" and t[1][1][1] == t[1][2]:
             return self._word_magic(t, *self._mulhi_added(t), raw)
         if op == "wrap" and t[1][0] == "add" and self._negative_word(t[1]) is not None:
@@ -439,6 +479,76 @@ class Writer:
             except NoProof:
                 return self._wrap_negative(t)
         return self._wrap_sext(t, raw)
+
+    def xorbits_fact(self, k):
+        """f_xorbits<k>: b < 2^k -> a ^ b is xor_expansion(a, b, k) (schemas.py)."""
+        if not 0 <= k <= 12:
+            raise NoProof(f"xor expansion of {k} bits")
+        A, B = ("var", "a"), ("var", "b")
+        return self.fact(f"f_xorbits{k}", f"@a: Nat -> @b: Nat -> {{Nat.is_lt(b, {self.k(1 << k)}) == True{{}} : Bool}} -> "
+                         f"{{io(15n, a, b) == {self.r(xor_expansion(A, B, k))} : Nat}}", True)
+
+    def _xor(self, t):
+        """xor.b32 of two naturals, as its bit expansion (ints.xor): the operands
+        eliminated, swapped by f_xor_comm when the smaller is first, then f_xorbits<k> at
+        the width k literal.LitTerms proposed, its premise (the smaller operand below 2^k)
+        proved from the bounds. (x ^ y) ^ y, its trees as they are, is x by f_xor_inv."""
+        from literal import _xor_undone
+        und = _xor_undone(t)
+        if und is not None:
+            x0, inner = und
+            y0 = t[2] if t[1] is inner or t[1] == inner else t[1]
+            steps, terms = [], [t]
+            if t[1] != inner:                          # y ^ (x ^ y): turned round first
+                cur = ("xor", inner, y0)
+                steps.append(f"{self.schema('f_xor_comm')}({self.r(t[1])}, {self.r(t[2])})")
+                terms.append(cur)
+            if inner[1] != x0:                         # (y ^ x) ^ y: the inner pair too
+                swapped = ("xor", ("xor", x0, y0), y0)
+                steps.append(f"Equal.cong(Nat, Nat, v => io(15n, v, {self.r(y0)}), {self.r(inner)}, "
+                             f"{self.r(swapped[1])}, {self.schema('f_xor_comm')}({self.r(inner[1])}, {self.r(inner[2])}))")
+                terms.append(swapped)
+            steps.append(f"{self.schema('f_xor_inv')}({self.r(x0)}, {self.r(y0)})")
+            terms.append(x0)
+            x, px = self.eliminate(x0)
+            terms.append(x)
+            steps.append(px)
+            return x, self._chain(terms, steps)
+        k, s = t[3], t[4]
+        a, pa = self.eliminate(t[1])
+        b, pb = self.eliminate(t[2])
+        first = None if pa is None else f"Equal.cong(Nat, Nat, v => io(15n, v, {self.r(t[2])}), {self.r(t[1])}, {self.r(a)}, {pa})"
+        second = None if pb is None else f"Equal.cong(Nat, Nat, v => io(15n, {self.r(a)}, v), {self.r(t[2])}, {self.r(b)}, {pb})"
+        terms, steps = [t, ("xor", a, t[2]), ("xor", a, b)], [first, second]
+        if a == b:                                     # a ^ a (ints.xor: 0)
+            terms.append(ZERO)
+            steps.append(f"{self.schema('f_xor_self')}({self.r(a)})")
+            return ZERO, self._chain(terms, steps)
+        if s == 0:                                     # the smaller operand first: swapped
+            terms.append(("xor", b, a))
+            steps.append(f"{self.schema('f_xor_comm')}({self.r(a)}, {self.r(b)})")
+            big, small = b, a
+        else:
+            big, small = a, b
+        if small == ZERO:                              # a ^ 0 (ints.xor: a)
+            terms.append(big)
+            steps.append(f"{self.schema('f_xor_zero')}({self.r(big)})")
+            return big, self._chain(terms, steps)
+        K = 1 << k
+        try:
+            B, pB = self.bound(small)
+        except NoProof:
+            B = None
+        if B is not None and B <= K:
+            below = self.below(self.r(small), B, pB, K)
+        else:
+            below = self.below_tight(small, K)
+            if below is None:
+                raise NoProof(f"xor: {self.r(small)} is not shown below 2^{k}")
+        out = xor_expansion(big, small, k)
+        terms.append(out)
+        steps.append(f"{self.xorbits_fact(k)}({self.r(big)}, {self.r(small)}, {below})")
+        return out, self._chain(terms, steps)
 
     def _mask(self, a, mask):
         """(out, proof of {a & mask == out}) for an arithmetic term a: one run of bits by
@@ -1393,6 +1503,7 @@ def evaluate(t, env, _memo=None):
         elif op == "shr": res = a >> t[2]
         elif op == "and": res = a & t[2]
         elif op == "or": res = a | evaluate(t[2], env, _memo)
+        elif op == "xor": res = a ^ evaluate(t[2], env, _memo)
         elif op == "div": res = a // t[2]
         elif op == "mod": res = a % t[2]
         elif op == "wrap": res = a & 0xFFFFFFFF
@@ -1479,6 +1590,7 @@ def _checked_statement(name, tree, plain, bounds, proposal):
         inserted = re.fullmatch(r"f_orins(l?)(\d+)_(\d+)", fact)
         masked = re.fullmatch(r"f_and(low|shl)(\d+)_(\d+)", fact)
         cancel = re.fullmatch(r"f_cancel(\d+)_(\d+)", fact)
+        xorbits = re.fullmatch(r"f_xorbits(\d+)", fact)
         if arithmetic:
             op, a, b = arithmetic.groups()
             rule = {"add": w.k_add, "mul": w.k_mul, "lt": w.k_lt, "le": w.k_le}[op]
@@ -1505,6 +1617,8 @@ def _checked_statement(name, tree, plain, bounds, proposal):
             if c < 1 or D % c:
                 raise NoProof(f"false bit certificate premise {fact}")
             w.fact(fact, f"@x: Nat -> {{io(0n, Nat.mul(x, {w.k(c)}), {w.k(D)}) == io(0n, x, {w.k(D // c)}) : Nat}}", True)
+        elif xorbits:
+            w.xorbits_fact(int(xorbits[1]))
         elif fact in SCHEMAS:
             w.schema(fact)
         else:

@@ -1671,11 +1671,15 @@ def join_digits(i, em, known):
     if f"qr_{b}" not in known:
         return None
     equal = f"qr_{b}({em.i(y)})"
-    if not quotient_first:
-        rest, times = old.a, old.b
-        standard = IBin("+", times, rest)
-        equal = (f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, "
-                 f"Lem.add_comm({em.i(rest)}, {em.i(times)}), {equal})")
+    rest, times = (old.b, old.a) if quotient_first else (old.a, old.b)
+    standard = IBin("+", IBin("*", IBin("//", y, IConst(b)), IConst(b)), rest)
+    if old != standard:
+        # b (y / b) or a remainder first: the same sum, by the commutativity of + and *
+        from .autoprove import _nat_eq          # autoprove imports this module
+        order = _nat_eq(em, old, standard, known)
+        if order is None:
+            return None
+        equal = f"Equal.trans(Nat, {em.i(old)}, {em.i(standard)}, {em.i(y)}, {order}, {equal})"
     return old, y, equal
 
 
@@ -1699,10 +1703,11 @@ def join_three(i, em, known):
         if not (isinstance(t0, IBin) and t0.op == "%" and isinstance(t0.b, IConst)):
             continue
         y, a = t0.a, t0.b.value
-        for b in sorted({t.a.b.value for t in _nat_terms(i) if _is_digit(t, y, a)}):
-            t1 = next(t for t in terms if _is_digit(t, y, a) and t.a.b.value == b)
+        for b in sorted({_digit_of(t).b.value for t in _nat_terms(i) if _is_digit(t, y, a)}):
+            t1 = next(t for t in terms if _is_digit(t, y, a) and _digit_of(t).b.value == b)
             ab = a * b
-            t2 = next((t for t in terms if t == IBin("*", IBin("//", y, IConst(ab)), IConst(ab))), None)
+            yq = IBin("//", y, IConst(ab))
+            t2 = next((t for t in terms if t in (IBin("*", yq, IConst(ab)), IBin("*", IConst(ab), yq))), None)
             if t2 is None or not {f"qr_{a}", f"qr_{b}", f"qq_{a}_{b}"} <= known:
                 continue
             rest = [t for t in terms if t is not t0 and t is not t1 and t is not t2]
@@ -1733,12 +1738,25 @@ def join_three(i, em, known):
             others = rest[0]
             for t in rest[1:]:
                 others = IBin("+", others, t)
-            grouped, new = IBin("+", others, f), IBin("+", others, y)
+            grouped, joined = IBin("+", others, f), IBin("+", others, y)
             order = _nat_eq(em, i, grouped, known)
             if order is None:
                 continue
             inner = f"Equal.cong(Nat, Nat, u => Nat.add({em.i(others)}, u), {em.i(f)}, {em.i(y)}, {proof})"
-            return i, new, f"Equal.trans(Nat, {em.i(i)}, {em.i(grouped)}, {em.i(new)}, {order}, {inner})"
+            out = f"Equal.trans(Nat, {em.i(i)}, {em.i(grouped)}, {em.i(joined)}, {order}, {inner})"
+            # y where its first digit stood, the other terms in their order: `y + 512`, as the
+            # other side spells an offset after the number it is added to
+            first = min(terms.index(t0), terms.index(t1), terms.index(t2))
+            kept = [y if k == first else t for k, t in enumerate(terms) if k == first or t in rest]
+            new = kept[0]
+            for t in kept[1:]:
+                new = IBin("+", new, t)
+            if new != joined:
+                back = _nat_eq(em, joined, new, known)
+                if back is None:
+                    continue
+                out = f"Equal.trans(Nat, {em.i(i)}, {em.i(joined)}, {em.i(new)}, {out}, {back})"
+            return i, new, out
     return None
 
 
@@ -1746,10 +1764,20 @@ def _nat_terms(i) -> list:
     return _nat_terms(i.a) + _nat_terms(i.b) if isinstance(i, IBin) and i.op == "+" else [i]
 
 
+def _digit_of(t):
+    """(y / a) % b of a term ((y / a) % b) * a or a * ((y / a) % b): the factor that is not a."""
+    return t.a if isinstance(t.a, IBin) and t.a.op == "%" else t.b
+
+
 def _is_digit(t, y, a) -> bool:
-    """t is ((y / a) % b) * a, for some constant b."""
-    return (isinstance(t, IBin) and t.op == "*" and t.b == IConst(a) and isinstance(t.a, IBin) and t.a.op == "%"
-            and isinstance(t.a.b, IConst) and t.a.a == IBin("//", y, IConst(a)))
+    """t is ((y / a) % b) * a, or a * ((y / a) % b), for some constant b."""
+    if not (isinstance(t, IBin) and t.op == "*"):
+        return False
+    for digit, coef in ((t.a, t.b), (t.b, t.a)):
+        if (coef == IConst(a) and isinstance(digit, IBin) and digit.op == "%" and isinstance(digit.b, IConst)
+                and digit.a == IBin("//", y, IConst(a))):
+            return True
+    return False
 
 
 def _joined_after(i):
@@ -1778,7 +1806,8 @@ def _joined(i):
         if i.op == "+":
             for times, rest, first in ((i.a, i.b, True), (i.b, i.a, False)):
                 if (isinstance(rest, IBin) and rest.op == "%" and isinstance(rest.b, IConst)
-                        and times == IBin("*", IBin("//", rest.a, rest.b), rest.b)):
+                        and times in (IBin("*", IBin("//", rest.a, rest.b), rest.b),
+                                      IBin("*", rest.b, IBin("//", rest.a, rest.b)))):
                     return i, rest.a, rest.b.value, first
         return _joined(i.a) or _joined(i.b)
     if isinstance(i, core.IRead):

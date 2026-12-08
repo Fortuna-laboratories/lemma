@@ -78,6 +78,21 @@ def scaled(t):
     return None
 
 
+def _xor_undone(t):
+    """(x, the inner xor) when `t` is (x ^ y) ^ y, the operands of either xor in either
+    order (f_xor_inv, f_xor_comm): the same trees bitproof.Writer._xor reads it from; else
+    None."""
+    if t[0] != "xor":
+        return None
+    for inner, y in ((t[1], t[2]), (t[2], t[1])):
+        if inner[0] == "xor":
+            if inner[2] == y:
+                return inner[1], inner
+            if inner[1] == y:
+                return inner[2], inner
+    return None
+
+
 def magic(S, m, A):
     """d with floor(a m / S) = floor(a / d) for every 0 <= a < A, or None (Magic.bend's
     premises: m d = S + e, e A <= S)."""
@@ -91,6 +106,7 @@ class LitTerms(symbolic.Terms):
         self.results = {}
         self.hi = {}          # high-word tree -> (dividend polynomial, multiplier word)
         self.shifted = {}     # shifted product tree -> (y polynomial, multiplier, divisor 2^k)
+        self.xor_parts = {}   # xor tree -> {operand tree: its polynomial}
 
     def iconst(self, v, w):
         if v < 0:
@@ -262,6 +278,17 @@ class LitTerms(symbolic.Terms):
             m = args[1].p.const()
             t = ("and", a[0], m) if m is not None else ("and?", a[0], a[1])
         elif name_ == "or": t = ("or", a[0], a[1])
+        elif name_ == "xor":
+            # xor.b32 of naturals: the instruction, with the expansion's shape (the width k
+            # of the smaller operand s) as a hint bitproof must prove, never assume
+            k, s = ints.xor_shape(args[0].p, args[1].p, self.R)
+            t = ("xor", a[0], a[1], k, s)
+            self.xor_parts.setdefault(t, {a[0]: args[0].p, a[1]: args[1].p})
+            undone = _xor_undone(t)
+            if undone is not None and undone[0] in self.xor_parts.get(undone[1], {}):
+                # (x ^ y) ^ y is x (f_xor_inv): the polynomial of x, which Bend reads back
+                x = self.xor_parts[undone[1]][undone[0]]
+                return self._keep(I(self._fit(x, ty, w), w, t))
         elif name_ == "sub" and w == 32: t = ("sub", a[0], a[1])     # code 10 wraps itself
         elif (name_ in ("rem", "div") and ty in ("s32", "u32") and args[1].p.const() is not None
               and args[1].p.const() > 0):

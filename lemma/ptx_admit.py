@@ -18,7 +18,20 @@ Fail closed: `PtxVerdict.ok` holds only when
     derived Bend claim for every store of every launch, and every integer check passed.
 
 Anything else, an exception in the prototype included, is a refusal with its reason.
-Nothing here falls back to the CUDA reader. Neither the prototype nor the CUDA toolkit is
+Nothing here falls back to the CUDA reader.
+
+A verdict is reused in two ways. In one process, by its key (`_key`). Across processes,
+from the cache entry an admitted verdict records (`save`: candidate.ptx, CLAIM.bend and
+ptx_manifest.json, the manifest written last). A recorded verdict stands in for Bend's run
+only, and only after everything else is done again: NVRTC compiles the text, the module is
+read, lowered and bound, and the launch plan is built, all fresh; the record must then
+match every key field (spec, candidate, PTX bytes, NVRTC options, arch, the Bend binary's
+bytes, the verifier's own sources, the prover overlay), its files must match their
+digests, and its HMAC must check under a key kept outside the cache entry
+(`LEMMA_PTX_CACHE_KEY`, else ~/.cache/lemma/ptx_cache.key). Anything else, a missing,
+extra or malformed field included, is a miss, and Bend runs. The HMAC keeps a record that
+was copied, hand-edited or written by anyone without that key from being taken; it does
+not keep out a process that can read the key file. Neither the prototype nor the CUDA toolkit is
 loaded until `verify_cuda` is called, so the default mode loads none of it.
 """
 from __future__ import annotations
@@ -61,36 +74,51 @@ class PtxVerdict:
     plan: object = None              # a `kernels.Plan` for `gpu.GpuProgram`
     claims: tuple = ()               # per launch: the claim Bend derived for each of its stores
     int_checks: list = field(default_factory=list)   # (source kernel, check, passed)
-    cached: bool = False             # this process proved the same key before
+    cached: bool = False             # Bend did not run: the same key was proved before
+    cached_from: str = ""            # "process" or "disk" when cached
+    key: dict = field(default_factory=dict, repr=False)   # `key_fields` as they stood when it was proved
 
     @property
     def claim(self) -> str:
         return "\n\n".join(c for launch in self.claims for c in launch)
 
     def manifest(self, spec_text: str = "", source: str = "") -> dict:
-        """What the cache entry records beside candidate.ptx."""
+        """What the cache entry records beside candidate.ptx and CLAIM.bend: the key the
+        verdict was proved under (`key_fields`), the launch plan, the claims and the
+        integer checks. `save` adds the HMAC."""
         out = {
-            "ptx_sha256": self.ptx_sha256,
-            "nvrtc_options": list(self.nvrtc_options),
-            "arch": self.arch,
-            "symbols": dict(self.symbols),
-            "launches": [{"kernel": l.kernel, "entry": self.symbols.get(l.kernel), "grid": l.grid,
-                          "block": l.block, "args": list(l.args)} for l in self.plan.launches] if self.plan else [],
-            "elements": dict(self.plan.elements) if self.plan else {},
-            "updates": dict(self.plan.updates) if self.plan else {},     # output -> the input it is, in place
+            **(dict(self.key) if self.key else
+               {"ptx_sha256": self.ptx_sha256, "nvrtc_options": list(self.nvrtc_options), "arch": self.arch,
+                "lemma_strict": "1"}),
+            **_plan_fields(self.plan, self.symbols),
             "claims": sum(len(c) for c in self.claims),
+            "claim_texts": [list(c) for c in self.claims],
+            "claims_sha256": _json_sha256([list(c) for c in self.claims]),
+            "claim_sha256": sha256(self.claim),
             "int_checks": len(self.int_checks),
-            "lemma_strict": "1",
+            "int_check_list": [[name, check, bool(ok)] for name, check, ok in self.int_checks],
         }
-        if spec_text:
-            out["spec_sha256"] = hashlib.sha256(spec_text.encode()).hexdigest()
-        if source:
-            out["candidate_sha256"] = hashlib.sha256(source.encode()).hexdigest()
         return out
 
 
 def sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _json_sha256(value) -> str:
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+
+def _plan_fields(plan, symbols) -> dict:
+    """The launch plan as the manifest records it (and a hit compares it)."""
+    return {
+        "symbols": dict(symbols),
+        "launches": [{"kernel": l.kernel, "entry": symbols.get(l.kernel), "grid": l.grid,
+                      "block": l.block, "args": list(l.args)} for l in plan.launches] if plan else [],
+        "buffers": dict(plan.buffers) if plan else {},
+        "elements": dict(plan.elements) if plan else {},
+        "updates": dict(plan.updates) if plan else {},     # output -> the input it is, in place
+    }
 
 
 def _prototype():
@@ -159,33 +187,191 @@ def _arch_of(options) -> str:
     return ""
 
 
-# Accepted verdicts of this process. A verdict on disk (ptx_manifest.json) is a record for a
-# reader, never a reason to skip Bend: only what this process proved is reused.
+# Accepted verdicts of this process, by `_key`. A verdict on disk is reused only through
+# `_load`, which checks it against the same key and more.
 _PROVED: dict = {}
 
-
-def _key(spec, source, verdict):
-    from . import prove, prover_overlay
-    return (spec.text(), source, prove.bend_binary(), os.environ.get("LEMMA_STRICT", "0"),
-            verdict.ptx_sha256, verdict.nvrtc_options, verdict.arch, prover_overlay.state_key())
+CACHE_FORMAT = "lemma-ptx-cache/1"
+KEY_ENV = "LEMMA_PTX_CACHE_KEY"
 
 
-def verify_cuda(spec, source: str, *, arch: str | None = None, options=None, timeout: float = 600) -> PtxVerdict:
+def _file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bend_sha256() -> str:
+    """The digest of the Bend binary's bytes ("" when there is none): another Bend is
+    another checker, and its verdicts are another key."""
+    from . import prove
+    path = prove.bend_binary()
+    if not path:
+        return ""
+    try:
+        return _file_sha256(os.path.realpath(path))
+    except OSError:
+        return ""
+
+
+def _sources_sha256(roots) -> str:
+    digest = hashlib.sha256()
+    for root, patterns in roots:
+        for pattern in patterns:
+            for path in sorted(Path(root).glob(pattern)):
+                if path.name.startswith("test_") or not path.is_file():
+                    continue
+                digest.update(f"{path.relative_to(root.parent)}\0".encode())
+                digest.update(path.read_bytes())
+                digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def verifier_sha256() -> str:
+    """The digest of the code that derives a verdict: Lemma's Python and Bend libraries and
+    the PTX prototype's (its tests aside). A change to any of them is another key."""
+    lemma = Path(__file__).resolve().parent
+    return _sources_sha256([(lemma, ("*.py", "bend/*.bend")), (PROTOTYPE, ("*.py", "bend/*.bend"))])
+
+
+def overlay_sha256():
+    """The digest of the active prover overlay's files, by content (None: no overlay)."""
+    from . import prover_overlay
+    overlay = prover_overlay.prover_dir()
+    if overlay is None:
+        return None
+    return sha256(str(Path(overlay).resolve())) + ":" + _sources_sha256([(Path(overlay), ("*.py", "bend/*.bend"))])
+
+
+def key_fields(spec_text: str, source: str, verdict) -> dict:
+    """Every field a proved verdict depends on. Two verdicts with equal fields are the same
+    proof; a recorded verdict whose fields differ in any one is not this one."""
+    return {
+        "format": CACHE_FORMAT,
+        "spec_sha256": sha256(spec_text),
+        "candidate_sha256": sha256(source),
+        "ptx_sha256": verdict.ptx_sha256,
+        "nvrtc_options": list(verdict.nvrtc_options),
+        "arch": verdict.arch,
+        "bend_sha256": bend_sha256(),
+        "verifier_sha256": verifier_sha256(),
+        "prover_overlay": overlay_sha256(),
+        "lemma_strict": "1",                    # every claim is derived under LEMMA_STRICT=1
+    }
+
+
+def _key(fields: dict):
+    return tuple(sorted((k, json.dumps(v, sort_keys=True)) for k, v in fields.items()))
+
+
+def _secret() -> bytes | None:
+    """The HMAC key of recorded verdicts, kept outside every cache entry: the file
+    `LEMMA_PTX_CACHE_KEY` names, else ~/.cache/lemma/ptx_cache.key, made (0600) on first
+    use. None when it can be neither read nor made: then nothing recorded is reused."""
+    path = Path(os.environ.get(KEY_ENV) or Path.home() / ".cache" / "lemma" / "ptx_cache.key")
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(os.urandom(32))
+            data = path.read_bytes()
+        except OSError:
+            try:
+                data = path.read_bytes()          # another process made it first
+            except OSError:
+                return None
+    except OSError:
+        return None
+    return data if len(data) >= 32 else None
+
+
+def _sign(manifest: dict, secret: bytes) -> str:
+    import hmac
+    body = json.dumps({k: v for k, v in manifest.items() if k != "hmac"}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(secret, body.encode(), hashlib.sha256).hexdigest()
+
+
+MANIFEST_FIELDS = frozenset({
+    "format", "spec_sha256", "candidate_sha256", "ptx_sha256", "nvrtc_options", "arch", "bend_sha256",
+    "verifier_sha256", "prover_overlay", "lemma_strict", "symbols", "launches", "buffers", "elements", "updates",
+    "claims", "claim_texts", "claims_sha256", "claim_sha256", "int_checks", "int_check_list", "hmac"})
+
+
+def _load(directory, fields: dict, v, plan) -> tuple[dict | None, str]:
+    """The recorded verdict in `directory` when it is this one: (its manifest, "") or
+    (None, why it is a miss). `fields` and `plan` are this process's, computed fresh; `v`
+    holds the PTX NVRTC just emitted. Fail closed: anything unexpected is a miss."""
+    import hmac
+    try:
+        manifest = json.loads(Path(directory, "ptx_manifest.json").read_text())
+    except FileNotFoundError:
+        return None, "no record"
+    except (OSError, ValueError) as exc:
+        return None, f"unreadable manifest ({type(exc).__name__})"
+    if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS:
+        return None, "manifest fields differ"
+    secret = _secret()
+    if secret is None:
+        return None, "no cache key"
+    if not isinstance(manifest["hmac"], str) or not hmac.compare_digest(manifest["hmac"], _sign(manifest, secret)):
+        return None, "manifest signature does not check"
+    for name, want in fields.items():
+        if manifest[name] != want:
+            return None, f"{name} differs"
+    try:
+        ptx_text = Path(directory, "candidate.ptx").read_text()
+        claim_text = Path(directory, "CLAIM.bend").read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"unreadable record ({type(exc).__name__})"
+    if sha256(ptx_text) != manifest["ptx_sha256"] or ptx_text != v.ptx:
+        return None, "candidate.ptx differs from its digest or from the PTX NVRTC emitted"
+    texts = manifest["claim_texts"]
+    if (not isinstance(texts, list) or not all(isinstance(c, list) and all(isinstance(t, str) and t for t in c)
+                                              for c in texts)
+            or _json_sha256(texts) != manifest["claims_sha256"] or not any(texts)
+            or manifest["claims"] != sum(map(len, texts))):
+        return None, "claims differ from their digest"
+    joined = "\n\n".join(t for c in texts for t in c)
+    if sha256(claim_text) != manifest["claim_sha256"] or claim_text != joined:
+        return None, "CLAIM.bend differs from its digest"
+    checks = manifest["int_check_list"]
+    if (not isinstance(checks, list) or len(checks) != manifest["int_checks"]
+            or not all(isinstance(c, list) and len(c) == 3 and c[2] is True for c in checks)):
+        return None, "integer checks are not all recorded as passed"
+    fresh = json.loads(json.dumps(_plan_fields(plan, v.symbols)))
+    for name, want in fresh.items():
+        if manifest[name] != want:
+            return None, f"{name} differs from the plan bound now"
+    if len(texts) != len(plan.launches):
+        return None, "claims are not one list per launch"
+    return manifest, ""
+
+
+def verify_cuda(spec, source: str, *, arch: str | None = None, options=None, timeout: float = 600,
+                cache_dir: str | None = None) -> PtxVerdict:
     """Compile `source` with NVRTC, prove its PTX against `spec`, and return the verdict.
-    Every failure, an unexpected exception included, is a refusal (`ok` False)."""
+    Every failure, an unexpected exception included, is a refusal (`ok` False).
+
+    `cache_dir`, a cache entry, may hold a verdict an earlier process recorded (`save`);
+    it replaces Bend's run only where `_load` finds it is this very verdict."""
     options = tuple(options) if options is not None else nvrtc_options(arch)
     v = PtxVerdict(nvrtc_options=options, arch=arch or _arch_of(options))
     try:
         _prototype()
         with _patched():
-            _verify(spec, source, v, timeout)
+            _verify(spec, source, v, timeout, cache_dir)
     except Exception as exc:                 # noqa: BLE001: whatever the prototype raises refuses
-        v.ok, v.plan, v.claims, v.int_checks = False, None, (), []
+        v.ok, v.plan, v.claims, v.int_checks, v.cached, v.cached_from = False, None, (), [], False, ""
         v.reason = v.reason or f"{type(exc).__name__}: {exc}"
     return v
 
 
-def _verify(spec, source, v, timeout):
+def _verify(spec, source, v, timeout, cache_dir=None):
     rp, ptx, vc, ints, lower_ptx, symbolic, ParityError = _prototype()
     from . import kernels              # the launch plan's types; no CUDA is read by it
 
@@ -205,10 +391,13 @@ def _verify(spec, source, v, timeout):
         return
     v.ptx, v.ptx_sha256 = text, sha256(text)
     v.symbols = {name: entry for entry, name in lowered.items()}
-    key = _key(spec, source, v)
+    spec_text = spec.text()
+    fields = key_fields(spec_text, source, v)
+    v.key = fields
+    key = _key(fields)
     hit = _PROVED.get(key)
     if hit is not None:
-        v.__dict__.update(replace(hit, cached=True).__dict__)
+        v.__dict__.update(replace(hit, cached=True, cached_from="process").__dict__)
         return
 
     # 2. Read the whole module; every instruction of every entry must lower.
@@ -248,8 +437,31 @@ def _verify(spec, source, v, timeout):
         v.reason = f"launch binding: {exc}"
         return
 
-    # 4. Bend, under LEMMA_STRICT=1: a derived claim for every store of every launch.
+    # The launch plan, as the launcher takes it: the source's names, the PTX's entries. An
+    # output updated in place is no buffer of its own: the launches name the input whose
+    # memory it is (`plan.updates`, output -> input), as the CUDA reader's plans do.
+    buffers = {}
+    for buf in types:
+        if spec.input(buf) is not None or buf in updates:
+            continue
+        buffers[buf] = prod(scratch[buf]) if buf in scratch else prod(spec.shape_of(buf))
+    plan = kernels.Plan(
+        launches=tuple(kernels.Launch(lowered[l.entry], l.grid, l.block, tuple(l.args.values())) for l in bound),
+        buffers=buffers, updates=dict(updates), elements=rp.buffer_types(bound))
+
+    # 4. Bend, under LEMMA_STRICT=1: a derived claim for every store of every launch. A
+    # verdict an earlier process recorded for this very key, PTX and plan stands in for it.
     v.stage = "prove"
+    if cache_dir:
+        recorded, _why = _load(cache_dir, fields, v, plan)
+        if recorded is not None:
+            v.claims = tuple(tuple(c) for c in recorded["claim_texts"])
+            v.int_checks = [tuple(c) for c in recorded["int_check_list"]]
+            v.plan, v.ok, v.stage, v.cached, v.cached_from = plan, True, "proved", True, "disk"
+            v.reason = (f"PTX proved: {sum(map(len, v.claims))} derived claims, {len(v.int_checks)} integer checks "
+                        "(recorded by an earlier process for this key; checked, not re-proved)")
+            _PROVED[key] = replace(v, cached=False, cached_from="")
+            return
     strict = os.environ.get("LEMMA_STRICT")
     os.environ["LEMMA_STRICT"] = "1"
     try:
@@ -292,21 +504,11 @@ def _verify(spec, source, v, timeout):
         v.reason = "no store claims"
         return
 
-    # 5. The launch plan, as the launcher takes it: the source's names, the PTX's entries. An
-    # output updated in place is no buffer of its own: the launches name the input whose
-    # memory it is (`plan.updates`, output -> input), as the CUDA reader's plans do.
-    buffers = {}
-    for buf in types:
-        if spec.input(buf) is not None or buf in updates:
-            continue
-        buffers[buf] = prod(scratch[buf]) if buf in scratch else prod(spec.shape_of(buf))
-    v.plan = kernels.Plan(
-        launches=tuple(kernels.Launch(lowered[l.entry], l.grid, l.block, tuple(l.args.values())) for l in bound),
-        buffers=buffers, updates=dict(updates), elements=rp.buffer_types(bound))
+    v.plan = plan
     v.claims, v.int_checks = tuple(claims), checks
     v.ok, v.stage = True, "proved"
     v.reason = f"PTX proved: {sum(map(len, claims))} derived claims, {len(checks)} integer checks"
-    _PROVED[_key(spec, source, v)] = replace(v)
+    _PROVED[key] = replace(v)
 
 
 def _updates(spec, source) -> dict:
@@ -379,16 +581,45 @@ def _bind_updates(launches, updates, lowered, decls):
     return out
 
 
+def _replace_file(path: Path, text: str) -> None:
+    """Write `text` to `path` whole or not at all (a temporary file, then a rename)."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def save(directory: str, verdict: PtxVerdict, spec_text: str = "", source: str = "") -> None:
-    """Record an admitted verdict in its cache entry: candidate.ptx and ptx_manifest.json."""
-    Path(directory, "candidate.ptx").write_text(verdict.ptx)
-    Path(directory, "ptx_manifest.json").write_text(
-        json.dumps(verdict.manifest(spec_text, source), indent=2, sort_keys=True) + "\n")
+    """Record an admitted verdict in its cache entry: candidate.ptx, CLAIM.bend and, last,
+    ptx_manifest.json with its HMAC (`_load` reads it back). The old manifest goes first,
+    so that a record half written is no record."""
+    if not verdict.ok:
+        raise ValueError(f"PTX was not admitted: {verdict.reason}")
+    manifest = verdict.manifest(spec_text, source)
+    # Signed only when the key it was proved under is the key now, for this spec and text: a
+    # verifier source, the Bend binary or the overlay changed during the proof is another key,
+    # and the record, unsigned, is then for a reader only.
+    current = verdict.key and spec_text and source and key_fields(spec_text, source, verdict) == verdict.key
+    secret = _secret() if current else None
+    manifest["hmac"] = _sign(manifest, secret) if secret is not None else None
+    try:
+        os.unlink(os.path.join(directory, "ptx_manifest.json"))
+    except FileNotFoundError:
+        pass
+    _replace_file(Path(directory, "candidate.ptx"), verdict.ptx)
+    _replace_file(Path(directory, "CLAIM.bend"), verdict.claim)
+    _replace_file(Path(directory, "ptx_manifest.json"), json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
 def forget(directory: str) -> None:
-    """Remove a cache entry's PTX record: what it recorded is no longer admitted."""
-    for name in ("candidate.ptx", "ptx_manifest.json"):
+    """Remove a cache entry's PTX record, the manifest first: what it recorded is no
+    longer admitted."""
+    for name in ("ptx_manifest.json", "candidate.ptx", "CLAIM.bend"):
         try:
             os.unlink(os.path.join(directory, name))
         except FileNotFoundError:
@@ -397,11 +628,12 @@ def forget(directory: str) -> None:
 
 def gpu_arguments(verdict: PtxVerdict) -> dict:
     """The keyword arguments `gpu.GpuProgram` loads the proved PTX with. Only a verdict this
-    process admitted is handed on: its digest must be one `verify_cuda` proved here, and
+    process admitted is handed on: its digest must be one `verify_cuda` admitted here (proved,
+    or a recorded verdict `_load` checked for its key), and
     `GpuProgram` then checks the text against that digest before it loads anything."""
     if not verdict.ok or verdict.plan is None:
         raise ValueError(f"PTX was not admitted: {verdict.reason}")
-    if verdict.ptx_sha256 not in {key[4] for key in _PROVED}:
+    if verdict.ptx_sha256 not in {hit.ptx_sha256 for hit in _PROVED.values()}:
         raise ValueError(f"PTX {verdict.ptx_sha256[:16]} was not proved in this process")
     return {"plan": verdict.plan, "ptx_text": verdict.ptx, "ptx_sha256": verdict.ptx_sha256,
             "symbols": dict(verdict.symbols)}

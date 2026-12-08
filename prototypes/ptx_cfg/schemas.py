@@ -79,6 +79,23 @@ SCHEMAS = {
         lambda a, b: a >= W32 or not 0 < b < W32 or wrap(a - (a // b) * b) == a % b,
     "f_udiv   a < 2^32, 0 < b < 2^32 -> div.u32(a, b) = a // b":
         lambda a, b: a >= W32 or not 0 < b < W32 or wrap(a // b) == a // b,
+    # xor.b32 (code 15) of naturals. f_xorbits<k> is what bitproof states, one instance
+    # per width k (bitproof.xor_expansion): the bits of a ^ b as parities of sums, the part
+    # of a above b's width untouched; the rest are its algebra, checked here beside it
+    "f_xorbits b < 2^k -> a ^ b = 2^k (a // 2^k) + sum_{i<k} 2^i ((a // 2^i + b // 2^i) % 2)":
+        lambda a, b: all(a ^ b == (a >> k << k) + sum(((a // 2 ** i + b // 2 ** i) % 2) << i for i in range(k))
+                         for k in range(0, 13) if b < 2 ** k),
+    "f_xor_lt a < 2^k, b < 2^k -> a ^ b < 2^k": lambda a, b, k: a >= 2 ** k or b >= 2 ** k or (a ^ b) < 2 ** k,
+    "f_xor_comm a ^ b = b ^ a": lambda a, b: a ^ b == b ^ a,
+    "f_xor_inv (a ^ b) ^ b = a": lambda a, b: (a ^ b) ^ b == a,
+    "f_xor_zero a ^ 0 = a": lambda a: a ^ 0 == a,
+    "f_xor_self a ^ a = 0": lambda a: a ^ a == 0,
+    "f_xor_shl (a 2^s) ^ (b 2^s) = (a ^ b) 2^s": lambda a, b, s: (a * 2 ** s) ^ (b * 2 ** s) == (a ^ b) * 2 ** s,
+    # the swizzle of a row's column: the row's part above k bits passes through (the
+    # brief's f_xor_lo is this law)
+    "f_xor_add c < 2^k, b < 2^k -> (a 2^k + c) ^ b = a 2^k + (c ^ b)":
+        lambda a, c, b: all((a * 2 ** k + c) ^ b == a * 2 ** k + (c ^ b)
+                            for k in range(0, 9) if c < 2 ** k and b < 2 ** k),
 }
 
 # Where a premise is rarely met on the small grids: the points that meet it, so the test
@@ -102,6 +119,14 @@ PREMISE = {
                  lambda: itertools.product(range(0, 2100, 3), [0x7C1F, 0x55555555, 0xFFFF0F0F], [5, 10, 11, 31])),
     "f_andshl": (lambda y, m, s: True,
                  lambda: itertools.product(range(0, 1100, 3), [0x7C1F, 0x55555555, 0xFFFF0F0F], [1, 5, 10])),
+    # every width k up to 12 met, and 32-bit operands beside small keys
+    "f_xorbits": (lambda a, b: b < 2 ** 12,
+                  lambda: itertools.product([*range(0, 5000, 7), T31 - 1, W32 - 1, 0xDEADBEEF],
+                                            [0, 1, 7, 8, 112, 127, 255, 1023, 4095])),
+    "f_xor_lt": (lambda a, b, k: a < 2 ** k and b < 2 ** k,
+                 lambda: itertools.product(range(0, 600, 3), range(0, 300, 7), range(0, 11))),
+    "f_xor_add": (lambda a, c, b: True,
+                  lambda: itertools.product([0, 1, 5, 1 << 20, W32 >> 9], range(0, 256, 3), range(0, 256, 5))),
     "f_sub": (lambda b, r: b + r < W32,
               lambda: itertools.product([0, 1, 895, 896, T31, W32 - 897, W32 - 2], [0, 1, 895, 896])),
 }
@@ -114,7 +139,8 @@ if __name__ == "__main__":
         grid = list(itertools.product(*small[n]))
         if n == 1:                                       # values near the 32-bit edges
             grid += [(e,) for e in edge]
-        elif name.split()[0] in ("f_mulhi", "f_lo", "f_divsmall", "f_modlt", "f_qr", "f_srem", "f_sdiv", "f_urem", "f_udiv"):
+        elif name.split()[0] in ("f_mulhi", "f_lo", "f_divsmall", "f_modlt", "f_qr", "f_srem", "f_sdiv", "f_urem", "f_udiv",
+                                 "f_xorbits", "f_xor_comm", "f_xor_inv"):
             grid += list(itertools.product(edge, repeat=2))
         met = None
         if name.split()[0] in PREMISE:

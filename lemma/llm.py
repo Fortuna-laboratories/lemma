@@ -42,8 +42,28 @@ def _source(fn):
         return "(Python source unavailable)"
 
 
+# Appended under LEMMA_PTX_VERIFY=1 only (`_instructions`): the PTX gate (`ptx_admit`) proves
+# what NVRTC emits, so what the compiler folds, not what the text says, is what must match.
+PTX = """
+This run checks your CUDA another way (LEMMA_PTX_VERIFY=1): the text is not read back into
+equations. NVRTC compiles it, and every store of the PTX it emits is proved equal to
+spec.lm; that PTX is what runs. The launch, shape and update lines still state the launches.
+Where this differs from the rules above, this holds:
+- Divide where spec.lm divides, by the same constant: `total / 896.0f` for `t1 / 896.0`.
+  Never `total * (1.0f / 896.0f)` or `total * 0.0011160715f`: the compiler folds that into
+  the float nearest 1/896, which is another number, and the proof refuses it. Multiply by
+  a constant only where spec.lm multiplies by it.
+"""
+
+
 def _instructions():
-    if not clang.available():
+    if os.environ.get("LEMMA_PTX_VERIFY") == "1":
+        return _reader_instructions(clang_reader=True) + PTX
+    return _reader_instructions(clang_reader=clang.available())
+
+
+def _reader_instructions(clang_reader: bool):
+    if not clang_reader:
         return f"""Optimize the following Lemma function for this traced specialization.
 Use the equations in spec.lm as the correctness reference. Preserve every output
 and its name. Write one kernel per tensor you keep, named after it. Try to fuse

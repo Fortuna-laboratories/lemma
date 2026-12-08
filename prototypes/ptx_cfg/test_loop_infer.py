@@ -385,9 +385,11 @@ class GuardedLoops(unittest.TestCase):
         k, spec, launch = edited(guard("gt", 5), grid=(1,), block=(12,))
         self.assertRegex(check(k, spec, launch, proposed(k, spec, launch)), r"vc: .*2 elements unwritten")
 
-    def test_a_guard_not_from_thread_zero_is_refused(self):
+    def test_a_guard_not_from_thread_zero_reads_out_of_bounds(self):
+        # threads 4..11 run the loop: a box from thread 4, checked over its own threads
+        # (tx in 4..11, v + 4 over 0..7), which read rows 8..11 of an 8-row x
         k, spec, launch = edited(guard("lt", 4), grid=(1,), block=(12,))
-        self.assertRegex(check(k, spec, launch, proposed(k, spec, launch)), "does not start at thread 0")
+        self.assertRegex(check(k, spec, launch, proposed(k, spec, launch)), r"vc: x: element .* may be outside")
 
     def test_a_barrier_in_a_guarded_loop_is_refused(self):
         bump = "\tadd.s32 \t%r37, %r37, 16;\n"

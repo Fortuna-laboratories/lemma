@@ -268,7 +268,7 @@ def _split(e: Poly, digit_vars, param_vars):
     return digits, params, c0
 
 
-def injective(records, digit_vars, param_vars, R):
+def _injective_digits(records, digit_vars, param_vars, R):
     """Whether every (record, point) stores a different element, two points compared only
     when their parameter variables agree (one block, for shared memory; no parameters for
     global memory). `records` is a list of (element Poly, [box dict over digit_vars and
@@ -344,6 +344,44 @@ def injective(records, digit_vars, param_vars, R):
     return True, "positional digits " + ", ".join(f"{c}*{d if d is not None else 'site'}" for c, d in columns)
 
 
+def xor_shaped(p: Poly) -> bool:
+    """Whether p has a bit of an xor (ints.xor): a remainder by 2 of a sum of terms."""
+    for mono, _ in p.terms:
+        for a in mono:
+            if a.kind == "var":
+                continue
+            if a.kind == "mod" and a.c == 2 and sum(1 for m, _ in a.arg.terms if m) >= 2:
+                return True
+            if xor_shaped(a.arg):
+                return True
+    return False
+
+
+def injective(records, digit_vars, param_vars, R):
+    """Whether every (record, point) stores a different element, two points compared only
+    when their parameter variables agree (one block, for shared memory; no parameters for
+    global memory). `records` is a list of (element Poly, [box dict over digit_vars and
+    param_vars]). Returns (ok, why).
+
+    A positional numbering by digits (`_injective_digits`); else, for an element with the
+    bits of an xor (a swizzle), a GF(2) bit layout of full rank (`bit_layout_injective`),
+    with each store site's threads disjoint."""
+    ok, why = _injective_digits(records, digit_vars, param_vars, R)
+    if ok or not records or not any(xor_shaped(e) for e, _ in records):
+        return ok, why
+    got, why2 = bit_layout_injective(records, digit_vars, param_vars, R)
+    if got is None:
+        return ok, why
+    if not got:
+        return False, why2
+    flat = [b for _, boxes in records for b in boxes]
+    for i in range(len(flat)):
+        for j in range(i + 1, len(flat)):
+            if overlap(flat[i], flat[j]):
+                return False, "one store site's threads overlap: an element is stored twice"
+    return True, why2
+
+
 def exactly_once(records, size, digit_vars, R):
     """Every element of [0, size) stored exactly once: injective, every element in range,
     and as many (record, point) pairs as elements."""
@@ -363,3 +401,277 @@ def exactly_once(records, size, digit_vars, R):
     if total != size:
         return False, f"{total} stores for {size} elements"
     return True, f"{why}; {total} stores, each element once"
+
+
+# Bit layouts: injectivity and inversion over GF(2) (xor swizzles) ------------------------
+#
+# A swizzled element `row * 2^k + (col ^ key(row))` is no positional sum of digits, but it
+# is linear over GF(2) in the bits of the thread variables: ints.xor writes it bit by bit,
+# (a // 2^i + b // 2^i) % 2, and every other term is a field of whole bits. The element is
+# read as such a layout where it is one exactly:
+#
+#   * its thread part (the element less its constant and its terms in the parameters
+#     alone, equal for two threads compared) is a sum of fields 2^p * atom whose bit ranges
+#     do not overlap, so it has no carries: each bit of the element is one bit of a field;
+#   * each field's bits are affine over GF(2) in the input bits (each thread variable v in
+#     [0, 2^n) as its n bits): v, (v // 2^a) % 2^b and the like are slices of v's bits,
+#     a field of disjoint fields is their concatenation, and (sum k_i x_i) % 2 is the xor
+#     of the low bits of the x_i of odd k_i (parameter bits and constants: an offset);
+#   * the matrix from input bits to element bits has full column rank.
+#
+# Then two threads of one block storing one element have equal element bits, so equal
+# input bits (rank), so equal variables: injective. A key reaching past the k bits of its
+# digit lands on the bits of the digit above (overlapping fields: refused); a key that reads
+# the digit it swizzles (col ^ col) cancels its bits (rank: refused).
+
+def _zero_bit(b):
+    return b[0] == 0 and b[1] == const(0)
+
+
+class _Layout:
+    """The bit decomposition of polynomials over input variables (each `(lo, hi)` with
+    lo >= 0, `n` = hi's bit length bits from `base`), parameters (an offset) and pinned
+    variables (constants). Every method returns None where the form is not exact."""
+
+    def __init__(self, inputs: dict, params: dict, pinned: dict, R):
+        self.R, self.params, self.pinned = R, params, pinned
+        self.base, self.width, n = {}, {}, 0
+        for v in sorted(inputs):
+            self.base[v], self.width[v] = n, inputs[v][1].bit_length()
+            n += self.width[v]
+        self.n = n
+
+    def var_bits(self, v):
+        if v in self.base:
+            return [(1 << (self.base[v] + j), const(0)) for j in range(self.width[v])]
+        if v in self.pinned:
+            c = self.pinned[v]
+            return [(0, const((c >> j) & 1)) for j in range(c.bit_length())]
+        if v in self.params:
+            lo, hi = self.params[v]
+            if lo < 0:
+                return None
+            x = ints.var(v)
+            return [(0, ints.mod(ints.div(x, 1 << j, self.R), 2, self.R)) for j in range(hi.bit_length())]
+        return None
+
+    def atom_bits(self, a):
+        if a.kind == "var":
+            return self.var_bits(a.name)
+        c = a.c
+        if c <= 0 or c & (c - 1):
+            return None
+        e = c.bit_length() - 1
+        inner = self.poly_bits(a.arg)
+        if inner is not None:
+            return inner[e:] if a.kind == "div" else inner[:e]
+        if a.kind == "mod" and c == 2:
+            b = self.parity_bit(a.arg)
+            return None if b is None else [b]
+        return None
+
+    def poly_bits(self, p: Poly):
+        """Bits of a natural p whose terms are fields 2^s * atom of disjoint bit ranges
+        (and a constant on bits of its own), least significant first; else None."""
+        out = {}
+        for mono, k in p.terms:
+            if mono == ():
+                if k < 0:
+                    return None
+                fields = [(j, (0, const(1))) for j in range(k.bit_length()) if (k >> j) & 1]
+            else:
+                if len(mono) != 1 or k <= 0 or k & (k - 1):
+                    return None
+                bits = self.atom_bits(mono[0])
+                if bits is None:
+                    return None
+                s = k.bit_length() - 1
+                fields = [(s + j, b) for j, b in enumerate(bits) if not _zero_bit(b)]
+            for j, b in fields:
+                if j in out:
+                    return None              # overlapping fields: a carry may cross them
+                out[j] = b
+        top = max(out, default=-1) + 1
+        return [out.get(j, (0, const(0))) for j in range(top)]
+
+    def parity_bit(self, p: Poly):
+        """p % 2 as one affine bit: the xor of the low bits of its odd terms."""
+        mask, off = 0, const(0)
+        for mono, k in p.terms:
+            if k % 2 == 0:
+                continue
+            if mono == ():
+                off = off + const(1)
+                continue
+            if len(mono) != 1:
+                return None
+            bits = self.atom_bits(mono[0])
+            if bits is None:
+                return None
+            if bits:
+                mask ^= bits[0][0]
+                off = off + bits[0][1]
+        return mask, off
+
+
+def _rank_rows(rows, n):
+    """GF(2) Gauss-Jordan elimination of the masks `rows` over n input bits: for each input
+    bit j, the set of rows (a bitset of their indices) whose xor is the unit vector of j;
+    None when the rows do not have full column rank n."""
+    piv = {}                                 # pivot bit -> (mask, combination); reduced
+    for i, m in enumerate(rows):
+        c = 1 << i
+        for p, (pm, pc) in piv.items():
+            if m >> p & 1:
+                m, c = m ^ pm, c ^ pc
+        if not m:
+            continue
+        p = (m & -m).bit_length() - 1
+        for q, (qm, qc) in list(piv.items()):
+            if qm >> p & 1:
+                piv[q] = (qm ^ m, qc ^ c)
+        piv[p] = (m, c)
+    if len(piv) != n or any(m != 1 << p for p, (m, _) in piv.items()):
+        return None
+    return {p: c for p, (_, c) in piv.items()}
+
+
+def _thread_part(e: Poly, params):
+    """e less its constant and its terms in the parameter variables alone."""
+    keep, drop = {}, {}
+    for mono, k in e.terms:
+        vs = set()
+        for a in mono:
+            vs |= poly_vars(Poly.of({(a,): 1}))
+        (drop if not vs or vs <= set(params) else keep)[mono] = k
+    return Poly.of(keep), Poly.of(drop)
+
+
+def _hull(records, v):
+    los, his = [], []
+    for _, boxes in records:
+        for b in boxes:
+            if v in b:
+                los.append(b[v][0]); his.append(b[v][1])
+    return (min(los), max(his)) if los else None
+
+
+def bit_layout_injective(records, digit_vars, param_vars, R):
+    """`injective` for an element that is a GF(2)-linear bit layout of the thread
+    variables (an xor swizzle): (ok, why), ok None where the element is not one."""
+    es = {e for e, _ in records}
+    if len(es) != 1:
+        return None, "store sites with different elements"
+    e, = es
+    T, _ = _thread_part(e, param_vars)
+    used = poly_vars(T)
+    inputs, pinned, params = {}, {}, {}
+    for v in used:
+        if v in digit_vars:
+            h = _hull(records, v)
+            if h is None:
+                h = R.r.get(v)
+            if h is None or h[0] < 0:
+                return None, f"{v} has no natural range"
+            if h[0] == h[1]:
+                pinned[v] = h[0]
+            else:
+                inputs[v] = h
+        elif v in param_vars:
+            params[v] = R.r[v]
+        else:
+            return None, f"element {e} depends on {v}"
+    for v in digit_vars:                     # a variable the element ignores: one value, or refused
+        if v not in used:
+            h = _hull(records, v)
+            if h is not None and h[0] != h[1]:
+                return False, f"the element does not depend on {v}: several threads store one element"
+    L = _Layout(inputs, params, pinned, R)
+    bits = L.poly_bits(T)
+    if bits is None:
+        return None, f"element {e} is not a layout of whole bits"
+    rows = [m for m, _ in bits if m]
+    if _rank_rows(rows, L.n) is None:
+        return False, (f"element {e}: its {len(rows)} bits do not determine the {L.n} bits of "
+                       f"{', '.join(sorted(inputs))} (two threads store one element)")
+    return True, f"a GF(2) bit layout of rank {L.n} ({len(bits)} element bits)"
+
+
+def invert(e: Poly, f: Poly, block_vars, R):
+    """The writer's block variables sigma with e(sigma) = f, for an element e that is a bit
+    layout of them (an xor swizzle): each writer bit the xor of the element bits of f that
+    the layout's left inverse names. A proposal only, as vc._invert's: vc checks the writer
+    at every reader (`_reads_from`). Raises Unknown where e is not such a layout."""
+    inputs, params = {}, {}
+    for v in poly_vars(e):
+        lo, hi = R.of(ints.var(v))
+        if v in block_vars:
+            if lo < 0:
+                raise Unknown(f"{v} may be negative")
+            inputs[v] = (lo, hi)
+        else:
+            params[v] = (lo, hi)
+    # the block's own index and loop trips are the reader's own: kept, as an offset
+    T, P = _thread_part(e, tuple(params))      # parameter bits inside T: offsets (_Layout)
+    L = _Layout(inputs, params, {}, R)
+    bits = L.poly_bits(T)
+    if bits is None:
+        raise Unknown(f"shared element {e} is not a bit layout of the block's threads")
+    idx = [i for i, (m, _) in enumerate(bits) if m]
+    solve = _rank_rows([bits[i][0] for i in idx], L.n)
+    if solve is None:
+        raise Unknown(f"shared element {e} does not number the block's threads one to one")
+    F = f - P
+    if R.of(F)[0] < 0:
+        raise Unknown(f"a load of {f} below the stores' offset {P}")
+    # the bits of what the reader loads: as a layout of the reader's own variables where it
+    # is one (then a writer bit is the xor of reader bits, read plainly), else each bit
+    # (F // 2^i) % 2 of the number
+    reader = {v: R.of(ints.var(v)) for v in poly_vars(F) if v in block_vars}
+    Lf = _Layout({v: h for v, h in reader.items() if h[0] >= 0 and h[0] != h[1]},
+                 {v: R.of(ints.var(v)) for v in poly_vars(F) if v not in block_vars},
+                 {v: h[0] for v, h in reader.items() if h[0] == h[1] and h[0] >= 0}, R)
+    fbits = Lf.poly_bits(F) if all(h[0] >= 0 for h in reader.values()) else None
+
+    def reader_bit(i):
+        if fbits is not None:
+            if i >= len(fbits):
+                return 0, const(0)
+            return fbits[i]
+        return 0, ints.mod(ints.div(F, 1 << i, R), 2, R)
+
+    names = {Lf.base[v] + j: (v, j) for v in Lf.base for j in range(Lf.width[v])}
+    got = {}
+    for v in inputs:
+        wbits = []                       # each writer bit: (mask of reader bits, offset)
+        for j in range(L.width[v]):
+            comb, mask, off = solve[L.base[v] + j], 0, const(0)
+            for r, i in enumerate(idx):
+                if comb >> r & 1:
+                    m, o = reader_bit(i)
+                    mask ^= m
+                    off = off + o + bits[i][1]
+            wbits.append((mask, off))
+        if all(m and not m & (m - 1) and ints.parity(o, R) == const(0) for m, o in wbits):
+            # each writer bit is one reader bit: runs of consecutive bits of one variable,
+            # 2^p ((u // 2^a) % 2^n) (a transpose is (tx // 8) + 8 (tx % 8))
+            x, j = const(0), 0
+            while j < len(wbits):
+                u, a = names[wbits[j][0].bit_length() - 1]
+                n = 1
+                while j + n < len(wbits) and names[wbits[j + n][0].bit_length() - 1] == (u, a + n):
+                    n += 1
+                field = ints.mod(ints.div(ints.var(u), 1 << a, R), 1 << n, R)
+                x, j = x + field * const(1 << j), j + n
+            got[v] = x
+            continue
+        x = const(0)
+        for j, (mask, off) in enumerate(wbits):
+            acc = off
+            for b in range(mask.bit_length()):
+                if mask >> b & 1:
+                    u, jj = names[b]
+                    acc = acc + ints.mod(ints.div(ints.var(u), 1 << jj, R), 2, R)
+            x = x + ints.parity(acc, R) * const(1 << j)
+        got[v] = ints.bits_join(x, L.width[v], R)
+    return got

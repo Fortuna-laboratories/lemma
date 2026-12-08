@@ -96,6 +96,7 @@ class NoProposal(Exception):
     """No invariant was found: the caller keeps the verifier's own refusal."""
 
 
+MAX_ARRIVALS = 16                  # paths into one loop head (disjoint thread sets) proposed for at most
 REFUSALS: dict[str, str] = {}     # kernel name -> why nothing was proposed (diagnostics only)
 
 
@@ -192,6 +193,17 @@ class _Launch:
         self.tshape = tuple(n for _, n in tvars)
         self.block_vars = tuple(v for v in self.tv if v.startswith("t"))
         self.outputs = tuple(names[p] for p, _ in kernel.params if names[p] in set(spec.outputs))
+        # one CTA: an output stored before a barrier is read back after it, at its spec
+        # definition (`vc._ReadBack`, which `vc.verify` checks: every store a claim, every
+        # store before every load, no loop with a barrier). Several CTAs: no barrier orders
+        # their global accesses, and a read back is refused (`symbolic._Mem.load`).
+        self.one_cta = all(n == 1 for n in grid)
+        self.readback = {}
+        if self.one_cta:
+            for buf in self.outputs:
+                d = spec.get(buf)
+                if buf not in self.readback and not isinstance(d.body, core.Scan):
+                    self.readback[buf] = vc._definition_at(d, shapes[buf])
         self.scalar_params = {p: (v, ty) for p, ty in kernel.params for v in [names[p]]
                               if isinstance(v, int) and not isinstance(v, bool)}
         self.with_loops({})
@@ -228,6 +240,9 @@ class _Launch:
                           for ph in range(self.phase, self.phase + nbar + 1)}
         if shared_inv is not None:
             m.shared_inv = shared_inv
+        m.global_raw = self.one_cta
+        if self.readback:
+            m.shared_inv = vc._ReadBack(m.shared_inv, self.readback)
         if derive:
             m.derive = set()          # loads no invariant covers yet: opaque values
         return m
@@ -1281,8 +1296,11 @@ def _invariant(L, head, post, pre, cuts, mvar, jvar, ctx, carried, carried_f, ch
     if L.inner_mode:
         pass                          # a loop inside another: its stores are the outer loop's
     elif any(sp.startswith("shared@") for p in trips for sp, *_ in p.stores) and _flat(L.kernel, head, post):
-        # no barrier in the loop: what its trips store across (trip, thread) is what it leaves
-        if L.boxes(ctx) is not None:
+        # no barrier in the loop: what its trips store across (trip, thread) is what it leaves.
+        # Reached under a guard on the grid variables only, whole CTAs run it (vc.verify
+        # holds what it leaves only on the paths under that guard)
+        bs = L.boxes(ctx)
+        if bs is not None and not vc._block_uniform(bs, L.tvars):
             raise NoProposal(f"loop at {head}: shared memory in a loop only some threads reach")
         if not through:
             raise NoProposal(f"loop at {head}: stores shared memory and leaves mid-trip")
@@ -1434,6 +1452,7 @@ def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
     heads = set(loops_cfg)
     proposed, done = [], set()
     pending = []
+    reached = {}                       # loop head -> the thread boxes of each arrival so far
 
     def reach(paths, ctx=(), phase=0, held=None):
         """The loops these paths reach, with the conditions under which they do: those no
@@ -1443,8 +1462,17 @@ def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
             conds = tuple(ctx) + tuple(p.conds)
             if L.boxes(conds) == [] or p.end == "ret":
                 continue
-            if p.end in done or any(q[0] == p.end for q in pending):
-                raise NoProposal(f"loop at {p.end} is reached twice")
+            # reached again (by threads apart from the first: vc.verify runs the loop for
+            # each): the same invariant, the way on from it explored again. Threads in common
+            # with an earlier arrival (a cycle through the head the CFG walk did not cut)
+            # would be explored without end: no proposal.
+            mine = vc._box_dicts(L.boxes(conds), L.tvars)
+            for other in reached.setdefault(p.end, []):
+                if any(threads.overlap(x, y) for x in mine for y in other):
+                    raise NoProposal(f"loop at {p.end} is reached twice by one thread")
+            if len(reached[p.end]) >= MAX_ARRIVALS:
+                raise NoProposal(f"loop at {p.end} is reached by more than {MAX_ARRIVALS} paths")
+            reached[p.end].append(mine)
             bars = sum(1 for st in p.stores if st[0] == "bar")
             pending.append((p.end, p.regs, conds, phase + bars, dict(held or {})))
 
@@ -1457,27 +1485,36 @@ def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
 
     reach(_explore(L, kernel.entry, {}, heads))
     epoch = 0
+    by_head = {}                       # head -> (its proposal, the trips read at its first arrival)
     while pending:
         head, pre, ctx, phase, held = pending.pop(0)
         done.add(head)
-        mvar = f"m{len(proposed)}" if len(loops_cfg) > 1 else "m"
         flat = _flat(kernel, head, _post(kernel, loops_cfg[head]))
-        L.phase, L.held = (phase, held) if flat else (0, {})
-        L.nested = {h2: (_post(kernel, loops_cfg[h2]), None) for h2 in inner_of[head]}
-        L.ctx, L.inner_found, L.inner_vars = ctx, [], ()
-        try:
-            lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
-            inner_found = list(L.inner_found)
-        finally:
-            L.phase, L.held = 0, {}
-            L.nested, L.inner_found, L.inner_vars = {}, [], ()
-        if inner_of[head] and len(inner_found) != len(inner_of[head]):
-            raise NoProposal(f"loop at {head}: no invariant for the loops inside it")
+        if head in by_head:
+            # a later arrival: the invariant proposed at the first (vc.verify checks it here)
+            lp, trips = by_head[head]
+            if lp.stored or lp.shared or lp.post is None:
+                raise NoProposal(f"loop at {head} is reached twice, and leaves shared memory or leaves mid-trip")
+        else:
+            mvar = f"m{len(proposed)}" if len(loops_cfg) > 1 else "m"
+            L.phase, L.held = (phase, held) if flat else (0, {})
+            L.nested = {h2: (_post(kernel, loops_cfg[h2]), None) for h2 in inner_of[head]}
+            L.ctx, L.inner_found, L.inner_vars = ctx, [], ()
+            try:
+                lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
+                inner_found = list(L.inner_found)
+            finally:
+                L.phase, L.held = 0, {}
+                L.nested, L.inner_found, L.inner_vars = {}, [], ()
+            if inner_of[head] and len(inner_found) != len(inner_of[head]):
+                raise NoProposal(f"loop at {head}: no invariant for the loops inside it")
+            L.with_loops({**L.loop_ranges, mvar: (0, lp.trips - 1)})
+            _readable(lp, L.R)
+            proposed.append(lp)
+            proposed.extend(inner_found)
+            by_head[head] = (lp, trips)
+        mvar = lp.var
         flat = flat and not lp.shared
-        L.with_loops({**L.loop_ranges, mvar: (0, lp.trips - 1)})
-        _readable(lp, L.R)
-        proposed.append(lp)
-        proposed.extend(inner_found)
         if flat:
             phase_out, held_out = phase, dict(held)
             for buf, f in vc.phase_contents({0: lp.stored}, {v for v in L.tv if v.startswith("b")}).get(0, {}).items():

@@ -17,6 +17,7 @@ The finite-launch stem route additionally checks the observed word results in Be
 """
 from __future__ import annotations
 
+from collections import Counter
 import math
 import os
 import sys
@@ -248,6 +249,15 @@ def _canonical_or_same(x, R):
         return ints.to_iexpr(ints.from_iexpr(x, R))
     except (Unknown, KeyError):
         return x
+
+
+def _rejoined_or_same(x, R):
+    """An index expression in normal form under R with its digits rejoined (`_rejoin`:
+    64 * (v // 64) + v % 64 is v), or `_canonical_or_same` when that refuses."""
+    try:
+        return ints.to_iexpr(_rejoin(ints.from_iexpr(x, R), R))
+    except (Unknown, KeyError):
+        return _canonical_or_same(x, R)
 
 
 def _with_ireads(e, R, shapes):
@@ -715,6 +725,8 @@ def _invert(e: Poly, f: Poly, block_vars, R):
     e = offset + sum of c_k * digit_k, a digit being a block thread variable v or one of
     v // c, v % c. Each digit is (f - offset) // c_k, modulo the next coefficient over
     c_k. A heuristic: vc checks every reader, box by box (`_reads_from`)."""
+    if threads.xor_shaped(e):
+        return threads.invert(e, f, block_vars, R)
     off, digits = const(0), []
     for mono, c in e.terms:
         term = Poly.of({mono: c})
@@ -852,6 +864,38 @@ class _Temps:
             return None                 # an index with a negative coefficient: inline instead
         return core.Read(name, idx)
 
+    def stored(self, buf, head, body, size, boxes):
+        """What a barrier-free loop leaves in `buf` (`Loop.stored`: an expression over ELEM
+        and the grid variables) as a named definition `T[ELEM, b...]` over every element of
+        the array and the CTAs that run the loop (`boxes`, the hull from CTA 0 on each axis;
+        None: every CTA), read at the element a load reads: the function `phase_contents`
+        gives, `Read(T, (x, b...))`. Each claim that reads it is checked well-formed by the
+        gate over its own box (a load's element is in bounds at every thread that runs it,
+        checked per path), and fails closed if not. None when T is not well-formed over its
+        whole box (a read out of bounds at an element no thread loads): inlined instead."""
+        key = ("stored", buf, head)
+        names = [v for v, _ in self.thread_vars]
+        grid = [(v, n if boxes is None else max(threads.as_ranges(b, names)[v][1] for b in boxes) + 1)
+                for v, n in self.thread_vars if v.startswith("b")]
+        if key not in self.sites:
+            import itertools
+            name = "".join(c if c.isalnum() else "_" for c in f"st_{buf}_{head}")
+            while name in self.defs or any(i.name == name for i in self.inputs):
+                name += "_"
+            d = Def(name, (ELEM,) + tuple(v for v, _ in grid), (size,) + tuple(n for _, n in grid),
+                    _with_ireads(_fresh(body, itertools.count()), self.R, self.shapes))
+            try:
+                prove._wellformed(Program(self.inputs, [*self.defs.values(), d], [name]), "candidate")
+                self.defs[name] = d
+                self.sites[key] = name
+            except prove.Unsupported:
+                self.sites[key] = None
+        name = self.sites[key]
+        if name is None:
+            return None
+
+        return lambda x: core.Read(name, (x,) + tuple(IVar(v) for v, _ in grid))
+
     def _define(self, buf, phase, k, site):
         names = [v for v, _ in self.thread_vars]
         if not names or not site.boxes:
@@ -956,6 +1000,100 @@ def _faithful(e):
     return go(e)
 
 
+MAX_PERMUTE = 1 << 16          # the largest sum `_unpermute` enumerates
+
+
+def _unpermute(e):
+    """`e` with each `sum[k:n](body)` whose every use of k is one index expression s(k),
+    s naming no other variable, and s a one-to-one map of 0..n-1 onto itself (decided by
+    evaluating it at every k, n at most MAX_PERMUTE), written `sum[k:n](body at s(k) = k)`.
+    Exact over the reals: the same n terms, in another order. A loop that walks a row as
+    `128 * (k % 8) + k // 8` (its 8 lanes' strides, trip by trip) sums the spec's row."""
+    import fold_sums
+
+    def ev(x, k, j):
+        if isinstance(x, IConst):
+            return x.value
+        if isinstance(x, IVar) and x.name == k:
+            return j
+        if isinstance(x, IBin):
+            a, b = ev(x.a, k, j), ev(x.b, k, j)
+            if x.op == "+":
+                return a + b
+            if x.op == "*":
+                return a * b
+            if x.op == "//" and b > 0:
+                return a // b
+            if x.op == "%" and b > 0:
+                return a % b
+        raise KeyError(x)
+
+    def go(x):
+        if isinstance(x, core.Reduction):
+            body, init = go(x.body), go(x.init)
+            k, n = x.var, x.size
+            if (isinstance(x, core.Sum) and isinstance(n, int) and 1 < n <= MAX_PERMUTE
+                    and k not in fold_sums._names(body, inner_only=True)):
+                found = set()
+                core.map_index(body, lambda ix: found.add(ix) or ix
+                               if k in _index_vars(core.Read("_", (ix,))) else ix)
+                if len(found) == 1:
+                    sk = found.pop()
+                    if sk != IVar(k) and _index_vars(core.Read("_", (sk,))) == {k}:
+                        try:
+                            vals = [ev(sk, k, j) for j in range(n)]
+                        except KeyError:
+                            vals = None
+                        if vals is not None and sorted(vals) == list(range(n)):
+                            body = core.map_index(body, lambda ix: IVar(k) if ix == sk else ix)
+            return type(x)(k, n, body, init)
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(go(x.a), go(x.b))
+        if isinstance(x, core.Neg):
+            return core.Neg(go(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, go(x.a))
+        if isinstance(x, core.Select):
+            return core.Select(x.i, x.j, go(x.a), go(x.b))
+        return x
+    return go(e)
+
+
+def _relu_of_step(e):
+    """`e` with each `step(u) * v` (either order), u and v the same real once additions of
+    0.0 are dropped, written relu(v), and each `0.0 + x` written x. Exact over the reals:
+    step(y) = [y > 0] (`core._elementary`), so step(y) * y is y where y > 0 and 0 elsewhere,
+    which is max(y, 0). `selp` reads `y > 0 ? y : 0` as `0 + step(y) * (y - 0)`
+    (`symbolic.choose`); a spec writes relu(y)."""
+    zero = core.Const(0.0)
+
+    def drop0(x):
+        while isinstance(x, core.Add) and (x.a == zero or x.b == zero):
+            x = x.b if x.a == zero else x.a
+        return x
+
+    def go(x):
+        if isinstance(x, core.Mul):
+            a, b = go(x.a), go(x.b)
+            for s, v in ((a, b), (b, a)):
+                if isinstance(s, core.Fn) and s.name == "step" and drop0(s.a) == drop0(v):
+                    return core.Fn("relu", drop0(v))
+            return core.Mul(a, b)
+        if isinstance(x, core.Add):
+            a, b = go(x.a), go(x.b)
+            return b if a == zero else a if b == zero else core.Add(a, b)
+        if isinstance(x, core.Neg):
+            return core.Neg(go(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, go(x.a))
+        if isinstance(x, core.Select):
+            return core.Select(x.i, x.j, go(x.a), go(x.b))
+        if isinstance(x, core.Reduction):
+            return type(x)(x.var, x.size, go(x.body), go(x.init))
+        return x
+    return go(e)
+
+
 def _unzero(x):
     """An index `x + 0` as `x` (equal over the naturals)."""
     return x.a if isinstance(x, IBin) and x.op == "+" and x.b == IConst(0) else x
@@ -983,9 +1121,11 @@ def _reroll(e, fresh):
     if any(n.startswith("_a") for n in fold_sums._names(e)):
         return e
 
-    def roll(exprs):
+    def roll(exprs, sums=False):
         """(var, body, n): the terms as one reduction's instances, as they are or else with
-        their index constants gathered (`_lin`, which may write `v + 0`); None if neither."""
+        their index constants gathered (`_lin`, which may write `v + 0`); None if neither.
+        `sums`: the terms of a sum, which may also be several interleaved families (never
+        a maximum's: max(x0, y0, x1, y1) is not a maximum over k of x_k + y_k)."""
         if len(exprs) < 2:
             return None, None, 0
         for norm in (lambda t: t, _lin):
@@ -995,15 +1135,65 @@ def _reroll(e, fresh):
             if body is not None and fold_sums.check(terms, var, len(terms), body):
                 # each index x + 0 that `_lin` wrote is x: the same value, the gate's shape
                 return var, core.map_index(body, _unzero), len(terms)
+            var, body, n = interleaved(terms) if sums else (None, None, 0)
+            if var is not None:
+                return var, core.map_index(body, _unzero), n
         return None, None, 0
+
+    def interleaved(terms):
+        """Several families of n terms each (a trip adds `a_k + b_k`: `rank += higher +
+        (1 - higher - lower) * before[e, f]`, two leaves a trip), as `Sum(k, n, a + b)`:
+        the terms grouped by skeleton, each group fitted over one fresh variable. Admitted
+        only if the leaves of the n instances of the joint body, closed, are exactly the
+        terms, as multisets (`fold_sums.check` on each family, and on all of them at once)."""
+        groups = {}
+        for t in terms:
+            groups.setdefault(fold_sums._skeleton(t)[0], []).append(t)
+        sizes = {len(g) for g in groups.values()}
+        if len(groups) < 2 or len(groups) > 8 or len(sizes) != 1 or min(sizes) < 2:
+            return None, None, 0
+        n, var, bodies = sizes.pop(), fresh(), []
+        for g in groups.values():
+            b = fold_sums.fit(g, var)
+            if b is None or not fold_sums.check(g, var, n, b):
+                return None, None, 0
+            bodies.append(b)
+        body = bodies[0]
+        for b in bodies[1:]:
+            body = core.Add(body, b)
+        inst = [leaf for i in range(n) for leaf in fold_sums.leaves(fold_sums.close(core.subst(body, {var: IConst(i)})))]
+        if var in fold_sums._names(body, inner_only=True) or Counter(inst) != Counter(terms):
+            return None, None, 0
+        return var, body, n
 
     def go(x):
         if isinstance(x, core.Add):
             parts = fold_sums.leaves(x)
             done = {id(t): go(t) for t in parts}
-            var, body, n = roll([done[id(t)] for t in parts if t != core.Const(0.0)])
+            var, body, n = roll([done[id(t)] for t in parts if t != core.Const(0.0)], sums=True)
             if var is not None:
                 return core.Sum(var, n, body, core.Const(0.0))
+            # not one family: each family of leaves (one skeleton, two or more of them) that
+            # rolls is one sum, the other leaves kept (`s + T[16 m + 0] + ... + T[16 m + 15]`,
+            # a step's invariant and the trip's 16 named reads, is s + sum[k:16](T[16 m + k]))
+            kids = [done[id(t)] for t in parts if t != core.Const(0.0)]
+            fams = {}
+            for t in kids:
+                fams.setdefault(fold_sums._skeleton(fold_sums.close(_lin(_alpha(t))))[0], []).append(t)
+            if 1 < len(fams) and any(len(f) > 1 for f in fams.values()):
+                out, hit = [], False
+                for f in fams.values():
+                    var, body, n = roll(f, sums=True) if len(f) > 1 else (None, None, 0)
+                    if var is None:
+                        out.extend(f)
+                    else:
+                        out.append(core.Sum(var, n, body, core.Const(0.0)))
+                        hit = True
+                if hit:
+                    e = out[0]
+                    for t in out[1:]:
+                        e = core.Add(e, t)
+                    return e
 
             def rebuild(y):
                 return core.Add(rebuild(y.a), rebuild(y.b)) if isinstance(y, core.Add) else done[id(y)]
@@ -1065,15 +1255,41 @@ def _merge_sums(e, temps, vars_, shape_):
         if not (isinstance(inner, core.Sum) and isinstance(inner.size, int) and inner.init == core.Const(0.0)):
             return None
         k, idx = x.var, x.body.idx
-        at = [i for i, ix in enumerate(idx) if ix == IVar(k)]
-        if len(at) != 1 or any(k in _index_vars(core.Read("_", (ix,))) for i, ix in enumerate(idx) if i != at[0]):
+        # the one index that reads k: k itself, or (a reader's own offset) base + k
+        at = [i for i, ix in enumerate(idx) if k in _index_vars(core.Read("_", (ix,)))]
+        if len(at) != 1:
             return None
         a, b = x.size, inner.size
-        if a > d.shape[at[0]]:                              # the read of T in bounds, as the gate checks it
-            return None
+        if idx[at[0]] == IVar(k):
+            if a > d.shape[at[0]]:                          # the read of T in bounds, as the gate checks it
+                return None
+        else:
+            # T read at base + k (base free of k, k's coefficient 1: a reader's own offset), in
+            # T's box at every point of the claim and of the sum (the merged sum reads T's
+            # body there, which is T there only inside its box)
+            Rk = Ranges({**rng, **bound, k: (0, a - 1)})
+            try:
+                pk = ints.from_iexpr(idx[at[0]], Rk)
+                lo, hi = Rk.of(pk)
+                rest = _index_vars(core.Read("_", (ints.to_iexpr(pk - var(k)),)))
+            except (Unknown, KeyError):
+                return None
+            if k in rest:
+                return None
+            if not 0 <= lo <= hi < d.shape[at[0]]:
+                return None
+            for i, ix in enumerate(idx):
+                if i == at[0]:
+                    continue
+                try:
+                    lo, hi = Ranges({**rng, **bound}).of(ints.from_iexpr(ix, Ranges({**rng, **bound})))
+                except (Unknown, KeyError):
+                    return None
+                if not 0 <= lo <= hi < d.shape[i]:
+                    return None
         body = _fresh(inner, counter)                       # binders apart from what goes in
         j, g = body.var, body.body
-        g = core.subst(g, {v: (IVar(k) if i == at[0] else ix) for i, (v, ix) in enumerate(zip(d.vars, idx))})
+        g = core.subst(g, {v: ix for v, ix in zip(d.vars, idx)})
         r = fresh()
         Rin = Ranges({**rng, **bound, k: (0, a - 1), j: (0, b - 1)})
         Rout = Ranges({**rng, **bound, r: (0, a * b - 1)})
@@ -1279,14 +1495,51 @@ class _definition_at:
 READBACK = "read back"
 
 
-def _check_barriers(taken, rep):
+def _check_barriers(taken, rep, thread_vars=None):
     """Every thread passes the same barrier instructions in the same order, so a phase
-    number names the same span of the launch for all of them."""
-    seqs = {tuple(st[1] for st in path.stores if st[0] == "bar") for path, _ in taken}
-    ok = len(seqs) <= 1
-    rep.int_checks.append(("every thread reaches the same barriers", len(seqs), ok))
-    if not ok:
+    number names the same span of the launch for all of them.
+
+    With `thread_vars`: of every CTA, its own threads. A barrier orders the threads of one
+    CTA only, and shared memory is a CTA's own, so two paths whose threads lie in disjoint
+    sets of CTAs (`if (blockIdx.x < 512)`: every thread of a CTA agrees) need not pass
+    the same barriers. Two paths with a CTA in common must."""
+    seqs = [(tuple(st[1] for st in path.stores if st[0] == "bar"), boxes) for path, boxes in taken]
+    if thread_vars is None or len({s for s, _ in seqs}) <= 1:
+        bad = len({s for s, _ in seqs}) > 1
+    else:
+        ctas = [_cta_boxes(b, thread_vars) for _, b in seqs]
+        bad = any(seqs[i][0] != seqs[j][0] and _ctas_meet(ctas[i], ctas[j])
+                  for i in range(len(seqs)) for j in range(i))
+    rep.int_checks.append(("every thread reaches the same barriers (of its CTA)", len({s for s, _ in seqs}), not bad))
+    if bad:
         raise Unknown("the threads reach different barriers (a barrier under a thread-dependent branch)")
+
+
+def _cta_boxes(boxes, thread_vars):
+    """The CTAs a path's threads are in: each box over the grid variables only (None: all)."""
+    if boxes is None:
+        return None
+    names = [v for v, _ in thread_vars]
+    return [{v: r for v, r in threads.as_ranges(b, names).items() if v.startswith("b")} for b in boxes]
+
+
+def _ctas_meet(a, b):
+    """Whether two sets of CTA boxes share a CTA (None: every CTA)."""
+    if a is None or b is None:
+        return bool(a is None or a) and bool(b is None or b)
+    return any(all(max(x[v][0], y[v][0]) <= min(x[v][1], y[v][1]) for v in x) for x in a for y in b)
+
+
+def _block_uniform(boxes, thread_vars):
+    """Whether the threads of `boxes` are whole CTAs: every box spans each thread axis of
+    the block (tx, ty, tz) in full, so it constrains the grid variables only. Every thread
+    of a CTA then agrees on taking the path (a guard on `blockIdx` alone): a barrier, or
+    shared memory a loop leaves, on it is met by the whole CTA or by none of it."""
+    if not boxes:
+        return False
+    names = [v for v, _ in thread_vars]
+    full = {v: (0, n - 1) for v, n in thread_vars if v.startswith("t")}
+    return all(all(threads.as_ranges(b, names)[v] == r for v, r in full.items()) for b in boxes)
 
 
 def _check_derived(taken, derived, thread_vars, shapes, R, rep):
@@ -1953,7 +2206,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     R = Ranges(ranges)
     dom = literal.LitTerms(R)
     temps = _Temps(spec.inputs, thread_vars, R, shapes) if shared_temps else None
-    nested = []                        # derived contents stored from derived contents (a retry names them)
+    nested = []                        # per derived contents: stored from derived contents? (a retry names them)
     for p, (value, w) in scalars.items():
         params[p] = dom.iconst(value, w)          # with its certificate tree
     heads = {lp.head: lp for lp in loops}
@@ -2099,8 +2352,29 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # the thread variables and the trip variables of the loops it is inside, for the scratch
     # checks (`_check_scratch_reads`, `_collect_scratch`) once every path is known.
     scratch_taken = []
+
+    def explore_plain(start, regs, ctx=(), phase=0, held=None):
+        """The paths from `start` (with loops: contents only from invariants and what loops
+        leave). A load no phase's contents cover reads an opaque value while exploring, and
+        is refused only on a path some thread takes (`live`, under `ctx`): the threads that
+        skipped a guarded loop explore the branch after it that reads what the loop left
+        (`if (b < 2)` again, or the `else` of the guard), which none of them takes."""
+        pend = set()
+
+        def pmem():
+            m = mem(phase, held)
+            m.derive = pend
+            return m
+        paths = symbolic.explore(kernel, start, regs, cuts, pmem)
+        if pend:
+            for p, _ in live(paths, ctx):
+                if "unresolved " in repr((p.regs, p.stores, p.conds, p.bounds)):
+                    ph, buf = min(pend)
+                    raise Unknown(f"a load of {buf} in phase {ph}, for which no invariant says what it holds")
+        return paths
+
     if loops:
-        entry_paths = symbolic.explore(kernel, kernel.entry, {}, cuts, mem)
+        entry_paths = explore_plain(kernel.entry, {})
         staged.extend(_phased(p, quiet) for p in entry_paths)
     else:
         # Without loops the shared arrays need no invariant: each phase's contents are
@@ -2152,7 +2426,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         shared load before `start` (so its phases are numbered from 0 and the paths from it
         make every store a phase reads), no loop with phase invariants, and every path from
         it ends at `ret` (no later loop). Otherwise the plain exploration, as before."""
-        plain = lambda: symbolic.explore(kernel, start, regs, cuts, lambda: mem(phase, held))
+        plain = lambda: explore_plain(start, regs, ctx, phase, held)
         if any(staged) or any(lp.shared or lp.stored for lp in loops) or phase or held:
             return plain()
         derived = {}
@@ -2183,7 +2457,9 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             derived_paths.update((id(p), p) for p in paths)
         return paths
 
-    arrivals, order = {}, []        # loop head -> (the one live path into it, its conditions, boxes)
+    # loop head -> its arrivals (the live path into it, its conditions, boxes, phase, held),
+    # each run below on its own; order: (head, arrival) in the order reached
+    arrivals, order = {}, []
 
     def log_phases(paths):
         """Each path's shared loads and stores, in the launch's one phase numbering."""
@@ -2195,20 +2471,26 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         taken = live(paths, ctx)
         log_phases(p for p, _ in taken)
         if any(b is not None for _, b in taken):
-            # threads part ways here: every one passes the same barriers (none after a loop
-            # only some of them run, checked there)
-            _check_barriers(taken, rep)
+            # threads part ways here: every one passes the same barriers as the threads of
+            # its CTA (none after a loop only some threads of a CTA run, checked there)
+            _check_barriers(taken, rep, thread_vars)
         for path, boxes in taken:
             record(path, boxes)
             if loops:
                 scratch_taken.append((path, _box_dicts(boxes, thread_vars)))
             if path.end == "ret":
                 continue
-            if path.end in arrivals:
-                raise Unknown(f"the loop at {path.end} is reached by more than one path (not in this driver)")
+            # A loop reached by several paths: each a disjoint set of threads (the paths of
+            # one exploration part ways at a branch; each later exploration goes on under
+            # the conditions that reached it), run on its own below. Checked disjoint here.
+            for other in arrivals.get(path.end, ()):
+                a, b = _box_dicts(boxes, thread_vars), _box_dicts(other[2], thread_vars)
+                if any(threads.overlap(x, y) for x in a for y in b):
+                    raise Unknown(f"the loop at {path.end} is reached by two paths that share a thread")
             bars = sum(1 for st in path.stores if st[0] == "bar")
-            arrivals[path.end] = (path, tuple(ctx) + tuple(path.conds), boxes, phase + bars, dict(held or {}))
-            order.append(path.end)
+            arrivals.setdefault(path.end, []).append(
+                (path, tuple(ctx) + tuple(path.conds), boxes, phase + bars, dict(held or {})))
+            order.append((path.end, len(arrivals[path.end]) - 1))
 
     arrive(entry_paths)
 
@@ -2236,9 +2518,15 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     lp_loads = {}
     done = 0
     while done < len(order):
-        lp = heads[order[done]]
+        head, k_arr = order[done]
+        lp = heads[head]
         done += 1
-        path_in, ctx, boxes, phase_in, held = arrivals[lp.head]
+        path_in, ctx, boxes, phase_in, held = arrivals[head][k_arr]
+        # the claims of a loop's second (third, ...) arrival: named apart
+        sfx = f"_a{k_arr}" if k_arr else ""
+        if len(arrivals[head]) > 1 and (lp.stored or lp.shared):
+            raise Unknown(f"the loop at {lp.head} is reached by more than one path, and leaves shared memory or "
+                          "has phase invariants (not in this driver)")
         pre = path_in.regs
         stop = {lp.post} if lp.post else set()
         # A loop with no barrier (and no phase invariants) runs in the phase it is reached
@@ -2254,9 +2542,11 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                               "phase invariants (its stores are not all in one phase)")
             if not lp.post:
                 raise Unknown(f"the loop at {lp.head} says what it leaves in shared memory, but leaves mid-trip")
-            if boxes is not None:
-                raise Unknown(f"the loop at {lp.head} is reached by only some threads, and says what it leaves in "
-                              "shared memory (not in this driver)")
+            if boxes is not None and not _block_uniform(boxes, thread_vars):
+                # every thread of a CTA that runs it runs it: what it leaves is the CTA's,
+                # held only on the paths under the guard (the others never read it)
+                raise Unknown(f"the loop at {lp.head} is reached by only some threads of a CTA, and says what it "
+                              "leaves in shared memory (not in this driver)")
             for buf in lp.stored:
                 if buf not in kernel.shared:
                     raise Unknown(f"the loop at {lp.head} says what it leaves in {buf}, which is not a shared array")
@@ -2265,35 +2555,48 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                                   f"and {lp.head})")
                 stored_at[phase_in, buf] = lp.head
         # The threads that run the loop: every thread, or (a guard before it) a union of
-        # boxes from thread 0 on each axis, each a box of its own below. Only some threads
-        # run it: then no CTA barrier may follow (the others would never meet it) and no
-        # shared memory is read through a phase invariant.
+        # boxes, each a box of its own below. Only some threads of a CTA run it: then no CTA
+        # barrier may follow (the others would never meet it) and no shared memory is read
+        # through a phase invariant. Whole CTAs run it (a guard on the grid variables only,
+        # `_block_uniform`): every thread of each such CTA meets the barriers after it, and
+        # the others, in other CTAs, are no party to them (`_check_barriers` per CTA).
         if boxes is None:
             parts = [(tv, tshape, None, {})]
         else:
             if lp.shared:
                 raise Unknown(f"the loop at {lp.head} is reached by only some threads, and has shared-memory "
                               "phase invariants (not in this driver)")
+            uniform = _block_uniform(boxes, thread_vars)
             after_head = reachable(lp.head)
             bars = sorted(b for b in after_head if any(i.op[0] == "bar" for i in kernel.blocks[b].instrs))
-            if bars:
+            if bars and not uniform:
                 raise Unknown(f"a CTA barrier ({bars[0]}) in or after the loop at {lp.head}, which only some "
                               "threads reach (a barrier under a thread-dependent branch)")
             parts = []
             for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
-                if any(x.const() is None for x in sub.values()):
-                    raise Unknown(f"the threads that reach the loop at {lp.head} form a box that does not start at "
-                                  f"thread 0 ({sub}; not in this driver)")
-                ranges_ = {v: (0, n - 1) for v, n in zip(vars_, shape_)}
-                ranges_.update({v: (x.const(), x.const()) for v, x in sub.items()})
+                # each variable over its box in the launch's own numbering: v + lo over lo..hi
+                ranges_ = {}
+                for v, n in zip(vars_, shape_):
+                    lo = (sub[v] - var(v)).const() if v in sub else 0
+                    if lo is None:
+                        raise Unknown(f"the threads that reach the loop at {lp.head}: a box {sub} not of the "
+                                      "form v + lo")
+                    ranges_[v] = (lo, lo + n - 1)
+                for v, x in sub.items():
+                    if v not in ranges_:
+                        if x.const() is None:
+                            raise Unknown(f"the threads that reach the loop at {lp.head}: a box {sub} not of the "
+                                          "form v + lo")
+                        ranges_[v] = (x.const(), x.const())
                 parts.append((vars_, shape_, sub, ranges_))
-            rep.int_checks.append((f"{lp.head}: reached by the threads {[p[3] for p in parts]}, no barrier after it",
-                                   ctx, True))
+            rep.int_checks.append((f"{lp.head}: reached by the threads {[p[3] for p in parts]}, "
+                                   + ("whole CTAs (barriers after it met by each)" if uniform else
+                                      "no barrier after it"), ctx, True))
 
         def claim(name, lead_vars, lead_shape, got, want, lead_ranges=None):
             """got = want at every iteration of `lead_vars` and every thread that runs the loop."""
             for i, (vars_, shape_, sub, _) in enumerate(parts):
-                nm = name if len(parts) == 1 else f"{name}_box{i}"
+                nm = (name if len(parts) == 1 else f"{name}_box{i}") + sfx
                 if sub is None:
                     plain.add(nm)
                     rep.float_vcs.append((nm, lead_vars + vars_, lead_shape + shape_, got, want))
@@ -2594,7 +2897,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         if flat:                        # in the launch's phases: checked with every other path
             log_phases(p for p, _ in body)
         else:
-            lp_loads[lp.head] = {(ph, buf) for p, _ in body for ph, buf, kind in p.log if kind == "ld"}
+            lp_loads.setdefault(lp.head, set()).update(
+                (ph, buf) for p, _ in body for ph, buf, kind in p.log if kind == "ld")
         phases = {}
         for p, _ in body:
             nb = sum(1 for st in p.stores if st[0] == "bar")
@@ -2633,7 +2937,14 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             if flat:
                 phase_out, held_out = phase_in, dict(held)
                 for buf in lp.stored:
-                    held_out[buf] = (stored_fns[lp.head][buf], phase_in)
+                    fn = stored_fns[lp.head][buf]
+                    if temps is None:
+                        nested.append(False)       # inlined at every read: a retry may name it
+                    else:
+                        named = temps.stored(buf, lp.head, lp.stored[buf], int(np.prod(shapes[buf])), boxes)
+                        if named is not None:
+                            fn = named
+                    held_out[buf] = (fn, phase_in)
             else:
                 epoch[0] += 1 << 20
                 phase_out, held_out = epoch[0], {}
@@ -2737,7 +3048,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         if box:
             # a box of the threads on a guarded path: the spec's own index arithmetic,
             # (v + 16) % 16 or v // 8, in the box's normal form too, as the PTX side is
-            want = core.map_index(want, lambda x, Rb=m.R: _canonical_or_same(x, Rb))
+            want = core.map_index(want, lambda x, Rb=m.R: _rejoined_or_same(x, Rb))
         if as_run:
             plain.add(f"store_{len(rep.stores)}")
         rep.float_vcs.append((f"store_{len(rep.stores)}", vars_, shape_, val.e, want))
@@ -2788,8 +3099,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                                        "fold_sums.check", True))
             n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:
-            if any(nested) and temps is None:
-                # derived contents inlined at every read: name them instead, and start over
+            if nested and temps is None:
+                # derived contents inlined at every read: name them instead, and start over.
+                # Nested or not: one array of 32-term values read 32 times is 1,024 terms
+                # inlined (`choose`'s ranks, read by every chosen expert), 32 reads named.
                 return verify(kernel, spec, grid=grid, block=block, names=names, loops=loops, timeout=timeout,
                               types=types, scratch_in=scratch_in, scratch_out=scratch_out, shared_temps=True)
             raise Unknown(f"{name}: a claim of {n} terms is beyond the flat gate's budget of {MAX_CLAIM_TERMS} "
@@ -2875,6 +3188,30 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     continue
                 r = attempt(merged, want, ts, ("a sum of partial sums, each a named intermediate, is one sum over "
                                                "their terms (k, j) -> b k + j", "vc._merge_sums"))
+                res = r or res
+                if res and res[0].ok and res[0].claim:
+                    break
+        if not (res and res[0].ok and res[0].claim):
+            # Still not: `y > 0 ? y : 0` read through selp as `0 + step(y) * y`, against the
+            # spec's relu(y) (`_relu_of_step`), as computed and rerolled.
+            for g, ts in ((got, rep.temps), rerolled()):
+                g2, ts2 = _relu_of_step(g), [Def(d.name, d.vars, d.shape, _relu_of_step(d.body)) for d in ts]
+                if g2 == g and all(a.body == b.body for a, b in zip(ts, ts2)):
+                    continue
+                r = attempt(g2, want, ts2, ("step(y) * y is relu(y): y where y > 0, else 0 (step(y) = [y > 0])",
+                                            "vc._relu_of_step"))
+                res = r or res
+                if res and res[0].ok and res[0].claim:
+                    break
+        if not (res and res[0].ok and res[0].claim):
+            # Still not: a sum walked in another order (`sum[k:n](f(s(k)))`, s one to one
+            # on 0..n-1) against the spec's sum[k:n](f(k)) (`_unpermute`).
+            for g, ts in ((got, rep.temps), rerolled()):
+                g2 = _unpermute(g)
+                if g2 == g:
+                    continue
+                r = attempt(g2, _unpermute(want), ts, ("a sum over a one-to-one map of its index onto 0..n-1 is the "
+                                                       "same sum (the map evaluated at every index)", "vc._unpermute"))
                 res = r or res
                 if res and res[0].ok and res[0].claim:
                     break

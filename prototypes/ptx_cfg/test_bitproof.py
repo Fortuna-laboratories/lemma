@@ -143,3 +143,65 @@ try:
 except bp.NoProof as exc:
     assert "Bend rejected" in str(exc), exc
 print("  refused by Bend: i - (i / 896) * 895 claimed as i % 896 (it is i // 896 + i % 896)")
+
+# xor.b32 (shared-memory swizzles): the expansion at several widths k of the smaller
+# operand, k = 0 (an xor with zero: f_xorbits0 is a ^ b = a, b < 1),
+# a ^ a (its bits cancel), and the operands in either order (f_xor_comm). Not written to
+# Generated.bend.
+XOR_DEPS = bp.libraries("NatLt", "NatLe")
+for name, t, bnd in (("xor_k4", ("xor", ("and", tx, 15), ("shr", tx, 4), 4, 0), {"tx": 256}),
+                     ("xor_k1", ("xor", ("shr", tx, 1), ("and", tx, 1), 1, 1), {"tx": 64}),
+                     ("xor_k0", ("xor", tx, C(0), 0, 1), {"tx": 16}),
+                     ("xor_self", ("xor", ("and", tx, 7), ("and", tx, 7), 3, 1), {"tx": 64})):
+    text, arith, w = bp.law(name, t, bnd)
+    for env in lanes(t, bnd):
+        assert bp.evaluate(t, env) == bp.evaluate(arith, env), (name, env)
+    bp.check_bend(bp.BIT_IMPORTS + text, XOR_DEPS, 60)
+    print(name, ":", bp.render_arith(arith)[:120], "| facts:", [n for n, _ in w.facts])
+# the widest expansion (k = 12: 2^11 and 2^12 above CALC, as literals below SMALL)
+wide = ("xor", ("and", tx, 4095), ("shr", tx, 12), 12, 1)
+text, arith, w = bp.law("xor_k12", wide, {"tx": 1 << 13})
+for env in itertools.islice(lanes(wide, {"tx": 1 << 13}), 0, None, 37):
+    assert bp.evaluate(wide, env) == bp.evaluate(arith, env), env
+bp.check_bend(bp.BIT_IMPORTS + text, XOR_DEPS, 120)
+assert "f_xorbits12" in text
+print("xor_k12 : proved (12 bits)")
+
+
+def hand_law(name, facts, bounds, claim, proof):
+    """A law written by hand over bp.SCHEMAS' statements: each xor schema applied once."""
+    w = bp.Writer(bounds)
+    lines = [f"law {name}:", "  for ~io: Nat -> Nat -> Nat -> Nat"]
+    lines += [f"  for ~{f}: {bp.SCHEMAS[f](w)}" for f in facts]
+    params = ["io", *facts]
+    for v, n in bounds.items():
+        lines += [f"  for +{v}: Nat", f"  for +h_{v}: {{Nat.is_lt({v}, {n}n) == True{{}} : Bool}}"]
+        params += [v, f"h_{v}"]
+    return "\n".join(lines) + f"\n  {claim}\n\ndef {name}({', '.join(params)}):\n  {proof}\n"
+
+
+xb = {"c": 8, "r": 8, "a": 4}
+for name, facts, claim, proof in (
+        # a swizzled column stays in its row: (col ^ row) < 8
+        ("use_xor_lt", ["f_xor_lt"], "{Nat.is_lt(io(15n, c, r), 8n) == True{} : Bool}", "f_xor_lt(c, r, 3n, h_c, h_r)"),
+        # the byte-level swizzle: (4 col) ^ (4 row) = 4 (col ^ row)
+        ("use_xor_shl", ["f_xor_shl"], "{io(15n, Nat.mul(c, 4n), Nat.mul(r, 4n)) == Nat.mul(io(15n, c, r), 4n) : Nat}",
+         "f_xor_shl(c, r, 2n)"),
+        # an xor on the linearized element: (8 a + col) ^ row = 8 a + (col ^ row)
+        ("use_xor_add", ["f_xor_add"], "{io(15n, Nat.add(Nat.mul(a, 8n), c), r) == Nat.add(Nat.mul(a, 8n), io(15n, c, r)) : Nat}",
+         "f_xor_add(a, c, r, 3n, h_c, h_r)"),
+        ("use_xor_zero_self", ["f_xor_zero", "f_xor_self", "f_xor_inv"],
+         "{io(15n, io(15n, c, r), r) == io(15n, c, io(15n, a, a)) : Nat}",
+         "Equal.trans(Nat, io(15n, io(15n, c, r), r), c, io(15n, c, io(15n, a, a)), f_xor_inv(c, r), "
+         "Equal.sym(Nat, io(15n, c, io(15n, a, a)), c, Equal.trans(Nat, io(15n, c, io(15n, a, a)), io(15n, c, 0n), c, "
+         "Equal.cong(Nat, Nat, v => io(15n, c, v), io(15n, a, a), 0n, f_xor_self(a)), f_xor_zero(c))))")):
+    bp.check_bend(bp.BIT_IMPORTS + hand_law(name, facts, xb, claim, proof), XOR_DEPS, 60)
+    print(name, ": proved")
+try:                                    # the same with the row past the column's width
+    bp.check_bend(bp.BIT_IMPORTS + hand_law("use_xor_add_past", ["f_xor_add"], {"c": 8, "r": 16, "a": 4},
+                  "{io(15n, Nat.add(Nat.mul(a, 8n), c), r) == Nat.add(Nat.mul(a, 8n), io(15n, c, r)) : Nat}",
+                  "f_xor_add(a, c, r, 3n, h_c, h_r)"), XOR_DEPS, 60)
+    raise AssertionError("Bend accepted f_xor_add with a key below 16, not 8")
+except bp.NoProof as exc:
+    assert "Bend rejected" in str(exc), exc
+print("  refused by Bend: f_xor_add for a key that may reach 8 (bleeds into the row)")

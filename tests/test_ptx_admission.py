@@ -90,8 +90,14 @@ WRONG = {
 
 
 @pytest.fixture(autouse=True)
-def _ptx_mode(monkeypatch):
+def _ptx_mode(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("LEMMA_PTX_VERIFY", "1")
+    # the HMAC key of recorded verdicts, private to the test session (not ~/.cache)
+    monkeypatch.setenv(ptx_admit.KEY_ENV, str(tmp_path_factory.getbasetemp() / "ptx_cache.key"))
+    # the verifier's sources, as they stood when the test began: an edit to them while it
+    # runs (another checkout's work) is not what a test of the record is about
+    pinned = ptx_admit.verifier_sha256()
+    monkeypatch.setattr(ptx_admit, "verifier_sha256", lambda: pinned)
     monkeypatch.delenv("LEMMA_STRICT", raising=False)
     monkeypatch.delenv("LEMMA_PTX_NVRTC_OPTIONS", raising=False)
     monkeypatch.setattr(ptx_admit, "_PROVED", {})
@@ -181,6 +187,7 @@ def test_a_refusal_removes_an_earlier_record(tmp_path, no_reader):
     assert (tmp_path / "candidate.ptx").exists()
     assert not _prove(SCALE_SPEC, WRONG["wrong constant"][0], tmp_path)[0].ok
     assert not (tmp_path / "candidate.ptx").exists() and not (tmp_path / "ptx_manifest.json").exists()
+    assert not (tmp_path / "CLAIM.bend").exists()
 
 
 def test_an_exception_in_the_verifier_is_a_refusal(monkeypatch, no_reader):
@@ -652,3 +659,316 @@ def test_the_prover_patch_is_scoped_to_the_ptx_gate(monkeypatch, no_reader):
     assert ptx_admit.verify_cuda(MATVEC_SPEC, MATVEC).ok
     assert seen == [sys.modules["prover_patch"].peel_all]
     assert autoprove._Prover.peel is stock is sys.modules["prover_patch"]._peel
+
+
+# -- verdicts recorded by an earlier process (`ptx_admit.save` / `ptx_admit._load`) ----------
+
+@pytest.fixture
+def bend_runs(monkeypatch):
+    """How many times the launches were proved (Bend run), not taken from a record."""
+    _, _, vc, *_ = ptx_admit._prototype()
+    calls = []
+    real = vc.verify_launches
+    monkeypatch.setattr(vc, "verify_launches", lambda *a, **kw: calls.append(1) or real(*a, **kw))
+    return calls
+
+
+def _new_process(monkeypatch):
+    """What a new process knows: nothing proved in memory."""
+    monkeypatch.setattr(ptx_admit, "_PROVED", {})
+
+
+def _manifest(d):
+    return json.loads((Path(d) / "ptx_manifest.json").read_text())
+
+
+def _write_manifest(d, m, sign=False, secret=None):
+    if sign:
+        m["hmac"] = ptx_admit._sign(m, secret or ptx_admit._secret())
+    (Path(d) / "ptx_manifest.json").write_text(json.dumps(m))
+
+
+def test_a_recorded_verdict_replaces_only_bends_run(monkeypatch, tmp_path, bend_runs, no_reader):
+    first, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert first.ok and len(bend_runs) == 1
+    manifest = _manifest(tmp_path)
+    assert manifest["format"] == ptx_admit.CACHE_FORMAT and set(manifest) == ptx_admit.MANIFEST_FIELDS
+    assert manifest["bend_sha256"] == ptx_admit.bend_sha256() != ""
+    assert manifest["verifier_sha256"] == ptx_admit.verifier_sha256() and manifest["prover_overlay"] is None
+    assert manifest["claims_sha256"] and manifest["claim_sha256"] == ptx_admit.sha256(first.claim)
+    assert isinstance(manifest["hmac"], str) and len(manifest["hmac"]) == 64
+
+    _new_process(monkeypatch)
+    compiled = []
+    rp = ptx_admit._prototype()[0]
+    compile_ptx = rp.compile_ptx
+    monkeypatch.setattr(rp, "compile_ptx", lambda *a: compiled.append(1) or compile_ptx(*a))
+    second, lines = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert second.ok and len(bend_runs) == 1, second.detail
+    assert compiled == [1]                       # NVRTC ran: the PTX taken is the PTX emitted now
+    pv = second.ptx
+    assert pv.cached and pv.cached_from == "disk" and "Bend not re-run" in lines[0]
+    assert pv.ptx == first.ptx.ptx and pv.claims == first.ptx.claims and pv.claim == first.claim
+    assert pv.int_checks == [tuple(c) for c in first.ptx.int_checks]
+    assert pv.plan == first.ptx.plan and pv.symbols == first.ptx.symbols
+    # admitted in this process now: the GPU may load it
+    assert ptx_admit.gpu_arguments(pv)["ptx_sha256"] == pv.ptx_sha256
+    # and the next call is a hit in memory
+    third, lines = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert third.ok and third.ptx.cached_from == "process" and len(bend_runs) == 1
+
+
+def test_a_new_process_takes_the_record_and_refuses_a_tampered_one(tmp_path, no_reader):
+    """Two real processes: the record proves nothing by itself, Bend is replaced only where
+    the record checks; tampered, the child must prove again (here it cannot: refused)."""
+    import pickle
+    import subprocess
+    import sys
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok
+    spec_file = tmp_path.parent / f"{tmp_path.name}.spec.pkl"
+    spec_file.write_bytes(pickle.dumps(SCALE_SPEC))
+    root = Path(__file__).resolve().parents[1]
+    script = f"""
+import pickle, sys
+sys.path.insert(0, {str(root)!r})
+from lemma import ptx_admit, verify
+ptx_admit.verifier_sha256 = lambda: {ptx_admit.verifier_sha256()!r}   # as the parent pinned it
+vc = ptx_admit._prototype()[2]
+def bend(*a, **k):
+    raise AssertionError("Bend ran in the child")
+vc.verify_launches = bend
+spec = pickle.loads(open({str(spec_file)!r}, "rb").read())
+lines = []
+v = verify.prove_text(spec, {str(tmp_path)!r}, {SCALE!r}, lines)
+print("OK" if v.ok else "REFUSED", v.ptx.cached_from or "-", v.detail.replace(chr(10), " "))
+if v.ok:
+    print(ptx_admit.gpu_arguments(v.ptx)["ptx_sha256"])
+"""
+    def child():
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=600,
+                             env={**os.environ, "PYTHONPATH": str(root)})
+        assert out.returncode == 0, out.stderr
+        return out.stdout.split("\n")
+    first = child()
+    assert first[0].startswith("OK disk"), first
+    assert first[1] == hashlib.sha256((tmp_path / "candidate.ptx").read_text().encode()).hexdigest()
+    (tmp_path / "CLAIM.bend").write_text((tmp_path / "CLAIM.bend").read_text() + "\n")
+    second = child()
+    assert second[0].startswith("REFUSED - ") and "Bend ran in the child" in second[0], second
+
+
+def _append_ptx(d):
+    (d / "candidate.ptx").write_text((d / "candidate.ptx").read_text() + "// edited\n")
+
+
+def _forge_ptx(d):
+    """candidate.ptx changed and the manifest's digest of it updated, unsigned."""
+    _append_ptx(d)
+    m = _manifest(d)
+    m["ptx_sha256"] = hashlib.sha256((d / "candidate.ptx").read_text().encode()).hexdigest()
+    _write_manifest(d, m)
+
+
+def _edit(change, sign=True):
+    def go(d):
+        m = _manifest(d)
+        change(m)
+        _write_manifest(d, m, sign=sign)
+    return go
+
+
+def _other_key(d):
+    m = _manifest(d)
+    _write_manifest(d, m, sign=True, secret=os.urandom(32))
+
+
+def _claim_texts(m):
+    m["claim_texts"] = [[t + " " for t in launch] for launch in m["claim_texts"]]
+
+
+TAMPER = {
+    "candidate.ptx edited": _append_ptx,
+    "candidate.ptx removed": lambda d: (d / "candidate.ptx").unlink(),
+    "candidate.ptx and its digest forged": _forge_ptx,
+    "CLAIM.bend edited": lambda d: (d / "CLAIM.bend").write_text("def forged = 1\n"),
+    "CLAIM.bend removed": lambda d: (d / "CLAIM.bend").unlink(),
+    "manifest not JSON": lambda d: (d / "ptx_manifest.json").write_text("{"),
+    "manifest not an object": lambda d: (d / "ptx_manifest.json").write_text("[]"),
+    "manifest field edited, unsigned": _edit(lambda m: m.update(claims=m["claims"] + 1), sign=False),
+    "hmac zeroed": _edit(lambda m: m.update(hmac="0" * 64), sign=False),
+    "hmac removed": _edit(lambda m: m.update(hmac=None), sign=False),
+    "signed with another key": _other_key,
+    "extra field": _edit(lambda m: m.update(note="trust me")),
+    "missing field": _edit(lambda m: m.pop("bend_sha256")),
+    "ptx digest": _edit(lambda m: m.update(ptx_sha256="0" * 64)),
+    "spec digest": _edit(lambda m: m.update(spec_sha256="0" * 64)),
+    "candidate digest": _edit(lambda m: m.update(candidate_sha256="0" * 64)),
+    "bend digest": _edit(lambda m: m.update(bend_sha256="0" * 64)),
+    "verifier digest": _edit(lambda m: m.update(verifier_sha256="0" * 64)),
+    "prover overlay": _edit(lambda m: m.update(prover_overlay="elsewhere")),
+    "nvrtc options": _edit(lambda m: m.update(nvrtc_options=m["nvrtc_options"] + ["-DX=1"])),
+    "arch": _edit(lambda m: m.update(arch="compute_00")),
+    "lemma_strict": _edit(lambda m: m.update(lemma_strict="0")),
+    "format": _edit(lambda m: m.update(format="lemma-ptx-cache/0")),
+    "symbols": _edit(lambda m: m.update(symbols={"scale": "_Z5otherv"})),
+    "launch grid": _edit(lambda m: m["launches"][0].update(grid=2)),
+    "buffers": _edit(lambda m: m.update(buffers={"y": 1})),
+    "claims count": _edit(lambda m: m.update(claims=m["claims"] + 1)),
+    "claim texts without their digest": _edit(_claim_texts),
+    "no claims": _edit(lambda m: m.update(claim_texts=[[]], claims=0,
+                                          claims_sha256=ptx_admit._json_sha256([[]]))),
+    "a failed integer check": _edit(lambda m: m["int_check_list"][0].__setitem__(2, False)),
+    "an integer check dropped": _edit(lambda m: m.update(int_check_list=m["int_check_list"][1:])),
+}
+
+
+@pytest.mark.parametrize("name", list(TAMPER))
+def test_a_tampered_record_is_proved_again(name, monkeypatch, tmp_path, bend_runs, no_reader):
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok and len(bend_runs) == 1
+    TAMPER[name](tmp_path)
+    _new_process(monkeypatch)
+    v, lines = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert v.ok and len(bend_runs) == 2 and not v.ptx.cached and "Bend not re-run" not in lines[0]
+    # proved again, the entry holds a good record once more
+    _new_process(monkeypatch)
+    again, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert again.ok and again.ptx.cached_from == "disk" and len(bend_runs) == 2
+
+
+def test_a_record_never_admits_a_wrong_candidate(monkeypatch, tmp_path, bend_runs, no_reader):
+    """A good record of one candidate, moved beside another, even re-signed with the key:
+    the other candidate is proved (and refused), never taken from it."""
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok
+    wrong = WRONG["wrong constant"][0]
+    m = _manifest(tmp_path)
+    m["candidate_sha256"] = ptx_admit.sha256(wrong)
+    _write_manifest(tmp_path, m, sign=True)
+    _new_process(monkeypatch)
+    v, _ = _prove(SCALE_SPEC, wrong, tmp_path)
+    assert not v.ok and len(bend_runs) == 2
+    assert not (tmp_path / "ptx_manifest.json").exists() and not (tmp_path / "candidate.ptx").exists()
+
+
+def _same_scale_spec():
+    """SCALE_SPEC written the other way round: the same reals, another spec text."""
+    x = core.Read("x", (i,))
+    return core.Program([core.Input("x", (200,))], [core.Def("y", ("i",), (200,), core.Add(
+        x, core.Mul(x, core.Const(0.5))))], ["y"])
+
+
+INVALIDATE = {
+    "nvrtc options": lambda mp: mp.setenv("LEMMA_PTX_NVRTC_OPTIONS", "-DLEMMA_UNUSED=1"),
+    "arch": lambda mp: mp.setenv("LEMMA_PTX_ARCH", "compute_80"),
+    "bend binary": lambda mp: mp.setattr(ptx_admit, "bend_sha256", lambda: "f" * 64),
+    "verifier sources": lambda mp: mp.setattr(ptx_admit, "verifier_sha256", lambda: "f" * 64),
+    "prover overlay": lambda mp: mp.setattr(ptx_admit, "overlay_sha256", lambda: "overlay"),
+}
+
+
+@pytest.mark.parametrize("name", [*INVALIDATE, "spec"])
+def test_a_record_of_another_key_is_not_taken(name, monkeypatch, tmp_path, bend_runs, no_reader):
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok and len(bend_runs) == 1
+    before = _manifest(tmp_path)
+    _new_process(monkeypatch)
+    spec = SCALE_SPEC
+    if name == "spec":
+        spec = _same_scale_spec()
+        assert spec.text() != SCALE_SPEC.text()
+    else:
+        INVALIDATE[name](monkeypatch)
+    v, _ = _prove(spec, SCALE, tmp_path)
+    assert v.ok and not v.ptx.cached and len(bend_runs) == 2
+    after = _manifest(tmp_path)
+    changed = {k for k in ptx_admit.MANIFEST_FIELDS if before[k] != after[k]} - {"hmac"}
+    assert changed, "the new record must be under the new key"
+
+
+def test_no_cache_key_means_no_reuse(monkeypatch, tmp_path, bend_runs, no_reader):
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok
+    secret = ptx_admit._secret
+    monkeypatch.setattr(ptx_admit, "_secret", lambda: None)
+    _new_process(monkeypatch)
+    v, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert v.ok and not v.ptx.cached and len(bend_runs) == 2
+    assert _manifest(tmp_path)["hmac"] is None
+    # the key is back, but an unsigned record is still no record
+    monkeypatch.setattr(ptx_admit, "_secret", secret)
+    _new_process(monkeypatch)
+    v, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert v.ok and not v.ptx.cached and len(bend_runs) == 3
+
+
+def test_the_cache_key_file_is_private(monkeypatch, tmp_path):
+    key = tmp_path / "keys" / "ptx_cache.key"
+    monkeypatch.setenv(ptx_admit.KEY_ENV, str(key))
+    secret = ptx_admit._secret()
+    assert secret is not None and len(secret) == 32 and ptx_admit._secret() == secret
+    assert (key.stat().st_mode & 0o777) == 0o600
+    key.write_bytes(b"short")
+    assert ptx_admit._secret() is None
+
+
+def test_default_mode_reads_no_record(monkeypatch, tmp_path):
+    """A PTX record in the cache entry changes nothing without LEMMA_PTX_VERIFY=1: the CUDA
+    reader proves the text as before, and the record is neither read nor removed."""
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok
+    record = {n: (tmp_path / n).read_text() for n in ("candidate.ptx", "ptx_manifest.json")}
+    monkeypatch.setenv("LEMMA_PTX_VERIFY", "0")
+    for name in ("_load", "verify_cuda", "save", "forget"):
+        monkeypatch.setattr(ptx_admit, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked")))
+    v, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+    assert v.ok and v.ptx is None, v.detail
+    assert record == {n: (tmp_path / n).read_text() for n in record}
+
+
+def test_the_ptx_instructions_are_opt_in(monkeypatch):
+    """The LLM is told how the PTX gate reads constants only under LEMMA_PTX_VERIFY=1; the
+    default instructions are unchanged."""
+    from lemma import clang, llm
+    monkeypatch.setenv("LEMMA_PTX_VERIFY", "1")
+    ptx = llm._instructions()
+    assert ptx.endswith(llm.PTX) and "total / 896.0f" in ptx
+    for value in ("0", None):
+        if value is None:
+            monkeypatch.delenv("LEMMA_PTX_VERIFY")
+        else:
+            monkeypatch.setenv("LEMMA_PTX_VERIFY", value)
+        default = llm._instructions()
+        assert llm.PTX not in default
+        assert default == llm._reader_instructions(clang_reader=clang.available())
+
+
+def test_a_key_that_changed_during_the_proof_signs_no_record(monkeypatch, tmp_path, bend_runs, no_reader):
+    """The record carries the key the verdict was proved under. If the verifier's sources
+    changed between the proof and its record, the record is left unsigned: no later
+    process takes it, under either key."""
+    stamps = iter(["a" * 64] + ["b" * 64] * 100)
+    monkeypatch.setattr(ptx_admit, "verifier_sha256", lambda: next(stamps))
+    assert _prove(SCALE_SPEC, SCALE, tmp_path)[0].ok and len(bend_runs) == 1
+    m = _manifest(tmp_path)
+    assert m["verifier_sha256"] == "a" * 64 and m["hmac"] is None
+    for stamp in ("a" * 64, "b" * 64):
+        monkeypatch.setattr(ptx_admit, "verifier_sha256", lambda stamp=stamp: stamp)
+        _new_process(monkeypatch)
+        v, _ = _prove(SCALE_SPEC, SCALE, tmp_path)
+        assert v.ok and not v.ptx.cached
+    assert len(bend_runs) == 3
+
+
+def test_the_verifier_digest_follows_its_sources(tmp_path):
+    root = tmp_path / "pkg"
+    (root / "bend").mkdir(parents=True)
+    (root / "a.py").write_text("x = 1\n")
+    (root / "bend" / "L.bend").write_text("def f = 1\n")
+    (root / "test_a.py").write_text("ignored\n")
+    roots = [(root, ("*.py", "bend/*.bend"))]
+    first = ptx_admit._sources_sha256(roots)
+    (root / "test_a.py").write_text("still ignored\n")
+    assert ptx_admit._sources_sha256(roots) == first
+    for path, text in ((root / "a.py", "x = 2\n"), (root / "bend" / "L.bend", "def f = 2\n")):
+        old = path.read_text()
+        path.write_text(text)
+        assert ptx_admit._sources_sha256(roots) != first
+        path.write_text(old)
+    (root / "b.py").write_text("")
+    assert ptx_admit._sources_sha256(roots) != first

@@ -557,3 +557,73 @@ def _unrolled(kind, unroll, k):
                          ids=["gated-1x", "lif-1x", "gated-16x", "gated-16x-store-5"])
 def test_a_recurrence_unrolled_k_steps_derives(kind, unroll, k):
     assert derives(*_unrolled(kind, unroll, k))
+
+
+# -- a row joined from its digits with the coefficient first (decode's `project`) ---------
+# The spec's t24 is t23 split into (head, lane) digits of 64; read back at one row v0, the
+# claim's index is v0 % 64 + 64 * (v0 // 64): the quotient times its divisor, written with
+# the divisor first. It is v0 (`qr_64`, after `Lem.mul_comm_nat` and `Lem.add_comm`).
+
+def _rows(index, n=128):
+    """ret[i, j] = w[index(i), j] + bias[index(i)], as `project` stores one output row."""
+    w, bias = Input("w", (n, 4)), Input("bias", (n,))
+    jv = IVar("j")
+    body = Add(Read("w", (index, jv)), Read("bias", (index,)))
+    return Program([w, bias], [Def("ret", ("i", "j"), (n, 4), body)], ["ret"])
+
+
+def _qr(rem, coef, quot):
+    return IBin("+", IBin("%", i, IConst(rem)), IBin("*", IConst(coef), IBin("//", i, IConst(quot))))
+
+
+@pytest.mark.parametrize("index", [
+    _qr(64, 64, 64),                                                              # r + b (y // b)
+    IBin("+", IBin("*", IConst(64), IBin("//", i, IConst(64))), IBin("%", i, IConst(64))),   # b (y // b) + r
+], ids=["remainder-first", "quotient-first"])
+def test_a_row_joined_with_its_divisor_first_derives(index):
+    assert derives(_rows(index), _rows(i))
+    assert derives(_rows(i), _rows(index))
+
+
+@pytest.mark.parametrize("index", [
+    _qr(64, 32, 64),           # the wrong coefficient: i % 64 + 32 (i // 64)
+    _qr(32, 64, 64),           # the wrong remainder
+    _qr(64, 64, 32),           # the wrong quotient
+], ids=["coefficient", "remainder", "quotient"])
+def test_a_row_joined_from_other_digits_is_refused(index):
+    assert not derives(_rows(index), _rows(i))
+
+
+# -- a row joined from three digits, coefficients first, after an offset (attend_decode) --
+# attend_decode's `project` reads its query weights at row
+# 64 * (v0 // 64 % 2) + v0 % 64 + 128 * (v0 // 128) + 512: the three digits of v0 by 64 and
+# 2 (`join_three`: `qr_64`, `qr_2`, `qq_64_2`), each written with its coefficient first, and
+# an offset after them. It is v0 + 512, the offset kept after the number it is added to.
+
+def _three(index, n=16, rows=48):
+    w = Input("w", (rows, 4))
+    return Program([w], [Def("ret", ("i", "j"), (n, 4), Read("w", (index, IVar("j"))))], ["ret"])
+
+
+def _digits3(a=4, b=2, ka=4, kab=8, ab=8, offset=16, rem=4):
+    t1 = IBin("*", IConst(ka), IBin("%", IBin("//", i, IConst(a)), IConst(b)))
+    t0 = IBin("%", i, IConst(rem))
+    t2 = IBin("*", IConst(kab), IBin("//", i, IConst(ab)))
+    out = IBin("+", IBin("+", t1, t0), t2)
+    return IBin("+", out, IConst(offset)) if offset else out
+
+
+@pytest.mark.parametrize("offset", [0, 16], ids=["no-offset", "offset"])
+def test_three_digits_with_their_coefficients_first_derive(offset):
+    plain = IBin("+", i, IConst(offset)) if offset else i
+    assert derives(_three(_digits3(offset=offset)), _three(plain))
+
+
+@pytest.mark.parametrize("kw", [dict(ka=2), dict(kab=4), dict(rem=2), dict(b=4)],
+                         ids=["middle-coefficient", "top-coefficient", "remainder", "digit-overlaps-quotient"])
+def test_three_wrong_digits_are_refused(kw):
+    assert not derives(_three(_digits3(offset=16, **kw)), _three(IBin("+", i, IConst(16))))
+
+
+def test_three_digits_at_another_offset_are_refused():
+    assert not derives(_three(_digits3(offset=16)), _three(IBin("+", i, IConst(8))))

@@ -451,13 +451,17 @@ def prove_text(spec, d, src, lines) -> Verdict:
 def _prove_ptx(spec, d, src, lines) -> Verdict:
     """The gate under LEMMA_PTX_VERIFY=1: NVRTC compiles `src` once and Bend derives a claim
     for every store of the PTX it emits (`ptx_admit`). Admitted, the cache entry `d` records
-    candidate.ptx, ptx_manifest.json and CLAIM.bend; refused, it records none of them."""
+    candidate.ptx, CLAIM.bend and ptx_manifest.json; refused, it records none of them. A
+    record an earlier process left in `d` replaces Bend's run only where it is this very
+    verdict (`ptx_admit._load`: every key field, digest and its HMAC); NVRTC and the PTX
+    reader always run."""
     from . import ptx_admit
     v = Verdict()
-    pv = ptx_admit.verify_cuda(spec, src)
+    pv = ptx_admit.verify_cuda(spec, src, cache_dir=d)
     v.ptx = pv
     where = f" (sha256 {pv.ptx_sha256[:16]}, {pv.arch})" if pv.ptx_sha256 else ""
-    lines.append(f"ptx: {pv.stage}{where}: {pv.reason}" + (" [cached in this process]" if pv.cached else ""))
+    cached = {"process": " [cached in this process]", "disk": " [recorded verdict checked, Bend not re-run]"}
+    lines.append(f"ptx: {pv.stage}{where}: {pv.reason}" + (cached.get(pv.cached_from, "") if pv.cached else ""))
     if not pv.ok:
         if d:
             ptx_admit.forget(d)
@@ -471,9 +475,12 @@ def _prove_ptx(spec, d, src, lines) -> Verdict:
     v.cand, v.plan, v.launches = spec, pv.plan, len(pv.plan.launches)
     if d:
         try:
-            ptx_admit.save(d, pv, spec.text(), src)
-            _write(os.path.join(d, "CLAIM.bend"), pv.claim)
+            ptx_admit.save(d, pv, spec.text(), src)        # candidate.ptx, CLAIM.bend, then the manifest
         except OSError as e:
+            try:
+                ptx_admit.forget(d)
+            except OSError:
+                pass
             lines.append(f"  could not record the proved PTX: {e}")
     v.ok, v.stage, v.detail, v.claim = True, "proved", pv.reason, pv.claim
     return v

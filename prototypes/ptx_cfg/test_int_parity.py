@@ -642,4 +642,99 @@ assert "2454267027" in str(regs["%r12"].p), regs["%r12"].p
 assert len(bp.check_symbolic(dom, 120)) == 3
 assert any(bp.evaluate(regs["%r12"].t, {"bx": v}) != 32 * (v // 4) for v in range(14))
 print("  refused a quotient: ((m bx // 2^32) 16) & -32 at bx < 14 (2 bx // 7 is no division there)")
+
+# -- 18. xor.b32: shared-memory swizzles (fa-5090 / CUTLASS), bit by bit --------------------
+# ints.xor writes a ^ b in floor division and remainder only (no atom of its own: vc's
+# substitution, evaluation and Lemma's index expressions know no other), as
+# 2^k (a // 2^k) + sum_{i<k} 2^i ((a // 2^i + b // 2^i) % 2) for b < 2^k; bitproof proves
+# the same expansion from the instruction (f_xor_comm, f_xorbits<k>, f_xor_inv)
+print("xor.b32 (swizzles):")
+R18 = ints.Ranges({"a": (0, 200), "b": (0, 15), "c": (0, 7)})
+A_, B_, C_ = ints.var("a"), ints.var("b"), ints.var("c")
+xor_forms = [
+    (ints.xor(A_, B_, R18), lambda e: e["a"] ^ e["b"]),
+    (ints.xor(B_, A_, R18), lambda e: e["a"] ^ e["b"]),
+    (ints.xor(ints.xor(A_, C_, R18), C_, R18), lambda e: e["a"]),
+    (ints.xor(A_ * ints.const(16), C_ * ints.const(16), R18), lambda e: (e["a"] * 16) ^ (e["c"] * 16)),
+    (ints.xor(A_ * ints.const(8) + C_, B_, R18), lambda e: (e["a"] * 8 + e["c"]) ^ e["b"]),
+    (ints.xor((A_ * ints.const(64) + B_ * ints.const(4)), ints.mod(A_, 8, R18) * ints.const(16), R18),
+     lambda e: (e["a"] * 64 + e["b"] * 4) ^ ((e["a"] & 7) << 4)),
+    (ints.xor(B_, B_, R18), lambda e: 0),
+    (ints.xor(A_, ints.const(0), R18), lambda e: e["a"]),
+]
+assert ints.xor(A_, B_, R18) == ints.xor(B_, A_, R18)          # commutative as a polynomial
+assert ints.xor(B_, B_, R18) == ints.const(0) and ints.xor(A_, ints.const(0), R18) == A_
+for p_, f_ in xor_forms:
+    for env in ({"a": av, "b": bv, "c": cv} for av in range(0, 201, 3) for bv in range(16) for cv in range(8)):
+        assert value(p_, env) == f_(env), (p_, env)
+        assert value(ints.normal(p_, R18), env) == f_(env), (p_, env)
+# random operands: sums, quotients and remainders of naturals, xored
+for trial in range(300):
+    p_, f_ = gen(3, R3)
+    q_, g_ = gen(2, R3)
+    if R3.of(p_)[0] < 0 or R3.of(q_)[0] < 0 or min(R3.of(p_)[1], R3.of(q_)[1]) >= 1 << ints.XOR_BITS:
+        continue
+    x_ = ints.xor(p_, q_, R3)
+    for av in range(0, 24, 5):
+        for bv in range(10):
+            env = {"a": av, "b": bv}
+            assert value(x_, env) == f_(env) ^ g_(env) == value(ints.normal(x_, R3), env), (p_, q_, env)
+for neg in (lambda: ints.xor(A_ - B_, C_, R18), lambda: ints.xor(A_ * ints.const(1 << 20), B_ * ints.const(1 << 20), R18)):
+    try:
+        neg()
+        raise AssertionError("xor of a value that may be negative or of two wide operands accepted")
+    except ints.Unknown:
+        pass
+print("  ints.xor evaluates as Python's ^ (commutative, a ^ a = 0, a ^ 0 = a, (a ^ c) ^ c = a)")
+
+# the PTX of tile[row * 8 + (col ^ row)] (row = tx >> 3, col = tx & 7), through LitTerms
+swz_ptx = ("shr.u32 %r2, %r1, 3", "and.b32 %r3, %r1, 7", "xor.b32 %r4, %r3, %r2",
+           "and.b32 %r5, %r1, 56", "add.s32 %r6, %r5, %r4", "shl.b32 %r7, %r6, 2")
+R18b = ints.Ranges({"tx": (0, 63)})
+dom = literal.LitTerms(R18b)
+regs = {"%r1": I(ints.var("tx"), 32, ("var", "tx"))}
+for s_ in swz_ptx:
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+laws = bp.check_symbolic(dom, 120)
+xt = regs["%r4"].t
+assert xt == ("xor", ("and", tx, 7), ("shr", tx, 3), 3, 0), xt
+assert any(c.term == xt and "f_xorbits3" in c.source and "f_xor_comm" in c.source for c in laws)
+for v in range(64):
+    assert value(regs["%r7"].p, {"tx": v}) == 4 * ((v & 56) + ((v & 7) ^ (v >> 3))) == bp.evaluate(regs["%r7"].t, {"tx": v})
+text, plain = proved("swz", xt, {"tx": 64})
+# the byte-level swizzle addr ^ ((row & 7) << 4), row = tx >> 6, on a 64-column float tile
+byte = ("xor", ("wrap", ("shl", tx, 2)), ("and", ("wrap", ("shl", ("shr", tx, 6), 4)), 112), 7, 1)
+proved("swz_byte", byte, {"tx": 512})
+# (x ^ k) ^ k is x, by f_xor_inv on the trees as they are (either operand order)
+kk = ("and", tx, 7)
+inv = ("xor", kk, ("xor", ("shr", tx, 3), kk, 3, 1), 3, 0)
+text_inv, _ = proved("swz_inv", inv, {"tx": 64}, ("div", tx, 8))
+assert "f_xor_inv" in text_inv
+dom = literal.LitTerms(R18b)
+regs = {"%r1": I(ints.var("tx"), 32, ("var", "tx"))}
+for s_ in ("shr.u32 %r2, %r1, 3", "and.b32 %r3, %r1, 7", "xor.b32 %r4, %r2, %r3", "xor.b32 %r5, %r3, %r4"):
+    sem.step(ptx.read_instruction(s_), regs, dom, None)
+assert regs["%r5"].p == ints.div(ints.var("tx"), 8, R18b), regs["%r5"].p
+assert any(c.term == regs["%r5"].t and "f_xor_inv" in c.source for c in bp.check_symbolic(dom, 120))
+# near misses: a width too narrow for the key (the hint is proved, never assumed); the
+# expansion claimed with two bits swapped; a premise stated false (Bend would take it: the
+# header regenerated from the premise names is what refuses)
+refused_in_python(("xor", ("and", tx, 7), ("shr", tx, 3), 2, 0), {"tx": 64}, "not shown below 2^2",
+                  "col ^ row with row < 8 expanded at 2 bits")
+claim = "Nat.mul(io(1n, Nat.add(io(0n, io(0n, tx, 8n), 2n), io(0n, io(1n, tx, 8n), 2n)), 2n), 2n)"
+assert claim.endswith(", 2n), 2n)")
+refused_by_bend(tamper(text, "== " + "Nat.add(" * 3 + "io(1n, Nat.add(io(0n, tx, 8n), io(1n, tx, 8n)), 2n), " + claim,
+                       "== " + "Nat.add(" * 3 + "io(1n, Nat.add(io(0n, tx, 8n), io(1n, tx, 8n)), 2n), "
+                       + claim[:-len("2n)")] + "4n)"),
+                "col ^ row with bit 1 claimed at weight 4")
+fact = "  for ~f_xorbits3: @a: Nat -> @b: Nat -> {Nat.is_lt(b, 8n) == True{} : Bool} -> "
+assert text.count(fact) == 1
+# the part of a above the key claimed at weight 16, in the premise, the claim and the proof
+# alike: a consistent text whose premise is false (8 ^ 0 is 8, not 16)
+false_premise = text.replace(", 8n), 8n))", ", 8n), 16n))")
+assert false_premise.count(", 8n), 16n))") >= 3 and false_premise != text
+bp.check_bend(IMPORTS + false_premise, DEPS, 60)          # Bend accepts a false premise...
+assert header_ok("swz", xt, {"tx": 64}, text) and not header_ok("swz", xt, {"tx": 64}, false_premise)
+print("  refused by the header check: f_xorbits3 stated with the high part at 16 (Bend takes a false premise)")
+
 print("ok")

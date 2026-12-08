@@ -409,3 +409,98 @@ def canonical(expr, R: Ranges):
             return core.Scan(walk(e.base, R), walk(e.step, R))
         return core.map_index(e, lambda x: idx(x, R))     # leaves: Const, Read, Rand, Prev
     return walk(expr, R)
+
+
+# Exclusive or --------------------------------------------------------------------------
+#
+# No atom of its own: every consumer of a polynomial (vc's substitution, evaluation and
+# rejoining, Lemma's index expressions) knows only variables, floor division and remainder,
+# and would misread a new kind. a ^ b is written in those, bit by bit, exactly:
+#
+#     a ^ b = 2^k (a // 2^k) + sum_{i<k} 2^i ((a // 2^i + b // 2^i) % 2)     (0 <= b < 2^k)
+#
+# bit i of a ^ b is the parity of bit i of a plus bit i of b, and a // 2^i is congruent to
+# bit i of a modulo 2. b is the operand with the smaller range (k its width), so the part
+# of a above it passes through untouched. bitproof.Writer._xor proves the same expansion
+# from the instruction (f_xorbits<k>, schemas.py), so the polynomial vc uses is the one Bend
+# certifies. The expansion is commutative as a polynomial (the bits' sums are), and a ^ 0,
+# a ^ a and a constant pair fold to the expansion's own value.
+
+XOR_BITS = 12          # the widest operand an expansion is written for (a swizzle key is 3-7 bits;
+                       # schemas.py tests f_xorbits<k> up to k = 12)
+
+
+def xor_shape(a: Poly, b: Poly, R: "Ranges"):
+    """(k, s): the width k of the smaller operand (s = 0: a, 1: b) the expansion takes bit
+    by bit. Both operands must be natural numbers; the smaller below 2^XOR_BITS."""
+    (la, ha), (lb, hb) = R.of(a), R.of(b)
+    if la < 0 or lb < 0:
+        raise Unknown(f"xor of {a} and {b}, which may be negative")
+    s = 0 if (ha, repr(a)) < (hb, repr(b)) else 1
+    k = (ha if s == 0 else hb).bit_length()
+    if k > XOR_BITS:
+        raise Unknown(f"xor of {a} and {b}: both operands wider than {XOR_BITS} bits")
+    return k, s
+
+
+def xor_bit(a: Poly, b: Poly, i: int, R: "Ranges") -> Poly:
+    """Bit i of a ^ b, (a // 2^i + b // 2^i) % 2."""
+    P = 1 << i
+    return mod(div(a, P, R) + div(b, P, R), 2, R)
+
+
+def xor(a: Poly, b: Poly, R: "Ranges") -> Poly:
+    """a ^ b for natural a and b, as the bit expansion above (exact)."""
+    ca, cb = a.const(), b.const()
+    if ca is not None and cb is not None:
+        if ca < 0 or cb < 0:
+            raise Unknown(f"xor of {ca} and {cb}, which may be negative")
+        return const(ca ^ cb)
+    if a == b:
+        xor_shape(a, b, R)               # naturals only
+        return const(0)                  # f_xor_self
+    k, s = xor_shape(a, b, R)
+    big, small = (b, a) if s == 0 else (a, b)
+    out = div(big, 1 << k, R) * const(1 << k)
+    for i in range(k):
+        out = out + xor_bit(big, small, i, R) * const(1 << i)
+    return out
+
+
+def parity(x: Poly, R: "Ranges") -> Poly:
+    """x % 2 for a natural x, simplified: a term k (y % m) with m even is k y modulo 2 and
+    coefficients count modulo 2, so ((a + b) % 2 + b) % 2 is a % 2 (an xor undone). The
+    same number as ints.mod(x, 2); used where a solved digit should read plainly
+    (threads.invert), never in a certified polynomial."""
+    d = dict(x.d())
+    changed = True
+    while changed:
+        changed = False
+        for mono, k in list(d.items()):
+            if k > 0 and len(mono) == 1 and mono[0].kind == "mod" and mono[0].c % 2 == 0:
+                del d[mono]
+                for m, c in mono[0].arg.terms:
+                    d[m] = d.get(m, 0) + k * c
+                changed = True
+                break
+    d = {m: c % 2 for m, c in d.items() if c % 2}
+    return mod(Poly.of(d), 2, R)
+
+
+def bits_join(p: Poly, n: int, R: "Ranges") -> Poly:
+    """p written as sum_{j<n} 2^j ((q // 2^j) % 2) for a natural q < 2^n, read as q; else p."""
+    cands = []
+    for mono, c in p.terms:
+        if c == 1 and len(mono) == 1:
+            a = mono[0]
+            cands.append(a.arg if a.kind == "mod" and a.c == 2 else Poly.of({mono: 1}))
+    for q in cands:
+        lo, hi = R.of(q)
+        if lo < 0 or hi >= 1 << n:
+            continue
+        want = const(0)
+        for j in range(n):
+            want = want + mod(div(q, 1 << j, R), 2, R) * const(1 << j)
+        if want == p:
+            return q
+    return p
