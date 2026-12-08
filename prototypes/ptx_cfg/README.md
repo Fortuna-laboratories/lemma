@@ -22,8 +22,9 @@ modes. [Scorecard and source-reader retirement checklist](PARITY_REPORT.md)
 
 The cutpoint verifier's integer checks are symbolic over boxes of threads: a guarded
 launch with shared memory and a scratch buffer costs the same at 32 threads as at 67
-million. Convolutions with any kernel size, stride and board prove, and the tensor-core
-checker takes the board as a parameter. [Timings, convolution mutants and gaps](GENERALIZE_REPORT.md)
+million. Three CUDA-core convolutions prove (3x3 stride 1, 5x5 stride 2 with a halo,
+3x3 on a 19x19 board) with nothing geometry-specific in the verifier, and the
+tensor-core checker takes the board as a parameter. [Timings, convolution mutants and gaps](GENERALIZE_REPORT.md)
 
 ## Original cutpoint experiments
 

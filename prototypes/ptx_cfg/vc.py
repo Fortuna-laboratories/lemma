@@ -1315,20 +1315,6 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
     for i, (name, vars_, shape_, got, want) in enumerate(rep.float_vcs):
-        # a written-out nest of sums (an unrolled stencil): the spec's sum, term by term
-        Rv = Ranges({v: (0, n - 1) for v, n in zip(vars_, shape_)})
-
-        def canon(e, Rv=Rv):
-            try:
-                return ints.canonical(e, Rv)
-            except (Unknown, KeyError):
-                return e
-        folded = fold_sums.fold_as(got, want, canon)
-        if folded is not None:
-            got = folded
-            rep.float_vcs[i] = (name, vars_, shape_, got, want)
-            rep.int_checks.append((f"{name}: the written-out sum is the spec's sum, term by term",
-                                   "fold_sums.fold_as", True))
         n = max(_terms(got, {}), _terms(want, {}))
         if n > MAX_CLAIM_TERMS:     # an unrolled reduction: fold each sum back, term by term
             (got, gf), (want, wf) = fold_sums.fold(got, vars_), fold_sums.fold(want, vars_)
@@ -1340,7 +1326,29 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         if n > MAX_CLAIM_TERMS:
             raise Unknown(f"{name}: a claim of {n} terms is beyond the flat gate's budget of {MAX_CLAIM_TERMS} "
                           "(an unrolled reduction)")
-    rep.result = [(v[0],) + _flat(spec, [v], timeout) for v in rep.float_vcs]    # one claim per condition
+    rep.result = []                # one claim per condition
+    for i, v in enumerate(rep.float_vcs):
+        res = _flat(spec, [v], timeout)
+        if not (res[0].ok and res[0].claim):
+            # Bend did not derive it. A written-out nest of sums (an unrolled stencil, whose
+            # sliding window x[r, u + j] Lemma's normalizer does not gather) is given to the
+            # gate as the spec's own sum when its terms are exactly the sum's instances
+            # (fold_sums.fold_as): Python decides that equality, Bend's part is reflexive.
+            name, vars_, shape_, got, want = v
+            Rv = Ranges({x: (0, n - 1) for x, n in zip(vars_, shape_)})
+
+            def canon(e, Rv=Rv):
+                try:
+                    return ints.canonical(e, Rv)
+                except (Unknown, KeyError):
+                    return e
+            folded = fold_sums.fold_as(got, want, canon)
+            if folded is not None:
+                rep.float_vcs[i] = v = (name, vars_, shape_, folded, want)
+                rep.int_checks.append((f"{name}: the written-out sum is the spec's sum, term by term "
+                                       "(Bend did not derive the written-out form)", "fold_sums.fold_as", True))
+                res = _flat(spec, [v], timeout)
+        rep.result.append((v[0],) + res)
     return rep
 
 

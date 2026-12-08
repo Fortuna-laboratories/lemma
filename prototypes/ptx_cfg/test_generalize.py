@@ -204,15 +204,15 @@ CONV_GEOMETRIES = {          # name: (taps K, stride S, output rows, output colu
 
 
 def conv_source(K, S, OH, OW, T, barrier="__syncthreads();", read_stride=None, out="oy * OW + ox",
-                halo_rows=0):
+                halo_rows=0, swap_taps=False):
     """One CTA of T x T outputs loads its input tile, halo included ((T - 1) S + K square),
     one element per thread, into shared memory; after the barrier the first T x T threads
     each sum the K x K taps. The input is the zero-padded board, HP x WP."""
     TIN, WP, HP = (T - 1) * S + K, (OW - 1) * S + K, (OH - 1) * S + K
     RS = S if read_stride is None else read_stride
     out = out.replace("OW", str(OW))
-    taps = "\n".join(f"        acc += w[{dy * K + dx}] * tile[(ty * {RS} + {dy}) * {TIN} + tx * {RS} + {dx}];"
-                     for dy in range(K) for dx in range(K))
+    taps = "\n".join(f"        acc += w[{dy * K + dx}] * tile[(ty * {RS} + {dx if swap_taps else dy}) * {TIN} "
+                     f"+ tx * {RS} + {dy if swap_taps else dx}];" for dy in range(K) for dx in range(K))
     return f"""
 __global__ void conv(float* y, const float* x, const float* w) {{
     __shared__ float tile[{TIN * TIN}];
@@ -275,10 +275,12 @@ class ConvolutionTest(unittest.TestCase):
             for what, (edit, reason) in mutants.items():
                 with self.subTest(geometry=name, mutant=what), self.assertRaisesRegex(Unknown, reason):
                     prove_case(conv_case(K, S, OH, OW, T, **edit))
-            with self.subTest(geometry=name, mutant="wrong output index (transposed)"):
-                reports, _ = prove_case(conv_case(K, S, OH, OW, T, out="ox * OW + oy"))
-                self.assertFalse(derived(reports))
-                self.assertTrue(any("bend rejected" in r.reason for rep in reports for _, r, _, _ in rep.result))
+            for what, edit in (("wrong output index (transposed)", dict(out="ox * OW + oy")),
+                               ("taps transposed (w[dy, dx] against x[.. + dx, .. + dy])", dict(swap_taps=True))):
+                with self.subTest(geometry=name, mutant=what):
+                    reports, _ = prove_case(conv_case(K, S, OH, OW, T, **edit))
+                    self.assertFalse(derived(reports))
+                    self.assertTrue(any("bend rejected" in r.reason for rep in reports for _, r, _, _ in rep.result))
 
 
 # --- the tensor-core route --------------------------------------------------------------
@@ -379,6 +381,69 @@ class DifferentialTest(unittest.TestCase):
             decided += 1
             self.assertEqual(got, want, (trial, conds))
         self.assertGreater(decided, 250)
+
+    def test_rejoin_is_exact(self):
+        """`_rejoin`'s identities, trusted by their side conditions, against evaluation."""
+        rng = random.Random(5)
+        changed = 0
+        for trial in range(300):
+            axes = [(v, rng.randrange(1, 9)) for v in ("bx", "tx")]
+            R = ints.Ranges({v: (0, n - 1) for v, n in axes})
+            Q = ints.var("bx") * ints.const(rng.choice([1, 2, 4, 8, 12])) + ints.var("tx") + ints.const(rng.randrange(4))
+            M = rng.choice([4, 6, 8, 12])
+            b = rng.choice([d for d in range(1, M + 1) if M % d == 0])
+            a = rng.choice([2, 3])
+            p = rng.choice([
+                ints.const(M // b) * ints.div(Q, M, R) + ints.div(ints.mod(Q, M, R), b, R),
+                ints.mod(ints.mod(Q, M, R), b, R),
+                ints.div(ints.div(Q, a, R), b, R),
+                ints.const(M) * ints.div(Q, M, R) + ints.mod(Q, M, R),
+            ])
+            q = vc._rejoin(p, R)
+            changed += q != p
+            for bx in range(axes[0][1]):
+                for tx in range(axes[1][1]):
+                    env = {"bx": bx, "tx": tx}
+                    self.assertEqual(_value(p, env), _value(q, env), (trial, p, q))
+        self.assertGreater(changed, 50)
+
+    def test_injective_with_digits_and_a_block_parameter(self):
+        """Digit pairs v // c, v % c, and the block index as a parameter (one block's
+        threads compared only with each other), as `_derive` uses them."""
+        rng = random.Random(13)
+        proved = 0
+        for trial in range(400):
+            n_tx, n_bx = rng.choice([4, 6, 8, 12]), rng.randrange(1, 4)
+            R = ints.Ranges({"tx": (0, n_tx - 1), "bx": (0, n_bx - 1), "ty": (0, 2)})
+            d = rng.choice([2, 3, 4])
+            tx, ty = ints.var("tx"), ints.var("ty")
+            e = ints.var("bx") * ints.const(rng.choice([0, 1, 5, 64]))
+            if rng.random() < 0.6:
+                e = e + ints.div(tx, d, R) * ints.const(rng.choice([1, 2, 3, 4, 8])) \
+                      + ints.mod(tx, d, R) * ints.const(rng.choice([1, 2, 3, 4, 8]))
+            else:
+                e = e + tx * ints.const(rng.choice([1, 2, 3]))
+            if rng.random() < 0.5:
+                e = e + ty * ints.const(rng.choice([4, 8, 16, 32, 48]))
+            box = {"bx": (0, n_bx - 1), "tx": tuple(sorted((rng.randrange(n_tx), rng.randrange(n_tx)))),
+                   "ty": (0, rng.randrange(3))}
+            records = [(e, [box])]
+            if rng.random() < 0.4:
+                records.append((e + ints.const(rng.choice([1, 2, 3, 64])), [box]))
+            ok, _ = threads.injective(records, ("tx", "ty"), ("bx",), R)
+            if not ok:
+                continue
+            proved += 1
+            for bx in range(n_bx):
+                seen = set()
+                for p, boxes in records:
+                    for b in boxes:
+                        for t in range(b["tx"][0], b["tx"][1] + 1):
+                            for u in range(b["ty"][0], b["ty"][1] + 1):
+                                x = _value(p, {"bx": bx, "tx": t, "ty": u})
+                                self.assertNotIn(x, seen, (trial, records))
+                                seen.add(x)
+        self.assertGreater(proved, 50)
 
     def test_injective_is_never_wrong(self):
         rng = random.Random(11)

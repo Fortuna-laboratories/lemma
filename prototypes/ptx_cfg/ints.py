@@ -164,11 +164,11 @@ def _gcd_out(p: Poly, c: int):
 
 
 def _quotient(p: Poly, c: int) -> Poly:
-    """The part of p that is c times a polynomial: every coefficient that c divides, and
-    of a positive coefficient k the multiple c (k // c). Then p = c q + rest with rest's
-    coefficients those c does not divide (a positive one reduced below c), so that
-    p // c = q + rest // c and p % c = rest % c over the integers."""
-    return Poly.of({m: k // c for m, k in p.terms if k % c == 0 or k > 0})
+    """The part of p that is c times a polynomial: every term whose coefficient c divides,
+    and of a positive constant the multiple c (k // c). Then p = c q + rest, so that
+    p // c = q + rest // c and p % c = rest % c over the integers: `(tx + 22) % 10` is
+    `(tx + 2) % 10`, and `8 % 3` is 2."""
+    return Poly.of({m: k // c for m, k in p.terms if k % c == 0 or (m == () and k > 0)})
 
 
 def div(p: Poly, c: int, R: Ranges) -> Poly:

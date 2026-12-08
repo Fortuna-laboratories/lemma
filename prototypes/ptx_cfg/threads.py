@@ -66,12 +66,14 @@ def pred_vars(p) -> set:
 def check_vars(conds, allowed, what="a thread or loop variable"):
     """Every variable of the conditions is one of `allowed` (the axes decided over)."""
     for p, _ in conds:
-        for v in sorted(pred_vars(p)):
-            if v in allowed:
-                continue
-            if v.startswith("$"):
-                raise Unknown(f"{p} depends on loaded index data ({v}): a data-dependent condition")
-            raise Unknown(f"{p} depends on {v}, which is not {what} here")
+        for q in leaves(p):
+            for side in (q.a.p, q.b.p):
+                for v in sorted(poly_vars(side)):
+                    if v in allowed:
+                        continue
+                    if v.startswith("$"):
+                        raise Unknown(f"{side} depends on loaded index data ({v}): a data-dependent condition")
+                    raise Unknown(f"{side} depends on {v}, which is not {what} here")
 
 
 _CMP = {"eq": lambda lo, hi: (True if lo == hi == 0 else False if lo > 0 or hi < 0 else None),
