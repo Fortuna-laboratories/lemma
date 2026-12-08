@@ -657,8 +657,8 @@ def test_the_prover_patch_is_scoped_to_the_ptx_gate(monkeypatch, no_reader):
     real = ptx_admit._verify
     monkeypatch.setattr(ptx_admit, "_verify", lambda *a: seen.append(autoprove._Prover.peel) or real(*a))
     assert ptx_admit.verify_cuda(MATVEC_SPEC, MATVEC).ok
-    assert seen == [sys.modules["prover_patch"].peel_all]
-    assert autoprove._Prover.peel is stock is sys.modules["prover_patch"]._peel
+    assert seen == [sys.modules["lemma.ptx.prover_patch"].peel_all]
+    assert autoprove._Prover.peel is stock is sys.modules["lemma.ptx.prover_patch"]._peel
 
 
 # -- verdicts recorded by an earlier process (`ptx_admit.save` / `ptx_admit._load`) ----------

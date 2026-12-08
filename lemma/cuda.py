@@ -1,4 +1,8 @@
-"""Reading CUDA. Lemma never writes CUDA: the LLM is its only source.
+"""DEPRECATED: Reading CUDA source directly. Lemma never writes CUDA: the LLM is its only source.
+
+Prefer the PTX jump-graph verifier (`lemma.ptx` / `LEMMA_PTX_VERIFY=1`), which verifies the
+exact PTX emitted by NVRTC rather than lifting CUDA source text. This module remains as a
+deprecated legacy fallback (set `LEMMA_LEGACY_CUDA=1` to silence the deprecation warning).
 
 `lift`  The front-end.  Reads CUDA written by an LLM and lifts each kernel
         back into the core calculus, as one definition "element [i...] of
@@ -40,7 +44,9 @@ buffers it reads.  What makes the lift sound:
 """
 from __future__ import annotations
 
+import os
 import re
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -693,12 +699,24 @@ def elements(src: str) -> dict[str, str]:
     return out
 
 
+_DEPRECATED_WARNED = False
+
+
 def lift(src: str, spec: Program) -> Program:
     """Lift CUDA source into a program with the spec's inputs and outputs.
 
     Outputs have the declared interface shape. Private buffers may choose their layout.  Raises `Reject` if any kernel is
     outside the subset.
     """
+    global _DEPRECATED_WARNED
+    if not _DEPRECATED_WARNED and os.environ.get("LEMMA_LEGACY_CUDA") != "1":
+        _DEPRECATED_WARNED = True
+        warnings.warn(
+            "lemma.cuda is deprecated; use the PTX verifier (lemma.ptx / LEMMA_PTX_VERIFY=1) "
+            "or set LEMMA_LEGACY_CUDA=1 to silence this warning.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     directives = {}
     for m in _DIRECTIVE.finditer(src):
         nxt = re.compile(r"__global__\s+void\s+(\w+)").search(src, m.end())

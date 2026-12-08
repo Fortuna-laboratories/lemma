@@ -1,4 +1,9 @@
-"""Read CUDA with clang, through the libclang library from PyPI (`libclang_tree`).
+"""DEPRECATED: Read CUDA with clang, through the libclang library from PyPI (`libclang_tree`).
+
+Prefer the PTX jump-graph verifier (`lemma.ptx` / `LEMMA_PTX_VERIFY=1`), which verifies the
+exact PTX emitted by NVRTC instead of trusting that clang reads CUDA the way NVRTC compiles
+it. This module remains as a deprecated legacy fallback while the remaining shipped CUDA
+pairs complete PTX parity (set `LEMMA_LEGACY_CUDA=1` to silence the deprecation warning).
 
 clang parses the candidate's text and reports a typed syntax tree: macros
 expanded, names resolved to their declarations, every implicit conversion
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -284,7 +290,19 @@ def without_compiler_hints(src: str) -> str:
     return "\n".join(lines)
 
 
+_DEPRECATED_WARNED = False
+
+
 def parse(src: str) -> Unit:
+    global _DEPRECATED_WARNED
+    if not _DEPRECATED_WARNED and os.environ.get("LEMMA_LEGACY_CUDA") != "1":
+        _DEPRECATED_WARNED = True
+        warnings.warn(
+            "lemma.clang is deprecated; use the PTX verifier (lemma.ptx / LEMMA_PTX_VERIFY=1) "
+            "or set LEMMA_LEGACY_CUDA=1 to silence this warning.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     src = without_compiler_hints(src)
     screen(src)
     return _Reader(src).unit()

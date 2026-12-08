@@ -3,7 +3,7 @@
 The default gate reads the CUDA text back into equations (`clang.py`, `cuda.py`) and
 trusts that NVRTC compiles it the way the reader read it. Here the reader is not asked:
 the text is compiled once by NVRTC, the PTX it emits is read as a jump graph
-(`prototypes/ptx_cfg`: `ptx`, `lower_ptx`, `vc`, `infer_loops`), and Bend derives a claim
+(`lemma.ptx`: `ptx`, `lower_ptx`, `vc`, `infer_loops`), and Bend derives a claim
 for every store of every launch against the spec. The PTX that is proved is the PTX the
 GPU loads (`gpu.GpuProgram(..., ptx_text=, ptx_sha256=, symbols=)`), byte for byte, with
 ptxas the one compiler left in between.
@@ -50,7 +50,8 @@ from pathlib import Path
 from . import directives   # the `// lemma:` grammar: no CUDA reader, no clang
 
 ENV = "LEMMA_PTX_VERIFY"
-PROTOTYPE = Path(__file__).resolve().parents[1] / "prototypes" / "ptx_cfg"
+PTX_PKG = Path(__file__).resolve().parent / "ptx"
+PROTOTYPE = PTX_PKG  # backward-compat alias
 DEFAULT_ARCH = "compute_120"
 
 
@@ -122,13 +123,10 @@ def _plan_fields(plan, symbols) -> dict:
 
 
 def _prototype():
-    """The PTX verifier's modules, imported from the prototype directory on first use."""
-    path = str(PROTOTYPE)
-    if path not in sys.path:
-        sys.path.append(path)
-    import run_parity, ptx, vc, ints, lower_ptx, symbolic   # noqa: E401
-    import infer_loops  # noqa: F401  (vc imports it lazily; it installs prover_patch: see `_unpatch`)
-    from parity_cases import ParityError
+    """The PTX verifier's modules, imported from `lemma.ptx` on first use."""
+    from .ptx import run_parity, ptx, vc, ints, lower_ptx, symbolic
+    from .ptx import infer_loops  # noqa: F401  (vc imports it lazily; it installs prover_patch: see `_unpatch`)
+    from .ptx.parity_cases import ParityError
     _unpatch()
     return run_parity, ptx, vc, ints, lower_ptx, symbolic, ParityError
 
@@ -137,7 +135,7 @@ def _unpatch():
     """`infer_loops` installs `prover_patch` (an untrusted proof-search tweak) on
     `autoprove._Prover.peel` when it is imported. Outside a PTX proof the process keeps the
     stock search: `_patched` puts the tweak in place only while the PTX gate runs."""
-    patch = sys.modules.get("prover_patch")
+    patch = sys.modules.get("lemma.ptx.prover_patch") or sys.modules.get("prover_patch")
     if patch is None:
         return
     from . import autoprove
@@ -147,7 +145,7 @@ def _unpatch():
 
 @contextmanager
 def _patched():
-    patch = sys.modules.get("prover_patch")
+    patch = sys.modules.get("lemma.ptx.prover_patch") or sys.modules.get("prover_patch")
     if patch is None:
         yield
         return
@@ -231,9 +229,9 @@ def _sources_sha256(roots) -> str:
 
 def verifier_sha256() -> str:
     """The digest of the code that derives a verdict: Lemma's Python and Bend libraries and
-    the PTX prototype's (its tests aside). A change to any of them is another key."""
+    the `lemma.ptx` verifier package (tests aside). A change to any of them is another key."""
     lemma = Path(__file__).resolve().parent
-    return _sources_sha256([(lemma, ("*.py", "bend/*.bend")), (PROTOTYPE, ("*.py", "bend/*.bend"))])
+    return _sources_sha256([(lemma, ("*.py", "bend/*.bend")), (PTX_PKG, ("*.py", "bend/*.bend"))])
 
 
 def overlay_sha256():
