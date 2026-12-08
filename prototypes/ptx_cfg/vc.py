@@ -423,10 +423,17 @@ def _proposed_loops(kernel, spec, grid, block, names, scratch_in):
     if not infer_loops.has_loop(kernel):
         return []
     try:
-        return infer_loops.propose(kernel, spec, grid=grid, block=block, names=names, scratch_in=scratch_in)
+        loops = infer_loops.propose(kernel, spec, grid=grid, block=block, names=names, scratch_in=scratch_in)
     except (infer_loops.NoProposal, Unknown) as exc:
         infer_loops.REFUSALS[kernel.name] = str(exc)
         return []
+    # A shared-memory phase invariant is a callable that `verify` asks at the store's and
+    # at each load's element expression; nothing checks that it answers as one function of
+    # the element's value. Until it does, none is taken from the proposer.
+    if any(lp.shared for lp in loops):
+        infer_loops.REFUSALS[kernel.name] = "shared-memory phase invariants are not taken from the proposer"
+        return []
+    return loops
 
 
 def _thread_atoms(p: Poly, names) -> bool:

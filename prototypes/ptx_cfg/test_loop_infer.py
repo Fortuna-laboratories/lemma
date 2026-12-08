@@ -6,6 +6,7 @@ coverage, and a lying proposer's invariant for a correct kernel fails the checks
 import dataclasses
 import os
 import unittest
+import unittest.mock
 from pathlib import Path
 
 os.environ.setdefault("LEMMA_LLM", "0")
@@ -33,17 +34,17 @@ MM = Program([Input("A", (256, 256)), Input("B", (256, 256))],
 MM_NAMES = {"mm_param_0": "C", "mm_param_1": "A", "mm_param_2": "B"}
 
 
-def kernel(path, edit=None):
+def kernel(path, edit=None, every=False):
     text = (HERE / path).read_text()
     if edit:
         old, new = edit
         assert old in text, old
-        text = text.replace(old, new)
+        text = text.replace(old, new, -1 if every else 1)
     return ptx.read(text)
 
 
-def rowsum(edit=None):
-    return kernel("k/rowsum.ptx", edit), ROWSUM, dict(grid=(2,), block=(4,), names=ROWSUM_NAMES)
+def rowsum(edit=None, every=False):
+    return kernel("k/rowsum.ptx", edit, every), ROWSUM, dict(grid=(2,), block=(4,), names=ROWSUM_NAMES)
 
 
 def cumsum(path="k/cumsum.ptx"):
@@ -155,8 +156,13 @@ class WrongKernels(unittest.TestCase):
         self.assertRefused(check(k, spec, launch, [lp]), "bend: ['store_0']")
 
     def test_wrong_reduction_op(self):
-        k, spec, launch = rowsum(("add.f32 \t%r38, %r35, %r36;", "max.f32 \t%r38, %r35, %r36;"))
-        self.assertRefused(check(k, spec, launch, _honest_or_true(k, spec, launch)), "bend:", "vc:")
+        # every add of the row loop a max: the honest proposal is a running maximum, and
+        # its store claim against the spec's sum is refused
+        k, spec, launch = rowsum(("add.f32", "max.f32"), every=True)
+        (lp,) = proposed(k, spec, launch)
+        (acc,) = lp.floats.values()
+        self.assertIsInstance(acc, Max)
+        self.assertRefused(check(k, spec, launch, [lp]), "'store_0'")
 
     def test_missing_barrier(self):
         k, spec, launch = mm("wrong/mm_one_barrier.ptx")
@@ -169,14 +175,6 @@ class WrongKernels(unittest.TestCase):
         with self.assertRaises(infer_loops.NoProposal):
             proposed(k, spec, launch)
         self.assertRefused(check(k, spec, launch, good), "vc:", "bend:")
-
-
-def _honest_or_true(k, spec, launch):
-    """The proposal, or (if the proposer finds none) the correct kernel's invariant."""
-    try:
-        return proposed(k, spec, launch)
-    except infer_loops.NoProposal:
-        return proposed(*rowsum())
 
 
 class LyingProposer(unittest.TestCase):
@@ -235,6 +233,50 @@ class LyingProposer(unittest.TestCase):
         a, b = lp.shared[1]["_ZZ2mmE1a"], lp.shared[1]["_ZZ2mmE1b"]
         swapped = dataclasses.replace(lp, shared={1: {"_ZZ2mmE1a": b, "_ZZ2mmE1b": a}})
         self.assertNotEqual(check(k, spec, launch, [swapped]), "proved")
+
+
+class KnownGaps(unittest.TestCase):
+    """Pinned: what is not proved, and the verifier gap that keeps shared invariants out of
+    the automatic route."""
+
+    def test_running_maximum_is_proposed_but_not_derived(self):
+        k, _, launch = rowsum(("add.f32", "max.f32"), every=True)
+        b = IVar("b")
+        spec = Program([Input("x", (8, 784))],
+                       [Def("ret", ("b",), (8,), Max("j", 784, Read("x", (b, J)), core.Const(0.0)))], ["ret"])
+        (lp,) = proposed(k, spec, launch)
+        # false negative: the store derives, the entry (an empty max) and the step do not
+        self.assertEqual(check(k, spec, launch, [lp]), "bend: ['entry_r38', 'step_r38']")
+
+    def test_the_automatic_route_takes_no_shared_invariant(self):
+        k, spec, launch = mm()
+        self.assertTrue(proposed(k, spec, launch)[0].shared)
+        self.assertEqual(vc._proposed_loops(k, spec, launch["grid"], launch["block"], launch["names"], {}), [])
+
+    @unittest.expectedFailure
+    def test_a_phase_invariant_that_answers_by_syntax_is_refused(self):
+        # The transposed-tile kernel with its own integer invariants, the correct kernel's
+        # sum, and a phase invariant for A that gives the transposed value at the store's
+        # element expression (`tx`) and the correct value at the loads' (16 (tx // 16) + u).
+        # vc.verify proves it today: it never checks the callable is one function of the
+        # element's value. Expected to fail until it does.
+        (good,) = proposed(*mm())
+        (acc,) = good.floats.values()
+        k, spec, launch = mm("wrong/mm_transposed_tile.ptx")
+        captured = {}
+        real = infer_loops._shared_invariants
+
+        def spy(*a, **kw):
+            captured.update(real(*a, **kw))
+            return captured
+        with unittest.mock.patch.object(infer_loops, "_shared_invariants", spy), \
+                unittest.mock.patch.object(infer_loops, "_fit_reduction", lambda kind, per, j: (acc.body, 16)):
+            (own,) = proposed(k, spec, launch)
+        stored, right = captured[1]["_ZZ2mmE1a"], good.shared[1]["_ZZ2mmE1a"]
+        liar = dataclasses.replace(own, shared={1: {
+            "_ZZ2mmE1a": lambda x: stored(x) if x == IVar("tx") else right(x),
+            "_ZZ2mmE1b": own.shared[1]["_ZZ2mmE1b"]}})
+        self.assertNotEqual(check(k, spec, launch, [liar]), "proved")
 
 
 class Parity(unittest.TestCase):

@@ -18,10 +18,15 @@ How a loop is read, for one launch (every size is a number here):
   4. A float register adds the same number of terms on every trip (an `Add` tree with
      the placeholder as one leaf), or takes the maximum with them (`max.f32`). The terms
      of all trips are fitted to one body f(j) (`fold_sums.fit`) and checked against it,
-     and the invariant is `init + sum[j: U m](f(j))` or `max[j: U m](f(j), init)`.
+     and the invariant is `init + sum[j: U m](f(j))` or `max[j: U m](f(j), init)`. The
+     maximum is proposed but Bend does not derive its entry or step claims yet (a
+     false negative pinned in test_loop_infer.py).
   5. Shared memory a loop stores in one phase and loads in the next gets, as its phase
      invariant, the value the one storing thread stored: the thread is solved from the
      element (`vc._invert`, a mixed-radix numbering of the block's threads).
+     `vc._proposed_loops` does not pass these on: `vc.verify` asks a phase invariant at
+     each element expression and does not check that the answers are one function of the
+     element's value (see test_loop_infer.py). Called directly, they prove the tiled product.
 """
 from __future__ import annotations
 
@@ -460,8 +465,12 @@ def propose(kernel, spec, *, grid, block, names, scratch_in=None) -> list:
     """The loops to pass to `vc.verify` for this launch, or NoProposal."""
     try:
         return _propose(kernel, spec, grid, block, names, scratch_in)
+    except (NoProposal, Unknown):
+        raise
     except uop.Refused as exc:
         raise NoProposal(f"an instruction in the loop is refused: {exc}") from exc
+    except Exception as exc:       # a proposer bug only loses the proposal, never a refusal
+        raise NoProposal(f"proposer error {type(exc).__name__}: {exc}") from exc
 
 
 def _propose(kernel, spec, grid, block, names, scratch_in):

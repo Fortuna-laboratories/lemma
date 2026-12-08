@@ -121,7 +121,10 @@ each loop one trip at a time from the registers that reach it, fits integer regi
 linear in the trip, takes the trip count from the trip that leaves, fits running sums and
 maxima to one body over all trips, and solves shared-memory phase contents from the one
 storing thread. `vc.verify_launches` passes the proposal to `vc.verify`, which checks it as
-it checks a hand-written one. `test_loop_infer.py` proves the row sum, the 8 running sums
+it checks a hand-written one, except shared-memory phase invariants: `vc.verify` asks such a
+callable at each element expression without checking it is one function of the element's
+value (a pinned expected failure), so the automatic route drops proposals that need one.
+Running maxima are proposed, but Bend does not derive their entry and step claims yet. `test_loop_infer.py` proves the row sum, the 8 running sums
 and the tiled product with proposed invariants, and shows wrong kernels (store before add,
 doubled, short, off by one trip, `max` for `add`, a missing barrier, a transposed tile) and
 lying proposals (T ± 1, a wrong stride or counter, an extra term, a doubled or `max`
