@@ -2,6 +2,8 @@
 
 **Bend proved 35 of 146 corpus sources, with default math and with fast math alike** (32 before this round, 28 before that). **Shipped candidate/spec pairs: 4 of 19 proved** (2 before): both `arrive` lookups as before, and now both `embed` pairs. Saved CUDA tests went from 21 to 22 (`7871d736…`, 4 Bend claims). This round merged three parallel branches, and their effects compound: one adds the 3 sources, the other two each move a group of shipped pairs past its first blocker.
 
+**Loop invariant proposals (branch `ptx/infer-loop-invariants`): 35 → 36 Bend proofs, `Loop cutpoint invariants` 23 → 19 first blockers.** `infer_loops.py` (untrusted) now proposes the cutpoint invariants for every launch with a loop, and `vc.verify` checks them as hand-written ones; no other source changed. `MATVEC` proves (3 Bend claims). The three transformer encoders get past their first loop and stop at integer certificates in the same launch. Of the 19 left, the proposer finds nothing for 18: a thread guard before the loop (`if (i < n)`, 6 sources), nested loops (3), `cvt.sat`/`ex2` in the attention loops (3), recurrences that are not sums (3), a sum over a 4-D input whose index is not linear in the term (fused `mnist_mlp`), index data in the index (`experts`), scratch buffers (`PARTS`). `cumsum_n`'s loop is proposed but its other, dead loop is not, so `vc.verify` refuses. Guarded loops, dead loops and a loop after a loop need changes to `vc.verify`'s trusted loop driver, not proposals.
+
 | This round | Before | After |
 |---|---|---|
 | Shipped pairs proved by Bend | 2 of 19 (`arrive` ×2) | **4 of 19** (`arrive` ×2, `embed` ×2) |
@@ -81,9 +83,9 @@ CuPy 14.2.0, NVRTC 13.5, `compute_120`, C++14, 30 seconds per Bend invocation. P
 | Shipped candidate/spec pairs | 19 | 63 | 19 | 19 | 19 | 4 | 4 | 4 |
 | Other tracked CUDA files | 39 | 126 | 39 | 39 | 39 | 10 | 10 | 2 |
 | Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 22 |
-| Inline tests | 28 | 30 | 28 | 28 | 27 | 27 | 13 | 7 |
+| Inline tests | 28 | 30 | 28 | 28 | 27 | 27 | 13 | 8 |
 | Runtime | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
-| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 76 | 61 | 35 |
+| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 76 | 61 | 36 |
 
 The instruction census decoded and lowered every instruction form in **3,876 of 3,878** entry bodies. Module parsing and proof have their own columns above.
 
@@ -98,11 +100,11 @@ Each unproved corpus source contributes once to the first-blocker table in each 
 | First blocker | Default sources | Fast sources |
 |---|---|---|
 | Reference unavailable | 29 | 29 |
-| Loop cutpoint invariants | 23 | 23 |
+| Loop cutpoint invariants | 19 | 19 |
 | Typed tensor memory | 10 | 10 |
 | Tensor proof | 9 | 9 |
 | Integer range bounds | 7 | 7 |
-| Signed integer certificates | 5 | 5 |
+| Signed integer certificates | 7 | 7 |
 | Disjoint bits in index arithmetic | 3 | 3 |
 | Float predicates | 3 | 3 |
 | Base-2 exp/log (no real reading) | 0 | 5 |
@@ -118,6 +120,7 @@ Each unproved corpus source contributes once to the first-blocker table in each 
 | Lower ld.global.b8 | 1 | 1 |
 | Translated claim only | 1 | 1 |
 | and of [-1*(37*tx // 256) + tx, 254] | 1 | 1 |
+| launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): a mask above SMALL needs its own instance | 1 | 1 |
 | not.b32 | 1 | 1 |
 
 | Concrete replay refusal | Default sources | Fast sources |
@@ -202,7 +205,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `examples/proposals/codex/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z15hidden_partialsPfPKfS1_): negative immediate in a natural-number certificate` |
 | `examples/proposals/codex/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `-7*(9363*tx // 65536) + tx may leave the u16 range [-14, 20]` |
 | `examples/proposals/codex/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): cycle at $L__BB0_1 without a cutpoint invariant` |
+| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): a mask above SMALL needs its own instance` |
 | `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
 | `examples/proposals/fused/image_resnet.cu` | 1 | pass | pass | pass | — | fail | `-14*((18725*(tx // 2) // 65536) // 2) + tx may leave the u16 range [-1022, 1023]` |
 | `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_22 without a cutpoint invariant` |
@@ -210,18 +213,18 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `examples/proposals/fused/mnist_mlp.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
 | `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `and of [-1*(37*tx // 256) + tx, 254]` |
 | `examples/proposals/fused/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z7projectPfS_S_PKfS1_S1_S1_S1_): cycle at $L__BB0_1 without a cutpoint invariant` |
+| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z7projectPfS_S_PKfS1_S1_S1_S1_): negative coefficient in a natural-number certificate` |
 | `examples/proposals/historical/image_resnet.cu` | 7 | pass | pass | pass | — | fail | `launch 2 of 7 (_Z2t5PfPKfS1_): cycle at $L__BB1_2 without a cutpoint invariant` |
 | `examples/proposals/historical/lenet_mnist.cu` | 7 | pass | pass | pass | — | fail | `launch 3 of 7 (_Z2t6PfPKfS1_S1_): (-8*((tx // 8) // 8) + (4*(tx // 8) + tx // 12)) % 12 of a value that may be negative` |
 | `examples/proposals/historical/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z2t3PfPKfS1_S1_): cycle at $L__BB0_2 without a cutpoint invariant` |
-| `examples/proposals/historical/transformer_encoder.cu` | 22 | pass | pass | pass | — | fail | `launch 2 of 22 (_Z2t1PfPKfS1_): cycle at $L__BB1_2 without a cutpoint invariant` |
+| `examples/proposals/historical/transformer_encoder.cu` | 22 | pass | pass | pass | — | fail | `launch 2 of 22 (_Z2t1PfPKfS1_): negative coefficient in a natural-number certificate` |
 | `examples/proposals/kv_cache/decode_at_8.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_2.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_5.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_8.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_n.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/recurrence/cumsum_astra.cu` | 1 | pass | pass | pass | — | fail | `not.b32` |
-| `examples/proposals/recurrence/cumsum_n.cu` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_10 without a cutpoint invariant` |
+| `examples/proposals/recurrence/cumsum_n.cu` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
 | `examples/proposals/recurrence/gated_wide.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_6 without a cutpoint invariant` |
 | `examples/proposals/recurrence/lif_wide.cu` | 1 | pass | pass | pass | — | fail | `a float comparison` |
 | `examples/proposals/recurrence/smooth_n.cu` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_10 without a cutpoint invariant` |
@@ -322,7 +325,7 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[0]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[1]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (__half)`<br>CPU `access width in ld.global.b16 %rs1, [%rd7]` |
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[2]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (__nv_bfloat16)`<br>CPU `access width in ld.global.b16 %rs1, [%rd6]` |
-| `tests/test_kernels.py::MATVEC` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
+| `tests/test_kernels.py::MATVEC` | 1 | pass | pass | pass | pass | pass | 3 Bend claims |
 | `tests/test_kernels.py::TILED` | 1 | pass | pass | pass | pass | fail | `or of Nat.mul(io(0n, tx, 4n), 12n) and io(1n, tx, 4n) that is not an addition` |
 | `tests/test_kernels.py::TILED_2D` | 1 | pass | pass | pass | pass | fail | `or of [(tx % 4) + 8*(tx // 4), 4*(bx % 2)] that is not an addition` |
 | `tests/test_kernels.py::TWO_COLUMNS` | 1 | pass | pass | pass | pass | fail | `store_1: bend rejected the proof of eq_store_1` |
