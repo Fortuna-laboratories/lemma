@@ -346,12 +346,17 @@ def to_iexpr(p: Poly):
             return IVar(a.name)
         return IBin("//" if a.kind == "div" else "%", to_iexpr(a.arg), IConst(a.c))
 
-    device = Poly.of({m: c for m, c in p.terms if any(a.kind == "var" and a.name == DEVICE_VAR for a in m)})
+    def ranked(a):
+        return a.name == DEVICE_VAR if a.kind == "var" else any(ranked(b) for m, _ in a.arg.terms for b in m)
+
+    device = Poly.of({m: c for m, c in p.terms if any(ranked(a) for a in m)})
     if device.terms:
         # a rank's offset in front, its variable before its stride, the rest after it:
         # `u0 * 4096 + (8 * m + 1)`, as a spec writes a rank's block, `u0 * 4096 + k`, and a
         # sum read there is peeled at k = 8 * m + 1 (Bend's prover does not reorder an
-        # index sum). Without a rank, the form below is unchanged.
+        # index sum). A peer's rank is a rank too: `((u0 + 1) % 2) * 32 + k`, as the spec's
+        # `v * 32 + k` once its sum over ranks is peeled. Without a rank, the form below is
+        # unchanged.
         dev = None
         for m, c in device.terms:
             if c < 0:
