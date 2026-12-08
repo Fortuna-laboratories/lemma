@@ -63,6 +63,20 @@ class Devices:
     Every other buffer is replicated: one tensor, the same values on every rank."""
     n: int
     ranks: dict = field(default_factory=dict)     # parameter -> core.IExpr over u0
+    # Flag buffers (multi-GPU step 2, MULTI_GPU_STEP2.md): name -> (flags on each rank,
+    # their value when the module is called, the epoch parameter or None). A flag buffer
+    # is split by rank as a sharded buffer is (a pointer to it is moved by `ranks`), is no
+    # spec tensor, and proves nothing by itself: `_check_sync` reads its releases and waits.
+    flags: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Epoch:
+    """A by-value `unsigned` parameter that is the epoch of flag buffer `flag`
+    (`// lemma: flag ... epoch P`): bound to one variable over [init + 1, 2^32 - 1], held in
+    a register as is, so that one VC covers every call. Trusted (the host): it is above
+    `init` on the first call and larger on every later one, with no wrap."""
+    flag: str
 
 
 def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, params):
@@ -92,6 +106,15 @@ def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, par
             raise Unknown(f"the rank of {p}, {ints.to_iexpr(r) if lo >= 0 else r}, may leave 0 .. {devices.n - 1}")
         stride = math.prod(shape) // devices.n * nbytes(buf)
         params[p] = I(var("@" + buf) + r * const(stride), 64)
+    for p in pointers:
+        if names[p] in devices.flags and p not in devices.ranks:
+            raise Unknown(f"{p} points at flag buffer {names[p]} on no rank")
+
+
+def flag_shape(devices, buf):
+    """A flag buffer's shape: its flags on every rank, rank r's block the r-th."""
+    size = devices.flags[buf][0]
+    return (devices.n * size,)
 
 
 @dataclass
@@ -637,11 +660,23 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     for name in scratch:
         if name in spec_names:
             raise Unknown(f"scratch buffer {name} is a spec tensor: its contents must be proved, not carried")
+    flags_used = {}                    # flag buffer -> the launch that was passed it
+    for (kernel, _, _, names), dev in zip(launches, devices):
+        flag_bufs = set(dev.flags) if dev is not None else set()
+        for name in flag_bufs:
+            if name in spec_names or name in scratch:
+                raise Unknown(f"flag buffer {name} is a spec tensor or a scratch buffer")
+        for b in dict.fromkeys(b for b in names.values() if isinstance(b, str) and b in flag_bufs):
+            if b in flags_used:
+                raise Unknown(f"{b} is passed to two launches ({flags_used[b]} and {kernel.name}): a flag buffer "
+                              "is set to its initial value by the host before one launch only")
+            flags_used[b] = kernel.name
     held = [i.name for i in spec.inputs]
     written, read = {}, set()          # scratch buffer -> contents; scratch buffers some launch read
     reports = []
     for (kernel, grid, block, names), dev in zip(launches, devices):
-        bufs = list(dict.fromkeys(b for b in names.values() if isinstance(b, str)))
+        flag_bufs = set(dev.flags) if dev is not None else set()
+        bufs = list(dict.fromkeys(b for b in names.values() if isinstance(b, str) and b not in flag_bufs))
         s_in = {b: written[b] for b in bufs if b in written}
         s_out = {b: scratch[b] for b in bufs if b in scratch and b not in written}
         outs = [b for b in bufs if b not in held and b not in scratch]
@@ -695,7 +730,13 @@ def _proposed_loops(kernel, spec, grid, block, names, scratch_in, scratch_out=No
 
 def _cycle_heads(kernel) -> set:
     """The targets of the back edges of a depth-first search from the entry: every cycle
-    reachable from the entry passes one of them."""
+    reachable from the entry passes one of them. A spin-wait (`waits`) is no cycle head:
+    the explorer runs it as one step, or refuses it (and refuses a cycle through it)."""
+    from . import waits
+    return _back_edge_targets(kernel) - waits.find(kernel).all_heads()
+
+
+def _back_edge_targets(kernel) -> set:
     out = set()
     seen, on = {kernel.entry}, {kernel.entry}
     stack = [(kernel.entry, iter(kernel.blocks[kernel.entry].succ))]
@@ -2203,6 +2244,175 @@ def _check_scratch_reads(taken, scratch_in, thread_vars, R, rep):
             rep.scratch_reads.append((buf, f, k, sigma))
 
 
+def _cond_vars(conds) -> set | None:
+    """Every variable the branch conditions mention (inside atoms too), or None when one is
+    not an integer comparison."""
+    out = set()
+
+    def poly_vars(p):
+        for mono, _ in p.terms:
+            for a in mono:
+                if a.kind == "var":
+                    out.add(a.name)
+                else:
+                    poly_vars(a.arg)
+
+    def walk(c):
+        if isinstance(c, P):
+            for x in (c.a, c.b):
+                if not isinstance(x, I):
+                    return False
+                poly_vars(x.p)
+            return True
+        if isinstance(c, symbolic.PB):
+            return all(walk(x) for x in c.args)
+        return False
+    for c, _ in conds:
+        if not walk(c):
+            return None
+    return out
+
+
+def _ix(p: Poly) -> str:
+    """An index polynomial as Lemma writes it (diagnostics)."""
+    return core.pi(ints.to_iexpr(p))
+
+
+def _check_sync(taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, exactly_once):
+    """The flag argument of MULTI_GPU_STEP2.md, over the paths some thread takes that make
+    flag events (`taken`: (path, its conditions with the context that reached it, boxes)).
+
+    1. Each flag element is released exactly once, over the threads of every rank, and
+       every flag store is a release (`symbolic._Mem` refuses any other store to a flag).
+    2. Every release stores a fresh value: a constant other than the flags' initial value,
+       or (with an epoch) exactly the epoch, which is above every flag when the call starts.
+    3. Each wait is matched: for σ = (u0 := ρ(u0)), ρ the launching rank or a rank of a
+       peer line, a release whose flag element at σ is the element the wait reads (in
+       normal form), on a path whose conditions are the wait's and do not mention u0 (so
+       thread (ρ(u0), c) makes it when thread (u0, c) waits), storing the value waited for.
+       That release is then the only store of that value to that flag, and the acquire that
+       read it synchronizes with it.
+    4. Each guarded load (an output loaded after a wait on its path, which reads the
+       output's definition) is preceded on its path by a wait matched by some (σ, release)
+       whose path stores that output, before the release (before its fence), at an element
+       that is the loaded one at σ. The exactly-once check of the output makes that store
+       the element's only one: the load reads it (happens-before through the flag).
+
+    Equality is checked, never assumed: the choice of ρ cannot make a proof wrong."""
+    tv = [v for v, _ in thread_vars]
+    # 1. each flag element released exactly once
+    released, domains = {b: [] for b in flag_bufs}, []
+    for path, _, boxes in taken:
+        for k, ev in enumerate(path.sync):
+            if ev.kind != "release":
+                continue
+            site = f"{path.start}->{path.end}#release{k}"
+            if boxes is None:
+                released[ev.buf].append((ev.buf, ev.element, tuple(tv), tuple(n for _, n in thread_vars), site))
+                domains.append((ev.buf, ev.element, {v: (0, n - 1) for v, n in thread_vars}))
+                continue
+            for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
+                domain = {}
+                for v, n in zip(vars_, shape_):
+                    lo = (sub[v] - var(v)).const() if v in sub else 0
+                    domain[v] = (lo, lo + n - 1)
+                for v, x in sub.items():
+                    if x.const() is not None:
+                        domain[v] = (x.const(), x.const())
+                domains.append((ev.buf, ev.element, domain))
+                Rb = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_)})
+                released[ev.buf].append((ev.buf, _sub_poly(ev.element, sub, Rb), vars_, shape_, site))
+    for buf in sorted(flag_bufs):
+        ok, why = exactly_once(buf, released[buf], domains, flag_shape(devices, buf)[0])
+        rep.int_checks.append((f"flag {buf}: every element released exactly once", why, ok))
+        if not ok:
+            raise Unknown(f"flag {buf}: {why}")
+    # 2. every release stores a fresh value
+    for path, _, _ in taken:
+        for ev in path.sync:
+            if ev.kind != "release":
+                continue
+            _, init, ep = flags[ev.buf]
+            if ep is not None:
+                ok = ev.value == var(epochs[ev.buf])
+                lo, hi = R.r[epochs[ev.buf]]
+                why = (f"{ev.buf}: the release stores {_ix(ev.value)}, but every flag is only known to be "
+                       f"below {ep} ({lo} <= {ep} < 2^32): an earlier call may have left it")
+            else:
+                c = ev.value.const()
+                ok = c is not None and c != init
+                why = (f"{ev.buf}: the release stores {_ix(ev.value)}, not a constant other than the "
+                       f"initial value {init} (a flag may already hold it)")
+            rep.int_checks.append((f"flag {ev.buf}: the release stores a fresh value", _ix(ev.value), ok))
+            if not ok:
+                raise Unknown(why)
+    # 3. every wait matched with a release of the thread its σ names
+    rhos = [(DEVICE_VAR, var(DEVICE_VAR))]
+    for rank in devices.ranks.values():
+        rho = ints.from_iexpr(rank, R)
+        if all(rho != r for _, r in rhos):
+            rhos.append((core.pi(rank), rho))
+    releases = [(ev, conds, path) for path, conds, _ in taken for ev in path.sync if ev.kind == "release"]
+    matches = {}
+    for path, conds, _ in taken:
+        for k, ev in enumerate(path.sync):
+            if ev.kind != "wait":
+                continue
+            found, near = [], []
+            names = _cond_vars(conds)
+            plain = names is not None and names <= set(tv) - {DEVICE_VAR}
+            for text, rho in rhos:
+                for r, rconds, rpath in releases:
+                    if r.buf != ev.buf or _sub_poly(r.element, {DEVICE_VAR: rho}, R) != ev.element:
+                        continue
+                    if not plain or rconds != conds:
+                        near.append(f"the release of thread (u0 := {text}) stores it on other branch conditions, or "
+                                    "on conditions that mention u0 or more than the thread coordinates")
+                    elif r.value != ev.value:
+                        near.append(f"the release of thread (u0 := {text}) stores {_ix(r.value)}, the wait "
+                                    f"reads until {_ix(ev.value)}")
+                    else:
+                        found.append((text, rho, r))
+            matches[id(path), k] = found
+            ok = bool(found)
+            rep.int_checks.append((f"{ev.buf}: the spin-wait at {ev.site} reads {_ix(ev.element)}, released "
+                                   f"by the thread {', '.join(t for t, _, _ in found)}", _ix(ev.element), ok))
+            if not ok:
+                raise Unknown(f"{ev.buf}: the spin-wait at {ev.site} reads element {_ix(ev.element)}, which "
+                              f"no release of the launch's thread (u0 := {' or '.join(t for t, _ in rhos)}) with the "
+                              f"same coordinates stores{': ' + '; '.join(near) if near else ''}")
+    # 4. every guarded load reads an element stored before the release its wait observes
+    for path, conds, _ in taken:
+        for k, ev in enumerate(path.sync):
+            if ev.kind != "guarded":
+                continue
+            seen, ok = [], False
+            for j in range(k):
+                if path.sync[j].kind != "wait":
+                    continue
+                for text, rho, r in matches[id(path), j]:
+                    stored = [_sub_poly(e, {DEVICE_VAR: rho}, R) for space, b, e, _ in r.stores
+                              if space == "global" and b == ev.buf]
+                    if any(e == ev.element for e in stored):
+                        ok = True
+                        rep.int_checks.append((f"{ev.buf}: the load at {_ix(ev.element)} after the spin-wait "
+                                               f"at {path.sync[j].site} reads the store of thread (u0 := {text}) "
+                                               "before the release it observes", "vc._check_sync", True))
+                        break
+                    who = ("its own thread's release" if text == DEVICE_VAR else
+                           f"the release of thread (u0 := {text})")
+                    seen.append(f"the wait at {path.sync[j].site} observes {who}, which stores {ev.buf} at "
+                                f"{', '.join(_ix(e) for e in stored)} before it" if stored else
+                                f"no store of {ev.buf} comes before the release the wait at {path.sync[j].site} "
+                                f"observes ({who})")
+                if ok:
+                    break
+            if not ok:
+                raise Unknown(f"{ev.buf} is read and written by the kernel: the load of {ev.buf} at "
+                              f"{_ix(ev.element)} after a spin-wait is not of a store before the release it "
+                              f"observes: {'; '.join(seen)}")
+
+
 def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop], timeout=600, types=None,
            scratch_in=None, scratch_out=None, shared_temps=False, devices=None):
     """`types`, when given, is each buffer's element type as the source declares it
@@ -2237,6 +2447,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
         ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
     params, shapes, scalars, index, elements = {}, {}, {}, {}, {}
+    flags = devices.flags if devices is not None else {}
+    epochs = {}                        # flag buffer -> the variable of its epoch
     for p, ty in kernel.params:
         buf = names[p]
         if isinstance(buf, bool):
@@ -2245,10 +2457,30 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             # A by-value size: this launch's number, exactly as grid and block are.
             scalars[p] = _scalar(p, ty, buf)
             continue
+        if isinstance(buf, Epoch):
+            # the epoch of a flag buffer: one variable over every call, [init + 1, 2^32 - 1]
+            if buf.flag not in flags or flags[buf.flag][2] is None or buf.flag in epochs:
+                raise Unknown(f"parameter {p} is bound to the epoch of {buf.flag}, which has no epoch here")
+            if ty not in ("u32", "b32") or p in kernel.aggregates:
+                raise Unknown(f"the epoch of {buf.flag} is parameter {p} of type {ty}, not a 32-bit unsigned")
+            name = f"epoch_{buf.flag}"
+            if name in ranges:
+                raise Unknown(f"{name} is already a variable of the launch")
+            ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1)
+            params[p] = I(var(name), 32)
+            epochs[buf.flag] = name
+            continue
+        if not isinstance(buf, str):
+            raise Unknown(f"parameter {p} bound to {buf!r}")
         if ty not in ("u64", "b64", "s64") or p in kernel.aggregates:
             raise Unknown(f"buffer {buf} bound to parameter {p} of type {ty}")
         ranges["@" + buf] = (1 << 32, 1 << 44)
         params[p] = I(var("@" + buf), 64)
+        if buf in flags:
+            # 32-bit unsigned flags, no spec tensor and no typed tensor contract
+            shapes[buf] = flag_shape(devices, buf)
+            elements[buf] = symbolic.Element("flag", 4)
+            continue
         shapes[buf] = (scratch_out[buf] if buf in scratch_out else
                        (scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
         inp = next((i for i in spec.inputs if i.name == buf), None)
@@ -2262,6 +2494,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ranges["&" + s] = (0, 1 << 16)
         shapes[s] = (nbytes // 4,)
     device_axis(devices, kernel, names, shapes, lambda b: elements[b].nbytes, ranges, thread_vars, params)
+    flag_bufs = frozenset(b for b in names.values() if isinstance(b, str) and b in flags)
+    for b, (_, _, ep) in flags.items():
+        if b in flag_bufs and ep is not None and b not in epochs:
+            raise Unknown(f"flag buffer {b} has epoch {ep}, which is not a parameter of {kernel.name}")
     for lp in loops:
         # one name per loop, none a thread variable, a buffer or the element variable: the
         # trip of a loop is a coordinate of its stores' writers, keyed by its name
@@ -2325,7 +2561,19 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                             for ph in range(phase, phase + nbar + 1)}
         if readback:
             m.shared_inv = _ReadBack(m.shared_inv, readback)
+        if flag_bufs:
+            m.flags, m.guarded = flag_bufs, guarded
         return m
+
+    # flags: an output loaded after a spin-wait reads its definition at the element read
+    # (`_check_sync` proves the wait observes the release that follows its one store)
+    guarded = {}
+    if flag_bufs:
+        for p, _ in kernel.params:
+            buf = names[p]
+            if isinstance(buf, str) and buf in outputs and not isinstance(spec.get(buf).body, core.Scan):
+                guarded[buf] = _definition_at(spec.get(buf), shapes[buf])
+    sync_taken = []                    # (path, its conditions with the context, boxes): paths with flag events
 
     tv = tuple(v for v, _ in thread_vars)
     tshape = tuple(n for _, n in thread_vars)
@@ -2543,6 +2791,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             _check_barriers(taken, rep, thread_vars)
         for path, boxes in taken:
             record(path, boxes)
+            if path.sync:
+                sync_taken.append((path, tuple(ctx) + tuple(path.conds), boxes))
             if loops:
                 scratch_taken.append((path, _box_dicts(boxes, thread_vars)))
             if path.end == "ret":
@@ -2713,9 +2963,11 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 
         def lmem(lp=lp):
             if flat:
-                return mem(phase_in, held)
-            m = mem()
-            m.shared_inv = contents[lp.head]
+                m = mem(phase_in, held)
+            else:
+                m = mem()
+                m.shared_inv = contents[lp.head]
+            m.no_sync = True            # no flag event in a counted loop (nor in a loop inside it)
             return m
 
         body = []
@@ -3122,22 +3374,31 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         rep.stores.append((buf, e, vars_, shape_, site))
 
     # stores: each output element exactly once -----------------------------------------
-    for out in outputs:
-        mine = [s for s in rep.stores if s[0] == out]
-        size = int(np.prod(spec.shape_of(out)))
+    def exactly_once(out, mine, domains, size):
         ok, why = _one_writer(mine, size, R)
         if not ok:
             # every store site with the threads that make it, in launch coordinates
             recs = {}
-            for buf, e0, dmn in rep.store_domains:
+            for buf, e0, dmn in domains:
                 if buf == out:
                     recs.setdefault(e0, []).append(dmn)
             digit_vars = tuple(sorted({v for doms in recs.values() for d in doms for v in d}))
             ok2, why2 = threads.exactly_once(list(recs.items()), size, digit_vars, R)
             ok, why = (True, why2) if ok2 else _enumerated(mine, size, R, f"{why}; {why2}")
+        return ok, why
+
+    for out in outputs:
+        mine = [s for s in rep.stores if s[0] == out]
+        ok, why = exactly_once(out, mine, rep.store_domains, int(np.prod(spec.shape_of(out))))
         rep.int_checks.append((f"{out}: every element written exactly once", why, ok))
         if not ok:
             raise Unknown(f"{out}: {why}")
+
+    # flags: every element released exactly once, and every wait and guarded load matched
+    if flag_bufs:
+        _check_sync(sync_taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, exactly_once)
+    elif sync_taken:
+        raise Unknown("flag events in a launch without flag buffers")
 
     try:
         _exact_certificates(dom, rep, {lp.var for lp in loops})
@@ -3146,7 +3407,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         raise Unknown(str(exc)) from exc
 
     # floats: one flat gate call ---------------------------------------------------------
-    rep.float_vcs = _cut_at_claims(rep.float_vcs, plain, rep)
+    rep.float_vcs = _cut_at_claims(rep.float_vcs, plain, rep, every=bool(flag_bufs))
     if R.data:                     # data atoms become the index tensors' reads they stand for
         rep.float_vcs = [(n, v, s, _with_ireads(got, R, shapes), want) for n, v, s, got, want in rep.float_vcs]
     if temps is not None:
@@ -3540,7 +3801,7 @@ def _map_prev(e, f):
     raise Unknown(f"a recurrence step holds a {type(e).__name__}")
 
 
-def _cut_at_claims(vcs, plain, rep):
+def _cut_at_claims(vcs, plain, rep, every=False):
     """Each claim past the flat gate's budget with every subterm of its PTX side that is,
     as computed (the same value object), the PTX side of another claim replaced by that
     claim's spec side. A state carried through an unrolled loop and stored at every row
@@ -3553,9 +3814,13 @@ def _cut_at_claims(vcs, plain, rep):
     the two are one value and j is a store, i not (a step claim whose register is the
     last row stored). That order is well-founded, so no claim is proved from itself. Only
     claims whose PTX side is the path's value as is (`plain`: no box substitution, which
-    would rename the variables) take part."""
+    would rename the variables) take part.
+
+    `every`: cut every such claim, not only those past the budget. A launch with flags
+    does (MULTI_GPU_STEP2.md): `y = acc + peer` is then `part[u0] + part[peer]`, the own
+    partial read through the claim that stores it, as step 1's all-reduce claim is."""
     over = [i for i, v in enumerate(vcs)
-            if v[0] in plain and max(_terms(v[3], {}), _terms(v[4], {})) > MAX_CLAIM_TERMS]
+            if v[0] in plain and (every or max(_terms(v[3], {}), _terms(v[4], {})) > MAX_CLAIM_TERMS)]
     if not over:
         return vcs
     by_id = {}

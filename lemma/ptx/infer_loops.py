@@ -134,6 +134,11 @@ def natural_loops(kernel) -> dict[str, set[str]]:
                 body.add(x)
                 todo.extend(pred.get(x, ()))
         loops.setdefault(head, set()).update(body)
+    # a spin-wait (`waits`) is no counted loop: the explorer runs it as one step
+    from . import waits
+    for head in waits.find(kernel).all_heads():
+        if loops.get(head) == {head}:
+            del loops[head]
     return loops
 
 
@@ -170,14 +175,25 @@ class _Launch:
         params, shapes, index = {}, {}, {}
         scratch_in, scratch_out = scratch_in or {}, dict(scratch_out or {})
         self.scratch_in, self.scratch_out = scratch_in, scratch_out
+        flags = devices.flags if devices is not None else {}
         for p, ty in kernel.params:
             buf = names[p]
             if isinstance(buf, bool):
                 raise NoProposal(f"parameter {p} bound to {buf}")
             if isinstance(buf, int):
                 continue
+            if isinstance(buf, vc.Epoch):          # as vc.verify binds it
+                if buf.flag not in flags:
+                    raise NoProposal(f"epoch of {buf.flag}, which is no flag buffer")
+                name = f"epoch_{buf.flag}"
+                ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1)
+                params[p] = I(var(name), 32)
+                continue
             ranges["@" + buf] = (1 << 32, 1 << 44)
             params[p] = I(var("@" + buf), 64)
+            if buf in flags:
+                shapes[buf] = vc.flag_shape(devices, buf)
+                continue
             shapes[buf] = (scratch_out[buf] if buf in scratch_out else
                            (scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
             inp = next((i for i in spec.inputs if i.name == buf), None)
@@ -196,11 +212,20 @@ class _Launch:
         self.tshape = tuple(n for _, n in tvars)
         self.block_vars = tuple(v for v in self.tv if v.startswith("t"))
         self.outputs = tuple(names[p] for p, _ in kernel.params if names[p] in set(spec.outputs))
+        # flags, as vc.verify sets them: the flag buffers, and the outputs a load after a
+        # spin-wait reads at their definition (vc._check_sync checks it)
+        self.flags = frozenset(b for b in names.values() if isinstance(b, str) and b in flags)
+        self.guarded = {}
+        if self.flags:
+            for buf in self.outputs:
+                d = spec.get(buf)
+                if not isinstance(d.body, core.Scan):
+                    self.guarded[buf] = vc._definition_at(d, shapes[buf])
         # one CTA: an output stored before a barrier is read back after it, at its spec
         # definition (`vc._ReadBack`, which `vc.verify` checks: every store a claim, every
         # store before every load, no loop with a barrier). Several CTAs: no barrier orders
         # their global accesses, and a read back is refused (`symbolic._Mem.load`).
-        self.one_cta = all(n == 1 for n in grid)
+        self.one_cta = all(n == 1 for n in grid) and devices is None
         self.readback = {}
         if self.one_cta:
             for buf in self.outputs:
@@ -244,6 +269,8 @@ class _Launch:
         if shared_inv is not None:
             m.shared_inv = shared_inv
         m.global_raw = self.one_cta
+        if self.flags:
+            m.flags, m.guarded = self.flags, self.guarded
         if self.readback:
             m.shared_inv = vc._ReadBack(m.shared_inv, self.readback)
         if derive:
@@ -1439,6 +1466,7 @@ def propose(kernel, spec, *, grid, block, names, scratch_in=None, scratch_out=No
 def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None, devices=None):
     known = {i.name for i in spec.inputs} | {d.name for d in spec.defs}
     known |= set(scratch_in or ()) | set(scratch_out or ())
+    known |= set(devices.flags) if devices is not None else set()
     unknown = sorted({b for b in names.values() if isinstance(b, str) and b not in known})
     if unknown:
         raise NoProposal(f"buffer {', '.join(unknown)} is neither in the spec nor a scratch buffer")
