@@ -11,6 +11,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+DEVICE_VAR = "u0"            # the rank of a launch on several GPUs (vc.Devices)
+
+
 class Unknown(Exception):
     """The arithmetic could not be shown to be exact (it may wrap, or a bitwise op has no
     arithmetic reading under the known intervals)."""
@@ -342,6 +345,24 @@ def to_iexpr(p: Poly):
         if a.kind == "var":
             return IVar(a.name)
         return IBin("//" if a.kind == "div" else "%", to_iexpr(a.arg), IConst(a.c))
+
+    device = Poly.of({m: c for m, c in p.terms if any(a.kind == "var" and a.name == DEVICE_VAR for a in m)})
+    if device.terms:
+        # a rank's offset in front, its variable before its stride, the rest after it:
+        # `u0 * 4096 + (8 * m + 1)`, as a spec writes a rank's block, `u0 * 4096 + k`, and a
+        # sum read there is peeled at k = 8 * m + 1 (Bend's prover does not reorder an
+        # index sum). Without a rank, the form below is unchanged.
+        dev = None
+        for m, c in device.terms:
+            if c < 0:
+                raise Unknown(f"negative coefficient in {p}")
+            t = None
+            for a in m:
+                t = atom(a) if t is None else IBin("*", t, atom(a))
+            t = t if c == 1 else IBin("*", t, IConst(c))
+            dev = t if dev is None else IBin("+", dev, t)
+        rest = p - device
+        return dev if not rest.terms else IBin("+", dev, to_iexpr(rest))
 
     out = None
     for m, c in sorted(p.terms, key=lambda t: t[0] == ()):        # the constant last: 8 * m + 1

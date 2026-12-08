@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 # The interpreter can belong to a different worktree with an editable Lemma install.
 sys.path.insert(0, str(HERE.parents[1]))
 
-from lemma import clang, core, gpu, prove
+from lemma import clang, core, directives, gpu, prove
 import ints
 import lower_ptx
 import machine
@@ -139,6 +139,9 @@ def bind(source, kernels, symbols, declarations, spec):
     A pointer to a buffer the spec does not name is a scratch buffer when a `// lemma:
     shape` line declares it (Lemma's launcher allocates it at that shape); a spec name
     is always the spec's tensor, whatever shape line it also has."""
+    if directives.devices(source) is not None:
+        # every launch runs on several ranks: proved by multi_gpu.py, never as one GPU's
+        raise ParityError("a module on several GPUs (`// lemma: ranks`): bind it with multi_gpu.bind")
     sizes = {n: spec.shape_of(buf)[int(axis)] for n, buf, axis in clang._SIZE.findall(source)}
     declared = {m[1]: m[2].split() for m in clang._SHAPE.finditer(source)}
     if clang._UPDATE.search(source):

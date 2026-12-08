@@ -146,7 +146,7 @@ class _Launch:
     """The same thread ids, parameters, shapes and ranges `vc.verify` uses (untrusted copy:
     if it differed, a proposal would only fail to check)."""
 
-    def __init__(self, kernel, spec, grid, block, names, scratch_in=None, scratch_out=None):
+    def __init__(self, kernel, spec, grid, block, names, scratch_in=None, scratch_out=None, devices=None):
         self.kernel, self.spec = kernel, spec
         ids, ranges, tvars = {}, {}, []
         for axis, n in zip("xyz", grid):
@@ -185,6 +185,9 @@ class _Launch:
         for s, nbytes in kernel.shared.items():
             ranges["&" + s] = (0, 1 << 16)
             shapes[s] = (nbytes // 4,)
+        # the proposal reads 4-byte elements (as `symbolic._Mem` does without `elements`);
+        # vc.verify checks it with each buffer's own element size
+        vc.device_axis(devices, kernel, names, shapes, lambda b: 4, ranges, tvars, params)
         self.ranges = ranges
         self.ids, self.params, self.shapes, self.index = ids, params, shapes, index
         self.tvars = tvars
@@ -874,7 +877,7 @@ def _reads(e):
 def _at_trip(L, shared, mvar, k):
     """The phase invariants with the trip variable at k, as the memory reads them."""
     at = {ph: {buf: core.subst(f, {mvar: IConst(k)}) for buf, f in arrays.items()} for ph, arrays in shared.items()}
-    return vc.phase_contents(at, {v for v in L.tv if v.startswith("b")})
+    return vc.phase_contents(at, {v for v in L.tv if vc.grid_var(v)})
 
 
 def _linear(values: list[Poly], m: Poly, ks=None) -> Poly | None:
@@ -1401,12 +1404,12 @@ def _readable(lp, R):
                              "own variable), which ints.canonical gives no range") from exc
 
 
-def propose(kernel, spec, *, grid, block, names, scratch_in=None, scratch_out=None) -> list:
+def propose(kernel, spec, *, grid, block, names, scratch_in=None, scratch_out=None, devices=None) -> list:
     """The loops to pass to `vc.verify` for this launch, or NoProposal. `scratch_in`
     (name -> `vc._Scratch`) and `scratch_out` (name -> shape) as `vc.verify` takes them: a
     scratch read is the value its one writer stored, a scratch store is like any store."""
     try:
-        return _propose(kernel, spec, grid, block, names, scratch_in, scratch_out)
+        return _propose(kernel, spec, grid, block, names, scratch_in, scratch_out, devices)
     except (NoProposal, Unknown):
         raise
     except uop.Refused as exc:
@@ -1415,7 +1418,7 @@ def propose(kernel, spec, *, grid, block, names, scratch_in=None, scratch_out=No
         raise NoProposal(f"proposer error {type(exc).__name__}: {exc}") from exc
 
 
-def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
+def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None, devices=None):
     known = {i.name for i in spec.inputs} | {d.name for d in spec.defs}
     known |= set(scratch_in or ()) | set(scratch_out or ())
     unknown = sorted({b for b in names.values() if isinstance(b, str) and b not in known})
@@ -1429,7 +1432,7 @@ def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
         deep = [h2 for h2 in inner if inner_of[h2]]
         if deep:            # two levels at most: an outer loop, and loops inside it with none inside
             raise NoProposal(f"loop at {h} has a loop inside ({', '.join(deep)}) that has a loop inside")
-    L = _Launch(kernel, spec, grid, block, names, scratch_in, scratch_out)
+    L = _Launch(kernel, spec, grid, block, names, scratch_in, scratch_out, devices)
     L.loops_cfg = loops_cfg
     heads = set(loops_cfg)
     proposed, done = [], set()
@@ -1480,7 +1483,7 @@ def _propose(kernel, spec, grid, block, names, scratch_in, scratch_out=None):
         proposed.extend(inner_found)
         if flat:
             phase_out, held_out = phase, dict(held)
-            for buf, f in vc.phase_contents({0: lp.stored}, {v for v in L.tv if v.startswith("b")}).get(0, {}).items():
+            for buf, f in vc.phase_contents({0: lp.stored}, {v for v in L.tv if vc.grid_var(v)}).get(0, {}).items():
                 held_out[buf] = (f, phase)
         else:
             epoch += 1 << 20
