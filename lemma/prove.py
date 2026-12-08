@@ -228,11 +228,22 @@ class _Emitter:
         return [(f"in_{v}", f"{{Nat.is_lt({v}, {self.i(IConst(size))}) == True{{}} : Bool}}")
                 for v, size in zip(vars, shape, strict=True)]
 
+    # Untrusted proof writing only (`unroll`): literals printed as numerals, and the one
+    # literal a congruence abstracts over printed as its hole.
+    concrete: frozenset = frozenset()
+    hole: int | None = None
+
     def i(self, e: IExpr) -> str:
         if isinstance(e, IVar):
             return e.name
         if isinstance(e, IConst):
-            return "0n" if e.value == 0 else f"n({_nat(self.sid[e.value])})"
+            if e.value == 0:
+                return "0n"
+            if e.value == self.hole:
+                return "lit_hole"
+            if e.value in self.concrete:
+                return _nat(e.value)
+            return f"n({_nat(self.sid[e.value])})"
         if isinstance(e, IBin):
             a, b = self.i(e.a), self.i(e.b)
             if e.op == "+":
@@ -287,7 +298,7 @@ class _Emitter:
         raise Unsupported(f"{type(x).__name__} cannot be stated in a law")
 
     def define(self, d: Def, side: str) -> str:
-        d = core.canon(d)
+        d = core.canon(d, fold=False)
         args = "".join(f", +{v}: Nat" for v in d.vars)
         return f"def {side}_{d.name}({PRE_DECL}{args}) -> R:\n  {self.e(d.body, side)}\n"
 
@@ -829,18 +840,47 @@ class Folded(Read):
     term: Expr = Const(0.0)
 
 
-def fold(defs: list[Def], claimed) -> dict[str, Expr]:
+def fold(defs: list[Def], claimed, spec_defs: list[Def] | None = None) -> dict[str, Expr]:
     """For each definition of `defs` (canonical, in order), its body with every copy of an
     earlier claimed definition, instantiated at indices that are this definition's own
-    variables or constants inside the claimed tensor, replaced by a `Folded` read."""
+    variables or constants inside the claimed tensor, replaced by a `Folded` read.
+
+    With `spec_defs`, a definition the spec also has folds only the claimed tensors that
+    the spec's definition reads, directly or through the spec's private definitions: the
+    law compares the two, and a read of a claimed tensor is opaque there. Two claimed
+    tensors with equal bodies that the spec computes apart (S.wv[v] and S.w[vlist[v]])
+    then each keep their own body."""
     claimed = set(claimed)
+    reads = _claimed_reads(spec_defs, claimed) if spec_defs is not None else {}
     patterns: list[Def] = []
     out = {}
     for d in defs:
         ranges = dict(zip(d.vars, d.shape))
-        out[d.name] = _fold(d.body, patterns, ranges) if patterns else d.body
+        mine = [p for p in patterns if p.name in reads[d.name]] if d.name in reads else patterns
+        out[d.name] = _fold(d.body, mine, ranges) if mine else d.body
         if d.name in claimed and not isinstance(d.body, (Read, Const)):
             patterns.append(d)
+    return out
+
+
+def _claimed_reads(spec_defs: list[Def], claimed: set) -> dict[str, set]:
+    """For each spec definition, the claimed tensors it reads, directly or through the
+    definitions that are not claimed (which the laws inline)."""
+    by_name = {d.name: d for d in spec_defs}
+    out: dict[str, set] = {}
+
+    def reach(name: str, seen: set) -> set:
+        found = set()
+        for r in core.reads_of(by_name[name].body):
+            if r in claimed:
+                found.add(r)
+            elif r in by_name and r not in seen:
+                seen.add(r)
+                found |= reach(r, seen)
+        return found
+
+    for d in spec_defs:
+        out[d.name] = reach(d.name, {d.name})
     return out
 
 
@@ -923,7 +963,7 @@ def lockstep_pair(mine: Def, theirs: Def, mapped=None) -> tuple[Def, Def]:
     """The spec's and the candidate's recurrence of a lockstep pair over the same variables:
     canonical; where the candidate's is laid out otherwise, over its own row and axes
     (w1, w2, ...), the spec's read at the mapped index."""
-    mine, theirs = core.canon(mine), core.canon(theirs)
+    mine, theirs = core.canon(mine, fold=False), core.canon(theirs, fold=False)
     if mapped is None:
         return mine, theirs
     f, m = mapped
@@ -975,7 +1015,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     verbatim = set()
     for d in cand.defs:
         # a recurrence is never the spec's equation verbatim: its own equations are not these
-        if (d.name in sdefs and core.canon(d) == core.canon(sdefs[d.name])
+        if (d.name in sdefs and core.canon(d, fold=False) == core.canon(sdefs[d.name], fold=False)
                 and ("S", d.name) not in solved and ("C", d.name) not in solved and d.name not in lockstep
                 and all(n in shared or n in verbatim for n in core.reads_of(d.body))):
             verbatim.add(d.name)
@@ -1000,8 +1040,8 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
             out.append(em.define(d, "S"))
     out.append("# The candidate's temporaries (C_) and the laws' right sides. Where the candidate")
     out.append("# recomputes a tensor it claims, the right side reads that tensor (`fold`).")
-    canonical = [core.canon(d) for d in cand.defs]
-    folded = fold([d for d in canonical if d.name not in lockstep], em.claimed)
+    canonical = [core.canon(d, fold=False) for d in cand.defs]
+    folded = fold([d for d in canonical if d.name not in lockstep], em.claimed, spec.defs)
     for d in canonical:
         if d.name in em.temps or d.name in todo:
             out.append(em.define(Def(d.name, d.vars, d.shape, folded[d.name]), "C"))
@@ -1017,7 +1057,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     names: list[str] = []
     binders: dict[str, list[str]] = {}
     for (side, name), d in solved.items():
-        c = core.canon(d)
+        c = core.canon(d, fold=False)
         row, rest = c.vars[0], list(c.vars[1:])
         fn = f"{side}_{name}"
 
@@ -1076,7 +1116,7 @@ def _laws(spec, cand, *, cuts=False, bounded=True, reference_blocks=True):
     for body in folded.values():        # a claimed tensor the candidate recomputes is read there
         read |= set(core.reads_of(body))
     for name in todo:
-        d = core.canon(sdefs[name])
+        d = core.canon(sdefs[name], fold=False)
         vars[name] = list(d.vars)
         if bounded and name in spec.outputs and name not in read:
             bounds[name] = em.inside(d.vars, d.shape)

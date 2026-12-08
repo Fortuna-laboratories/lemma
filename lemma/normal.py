@@ -15,6 +15,9 @@ bottom-up on its own, and every rewrite carries its Bend proof:
     b threads each take every b-th term, so that they read side by side;
   * a read at (y / b) * b + y % b is a read at y (`qr_b`): what unfolding a
     tensor laid out in the digits of an index leaves behind;
+  * a read at (y / a) / b is a read at y / (a * b) (`qq_a_b`);
+  * 1 / c is the program's constant k where c * k = 1 (`cm_`), and relu(0) is 0
+    (`relu_step`): max(x, x) written out is x + relu(x - x);
   * every sum, product and negation is flattened and sorted, treating whatever
     is not ring arithmetic (reads, sums, functions) as an atom (`algebra`).
 
@@ -84,6 +87,17 @@ class _Normalizer:
             a, p = self.norm(x.a, axes)
             code = em.operation(x, "{}")
             y, p = core.Fn(x.name, a), self.cong(lambda u: code.format(u), x.a, a, p)
+            if x.name == "relu" and a == core.ZERO:
+                # relu(0) = 0 * step(0) = 0 (`relu_step`): max(x, x) written out is x + relu(x - x)
+                ring = "~R, ~add, ~mul, ~neg, ~(c(0n)), ~add_assoc, ~add_zero, ~add_neg, ~distrib"
+                zero, step = self.render(core.ZERO), f"fn(5n, {self.render(core.ZERO)})"
+                pz = (f"Equal.trans(R, {self.render(y)}, mul({zero}, {step}), {zero}, relu_step({zero}), "
+                      f"Lem.zero_mul({ring}, ~mul_comm, {step}))")
+                return core.ZERO, self.trans(x, y, core.ZERO, p, pz)
+            if x.name == "recip" and isinstance(a, core.Const):
+                z, pz = self.reciprocal(y, axes)
+                if pz is not None:
+                    return z, self.trans(x, y, z, p, pz)
             if x.name == "recip" and self.unshifted:
                 z, pz = self.unshift(y, axes)
                 if pz is not None:
@@ -330,6 +344,57 @@ class _Normalizer:
                         rest = [f for k, f in enumerate(factors) if k not in (ka, kb)]
                         return self._fold(x, a, b, rest, name, self.products[name], axes)
         return x, None
+
+    def reciprocal(self, r, axes):
+        """`r` is 1 / c for a constant c. Where the programs also hold the constant k = 1 / c
+        (x / 2 against x * 0.5), it is k: from c * (1 / c) = 1 and c * k = 1 (both `cm_`),
+        1 / c = (c * k) * (1 / c) = k * (c * (1 / c)) = k. Return (k, proof) or (r, None)."""
+        if not hasattr(self, "products"):
+            self.products = {name: c for name, _, _, c in prove.constant_products(self.em)}
+        known = {n for n, _ in self.prover.laws.declarations}
+        c, one = r.a, core.ONE
+        value = prove.constant_value(r)
+
+        def law(a, b):
+            """A `cm_` hypothesis {a * b == 1} or {b * a == 1}, as (left factor, right factor, name)."""
+            for u, v in ((a, b), (b, a)):
+                name = prove.constant_name(self.em, u, v)
+                if name in known and self.products.get(name) == one:
+                    return u, v, name
+            return None
+
+        first = law(c, r)
+        if first is None:
+            return r, None
+        for k in sorted(self.em.cid, key=repr):
+            if k in (0.0, 1.0) or prove.constant_value(core.Const(k)) != value:
+                continue
+            k = core.Const(k)
+            second = law(c, k)
+            if second is None:
+                continue
+            (a1, b1, h1), (a2, b2, h2) = first, second
+            p1, p2 = core.Mul(a1, b1), core.Mul(a2, b2)
+            e1, e2 = core.Mul(p2, r), core.Mul(k, p1)
+            ring_a = algebra.proof(r, core.Mul(one, r), self.render)
+            ring_b = algebra.proof(e1, e2, self.render)
+            if ring_a is None or ring_b is None:
+                continue
+            rd = self.render
+            steps = [
+                (core.Mul(one, r), self.prover.named(r, core.Mul(one, r), axes, ring_a)),
+                (e1, f"Equal.cong(R, R, u => mul(u, {rd(r)}), {rd(one)}, {rd(p2)}, "
+                     f"Equal.sym(R, {rd(p2)}, {rd(one)}, {h2}))"),
+                (e2, self.prover.named(e1, e2, axes, ring_b)),
+                (core.Mul(k, one), f"Equal.cong(R, R, u => mul({rd(k)}, u), {rd(p1)}, {rd(one)}, {h1})"),
+                (k, f"mul_one({rd(k)})"),
+            ]
+            proof, here = None, r
+            for after, step in steps:
+                proof = self.trans(r, here, after, proof, step)
+                here = after
+            return k, proof
+        return r, None
 
     def _fold(self, x, a, b, rest, name, c, axes):
         pair = core.Mul(a, b)
@@ -1008,6 +1073,8 @@ class _Normalizer:
         """A read at (y / b) * b + y % b is a read at y, by division with remainder (`qr_b`).
         Return the read with every such index joined, and the proof."""
         em = self.em
+        if em.concrete:
+            return x, None      # the hypotheses below name the sizes as n(id), not as numerals (`unroll`)
         proof, current, u = None, x, "joined"
         while True:
             hit = None
@@ -1087,6 +1154,12 @@ class _Normalizer:
                 if below is not None:
                     return inner, f"lo_{n}({em.i(inner)}, {below})"
             return None
+        # (y // a) // b = y // (a * b) (`qq_a_b`)
+        if (x.op == "//" and isinstance(x.b, IConst) and isinstance(x.a, IBin) and x.a.op == "//"
+                and isinstance(x.a.b, IConst)):
+            a, b = x.a.b.value, x.b.value
+            if f"qq_{a}_{b}" in known and a * b in em.sid:
+                return IBin("//", x.a.a, IConst(a * b)), f"qq_{a}_{b}({em.i(x.a.a)})"
         # y // k = 0, below k
         if x.op == "//" and isinstance(x.b, IConst) and f"dz_{x.b.value}" in known:
             below = self.prover._below(x.a, x.b.value)

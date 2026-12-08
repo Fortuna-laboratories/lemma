@@ -106,10 +106,25 @@ def execute(stmt, regs, dom, mem):
             regs[dst] = value
             return
         base = _base(addr, regs, mem)
-        if isinstance(dst if op == Op.LOAD else src[1], Vector):
-            if not hasattr(mem, "vector_access"):
+        data = dst if op == Op.LOAD else src[1]
+        if isinstance(data, Vector):
+            if hasattr(mem, "vector_access"):
+                mem.vector_access(site, regs, base, addr.offset)
+            elif hasattr(mem, "aligned") and ty in getattr(mem, "scalar_types", ()):
+                # ld/st.v2, .v4: lane k is the scalar access of the next element, k element
+                # widths on, the whole vector aligned to its total size (PTX requires it).
+                # Every lane is read before any register is written.
+                nbytes = 1 if ty == "b8" else WIDTH[ty] // 8
+                mem.aligned(space, base, addr.offset, nbytes * len(data.regs), site)
+                if op == Op.LOAD:
+                    values = [mem.load(space, base, addr.offset + k * nbytes, site) for k in range(len(data.regs))]
+                    regs.update(zip(data.regs, values))
+                else:
+                    values = [operand(v, regs, dom, ty) for v in data.regs]
+                    for k, v in enumerate(values):
+                        mem.store(space, base, addr.offset + k * nbytes, v, site)
+            else:
                 raise Refused(f"vector access in {site}")
-            mem.vector_access(site, regs, base, addr.offset)
         elif ty not in getattr(mem, "scalar_types", ("b32", "f32", "s32", "u32")):
             raise Refused(f"access width in {site}")
         elif op == Op.LOAD:

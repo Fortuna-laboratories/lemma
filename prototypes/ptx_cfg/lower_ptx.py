@@ -47,7 +47,10 @@ _UNARY = ("abs", "neg", "sqrt", "rcp", "rsqrt", "ex2", "lg2")
 # accepted by ld/st only (a byte load zero-extends into its wider destination register).
 _MEM_TYPES = set(WIDTH) | {"b8"}
 # Float to integer: round to an integer in the given mode (cvt.rzi.s32.f32 is C's cast).
+# The same modes round a float to an integral float of its own type (cvt.rni.f32.f32 is
+# rintf). A binary32 source may also flush subnormals first (.ftz, under fast math).
 _TO_INTEGER = {("rni",), ("rzi",), ("rmi",), ("rpi",)}
+_TO_INTEGER_FTZ = {(r, "ftz") for r, in _TO_INTEGER}
 _SHFL_MODES = ("up", "down", "bfly", "idx")
 _FULL_MASK_OPERAND = (int, str)
 _PRIMITIVES = {
@@ -149,7 +152,8 @@ def _expression(ins):
         if (to in WIDTH and ty in WIDTH and (not rounding or
                 (rounding in _ROUND and to in FLOATS) or
                 (rounding == ("sat",) and to == ty == "f32") or
-                (rounding in _TO_INTEGER and ty in ("f32", "f64") and to not in FLOATS and to != "pred"))):
+                (rounding in (_TO_INTEGER | _TO_INTEGER_FTZ if ty == "f32" else _TO_INTEGER)
+                 and ty in ("f32", "f64") and (to == ty or to not in (*FLOATS, "pred"))))):
             return UOp(Op.CAST, to, src, (ty, *rounding))
     if ins.op == ("cvt", "rn", "bf16x2", "f32") and len(src) == 2:
         halves = tuple(UOp(Op.CAST, "bf16", (v,), ("f32", "rn")) for v in reversed(src))

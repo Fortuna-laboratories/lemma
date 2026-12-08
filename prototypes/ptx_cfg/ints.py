@@ -74,6 +74,78 @@ class Poly:
                           for m, c in self.terms)
 
 
+def _unnest(p: "Poly"):
+    """(a A + y, a) when p = A + y // a, with that quotient atom's coefficient 1 and the
+    only such one: A + y // a = (a A + y) // a for integer A, so (A + y // a) // c is
+    (a A + y) // (a c) (f_divdiv in schemas.py), or None."""
+    ones = [m for m, k in p.terms if k == 1 and len(m) == 1 and m[0].kind == "div"]
+    if len(ones) != 1:
+        return None
+    at = ones[0][0]
+    rest = {m: k for m, k in p.terms if m != ones[0]}
+    if any(at in m for m in rest):
+        return None
+    return Poly.of({m: k * at.c for m, k in rest.items()}) + at.arg, at.c
+
+
+def _quotient_atom(x: "Poly", c: int):
+    """The atom div() makes of `x // c` beside the remainder atom `x % c`, where that
+    quotient is one atom (no whole part split off), or None. Mirrors div's steps."""
+    arg = x
+    while True:                    # as div() normalizes: the gcd out, then one quotient
+        arg, c, _ = _gcd_out(arg, c)
+        un = _unnest(arg) if c > 1 else None
+        if un is None:
+            break
+        arg, c = un[0], un[1] * c
+    if c == 1 or _quotient(arg, c).terms:
+        return None
+    return Atom("div", arg=arg, c=c)
+
+
+def _rejoin(d: dict) -> dict:
+    """k c (x // c) + k (x % c) is k x (x >= 0, as every atom's argument is)."""
+    again = True
+    while again:
+        again = False
+        for mono, k in list(d.items()):
+            if not k or len(mono) != 1 or mono[0].kind != "mod":
+                continue
+            m = mono[0]
+            q = _quotient_atom(m.arg, m.c)
+            if q is not None and d.get((q,), 0) == k * m.c:
+                q = (q,)
+                del d[mono], d[q]
+                for xm, xc in m.arg.terms:
+                    d[xm] = d.get(xm, 0) + k * xc
+                again = True
+                break
+    return d
+
+
+def normal(p: Poly, R: Ranges) -> Poly:
+    """p in the literal domain's normal form (literal.LitTerms keeps every integer in it, and
+    bitproof.check_symbolic reads Bend's arithmetic through it): every atom rebuilt by
+    div and mod, and a quotient and its remainder rejoined, k c (x // c) + k (x % c) = k x
+    (f_qr), so a store index nvcc splits and joins again (step's `(i // 3584) 3584 +
+    ((i // 28) % 128) 28 + i % 28`) is `i`. An identity of the naturals, which every atom's
+    argument is; sums elsewhere keep their terms (vc._rejoin rejoins those it needs).
+    Trusted: test_int_parity.py checks it by evaluation."""
+    out = {}
+    for mono, k in p.terms:
+        t = const(k)
+        for a in mono:
+            if a.kind == "var":
+                f = Poly.of({(a,): 1})
+            else:
+                arg = normal(a.arg, R)
+                f = div(arg, a.c, R) if a.kind == "div" else mod(arg, a.c, R)
+            t = t * f
+        for m, c in t.terms:
+            out[m] = out.get(m, 0) + c
+    return Poly.of(_rejoin(out))
+
+
 def const(v):
     return Poly.of({(): v})
 
@@ -172,10 +244,15 @@ def _quotient(p: Poly, c: int) -> Poly:
 
 
 def div(p: Poly, c: int, R: Ranges) -> Poly:
-    """floor(p / c) for p >= 0."""
+    """floor(p / c) for p >= 0. A quotient of a quotient is one quotient: (A + y // a) // c
+    is (a A + y) // (a c) for integer A (f_divdiv in schemas.py), so `(i // 2) // 7` and
+    `i // 14` are one polynomial."""
     p, c, _ = _gcd_out(p, c)
     if c == 1:
         return p
+    un = _unnest(p)
+    if un is not None:
+        return div(un[0], un[1] * c, R)
     q = _quotient(p, c)
     rest = p - q * const(c)
     lo, hi = R.of(rest)

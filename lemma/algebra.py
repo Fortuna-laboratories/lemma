@@ -51,7 +51,17 @@ def _next(expr, path, expand, render):
         if steps:
             return steps
     if isinstance(expr, Neg):
-        return []
+        # -(-x) is x; with `expand`, -(x + y) is -x + -y: what 1 - (1 - b) and (1 - c) * (b - a)
+        # need to meet their other spellings. Each is a checked library lemma.
+        inner = expr.a
+        if isinstance(inner, Neg):
+            dest, evidence = inner.a, f"Lem.neg_neg({_NEG_ARGS}, {render(inner.a)})"
+        elif expand and isinstance(inner, Add):
+            dest = Add(Neg(inner.a), Neg(inner.b))
+            evidence = f"Lem.neg_add({_NEG_ARGS}, {render(inner.a)}, {render(inner.b)})"
+        else:
+            return []
+        return [_Step(path, dest, f"Equal.sym(R, {render(expr)}, {render(dest)}, {evidence})")]
 
     op, a, b = type(expr), expr.a, expr.b
     name = "add" if op is Add else "mul"

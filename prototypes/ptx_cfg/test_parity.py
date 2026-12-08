@@ -39,11 +39,11 @@ def score(text):
 
 class ParityTest(unittest.TestCase):
     def test_an_unlowerable_second_entry_stops_the_module_before_lower(self):
-        r = score(PTX + ".entry other() {\ncvt.rni.f32.f32 %r0, %r0;\nret;\n}\n")
+        r = score(PTX + ".entry other() {\ncvt.rni.f16.f32 %r0, %r0;\nret;\n}\n")
         self.assertEqual((r.passed, r.cpu, r.reason),
-                         (2, "—", "other: %entry: unsupported instruction cvt.rni.f32.f32 %r0, %r0"))
+                         (2, "—", "other: %entry: unsupported instruction cvt.rni.f16.f32 %r0, %r0"))
         self.assertEqual(r.entries["scale"], "")
-        self.assertEqual(r.missing, {"cvt.rni.f32.f32": 1})
+        self.assertEqual(r.missing, {"cvt.rni.f16.f32": 1})
 
     def test_every_output_needs_a_reference_match_and_derived_claim(self):
         good = score(PTX)
@@ -607,14 +607,11 @@ class FloatMaximumTest(unittest.TestCase):
                      pair_spec(lambda x, z: core.Fn("relu", core.Mul(x, core.Const(3.0)))))
         self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
 
-    def test_an_unrolled_row_maximum_is_a_known_gap(self):
+    def test_an_unrolled_row_maximum_derives(self):
         # The chain of one-term maxima nvcc unrolls is max[j:3](init=x[r, 0], x[r, j + 1])
-        # term by term, but Lemma's flat normalizer gathers written-out terms into a
-        # reduction for sums only (normal.gather), so the derived claim is missing; only
-        # the finite translated route checks it, which the parity gate does not count.
+        # term by term; Lemma's written_out tactic now derives it directly in Bend.
         r = compiled(ROW_MAX.replace("START", "1"), row_max_spec())
-        self.assertEqual((r.passed, r.cpu, r.claims), (3, "pass", 0))
-        self.assertIn("accepted only through a translated claim", r.reason)
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
 
     def test_a_maximum_of_an_unrolled_sum_derives(self):
         # not the spec verbatim: Lemma's normalizer gathers nvcc's unrolled sum first
@@ -623,11 +620,10 @@ class FloatMaximumTest(unittest.TestCase):
         r = compiled(SUM_MAX.replace("VALUE", "fmaxf(z[r], s)"), sum_max_spec(lambda s, z: fmax(z, s)))
         self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
 
-    def test_an_unrolled_sum_as_the_start_is_a_known_gap(self):
-        # The normalizer gathers written-out terms in a Max's body, not in its start.
+    def test_an_unrolled_sum_as_the_start_derives(self):
+        # Lemma's written_out tactic now handles an unrolled sum in a Max's start.
         r = compiled(SUM_MAX.replace("VALUE", "fmaxf(s, z[r])"), sum_max_spec(fmax))
-        self.assertEqual((r.passed, r.cpu, r.claims), (3, "pass", 0))
-        self.assertRegex(r.reason, "store_0: (bend rejected|Bend returned no derived claim)")
+        self.assertEqual((r.passed, r.cpu, r.claims, r.reason), (4, "pass", 1, ""))
 
     def test_maximum_and_addition_are_not_confused(self):
         r = compiled(PAIR_MAX.replace("VALUE", "fmaxf(x[i], z[i])"), pair_spec(core.Add))

@@ -23,14 +23,18 @@ How a loop is read, for one launch (every size is a number here):
      false negative pinned in test_loop_infer.py).
   5. Shared memory a loop stores in one phase and loads in the next gets, as its phase
      invariant, the value the one storing thread stored: the thread is solved from the
-     element (`vc._invert`, a mixed-radix numbering of the block's threads).
-     `vc._proposed_loops` does not pass these on: `vc.verify` asks a phase invariant at
-     each element expression and does not check that the answers are one function of the
-     element's value (see test_loop_infer.py). Called directly, they prove the tiled product.
+     element variable `vc.ELEM` (`vc._invert`, a mixed-radix numbering of the block's
+     threads), once, giving an expression over ELEM, the trip and the block. `vc.verify`
+     substitutes each element into it, so it is one function of the element's value.
+  6. A loop is proposed for wherever the threads reach it as `vc.verify` decides them: by
+     every thread, or (a guard before it) by boxes of threads, simulated over the whole
+     launch (a register is a polynomial valid at every thread); one loop after another;
+     not at all (a dead loop, no thread reaches it: nothing is proposed for it).
 """
 from __future__ import annotations
 
 import time
+from collections import Counter
 
 import numpy as np
 
@@ -41,6 +45,7 @@ import ints
 import literal
 import prover_patch  # noqa: F401  (untrusted proof search: peel 8m + 1 + ... + 1 back to 8m)
 import symbolic
+import threads
 import uop
 import vc
 from ints import Poly, Ranges, Unknown, const, var
@@ -175,16 +180,24 @@ class _Launch:
     def grid(self):
         return vc._thread_grid(self.tvars)
 
-    def all_or_none(self, conds):
-        """True if every thread takes a path with these conditions, False if none does."""
+    def boxes(self, conds):
+        """The threads that take a path with these conditions, as `vc.verify` decides them:
+        None for every thread, else a list of boxes (empty: no thread)."""
         if not conds:
+            return None
+        full = tuple((0, n - 1) for _, n in self.tvars)
+        bs = threads.decompose(conds, self.tvars, self.R, vc.MAX_BOXES)
+        return None if bs == [full] else bs
+
+    def all_or_none(self, conds, ctx=()):
+        """True if every thread that satisfies `ctx` (the conditions that reached the loop)
+        takes a path with these conditions, False if none does."""
+        bs = self.boxes(tuple(ctx) + tuple(conds))
+        if bs == self.boxes(ctx):
             return True
-        mask = vc._taken(conds, self.grid(), self.tshape)
-        if mask.all():
-            return True
-        if not mask.any():
+        if not bs:
             return False
-        raise NoProposal("a thread-dependent branch reaches the loop")
+        raise NoProposal("a thread-dependent branch inside or after the loop")
 
 
 # --- reading a trip ---------------------------------------------------------------------
@@ -242,8 +255,8 @@ def _explore(L, head, regs, cuts, shared_inv=None):
                             lambda: L.mem(shared_inv, derive=shared_inv is None))
 
 
-def _taken_path(L, paths):
-    live = [p for p in paths if L.all_or_none(p.conds)]
+def _taken_path(L, paths, ctx=()):
+    live = [p for p in paths if L.all_or_none(p.conds, ctx)]
     if len(live) != 1:
         raise NoProposal(f"{len(live)} paths are taken by every thread")
     return live[0]
@@ -267,17 +280,17 @@ def _written(kernel, blocks):
     return out
 
 
-def _reachable(kernel, start):
+def _reachable(kernel, start, stop=()):
     seen, todo = set(), [start]
     while todo:
         b = todo.pop()
-        if b not in seen:
+        if b not in seen and b not in stop:
             seen.add(b)
             todo.extend(kernel.blocks[b].succ)
     return seen
 
 
-def _simulate(L, head, post, pre, carried_f, cuts, shared_at=None, trips_known=None):
+def _simulate(L, head, post, pre, carried_f, cuts, shared_at=None, trips_known=None, ctx=()):
     """Run the loop one trip at a time from `pre`. Returns T, the registers on reaching
     the head at trips 0 .. T - 1, and each trip's path (the last one leaves). Shared
     loads read `shared_at(k)` on trip k, or an opaque value when it is None."""
@@ -291,7 +304,7 @@ def _simulate(L, head, post, pre, carried_f, cuts, shared_at=None, trips_known=N
             raise NoProposal(f"loop at {head}: more than {MAX_SECONDS} s to simulate")
         states.append(regs)
         inv = shared_at(k) if shared_at else None
-        path = _taken_path(L, _explore(L, head, regs, cuts, inv))
+        path = _taken_path(L, _explore(L, head, regs, cuts, inv), ctx)
         trips.append(path)
         if path.end == post:
             return k + 1, states, trips
@@ -319,21 +332,19 @@ def _shared_invariants(L, head, post, regs, cuts, mvar):
         if _placeholders(val.e) or any(r.tensor.startswith("unresolved") for r in _reads(val.e)):
             raise NoProposal(f"loop at {head}: {buf} stores a value carried or loaded from shared memory")
         sites.setdefault((ph + 1, buf), []).append((e, val.e))
-    R, bv = L.R, L.block_vars
     out = {}
     for (ph, buf), mine in sites.items():
-        def inv(x, mine=mine, buf=buf):
-            f = ints.from_iexpr(x, R)
-            found = []
-            for e, v in mine:
-                try:
-                    found.append(vc._subst_expr(v, vc._invert(e, f, bv, R), R))
-                except Unknown:
-                    pass
-            if len(found) != 1:
-                raise Unknown(f"{buf} at {f}: {len(found)} store sites could have written it")
-            return found[0]
-        out.setdefault(ph, {})[buf] = inv
+        # the storing thread solved from the element variable, once: an expression over it
+        R = L.R.narrowed({vc.ELEM: (0, int(np.prod(L.shapes[buf])) - 1)})
+        found = []
+        for e, v in mine:
+            try:
+                found.append(vc._subst_expr(v, vc._invert(e, var(vc.ELEM), L.block_vars, R), R))
+            except Unknown:
+                pass
+        if len(found) != 1:
+            raise NoProposal(f"loop at {head}: {len(found)} store sites of {buf} solve for its element")
+        out.setdefault(ph, {})[buf] = found[0]
     return out
 
 
@@ -343,10 +354,10 @@ def _reads(e):
     return found
 
 
-def _at_trip(shared, mvar, k):
-    """The phase invariants with the trip variable at k."""
-    return {ph: {buf: (lambda x, f=f: core.subst(f(x), {mvar: IConst(k)})) for buf, f in arrays.items()}
-            for ph, arrays in shared.items()}
+def _at_trip(L, shared, mvar, k):
+    """The phase invariants with the trip variable at k, as the memory reads them."""
+    at = {ph: {buf: core.subst(f, {mvar: IConst(k)}) for buf, f in arrays.items()} for ph, arrays in shared.items()}
+    return vc.phase_contents(at, {v for v in L.tv if v.startswith("b")})
 
 
 def _linear(values: list[Poly], m: Poly) -> Poly | None:
@@ -375,6 +386,29 @@ def _fit_reduction(kind, terms_per_trip, j):
     return body, U
 
 
+def _fold_init(init, terms_per_trip, j):
+    """When the value on entry is the first instances of the loop's own body: a sum of
+    terms (nvcc's straight-line head before a remainder loop), or a sum over its first n0
+    instances (an earlier loop's, which this one continues). That body and n0, else None."""
+    flat = [fold_sums.close(t) for trip in terms_per_trip for t in trip]
+    size = None
+    if isinstance(init, Sum):
+        size = init.size if isinstance(init.size, int) else fold_sums.close_i(init.size)
+    if isinstance(init, Sum) and init.init == Const(0.0) and isinstance(size, (int, IConst)):
+        n0 = size if isinstance(size, int) else size.value
+        body = core.subst(init.body, {init.var: IVar(j)}) if init.var != j else init.body
+        got = Counter(fold_sums.close(core.subst(body, {j: IConst(n0 + i)})) for i in range(len(flat)))
+        return (body, n0) if flat and got == Counter(flat) and not _placeholders(init) else None
+    lead = [x for x in fold_sums.leaves(init) if x != Const(0.0)]
+    if not lead or _placeholders(init):
+        return None
+    terms = [fold_sums.close(t) for t in lead] + [fold_sums.close(t) for trip in terms_per_trip for t in trip]
+    body = fold_sums.fit(terms, j)
+    if body is None or not fold_sums.check(terms, j, len(terms), body):
+        return None
+    return body, len(lead)
+
+
 def _fresh(spec, base="j"):
     taken = set()
     for d in spec.defs:
@@ -385,18 +419,16 @@ def _fresh(spec, base="j"):
     return f"{base}{k}"
 
 
-def infer_loop(L, head, body, pre, cuts, mvar, jvar):
+def infer_loop(L, head, body, pre, cuts, mvar, jvar, ctx=()):
     kernel = L.kernel
     post = _post(kernel, body)
     after = _reachable(kernel, head)
     written = _written(kernel, after)
     changed = _written(kernel, body)
-    carried = [r for r in sorted(pre) if r in written]
+    # a predicate the loop writes holds no invariant: vc refuses a read of it before its write
+    carried = [r for r in sorted(pre) if r in written and isinstance(pre[r], (I, F))]
     carried_f = [r for r in carried if isinstance(pre[r], F) and r in changed]
-    for r in carried:
-        if not isinstance(pre[r], (I, F)):
-            raise NoProposal(f"loop at {head}: {r} carries a predicate")
-    T, states, trips = _simulate(L, head, post, pre, carried_f, cuts | {post})
+    T, states, trips = _simulate(L, head, post, pre, carried_f, cuts | {post}, ctx=ctx)
     M = var(mvar)
     m = IVar(mvar)
     ints_inv, floats_inv = {}, {}
@@ -418,6 +450,8 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar):
             through = False
     shared = {}
     if any(sp.startswith("shared@") for p in trips for sp, *_ in p.stores):
+        if L.boxes(ctx) is not None:
+            raise NoProposal(f"loop at {head}: shared memory in a loop only some threads reach")
         L.with_loops({**L.loop_ranges, mvar: (0, T - 1)})
         regs = dict(pre)
         for r, p in ints_inv.items():
@@ -426,7 +460,7 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar):
             regs[r] = _place(r)
         shared = _shared_invariants(L, head, post, regs, cuts | {post}, mvar)
         T2, states, trips = _simulate(L, head, post, pre, carried_f, cuts | {post},
-                                      lambda k: _at_trip(shared, mvar, k), T)
+                                      lambda k: _at_trip(L, shared, mvar, k), T)
         if T2 != T or trips[-1].end != exit_path.end:
             raise NoProposal(f"loop at {head}: the trips differ once shared memory is read")
     for r in carried:
@@ -451,7 +485,11 @@ def infer_loop(L, head, body, pre, cuts, mvar, jvar):
         n = IBin("*", IConst(U), m) if U != 1 else m
         if kind == "sum":
             s = Sum(jvar, n, f)
-            floats_inv[r] = s if init == Const(0.0) else Add(init, s)
+            whole = _fold_init(init, per, jvar) if init != Const(0.0) else None
+            if whole is not None:     # the terms added before the loop are its first instances
+                g, n0 = whole
+                s = Sum(jvar, IBin("+", IConst(n0), n), g)
+            floats_inv[r] = s if init == Const(0.0) or whole is not None else Add(init, s)
         else:
             floats_inv[r] = Max(jvar, n, f, init)
     if not through:
@@ -489,29 +527,41 @@ def _propose(kernel, spec, grid, block, names, scratch_in):
     proposed, done = [], set()
     pending = []
 
-    def reach(paths):
+    def reach(paths, ctx=()):
+        """The loops these paths reach, with the conditions under which they do: those no
+        thread takes are dead (nothing is proposed); a guard leaves boxes of threads."""
         for p in paths:
-            if not L.all_or_none(p.conds):
-                continue
-            if p.end == "ret":
+            conds = tuple(ctx) + tuple(p.conds)
+            if L.boxes(conds) == [] or p.end == "ret":
                 continue
             if p.end in done or any(q[0] == p.end for q in pending):
                 raise NoProposal(f"loop at {p.end} is reached twice")
-            pending.append((p.end, p.regs))
+            pending.append((p.end, p.regs, conds))
 
     reach(_explore(L, kernel.entry, {}, heads))
     while pending:
-        head, pre = pending.pop(0)
+        head, pre, ctx = pending.pop(0)
         done.add(head)
         mvar = f"m{len(proposed)}" if len(loops_cfg) > 1 else "m"
-        lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec))
+        lp, states, trips = infer_loop(L, head, loops_cfg[head], pre, heads, mvar, _fresh(spec), ctx)
         L.with_loops({**L.loop_ranges, mvar: (0, lp.trips - 1)})
         proposed.append(lp)
-        # what follows the loop, from the registers after its last trip
-        rest = _explore(L, trips[-1].end, dict(trips[-1].regs), heads)
-        if lp.post is None and any(p.end != "ret" for p in rest if L.all_or_none(p.conds)):
-            raise NoProposal(f"loop at {head}: left mid-trip, and not straight to ret")
-        reach(rest)
-    if not proposed:
-        raise NoProposal("no loop is reached")
+        if lp.post is None:            # left mid-trip: on to ret, nothing to propose after it
+            rest = _explore(L, trips[-1].end, dict(trips[-1].regs), heads)
+            if any(p.end != "ret" for p in rest if L.boxes(ctx + tuple(p.conds)) != []):
+                raise NoProposal(f"loop at {head}: left mid-trip, and not straight to ret")
+            continue
+        # what follows the loop, as vc.verify reads it: the registers the loop leaves alone,
+        # and its invariant at m = T
+        changed = _written(kernel, _reachable(kernel, head, {lp.post}))
+        after = {r: v for r, v in pre.items() if r not in changed}
+        last = {mvar: const(lp.trips)}
+        for r, p in lp.ints.items():
+            after[r] = I(vc._sub_poly(p, last, L.R), pre[r].w)
+        for r, e in lp.floats.items():
+            after[r] = F(ints.canonical(core.subst(e, {mvar: IConst(lp.trips)}), L.R))
+        if lp.post in heads:           # its way out is the next loop's head
+            reach([symbolic.Path(lp.post, lp.post, after, [], [])], ctx)
+        else:
+            reach(_explore(L, lp.post, after, heads), ctx)
     return proposed

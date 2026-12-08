@@ -86,6 +86,91 @@ def mul_neg(R, add, mul, neg, zero, add_assoc, add_comm, add_zero, add_neg, dist
   %Equal.sym(R, add(xn, zero), xn, add_zero(xn)) : {xn == _ : R}
   {==}
 
+# The additive inverse of an additive inverse: x = 1 - (1 - x) needs it.
+law neg_neg:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~zero: R
+  for ~add_assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~add_comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~add_zero: @x: R -> {add(x, zero) == x : R}
+  for ~add_neg: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~distrib: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for +x: R
+  {neg(neg(x)) == x : R}
+
+def neg_neg(R, add, mul, neg, zero, add_assoc, add_comm, add_zero, add_neg, distrib, x):
+  +nx = neg(x)
+  +nnx = neg(nx)
+  %add_zero(x) : {nnx == _ : R}
+  %add_neg(nx) : {nnx == add(x, _) : R}
+  %add_assoc(x, nx, nnx) : {nnx == _ : R}
+  %Equal.sym(R, add(x, nx), zero, add_neg(x)) : {nnx == add(_, nnx) : R}
+  %add_comm(nnx, zero) : {nnx == _ : R}
+  %Equal.sym(R, add(nnx, zero), nnx, add_zero(nnx)) : {nnx == _ : R}
+  {==}
+
+# A sum plus the sum of the inverses of its terms is zero.
+law add_negs:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~zero: R
+  for ~add_assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~add_comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~add_zero: @x: R -> {add(x, zero) == x : R}
+  for ~add_neg: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~distrib: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for +x: R
+  for +y: R
+  {add(add(x, y), add(neg(x), neg(y))) == zero : R}
+
+def add_negs(R, add, mul, neg, zero, add_assoc, add_comm, add_zero, add_neg, distrib, x, y):
+  +nx = neg(x)
+  +ny = neg(y)
+  +t = add(nx, ny)
+  %Equal.sym(R, add(add(x, y), t), add(x, add(y, t)), add_assoc(x, y, t)) : {_ == zero : R}
+  %add_comm(ny, nx) : {add(x, add(y, _)) == zero : R}
+  %add_assoc(y, ny, nx) : {add(x, _) == zero : R}
+  %Equal.sym(R, add(y, ny), zero, add_neg(y)) : {add(x, add(_, nx)) == zero : R}
+  %add_comm(nx, zero) : {add(x, _) == zero : R}
+  %Equal.sym(R, add(nx, zero), nx, add_zero(nx)) : {add(x, _) == zero : R}
+  add_neg(x)
+
+# The additive inverse of a sum is the sum of the inverses: (1 - c) * (b - a) expands with it.
+# With t = -x + -y, s + t = 0 (`add_negs`), so -s = -s + (s + t) = (-s + s) + t = t.
+law neg_add:
+  for ~R: Data
+  for ~add: R -> R -> R
+  for ~mul: R -> R -> R
+  for ~neg: R -> R
+  for ~zero: R
+  for ~add_assoc: @x: R -> @y: R -> @z: R -> {add(add(x, y), z) == add(x, add(y, z)) : R}
+  for ~add_comm: @x: R -> @y: R -> {add(x, y) == add(y, x) : R}
+  for ~add_zero: @x: R -> {add(x, zero) == x : R}
+  for ~add_neg: @x: R -> {add(x, neg(x)) == zero : R}
+  for ~distrib: @x: R -> @y: R -> @z: R -> {mul(x, add(y, z)) == add(mul(x, y), mul(x, z)) : R}
+  for +x: R
+  for +y: R
+  {neg(add(x, y)) == add(neg(x), neg(y)) : R}
+
+def neg_add(R, add, mul, neg, zero, add_assoc, add_comm, add_zero, add_neg, distrib, x, y):
+  +s = add(x, y)
+  +ns = neg(s)
+  +t = add(neg(x), neg(y))
+  +st = add_negs(~R, ~add, ~mul, ~neg, ~zero, ~add_assoc, ~add_comm, ~add_zero, ~add_neg, ~distrib, x, y)
+  %add_zero(t) : {ns == _ : R}
+  %add_comm(zero, t) : {ns == _ : R}
+  %add_neg(s) : {ns == add(_, t) : R}
+  %add_comm(ns, s) : {ns == add(_, t) : R}
+  %Equal.sym(R, add(add(ns, s), t), add(ns, add(s, t)), add_assoc(ns, s, t)) : {ns == _ : R}
+  %Equal.sym(R, add(s, t), zero, st) : {ns == add(ns, _) : R}
+  %Equal.sym(R, add(ns, zero), ns, add_zero(ns)) : {ns == _ : R}
+  {==}
+
 # Move an initial accumulator outside a sum, by induction on its length.
 law sum_init:
   for ~R: Data

@@ -66,6 +66,17 @@ def high_word(t):
     return None
 
 
+def scaled(t):
+    """(y tree, m) when `t` is y times a constant m >= 2 (mul.lo or mul.wide, wrapped or
+    sign-extended): the shape a shift may turn into y // d (Magic.bend), as nvcc's
+    unsigned and 16-bit divisions by a constant are written."""
+    while t and t[0] in ("wrap", "sext"):
+        t = t[1]
+    if t and t[0] == "mul" and t[2][0] == "c" and t[2][1] >= 2:
+        return t[1], t[2][1]
+    return None
+
+
 def magic(S, m, A):
     """d with floor(a m / S) = floor(a / d) for every 0 <= a < A, or None (Magic.bend's
     premises: m d = S + e, e A <= S)."""
@@ -78,6 +89,7 @@ class LitTerms(symbolic.Terms):
         super().__init__(ranges)
         self.results = {}
         self.hi = {}          # high-word tree -> (dividend polynomial, multiplier word)
+        self.shifted = {}     # shifted product tree -> (y polynomial, multiplier, divisor 2^k)
 
     def iconst(self, v, w):
         if v < 0:
@@ -140,11 +152,18 @@ class LitTerms(symbolic.Terms):
                 if m and all(c % m == 0 for _, c in args[0].p.terms):
                     a = ints.Poly.of({mono: c // m for mono, c in args[0].p.terms})
                     return Pending("hi", 64, m, self._dividend(I(a, 32, t[1][1])))
-        if name_ == "sub" and ty in ("s32", "u32", "b32") and len(args) == 2:
+        if name_ == "sub" and ty in ("s32", "u32", "b32", "s16", "u16", "b16") and len(args) == 2:
+            # A 16-bit remainder is the same tree: bitproof proves x = (x // c) c + r with
+            # x < 2^16, so the 16-bit difference, like sub.s32's, is r (no wrap)
             rem = self._remainder(*args)
             if rem is not None:
-                return self._keep(I(self._fit(rem, ty, 32), 32, ("sub", tree(args[0]), tree(args[1]))))
+                w = sem.WIDTH[ty]
+                return self._keep(I(self._fit(rem, ty, w), w, ("sub", tree(args[0]), tree(args[1]))))
         out = super().iop(name_, ty, args, mods)
+        if name_ == "or" and isinstance(out, symbolic.IOr) and all(isinstance(x, I) for x in args):
+            r = self._inserted(*(x.p for x in args))
+            if r is not None:                  # bitproof._or_inserted proves the sum
+                out = I(self._fit(r, ty, sem.WIDTH[ty]), sem.WIDTH[ty])
         if (not isinstance(out, I) or name_ in ("min", "max")
                 or any(isinstance(x, (symbolic.IMinMax, symbolic.IOr)) for x in args)):
             # kept apart for a comparison (its operands carry their own trees), or the one
@@ -171,6 +190,12 @@ class LitTerms(symbolic.Terms):
             t = ("and", a[0], m) if m is not None else ("and?", a[0], a[1])
         elif name_ == "or": t = ("or", a[0], a[1])
         elif name_ == "sub" and w == 32: t = ("sub", a[0], a[1])     # code 10 wraps itself
+        elif (name_ in ("rem", "div") and ty in ("s32", "u32") and args[1].p.const() is not None
+              and args[1].p.const() > 0):
+            # rem/div.s32 and .u32 by a positive constant (a by-value size): their own codes,
+            # which bitproof's f_srem/f_sdiv/f_urem/f_udiv read as % and // where the
+            # dividend fits (`i % n` with `int n` passed as 5)
+            t = (("s" if signed else "u") + name_, a[0], a[1])
         else:
             t = (name_ + "?",) + tuple(a)
         if name_ in ("add", "mul", "mad", "shl") and w == 32:
@@ -182,21 +207,78 @@ class LitTerms(symbolic.Terms):
             d = magic(WORD << k(1), m, self.R.of(a)[1] + 1)
             if d is not None:
                 out = I(self._fit(ints.div(a, d, self.R), ty, w), w)
+        elif name_ == "shr" and out.p.const() != 0:
+            # (y m) >> k, or ((y m) >> j) >> k: y // d where Magic.bend's premises hold at
+            # y's range (bitproof._shifted proves the same two shapes)
+            sc = self._scaled(args[0])
+            if sc is not None:
+                y, m, W = sc
+                S = W << k(1)
+                d = magic(S, m, self.R.of(y)[1] + 1)
+                if d is not None:
+                    out = I(self._fit(ints.div(y, d, self.R), ty, w), w)
+                elif W == 1:
+                    self.shifted[t] = (y, m, S)
         return self._keep(I(out.p, out.w, t))
 
+    def _inserted(self, x, y):
+        """x + y when one operand is a field b 2^i (b < 2^j) and the other's terms are
+        each a multiple of 2^(i+j) or together below 2^i: the bits are disjoint, so the
+        or is the sum (TILED_2D's `(8 row + col) | 4 (bx % 2)`), or None."""
+        from math import gcd
+        for H, L in ((x, y), (y, x)):
+            g = 0
+            for _, k in L.terms:
+                g = gcd(g, k)
+            if not g or self.R.of(L)[0] < 0:
+                continue
+            K1 = g & -g
+            b_hi = self.R.of(ints.Poly.of({m: k // K1 for m, k in L.terms}))[1]
+            K2 = K1 << max(b_hi, 0).bit_length()
+            high = ints.Poly.of({m: k for m, k in H.terms if k % K2 == 0})
+            low = ints.Poly.of({m: k for m, k in H.terms if k % K2})
+            if K1 > 1 and high.terms and low.terms and self.R.of(high)[0] >= 0 and 0 <= self.R.of(low)[0] and self.R.of(low)[1] < K1:
+                return x + y
+        return None
+
+    def _scaled(self, x):
+        """(y polynomial, m, W) when x is y m (W = 1), or a shift of one that no magic
+        reduced ((y m) // W)."""
+        if x.t in self.shifted:
+            return self.shifted[x.t]
+        sc = scaled(x.t)
+        if sc is None or self.R.of(x.p)[0] < 0:
+            return None
+        m = sc[1]
+        if not all(c % m == 0 for _, c in x.p.terms):
+            return None
+        y = ints.Poly.of({mono: c // m for mono, c in x.p.terms})
+        return (y, m, 1) if self.R.of(y)[0] >= 0 else None
+
     def _remainder(self, x, y):
-        """x - (x // c) c as x % c, for x >= 0 (nvcc's i % c after i / c)."""
-        if not (isinstance(x, I) and isinstance(y, I)) or len(y.p.terms) != 1:
+        """x - (x // c) c as x % c, for x >= 0 (nvcc's i % c after i / c). (x // c) c may
+        have several terms (i = 16 bx + tx: (i // 2) 2 is 16 bx + 2 (tx // 2)), so c is
+        tried at every divisor of their coefficients' gcd, largest first; bitproof.py
+        proves the one that matches (f_qr, f_sub) from the instruction tree."""
+        from math import gcd
+        if not (isinstance(x, I) and isinstance(y, I)) or not y.p.terms or self.R.of(x.p)[0] < 0:
             return None
-        c = abs(y.p.terms[0][1])
-        if c < 2 or self.R.of(x.p)[0] < 0 or y.p != ints.div(x.p, c, self.R) * ints.const(c):
-            return None
-        return ints.mod(x.p, c, self.R)
+        g = 0
+        for _, k in y.p.terms:
+            g = gcd(g, k)
+        for c in sorted((c for c in range(2, min(g, 1 << 16) + 1) if g % c == 0), reverse=True):
+            if y.p == ints.normal(ints.div(x.p, c, self.R) * ints.const(c), self.R):
+                return ints.mod(x.p, c, self.R)
+        return None
 
     def cvt(self, to, frm, a, mods=()):
         if isinstance(a, Pending):
             if a.kind == "imm" and (to, frm) == ("s64", "s32") and not mods:
                 return Pending("sext", 64, a.word)
+            if a.kind == "imm" and (to, frm) == ("u64", "u32") and not mods:
+                # zero extension: the unsigned word is the value (mul.hi.u32 by a
+                # multiplier written as a negative immediate, decode's attend)
+                return I(ints.const(a.word), 64, ("c", a.word))
             if a.kind == "hi" and (to, frm) == ("s32", "s64") and not mods:
                 t = ("mulhi", a.a.t, a.word)
                 if a.word < T31:
@@ -212,6 +294,9 @@ class LitTerms(symbolic.Terms):
         return self._keep(I(out.p, out.w, t))
 
     def _keep(self, x):
+        p = ints.normal(x.p, self.R)            # the literal domain's normal form
+        if p != x.p:
+            x = I(p, x.w, x.t)
         if self.results.setdefault(x.t, x.p) != x.p:
             raise symbolic.Unknown("one literal tree produced different index polynomials")
         return x

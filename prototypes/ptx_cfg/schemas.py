@@ -3,7 +3,8 @@ Python's own operators over small ranges. A sanity test of the statements (it ca
 swapped i and j), not a proof: the facts are assumed, as Lemma's qr_b and dm_b are.
 
 Codes of io(code, a, b): 0 //, 1 %, 2 and, 3 or, 4 shl, 5 shr.u, 6 shr.s, 7 wrap to 32 bits,
-8 sign-extend 32 to 64 bits, 9 mul.hi.s32, 10 sub.s32 (wraps). bitproof.py models shr.s as shr
+8 sign-extend 32 to 64 bits, 9 mul.hi.s32, 10 sub.s32 (wraps), 11 rem.s32, 12 div.s32 (both
+truncate toward zero, as C does), 13 rem.u32, 14 div.u32. bitproof.py models shr.s as shr
 of a sext; MagicUse.bend uses code 6 directly; both are below. Operands are 32-bit words: a
 negative immediate is its bits, 2^32 - |v|, so a signed multiplier m >= 2^31 stands for m - 2^32.
 """
@@ -17,6 +18,11 @@ def wrap(x):   return x % W32
 def sshr(x, k): return wrap(sext(x) >> k)
 def mulhi(a, m): return wrap((sext(a) * sext(m)) >> 32)
 def sub(x, y):  return wrap(x - y)
+def sdiv(x, y):                       # div.s32: the quotient truncated toward zero
+    a, b = sext(x), sext(y)
+    q = abs(a) // abs(b)
+    return wrap(q if (a < 0) == (b < 0) else -q)
+def srem(x, y): return wrap(sext(x) - sext(sdiv(x, y)) * sext(y))
 
 N = range(0, 300)
 SCHEMAS = {
@@ -46,6 +52,21 @@ SCHEMAS = {
     "f_mulhis a < 2^31 <= m < 2^32 -> wrap(mulhi(a, m) + a) = (a m) // 2^32":
         lambda a, m: a >= T31 or not T31 <= m < W32 or wrap(mulhi(a, m) + a) == (a * m) // W32,
     "f_sub    b + r < 2^32 -> sub(b + r, b) = r": lambda b, r: b + r >= W32 or sub(b + r, b) == r,
+    # a bit field b 2^i inserted between the parts of x 2^(i+j) + y (y < 2^i, b < 2^j), at
+    # every i < 5, j < 4 of the grid (bitproof states one instance per i, j; and swapped)
+    "f_orins  y < 2^i, b < 2^j -> (x 2^(i+j) + y) | b 2^i = x 2^(i+j) + (b 2^i + y)":
+        lambda x, y, b: all(((x * 2 ** (i + j) + y) | (b * 2 ** i)) == x * 2 ** (i + j) + b * 2 ** i + y
+                            and ((b * 2 ** i) | (x * 2 ** (i + j) + y)) == x * 2 ** (i + j) + b * 2 ** i + y
+                            for i in range(1, 5) for j in range(1, 4) if y < 2 ** i and b < 2 ** j),
+    # rem/div by a positive divisor of a dividend that fits are the floor remainder/quotient
+    "f_srem   a < 2^31, 0 < b < 2^31 -> rem.s32(a, b) = a % b":
+        lambda a, b: a >= T31 or not 0 < b < T31 or srem(a, b) == a % b,
+    "f_sdiv   a < 2^31, 0 < b < 2^31 -> div.s32(a, b) = a // b":
+        lambda a, b: a >= T31 or not 0 < b < T31 or sdiv(a, b) == a // b,
+    "f_urem   a < 2^32, 0 < b < 2^32 -> rem.u32(a, b) = a % b":
+        lambda a, b: a >= W32 or not 0 < b < W32 or wrap(a - (a // b) * b) == a % b,
+    "f_udiv   a < 2^32, 0 < b < 2^32 -> div.u32(a, b) = a // b":
+        lambda a, b: a >= W32 or not 0 < b < W32 or wrap(a // b) == a // b,
 }
 
 # Where a premise is rarely met on the small grids: the points that meet it, so the test
@@ -66,7 +87,7 @@ if __name__ == "__main__":
         grid = list(itertools.product(*small[n]))
         if n == 1:                                       # values near the 32-bit edges
             grid += [(e,) for e in edge]
-        elif name.split()[0] in ("f_mulhi", "f_lo", "f_divsmall", "f_modlt", "f_qr"):
+        elif name.split()[0] in ("f_mulhi", "f_lo", "f_divsmall", "f_modlt", "f_qr", "f_srem", "f_sdiv", "f_urem", "f_udiv"):
             grid += list(itertools.product(edge, repeat=2))
         met = None
         if name.split()[0] in PREMISE:

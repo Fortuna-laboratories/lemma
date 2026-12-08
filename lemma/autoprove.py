@@ -6,7 +6,7 @@ from dataclasses import replace
 import os
 import re
 
-from . import core, normal, prove
+from . import core, normal, prove, sumproof
 from .core import IBin, IConst, IVar
 
 
@@ -899,9 +899,9 @@ def _closed_form_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, pr
 
     side, part = name[3], name.rsplit("_", 1)[1]
     tensor = name[5:-len(part) - 1]
-    d = core.canon(laws.solved[(side, tensor)])
+    d = core.canon(laws.solved[(side, tensor)], fold=False)
     # the recurrences of the same program as they were: a rescaled sum reads a running maximum
-    mine = core.Program([], [core.canon(x) for (s_, _), x in laws.solved.items() if s_ == side], [])
+    mine = core.Program([], [core.canon(x, fold=False) for (s_, _), x in laws.solved.items() if s_ == side], [])
     form = recur.closed(d, mine)
     if form is None:
         raise prove.Unsupported(f"{tensor} has no closed form")
@@ -1028,6 +1028,8 @@ def synthesize(spec: core.Program, cand: core.Program, laws: prove.Laws, *, cuts
             body = prover.body(lhs, rhs, axes)
             if body is None and lhs != rhs:
                 body = prover.peeled(lhs, rhs, axes)
+            if body is None and lhs != rhs:
+                body = sumproof.written_out(lhs, rhs, axes, prover)
             if left_step is not None:
                 body = (f"Equal.trans(R, {prover.render(left)}, {prover.render(lhs)}, {prover.render(rhs)}, "
                         f"{left_step}, {body or '{==}'})")
@@ -1178,6 +1180,14 @@ def _nat_eq(em, lhs, rhs, known: set[str], depth: int = 0) -> str | None:
         return None
     if lhs == rhs:
         return "{==}"
+    # a + 0 is a (`Lem.add_zero_r`; Nat.add counts down its first argument)
+    for x, y, flip in ((lhs, rhs, False), (rhs, lhs, True)):
+        if isinstance(x, IBin) and x.op == "+" and x.b == IConst(0):
+            rest = _nat_eq(em, x.a, y, known, depth + 1)
+            if rest is not None:
+                p = _nat_trans(em.i(x), em.i(x.a), em.i(y), f"Lem.add_zero_r({em.i(x.a)})",
+                               None if rest == "{==}" else rest)
+                return f"Equal.sym(Nat, {em.i(x)}, {em.i(y)}, {p})" if flip else p
     p_ac = _nat_add_eq(em, lhs, rhs)
     if p_ac is not None:
         return p_ac

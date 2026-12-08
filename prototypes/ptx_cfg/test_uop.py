@@ -68,8 +68,13 @@ class LoweringTest(unittest.TestCase):
         self.assertEqual(decode("cvt.rn.f16.f32", "%h", "%a").value, UOp(Op.CAST, "f16", ("%a",), ("f32", "rn")))
         self.assertEqual(decode("setp.leu.ftz.f32", "%p", "%a", "%b").value,
                          UOp(Op.CMP, "pred", ("%a", "%b"), ("f32", "leu", "ftz")))
+        # rintf and the fast-math cast round a float to an integer: lowered with the mode
+        self.assertEqual(decode("cvt.rni.f32.f32", "%d", "%a").value, UOp(Op.CAST, "f32", ("%a",), ("f32", "rni")))
+        self.assertEqual(decode("cvt.rzi.ftz.s32.f32", "%d", "%a").value,
+                         UOp(Op.CAST, "s32", ("%a",), ("f32", "rzi", "ftz")))
         for spelling, arity in (("add.ftz.rn.f32", 2), ("add.ftz.f16", 2), ("ex2.approx.f16", 1),
-                                ("div.rn.f16", 2), ("cvt.rni.f32.f32", 1), ("cvt.rzi.ftz.s32.f32", 1),
+                                ("div.rn.f16", 2), ("cvt.rni.f16.f32", 1), ("cvt.rni.ftz.f64.f64", 1),
+                                ("cvt.ftz.rzi.s32.f32", 1), ("cvt.rni.f32.s32", 1),
                                 ("setp.leu.s32", 2), ("setp.lt.f16", 2), ("tanh.approx.f32", 1)):
             with self.subTest(spelling=spelling), self.assertRaises(Refused):
                 decode(spelling, "%d", *("%a", "%b", "%c")[:arity])
@@ -148,6 +153,21 @@ class RealReadingTest(unittest.TestCase):
         self.assertEqual(self.run_one("max.f32", "%a", ("f32", 0)), Fn("relu", x))
         self.assertEqual(self.run_one("max.ftz.f32", ("f32", 0), "%a"), Fn("relu", x))
 
+    def test_a_flushed_comparison_is_the_real_comparison(self):
+        # setp.*.ftz.f32 reads as the plain real comparison, as add.ftz reads as the real sum
+        x, y = (Read(n, ()) for n in "xy")
+        regs = {"%a": symbolic.F(x), "%b": symbolic.F(y)}
+        dom = symbolic.Terms(ints.Ranges({}))
+        for cmp in ("gt", "lt", "ge", "le", "eq", "ne", "leu", "gtu"):
+            flushed, plain = dict(regs), dict(regs)
+            sem.execute(decode(f"setp.{cmp}.ftz.f32", "%p", "%a", "%b"), flushed, dom, None)
+            sem.execute(decode(f"setp.{cmp}.f32", "%p", "%a", "%b"), plain, dom, None)
+            self.assertEqual(flushed["%p"], plain["%p"], cmp)
+        # only .ftz, only on f32: other modifiers are refused
+        for flags, ty in ((("ftz", "ftz"), "f32"), (("approx",), "f32"), (("ftz",), "f64")):
+            with self.subTest(flags=flags, ty=ty), self.assertRaises(ints.Unknown):
+                dom.setp_flags("gt", ty, regs["%a"], regs["%b"], flags)
+
     def test_what_has_no_real_reading_refuses(self):
         integer = symbolic.I(ints.const(3), 32)
         for spelling, args, regs in (
@@ -161,7 +181,8 @@ class RealReadingTest(unittest.TestCase):
             ("add.ftz.f32", ("%a", "%b"), {"%b": symbolic.I(ints.var("tx"), 32)}),   # a float bit trick
             ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(0x7F800000), 32)}),  # infinity
             ("add.f32", ("%a", "%b"), {"%b": symbolic.I(ints.const(1), 64)}),           # wrong width
-            ("setp.gt.ftz.f32", ("%a", "%b"), None),
+            ("cvt.rni.f32.f32", ("%a",), None),               # rintf: rounding to an integer
+            ("cvt.rzi.ftz.s32.f32", ("%a",), None),
         ):
             with self.subTest(spelling=spelling), self.assertRaises((ints.Unknown, Refused)):
                 self.run_one(spelling, *args, regs=regs)

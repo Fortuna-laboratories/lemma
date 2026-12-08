@@ -456,9 +456,13 @@ def ints_of(e: Expr) -> set[int]:
 # --------------------------------------------------------------------------
 
 
-def canon(d: Def) -> Def:
+def canon(d: Def, fold: bool = True) -> Def:
     """Rename variables to v0, v1, ... in binding order.  Two definitions are
-    the same equation exactly when their canonical forms are equal."""
+    the same equation exactly when their canonical forms are equal.
+
+    `fold` also writes the reciprocal of a power of two as the constant it is. The proof
+    obligations (`prove`, `glue`, `autoprove`) pass False: they speak of the programs the
+    claim states, constant for constant, and derive 1/c = k from `cm_` where they need it."""
     counter = [0]
 
     def fresh() -> str:
@@ -483,7 +487,7 @@ def canon(d: Def) -> Def:
             return Neg(g(x.a, m))
         if isinstance(x, Fn):
             a = g(x.a, m)
-            if x.name == "recip" and isinstance(a, Const) and exact_reciprocal(a.value) is not None:
+            if fold and x.name == "recip" and isinstance(a, Const) and exact_reciprocal(a.value) is not None:
                 return Const(exact_reciprocal(a.value))      # 1/8 is 0.125, the same real
             return Fn(x.name, a)
         if isinstance(x, Select):

@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from dataclasses import replace
 
 from . import core, normal, prove
+from .core import IBin, IConst, IRead
 
 
 def _initialized_sum(s, other, em):
@@ -201,3 +202,279 @@ def _sum_permutation(left, right, render):
 
     return (f"Lem.sum_permutation(~R, ~add, ~(c(0n)), ~add_assoc, ~add_comm, ~add_zero, "
             f"{tree(left)}, {tree(right)}, {indices}, {{==}})")
+
+
+# -- reductions of a few terms against the terms written out ------------------------------
+
+WRITTEN_OUT_NODES = 4096     # nodes of a written-out side (`written_out`)
+WRITTEN_OUT_SEARCH = 2000    # its own proof search budget
+
+
+class _GiveUp(Exception):
+    pass
+
+
+def _literals(x) -> set:
+    """Every nonzero literal of `x`: in its indices and as the size of a reduction."""
+    out = set()
+
+    def gi(i):
+        if isinstance(i, IConst):
+            if i.value:
+                out.add(i.value)
+        elif isinstance(i, IBin):
+            gi(i.a)
+            gi(i.b)
+        elif isinstance(i, IRead):
+            for y in i.idx:
+                gi(y)
+
+    def g(e):
+        if isinstance(e, core.Read):
+            for y in e.idx:
+                gi(y)
+        elif isinstance(e, (core.Add, core.Mul)):
+            g(e.a)
+            g(e.b)
+        elif isinstance(e, (core.Neg, core.Fn)):
+            g(e.a)
+        elif isinstance(e, core.Select):
+            gi(e.i)
+            gi(e.j)
+            g(e.a)
+            g(e.b)
+        elif isinstance(e, core.Reduction):
+            if isinstance(e.size, int):
+                if e.size:
+                    out.add(e.size)
+            else:
+                gi(e.size)
+            g(e.body)
+            g(e.init)
+
+    g(x)
+    return out
+
+
+def _short(x, small) -> bool:
+    """Does `x` hold a reduction over a literal in `small`?"""
+    if isinstance(x, core.Reduction):
+        return (isinstance(x.size, int) and x.size in small) or _short(x.body, small) or _short(x.init, small)
+    if isinstance(x, (core.Add, core.Mul, core.Select)):
+        return _short(x.a, small) or _short(x.b, small)
+    if isinstance(x, (core.Neg, core.Fn)):
+        return _short(x.a, small)
+    return False
+
+
+class _Unfold:
+    """The side as Bend computes it once its literals in `small` are numerals: every
+    reduction over one of them written out, numeral arithmetic in indices done, a select
+    between two numerals decided. `made` collects the numerals the computation produces."""
+
+    def __init__(self, small, opaque):
+        self.small, self.opaque = small, opaque
+        self.made: set = set()
+        self.nodes = 0
+
+    def numeral(self, v):
+        if v in self.opaque:
+            raise _GiveUp(f"{v} is both a computed numeral and an opaque literal")
+        if v:
+            self.made.add(v)
+        return IConst(v)
+
+    def literal(self, i) -> bool:
+        return isinstance(i, IConst) and (i.value == 0 or i.value in self.small or i.value in self.made)
+
+    def i(self, e):
+        if isinstance(e, IBin):
+            a, b = self.i(e.a), self.i(e.b)
+            if e.op in ("+", "*") and self.literal(a) and self.literal(b):
+                return self.numeral(a.value + b.value if e.op == "+" else a.value * b.value)
+            if e.op == "+" and a == IConst(0):
+                return b                    # Nat.add(0n, b) is b, by computation
+            return IBin(e.op, a, b)
+        if isinstance(e, IRead):
+            return IRead(e.tensor, tuple(self.i(y) for y in e.idx))
+        return e
+
+    def __call__(self, x):
+        self.nodes += 1
+        if self.nodes > WRITTEN_OUT_NODES:
+            raise _GiveUp("the written-out side is too large")
+        if isinstance(x, core.Read):
+            return core.Read(x.tensor, tuple(self.i(y) for y in x.idx))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(self(x.a), self(x.b))
+        if isinstance(x, core.Neg):
+            return core.Neg(self(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, self(x.a))
+        if isinstance(x, core.Select):
+            i, j = self.i(x.i), self.i(x.j)
+            if self.literal(i) and self.literal(j):
+                return self(x.a) if i == j else self(x.b)
+            return core.Select(i, j, self(x.a), self(x.b))
+        if isinstance(x, core.Reduction):
+            if not (isinstance(x.size, int) and x.size in self.small):
+                size = core.map_size(x.size, self.i)
+                return type(x)(x.var, size, self(x.body), self(x.init))
+            acc = self(x.init)
+            for k in range(x.size):
+                term = self(core.subst(x.body, {x.var: self.numeral(k)}))
+                if isinstance(x, core.Max):
+                    acc = core.Add(term, core.Fn("relu", core.Add(acc, core.Neg(term))))   # the combiner
+                else:
+                    acc = core.Add(acc, term)
+            return acc
+        return x
+
+
+def _plain(x):
+    """`x` with every index a + 0 written a."""
+    def i(e):
+        if isinstance(e, IBin):
+            a, b = i(e.a), i(e.b)
+            return a if e.op == "+" and b == IConst(0) else IBin(e.op, a, b)
+        if isinstance(e, IRead):
+            return IRead(e.tensor, tuple(i(y) for y in e.idx))
+        return e
+
+    def g(x):
+        if isinstance(x, core.Read):
+            return core.Read(x.tensor, tuple(i(y) for y in x.idx))
+        if isinstance(x, (core.Add, core.Mul)):
+            return type(x)(g(x.a), g(x.b))
+        if isinstance(x, core.Neg):
+            return core.Neg(g(x.a))
+        if isinstance(x, core.Fn):
+            return core.Fn(x.name, g(x.a))
+        if isinstance(x, core.Select):
+            return core.Select(i(x.i), i(x.j), g(x.a), g(x.b))
+        if isinstance(x, core.Reduction):
+            return type(x)(x.var, core.map_size(x.size, i), g(x.body), g(x.init))
+        return x
+    return g(x)
+
+
+class _numerals:
+    """While open, the prover prints the literals in `concrete` as numerals and `hole` as
+    `lit_hole`, with a render cache of its own."""
+
+    def __init__(self, prover, concrete, hole=None):
+        self.prover, self.concrete, self.hole = prover, frozenset(concrete), hole
+
+    def __enter__(self):
+        em = self.prover.emitter
+        self.saved = em.concrete, em.hole, self.prover.rendered
+        em.concrete, em.hole, self.prover.rendered = self.concrete, self.hole, {}
+
+    def __exit__(self, *exc):
+        em = self.prover.emitter
+        em.concrete, em.hole, self.prover.rendered = self.saved
+        return False
+
+
+def _to_numerals(prover, x, small):
+    """A proof of {x == x with its literals in `small` as numerals : R}, or None if `x`
+    has none: one congruence on `lit_v` for each literal v."""
+    em, proof, done = prover.emitter, None, set()
+    with _numerals(prover, ()):
+        first = prover.render(x)
+    before = first
+    for v in sorted(small):
+        with _numerals(prover, done, hole=v):
+            context = prover.render(x)
+        if "lit_hole" not in context:
+            continue
+        done.add(v)
+        with _numerals(prover, done):
+            after = prover.render(x)
+        step = f"Equal.cong(Nat, R, lit_hole => {context}, n({prove._nat(em.sid[v])}), {prove._nat(v)}, lit_{v})"
+        proof = step if proof is None else f"Equal.trans(R, {first}, {before}, {after}, {proof}, {step})"
+        before = after
+    return proof
+
+
+def _written_out(left, right, axes, prover) -> str | None:
+    original = left, right
+    em = prover.emitter
+    small = {v for v in _literals(left) | _literals(right)
+             if v <= prove.SMALL and f"lit_{v}" in prover.known and v in em.sid}
+    if not (_short(left, small) or _short(right, small)):
+        return None
+    # first the usual normal form, with the sizes still opaque: indices rejoined (`qr_`, `qq_`)
+    checkpoint = len(prover.helpers)
+    normalizer = normal._Normalizer(prover, expand=False)
+    left, nl = normalizer.norm(left, list(axes))
+    right, nr = normalizer.norm(right, list(axes))
+    lits = _literals(left) | _literals(right)
+    small = {v for v in lits if v <= prove.SMALL and f"lit_{v}" in prover.known and v in em.sid}
+    unfold = _Unfold(small, lits - small)
+    try:
+        wl, wr = unfold(left), unfold(right)
+    except _GiveUp:
+        del prover.helpers[checkpoint:]
+        return None
+    pl, pr = _plain(wl), _plain(wr)
+    concrete = small | unfold.made
+    with _numerals(prover, concrete):
+        middle = normal.proof(pl, pr, axes, prover)
+        fix_l = prover._expr_index_eq(wl, pl) if middle is not None else None
+        fix_r = prover._expr_index_eq(wr, pr) if middle is not None else None
+        if middle is None or fix_l is None or fix_r is None:
+            del prover.helpers[checkpoint:]
+            return None
+        text = {k: prover.render(v) for k, v in (("wl", wl), ("pl", pl), ("pr", pr), ("wr", wr))}
+    to_l, to_r = _to_numerals(prover, left, small), _to_numerals(prover, right, small)
+    a, b = prover.render(original[0]), prover.render(original[1])
+    ln, rn = prover.render(left), prover.render(right)
+    # the left side, in normal form -> (numerals) ~ wl (computation) -> pl -> pr -> wr ~ (numerals)
+    # the right side in normal form -> the right side
+    chain = [(ln, nl), (text["wl"], to_l), (text["pl"], None if fix_l == "{==}" else fix_l),
+             (text["pr"], None if middle == "{==}" else middle),
+             (text["wr"], None if fix_r == "{==}" else f"Equal.sym(R, {text['wr']}, {text['pr']}, {fix_r})"),
+             (rn, None if to_r is None else f"Equal.sym(R, {rn}, {text['wr']}, {to_r})"),
+             (b, None if nr is None else f"Equal.sym(R, {b}, {rn}, {nr})")]
+    out, here = None, a
+    for there, step in chain:
+        if step is None:
+            # the same term by computation: Bend evaluates both sides of the next step
+            here = there
+            continue
+        out = step if out is None else f"Equal.trans(R, {a}, {here}, {there}, {out}, {step})"
+        here = there
+    return out or "{==}"
+
+
+def written_out(left, right, axes, prover) -> str | None:
+    """A proof of {left == right : R} through both sides written out, or None.
+
+    A kernel writes a short reduction out term by term: nvcc unrolls a row maximum into a chain
+    of `max.f32` (each the one-term maximum max[k:1](init=a, b)), a sum of sums into one long
+    addition, a maximum's start into the sum it starts from. The spec keeps the reduction. In
+    Bend a reduction over a numeral computes: `P.sum(add, z, f, 3n)` is
+    add(add(add(z, f(0n)), f(1n)), f(2n)), and for a maximum `add` is the combiner
+    b + relu(a - b). Only the claim's sizes are opaque, `n(id)`; `lit_v` says which numeral
+    each one is.
+
+    So each side is taken, by congruence on `lit_v`, to the same text with its small literals
+    as numerals. That text is, by computation, the side with every reduction over a numeral
+    written out (`_Unfold`); Bend checks the step by evaluating both. Indices a + 0 that the
+    writing out leaves are a (`Lem.add_zero_r`). The two written-out sides then go to the
+    ordinary normalizer (`normal.proof`), still with numerals.
+
+    Nothing here is trusted: the result is a proof term that Bend checks.
+    Tried once per law, last, with a search budget of its own."""
+    checkpoint, remaining = len(prover.helpers), prover.remaining
+    prover.remaining = WRITTEN_OUT_SEARCH
+    try:
+        found = _written_out(left, right, axes, prover)
+    except (prove.Unsupported, RecursionError, KeyError):
+        found = None
+    finally:
+        prover.remaining = remaining
+    if found is None:
+        del prover.helpers[checkpoint:]
+    return found

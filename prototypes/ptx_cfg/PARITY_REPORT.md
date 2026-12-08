@@ -81,13 +81,13 @@ CuPy 14.2.0, NVRTC 13.5, `compute_120`, C++14, 30 seconds per Bend invocation. P
 | Corpus | Sources | Emitted entries | Compile | Parse | Lower | CPU trials | CPU matches | Bend proofs |
 |---|---|---|---|---|---|---|---|---|
 | Shipped candidate/spec pairs | 19 | 63 | 19 | 19 | 19 | 4 | 4 | 4 |
-| Other tracked CUDA files | 39 | 126 | 39 | 39 | 39 | 10 | 10 | 2 |
-| Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 22 |
-| Inline tests | 28 | 30 | 28 | 28 | 27 | 27 | 13 | 8 |
-| Runtime | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
-| All corpus sources | 146 | 3878 | 146 | 146 | 144 | 76 | 61 | 36 |
+| Other tracked CUDA files | 39 | 126 | 39 | 39 | 39 | 10 | 10 | 6 |
+| Saved CUDA tests | 59 | 3658 | 59 | 59 | 59 | 35 | 34 | 26 / 29 |
+| Inline tests | 28 | 30 | 28 | 28 | 28 | 28 | 28 | 24 |
+| Runtime | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 |
+| All corpus sources | 146 | 3878 | 146 | 146 | 146 | 77 | 76 | 60 / 63 |
 
-The instruction census decoded and lowered every instruction form in **3,876 of 3,878** entry bodies. Module parsing and proof have their own columns above.
+The instruction census decoded and lowered every instruction form in **3,878 of 3,878** entry bodies. Module parsing and proof have their own columns above.
 
 Default corpus PTX manifest SHA-256 `a02edbeb031ac53a366201d31760dc46eb934c2e8686179aa6aeb77a3bcab1d9`.
 
@@ -99,40 +99,24 @@ Each unproved corpus source contributes once to the first-blocker table in each 
 
 | First blocker | Default sources | Fast sources |
 |---|---|---|
-| Reference unavailable | 29 | 29 |
-| Loop cutpoint invariants | 19 | 19 |
-| Typed tensor memory | 10 | 10 |
-| Tensor proof | 9 | 9 |
-| Integer range bounds | 7 | 7 |
-| Signed integer certificates | 7 | 7 |
+| Reference unavailable | 30 | 30 |
+| Loop cutpoint invariants | 29 | 29 |
+| Tensor proof | 7 | 7 |
+| Signed integer certificates | 4 | 4 |
+| Saturating conversion (cvt.sat) | 7 | 0 |
 | Disjoint bits in index arithmetic | 3 | 3 |
-| Float predicates | 3 | 3 |
-| Base-2 exp/log (no real reading) | 0 | 5 |
-| Saturating conversion (cvt.sat) | 5 | 0 |
-| Bend stack depth in integer certificates | 2 | 2 |
-| Bit-law elimination | 2 | 2 |
-| Vector memory | 2 | 2 |
-| div.s32 | 2 | 2 |
-| or.pred | 2 | 2 |
-| Data-dependent branch | 1 | 1 |
+| Buffer read before it is written | 1 | 1 |
+| Claim size budget | 0 | 2 |
 | Launch/spec binding | 1 | 1 |
-| Lower cvt.rni.f32.f32 | 1 | 1 |
-| Lower ld.global.b8 | 1 | 1 |
+| Shared-memory phase invariant | 0 | 2 |
 | Translated claim only | 1 | 1 |
-| and of [-1*(37*tx // 256) + tx, 254] | 1 | 1 |
-| launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): a mask above SMALL needs its own instance | 1 | 1 |
+| Data-dependent branch | 1 | 1 |
+| and of [-1*(tx // 7) + tx, 254] | 1 | 1 |
 | not.b32 | 1 | 1 |
 
 | Concrete replay refusal | Default sources | Fast sources |
 |---|---|---|
-| `concrete output ret differs from its reference` | 4 | 4 |
-| `access width in ld.global.b16 %rs1, [%rd6]` | 3 | 3 |
-| `access width in ld.global.b16 %rs1, [%rd8]` | 2 | 2 |
-| `access width in ld.global.b16 %rs2, [%rd7]` | 2 | 2 |
-| `access width in ld.global.b16 %rs1, [%rd7]` | 1 | 1 |
-| `access width in ld.global.b64 %rd7, [%rd6]` | 1 | 1 |
-| `access width in ld.global.s8 %rs1, [%rd8]` | 1 | 1 |
-| `vector access in ld.global.v4.b32 {%r5, %r6, %r7, %r8}, [%rd7]` | 1 | 1 |
+| `concrete output ret differs from its reference` | 1 | 1 |
 
 ### Instruction forms
 
@@ -140,10 +124,6 @@ The census tries each emitted instruction independently, including instructions 
 
 | Refused spelling | Sources D | Sources F | Sites D | Sites F | Probes D | Probes F |
 |---|---|---|---|---|---|---|
-| `cvt.rni.f32.f32` | 1 | 1 | 1 | 1 | 1 | 1 |
-| `ld.global.b8` | 1 | 1 | 1 | 1 | 0 | 0 |
-| `cvt.rzi.ftz.s32.f32` | 0 | 1 | 0 | 1 | 0 | 0 |
-| `cvt.rzi.s32.f32` | 1 | 0 | 1 | 0 | 0 | 0 |
 
 ### CUDA math intrinsics
 
@@ -152,18 +132,18 @@ Call sites count literal CUDA calls outside comments. Each probe compiles a sepa
 | Intrinsic | Sources | Call sites | Default PTX | Fast PTX | First refusal or proof |
 |---|---|---|---|---|---|
 | `fmaxf` | 43 | 300 | `max.f32` | `max.ftz.f32` | 1 Bend claim |
-| `expf` | 33 | 272 | `fma.rn.f32` `cvt.sat.f32.f32` `mov.b32` `fma.rm.f32` `add.f32` `neg.f32` `shl.b32` `ex2.approx.ftz.f32` `mul.f32` | `mul.ftz.f32` `ex2.approx.ftz.f32` | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
+| `expf` | 33 | 272 | `fma.rn.f32` `cvt.sat.f32.f32` `mov.b32` `fma.rm.f32` `add.f32` `neg.f32` `shl.b32` `ex2.approx.ftz.f32` `mul.f32` | `mul.ftz.f32` `ex2.approx.ftz.f32` | Default `cvt.sat.f32.f32`<br>Fast 1 Bend claim |
 | `sqrtf` | 30 | 129 | `sqrt.rn.f32` | `sqrt.approx.ftz.f32` | 1 Bend claim |
-| `logf` | 5 | 5 | `setp.lt.f32` `mul.f32` `selp.f32` `add.s32` `and.b32` `sub.s32` `cvt.rn.f32.s32` `fma.rn.f32` `add.f32` `setp.gt.u32` `setp.eq.f32` | `lg2.approx.ftz.f32` `mul.ftz.f32` | Default `a float comparison`<br>Fast `lg2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
-| `__float2half` | 4 | 5 | `cvt.rn.f16.f32` | `cvt.rn.f16.f32` | `VC memory has no typed tensor contract for out (__half)` |
-| `__half2float` | 4 | 4 | `cvt.f32.f16` | `cvt.f32.f16` | `VC memory has no typed tensor contract for x (__half)` |
-| `__bfloat162float` | 3 | 4 | `cvt.f32.bf16` | `cvt.f32.bf16` | `VC memory has no typed tensor contract for x (__nv_bfloat16)` |
-| `__hmul` | 3 | 3 | `mul.f16` | `mul.f16` | `VC memory has no typed tensor contract for out (__half)` |
-| `__float2bfloat16` | 2 | 2 | `cvt.rn.bf16.f32` | `cvt.rn.bf16.f32` | `VC memory has no typed tensor contract for out (__nv_bfloat16)` |
-| `__float2bfloat16_rn` | 1 | 1 | `cvt.rn.bf16.f32` | `cvt.rn.bf16.f32` | `VC memory has no typed tensor contract for out (__nv_bfloat16)` |
-| `__float2half_rn` | 1 | 1 | `cvt.rn.f16.f32` | `cvt.rn.f16.f32` | `VC memory has no typed tensor contract for out (__half)` |
-| `__hadd` | 1 | 1 | `add.f16` | `add.f16` | `VC memory has no typed tensor contract for out (__half)` |
-| `rintf` | 1 | 1 | `cvt.rni.f32.f32` | `cvt.rni.f32.f32` | `%entry: unsupported instruction cvt.rni.f32.f32 %r2, %r1` |
+| `logf` | 5 | 5 | `setp.lt.f32` `mul.f32` `selp.f32` `add.s32` `and.b32` `sub.s32` `cvt.rn.f32.s32` `fma.rn.f32` `add.f32` `setp.gt.u32` `setp.eq.f32` | `lg2.approx.ftz.f32` `mul.ftz.f32` | Default `negative immediate in a natural-number certificate`<br>Fast 1 Bend claim |
+| `__float2half` | 4 | 5 | `cvt.rn.f16.f32` | `cvt.rn.f16.f32` | 1 Bend claim |
+| `__half2float` | 4 | 4 | `cvt.f32.f16` | `cvt.f32.f16` | 1 Bend claim |
+| `__bfloat162float` | 3 | 4 | `cvt.f32.bf16` | `cvt.f32.bf16` | 1 Bend claim |
+| `__hmul` | 3 | 3 | `mul.f16` | `mul.f16` | 1 Bend claim |
+| `__float2bfloat16` | 2 | 2 | `cvt.rn.bf16.f32` | `cvt.rn.bf16.f32` | 1 Bend claim |
+| `__float2bfloat16_rn` | 1 | 1 | `cvt.rn.bf16.f32` | `cvt.rn.bf16.f32` | 1 Bend claim |
+| `__float2half_rn` | 1 | 1 | `cvt.rn.f16.f32` | `cvt.rn.f16.f32` | 1 Bend claim |
+| `__hadd` | 1 | 1 | `add.f16` | `add.f16` | 1 Bend claim |
+| `rintf` | 1 | 1 | `cvt.rni.f32.f32` | `cvt.rni.f32.f32` | `no independent tensor spec bound to this source` |
 | `rsqrtf` | 0 | 0 | `rsqrt.approx.f32` | `rsqrt.approx.ftz.f32` | 1 Bend claim |
 
 ## Source scorecard
@@ -177,65 +157,65 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `examples/.lemma/arrive-b67d714d63a6/candidate.cu` | 1 | pass | pass | pass | pass | pass | 9 Bend claims |
 | `examples/.lemma/arrive-ff0e41a9200d/candidate.cu` | 1 | pass | pass | pass | pass | pass | 9 Bend claims |
 | `examples/.lemma/attend-348c940e9d9b/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 2 of 9 (_Z7projectPfS_S_PKfS1_S1_S1_): cycle at $L__BB1_1 without a cutpoint invariant` |
-| `examples/.lemma/attend_decode-0dbb914bad07/candidate.cu` | 8 | pass | pass | pass | — | fail | `launch 3 of 8 (_Z11write_cachePfS_S_S_S_PKfS1_S1_S1_S1_S1_S1_S1_S1_): Bend's arithmetic index differs from the VC index` |
+| `examples/.lemma/attend_decode-0dbb914bad07/candidate.cu` | 8 | pass | pass | pass | — | fail | Default `launch 4 of 8 (_Z6attendPfPKfS1_S1_S1_S1_): cycle at $L__BB3_1 without a cutpoint invariant`<br>Fast `launch 4 of 8 (_Z6attendPfPKfS1_S1_S1_S1_): a load of _ZZ6attendPfPKfS1_S1_S1_S1_E3t39 in phase 2, for which no invariant says what it holds` |
 | `examples/.lemma/block-e4cda715085f/candidate.cu` | 10 | pass | pass | pass | — | fail | `launch 2 of 10 (_Z7projectPfS_S_PKfS1_S1_S1_S1_S1_S1_): cycle at $L__BB1_1 without a cutpoint invariant` |
-| `examples/.lemma/decode-58c47f2e7407/candidate.cu` | 9 | pass | pass | pass | — | fail | `launch 3 of 9 (_Z11write_cachePfS_S_S_S_PKfS1_S1_S1_S1_S1_S1_S1_S1_): negative coefficient in ((tx // 64) // 2) + -1*(tx // 128)` |
-| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_45 without a cutpoint invariant` |
+| `examples/.lemma/decode-58c47f2e7407/candidate.cu` | 9 | pass | pass | pass | — | fail | Default `launch 4 of 9 (_Z6attendPfPKfS1_S1_S1_S1_): cycle at $L__BB3_1 without a cutpoint invariant`<br>Fast `launch 4 of 9 (_Z6attendPfPKfS1_S1_S1_S1_): a load of _ZZ6attendPfPKfS1_S1_S1_S1_E3t42 in phase 2, for which no invariant says what it holds` |
+| `examples/.lemma/decode_at-442d9d51a52c/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
 | `examples/.lemma/embed-3572cf96a917/candidate.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/.lemma/embed-361c90cce049/candidate.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/.lemma/experts-b59703eded86/candidate.cu` | 3 | pass | pass | pass | — | fail | `launch 1 of 3 (_Z6hiddenPfPKfS1_PKi): cycle at $L__BB0_1 without a cutpoint invariant` |
-| `examples/.lemma/experts-cf23027df4a9/candidate.cu` | 4 | pass | pass | pass | — | fail | `vector access in ld.global.v4.b32 {%r14, %r15, %r16, %r17}, [%rd16]` |
-| `examples/.lemma/gated-58836fb00129/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_6 without a cutpoint invariant` |
-| `examples/.lemma/lif-2f31af185510/candidate.cu` | 1 | pass | pass | pass | — | fail | `a float comparison` |
+| `examples/.lemma/experts-cf23027df4a9/candidate.cu` | 4 | pass | pass | pass | — | fail | `launch 1 of 4 (_Z6hiddenPfPKfS1_): cycle at $L__BB0_1 without a cutpoint invariant` |
+| `examples/.lemma/gated-58836fb00129/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
+| `examples/.lemma/lif-2f31af185510/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
 | `examples/.lemma/logits-13ec27d565d7/candidate.cu` | 2 | pass | pass | pass | — | fail | `store_0: bend rejected the proof of eq_store_0` |
 | `examples/.lemma/logits-1b1b12e3d439/candidate.cu` | 2 | pass | pass | pass | — | fail | `store_0: bend rejected the proof of eq_store_0` |
 | `examples/.lemma/logits-3195ab56515f/candidate.cu` | 2 | pass | pass | pass | — | fail | `store_0: bend rejected the proof of eq_store_0` |
 | `examples/.lemma/logits-697c4fe88c89/candidate.cu` | 2 | pass | pass | pass | — | fail | `store_0: bend rejected the proof of eq_store_0` |
-| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_31 without a cutpoint invariant` |
-| `examples/.lemma/step-df5c20d80fdb/candidate.cu` | 4 | pass | pass | pass | — | fail | `launch 1 of 4 (_Z15hidden_partialsPfPKfS1_): Bend rejected the integer certificate: SOME PROOFS FAIL Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)` |
+| `examples/.lemma/replay-d8be962d093e/candidate.cu` | 1 | pass | pass | pass | — | fail | Default `cvt.sat.f32.f32`<br>Fast `cycle at $L__BB0_19 without a cutpoint invariant` |
+| `examples/.lemma/step-df5c20d80fdb/candidate.cu` | 4 | pass | pass | pass | — | fail | `launch 2 of 4 (_Z12network_stepPfS_S_S_S_S_PKfS1_S1_S1_PKiS1_S1_): t27 is read and written by the kernel` |
 
 ### Other tracked CUDA files
 
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
 | `examples/attention_10k/attend.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
-| `examples/proposals/codex/image_resnet.cu` | 5 | pass | pass | pass | — | fail | `launch 1 of 5 (_Z9stem_reluPfPKfS1_): Bend rejected the integer certificate: SOME PROOFS FAIL Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)` |
+| `examples/proposals/codex/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `store_0: a claim of 11551 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/proposals/codex/image_resnet.cu` | 5 | pass | pass | pass | — | fail | `launch 2 of 5 (_Z10first_convPfPKfS1_): cycle at $L__BB1_1 without a cutpoint invariant` |
 | `examples/proposals/codex/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/proposals/codex/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z15hidden_partialsPfPKfS1_): negative immediate in a natural-number certificate` |
-| `examples/proposals/codex/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `-7*(9363*tx // 65536) + tx may leave the u16 range [-14, 20]` |
-| `examples/proposals/codex/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): a mask above SMALL needs its own instance` |
-| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
-| `examples/proposals/fused/image_resnet.cu` | 1 | pass | pass | pass | — | fail | `-14*((18725*(tx // 2) // 65536) // 2) + tx may leave the u16 range [-1022, 1023]` |
-| `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_22 without a cutpoint invariant` |
+| `examples/proposals/codex/residual_mlp.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `examples/proposals/codex/temporal_conv.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `examples/proposals/codex/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z11project_qkvPfS_S_PKfS1_S1_S1_S1_): or of Nat.mul(Nat.mul(io(1n, io(0n, Nat.add(Nat.mul(bx, 32n), tx), 64n), 8n), 192n), 4n) and 16n that is not an addition` |
+| `examples/proposals/fused/attention_pool.cu` | 1 | pass | pass | pass | pass | fail | Default `cvt.sat.f32.f32`<br>Fast `store_0: a claim of 11551 terms is beyond the flat gate's budget of 4096 (an unrolled reduction)` |
+| `examples/proposals/fused/image_resnet.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
+| `examples/proposals/fused/lenet_mnist.cu` | 1 | pass | pass | pass | — | fail | `negative immediate in a natural-number certificate` |
 | `examples/proposals/fused/linear_readout.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `examples/proposals/fused/mnist_mlp.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `and of [-1*(37*tx // 256) + tx, 254]` |
-| `examples/proposals/fused/temporal_conv.cu` | 1 | pass | pass | pass | pass | fail | `-20*(205*(tx // 4) // 1024) + 4*(tx // 4) may leave the u16 range [-20, 36]` |
-| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z7projectPfS_S_PKfS1_S1_S1_S1_): negative coefficient in a natural-number certificate` |
+| `examples/proposals/fused/residual_mlp.cu` | 1 | pass | pass | pass | pass | fail | `and of [-1*(tx // 7) + tx, 254]` |
+| `examples/proposals/fused/temporal_conv.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `examples/proposals/fused/transformer_encoder.cu` | 7 | pass | pass | pass | — | fail | `launch 1 of 7 (_Z7projectPfS_S_PKfS1_S1_S1_S1_): or of Nat.mul(Nat.mul(io(1n, io(0n, Nat.add(Nat.mul(bx, 256n), tx), 64n), 8n), 192n), 4n) and 16n that is not an addition` |
 | `examples/proposals/historical/image_resnet.cu` | 7 | pass | pass | pass | — | fail | `launch 2 of 7 (_Z2t5PfPKfS1_): cycle at $L__BB1_2 without a cutpoint invariant` |
-| `examples/proposals/historical/lenet_mnist.cu` | 7 | pass | pass | pass | — | fail | `launch 3 of 7 (_Z2t6PfPKfS1_S1_): (-8*((tx // 8) // 8) + (4*(tx // 8) + tx // 12)) % 12 of a value that may be negative` |
+| `examples/proposals/historical/lenet_mnist.cu` | 7 | pass | pass | pass | — | fail | `launch 3 of 7 (_Z2t6PfPKfS1_S1_): cycle at $L__BB2_2 without a cutpoint invariant` |
 | `examples/proposals/historical/mnist_mlp.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z2t3PfPKfS1_S1_): cycle at $L__BB0_2 without a cutpoint invariant` |
-| `examples/proposals/historical/transformer_encoder.cu` | 22 | pass | pass | pass | — | fail | `launch 2 of 22 (_Z2t1PfPKfS1_): negative coefficient in a natural-number certificate` |
+| `examples/proposals/historical/transformer_encoder.cu` | 22 | pass | pass | pass | — | fail | Default `launch 7 of 22 (_Z2t8PfPKfS1_): cvt.sat.f32.f32`<br>Fast `launch 17 of 22 (_Z3t30PfPKfS1_S1_S1_): cycle at $L__BB16_2 without a cutpoint invariant` |
 | `examples/proposals/kv_cache/decode_at_8.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_2.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_5.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_8.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/kv_cache/replay_n.cu` | 5 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `examples/proposals/recurrence/cumsum_astra.cu` | 1 | pass | pass | pass | — | fail | `not.b32` |
-| `examples/proposals/recurrence/cumsum_n.cu` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
-| `examples/proposals/recurrence/gated_wide.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_6 without a cutpoint invariant` |
-| `examples/proposals/recurrence/lif_wide.cu` | 1 | pass | pass | pass | — | fail | `a float comparison` |
+| `examples/proposals/recurrence/cumsum_n.cu` | 1 | pass | pass | pass | pass | pass | 7 Bend claims |
+| `examples/proposals/recurrence/gated_wide.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
+| `examples/proposals/recurrence/lif_wide.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_3 without a cutpoint invariant` |
 | `examples/proposals/recurrence/smooth_n.cu` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_10 without a cutpoint invariant` |
 | `examples/proposals/transformer_replay_3.cu` | 16 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/false_negatives/astra_cumsum/call13.cu` | 1 | pass | pass | pass | — | fail | `div.s32` |
-| `tests/false_negatives/astra_cumsum/call14.cu` | 1 | pass | pass | pass | — | fail | `div.s32` |
+| `tests/false_negatives/astra_cumsum/call13.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_4 without a cutpoint invariant` |
+| `tests/false_negatives/astra_cumsum/call14.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_4 without a cutpoint invariant` |
 | `tests/false_negatives/astra_cumsum/call16.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_13 without a cutpoint invariant` |
-| `tests/false_negatives/astra_cumsum/call19.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
-| `tests/false_negatives/astra_cumsum/call23.cu` | 1 | pass | pass | pass | — | fail | `or.pred` |
+| `tests/false_negatives/astra_cumsum/call19.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_28 without a cutpoint invariant` |
+| `tests/false_negatives/astra_cumsum/call23.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_4 without a cutpoint invariant` |
 | `tests/false_negatives/astra_cumsum/call5.cu` | 1 | pass | pass | pass | — | fail | `cycle at $L__BB0_13 without a cutpoint invariant` |
-| `tests/false_negatives/astra_cumsum/call6.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z5partsPfPKfi): or of Nat.mul(Nat.add(Nat.mul(io(0n, bx, 8n), 16n), Nat.mul(io(1n, io(0n, io(0n, tx, 16n), 2n), 32n), 2n)), 256n) and Nat.add(Nat.mul(io(1n, io(0n, Nat.mul(bx, 32n), 32n), 8n), 32n), io(1n, tx, 32n)) that is not an addition` |
+| `tests/false_negatives/astra_cumsum/call6.cu` | 2 | pass | pass | pass | — | fail | `launch 1 of 2 (_Z5partsPfPKfi): or of Nat.mul(Nat.add(Nat.mul(io(0n, bx, 8n), 16n), Nat.mul(io(0n, io(0n, tx, 16n), 2n), 2n)), 256n) and Nat.add(Nat.mul(io(1n, io(0n, Nat.mul(bx, 32n), 32n), 8n), 32n), io(1n, tx, 32n)) that is not an addition` |
 | `tests/false_negatives/astra_cumsum/call9.cu` | 1 | pass | pass | pass | — | fail | `negative immediate in a natural-number certificate` |
 
 ### Saved CUDA tests
@@ -251,10 +231,10 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/12394ba19c3b4ca6.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/13bf9cab1f91a9af.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/1e7869b4d54314eb.cu` | 9 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/2eb76c32b953c1dd.cu` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z2t0PfPKf): -6*(((tx // 3) % 8) // 2) + 3*((tx // 3) % 8) may leave the u16 range [-18, 21]` |
-| `tests/cuda/302d5713471e2ec2.cu` | 4 | pass | pass | pass | pass | fail | `store_0: bend rejected the proof of eq_store_0` |
+| `tests/cuda/2eb76c32b953c1dd.cu` | 2 | pass | pass | pass | pass | pass | 2 Bend claims |
+| `tests/cuda/302d5713471e2ec2.cu` | 4 | pass | pass | pass | pass | pass | 4 Bend claims |
 | `tests/cuda/335e05dc84e9e6d9.cu` | 1696 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/346b61b8af2c6fcf.cu` | 1 | pass | pass | pass | pass | fail | `store_0: LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)` |
+| `tests/cuda/346b61b8af2c6fcf.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/3ae1295d7b74010c.cu` | 4 | pass | pass | pass | pass | fail | `store_0: bend rejected the proof of eq_store_0` |
 | `tests/cuda/3b68c15d4b68e02d.cu` | 2 | pass | pass | pass | pass | pass | 2 Bend claims |
 | `tests/cuda/3d36382bcdaa9557.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
@@ -266,19 +246,19 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/4f0b5b3abf382e7c.cu` | 12 | pass | pass | pass | pass | fail | `launch 7 of 12 (_Z2t5PfPKiPKf): $y0 depends on loaded index data ($y0): a data-dependent condition` |
 | `tests/cuda/59b377aab1a41628.cu` | 21 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/5bc9e448f24b0296.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail | Default `launch 3 of 10 (_Z2t2PfPKf): cvt.sat.f32.f32`<br>Fast `launch 3 of 10 (_Z2t2PfPKf): ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
+| `tests/cuda/5db5424388755937.cu` | 10 | pass | pass | pass | pass | fail / pass | Default `launch 3 of 10 (_Z2t2PfPKf): cvt.sat.f32.f32`<br>Fast 10 Bend claims |
 | `tests/cuda/5f16ed5e0f88139f.cu` | 3 | pass | pass | pass | pass | pass | 3 Bend claims |
 | `tests/cuda/600a5fd7e60c20bb.cu` | 124 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/61c01950f02cddfe.cu` | 2 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/66bdfc0808df8926.cu` | 15 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/67229c50ced98c53.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/69be5a58d7437711.cu` | 123 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/6a2484b3b4933889.cu` | 1 | pass | pass | pass | pass | fail | `store_0: bend rejected the proof of eq_store_0` |
+| `tests/cuda/6a2484b3b4933889.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/6a74125190a2ed20.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/706fde1bccc7594d.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/cuda/76ca647b1d3ba206.cu` | 1 | pass | pass | pass | pass | fail | `a float comparison` |
+| `tests/cuda/76ca647b1d3ba206.cu` | 1 | pass | pass | pass | pass | fail | `entry_r78: bend rejected the proof of eq_entry_r78` |
 | `tests/cuda/7871d736a9723d5f.cu` | 4 | pass | pass | pass | pass | pass | 4 Bend claims |
-| `tests/cuda/7ee9be3f7fe49331.cu` | 6 | pass | pass | pass | pass | fail | Default `launch 3 of 6 (_Z2t2PfPKf): cvt.sat.f32.f32`<br>Fast `launch 3 of 6 (_Z2t2PfPKf): ex2.f32: no exact real reading (Lemma has no base-2 exp or log)` |
+| `tests/cuda/7ee9be3f7fe49331.cu` | 6 | pass | pass | pass | pass | fail / pass | Default `launch 3 of 6 (_Z2t2PfPKf): cvt.sat.f32.f32`<br>Fast 6 Bend claims |
 | `tests/cuda/8220e2ce2df1ceec.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/929418c2a15ccdf5.cu` | 6 | pass | pass | pass | pass | fail | `store_0: bend rejected the proof of eq_store_0` |
 | `tests/cuda/92efbecc18589ee7.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
@@ -291,11 +271,11 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 | `tests/cuda/c69d26eda33c95d6.cu` | 528 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/c87bc786c2d3d6ee.cu` | 6 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/cc35b8ced3323db3.cu` | 4 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/d0319c2411d9f165.cu` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z2t0PfPKf): -4*((tx % 12) // 4) + (tx % 12) may leave the u16 range [-8, 11]` |
+| `tests/cuda/d0319c2411d9f165.cu` | 2 | pass | pass | pass | pass | fail | `store_0: LEMMA_STRICT: accepted only through a translated claim (ALL PROOFS CHECK)` |
 | `tests/cuda/d15e2d4371dcfb10.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/d85685c70dc0c762.cu` | 9 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/eb919197c25374ef.cu` | 123 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
-| `tests/cuda/ed8adc930df8048a.cu` | 6 | pass | pass | pass | fail | fail | Default `launch 2 of 6 (_Z2t1PfPKf): cvt.sat.f32.f32`<br>CPU `concrete output ret differs from its reference`<br>Fast `launch 2 of 6 (_Z2t1PfPKf): ex2.f32: no exact real reading (Lemma has no base-2 exp or log)`<br>CPU `concrete output ret differs from its reference` |
+| `tests/cuda/ed8adc930df8048a.cu` | 6 | pass | pass | pass | fail | fail / pass | Default `launch 2 of 6 (_Z2t1PfPKf): cvt.sat.f32.f32`<br>CPU `concrete output ret differs from its reference`<br>Fast 6 Bend claims<br>CPU `concrete output ret differs from its reference` |
 | `tests/cuda/f234f65728da0eb2.cu` | 124 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 | `tests/cuda/f963415692c769d9.cu` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/cuda/f967b821adb7f585.cu` | 31 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
@@ -306,40 +286,40 @@ A dash marks a stage that did not run. The CPU column records one complete concr
 
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
-| `tests/test_float4.py::DOT` | 1 | pass | pass | pass | fail | fail | `vector access in ld.global.v4.b32 {%r5, %r6, %r7, %r8}, [%rd7]` |
+| `tests/test_float4.py::DOT` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_float4.py::SCALAR` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/test_dtypes.py::HALF_DOT` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (__half)`<br>CPU `access width in ld.global.b16 %rs2, [%rd7]` |
-| `tests/test_dtypes.py::LOOKUP[signed char]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ids (signed char)`<br>CPU `access width in ld.global.s8 %rs1, [%rd8]` |
-| `tests/test_dtypes.py::LOOKUP[unsigned char]` | 1 | pass | pass | fail | — | — | `%entry: unsupported operands ld.global.b8 %rs1, [%rd8]` |
-| `tests/test_dtypes.py::LOOKUP[short]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ids (short)`<br>CPU `access width in ld.global.b16 %rs1, [%rd8]` |
-| `tests/test_dtypes.py::LOOKUP[unsigned short]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ids (unsigned short)`<br>CPU `access width in ld.global.b16 %rs1, [%rd8]` |
+| `tests/test_dtypes.py::HALF_DOT` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::LOOKUP[signed char]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::LOOKUP[unsigned char]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::LOOKUP[short]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::LOOKUP[unsigned short]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::LOOKUP[int]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[0]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[1]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (__half)`<br>CPU `access width in ld.global.b16 %rs2, [%rd7]` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[2]` | 1 | pass | pass | pass | fail | pass | 1 Bend claim<br>CPU `concrete output ret differs from its reference` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[3]` | 1 | pass | pass | pass | fail | pass | 1 Bend claim<br>CPU `concrete output ret differs from its reference` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[4]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (__nv_bfloat16)`<br>CPU `access width in ld.global.b16 %rs1, [%rd6]` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[5]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (double)`<br>CPU `access width in ld.global.b64 %rd7, [%rd6]` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[6]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (half)`<br>CPU `access width in ld.global.b16 %rs1, [%rd6]` |
-| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[7]` | 1 | pass | pass | pass | fail | pass | 1 Bend claim<br>CPU `concrete output ret differs from its reference` |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[1]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[2]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[3]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[4]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[5]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[6]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_conversions_between_floating_types_are_the_identity[7]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[0]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
-| `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[1]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for ret (__half)`<br>CPU `access width in ld.global.b16 %rs1, [%rd7]` |
-| `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[2]` | 1 | pass | pass | pass | fail | fail | `VC memory has no typed tensor contract for x (__nv_bfloat16)`<br>CPU `access width in ld.global.b16 %rs1, [%rd6]` |
+| `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[1]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_dtypes.py::test_the_older_cuda_form_reads_every_floating_type_as_reals[2]` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
 | `tests/test_kernels.py::MATVEC` | 1 | pass | pass | pass | pass | pass | 3 Bend claims |
-| `tests/test_kernels.py::TILED` | 1 | pass | pass | pass | pass | fail | `or of Nat.mul(io(0n, tx, 4n), 12n) and io(1n, tx, 4n) that is not an addition` |
-| `tests/test_kernels.py::TILED_2D` | 1 | pass | pass | pass | pass | fail | `or of [(tx % 4) + 8*(tx // 4), 4*(bx % 2)] that is not an addition` |
-| `tests/test_kernels.py::TWO_COLUMNS` | 1 | pass | pass | pass | pass | fail | `store_1: bend rejected the proof of eq_store_1` |
+| `tests/test_kernels.py::TILED` | 1 | pass | pass | pass | pass | pass | 2 Bend claims |
+| `tests/test_kernels.py::TILED_2D` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_kernels.py::TWO_COLUMNS` | 1 | pass | pass | pass | pass | pass | 2 Bend claims |
 | `tests/test_kernels.py::REGISTERS` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `tests/test_kernels.py::PARTS` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z2mmPfPKfS1_): cycle at $L__BB0_7 without a cutpoint invariant` |
+| `tests/test_kernels.py::PARTS` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z2mmPfPKfS1_): cycle at $L__BB0_2 without a cutpoint invariant` |
 | `tests/test_kernels.py::PADDED` | 1 | pass | pass | pass | pass | fail | `cycle at $L__BB0_1 without a cutpoint invariant` |
-| `tests/test_kernels.py::WIDE` | 1 | pass | pass | pass | pass | fail | `negative coefficient in -2*(tx // 2) + tx` |
-| `tests/test_kernels.py::SIZED[n=5]` | 2 | pass | pass | pass | pass | fail | `launch 1 of 2 (_Z6halvesPfPKfi): cannot eliminate rem?` |
+| `tests/test_kernels.py::WIDE` | 1 | pass | pass | pass | pass | pass | 1 Bend claim |
+| `tests/test_kernels.py::SIZED[n=5]` | 2 | pass | pass | pass | pass | fail | `launch 2 of 2 (_Z4turnPfPKfS1_i): cycle at $L__BB1_10 without a cutpoint invariant` |
 
 ### Runtime
 
 | Source | Entries | Compile | Parse | Lower | CPU | Bend | First refusal or proof |
 |---|---|---|---|---|---|---|---|
-| `lemma/gpu.py::_AS_INDEX` | 1 | pass | pass | fail | — | — | `%after2: unsupported instruction cvt.rni.f32.f32 %r8, %r2` |
+| `lemma/gpu.py::_AS_INDEX` | 1 | pass | pass | pass | — | fail | `no independent tensor spec bound to this source` |
 
 ### Entry-level instruction diagnostics
 

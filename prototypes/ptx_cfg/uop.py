@@ -92,6 +92,7 @@ class Bits:
     so that double rounding equals one correct rounding for these single operations."""
 
     float_types = ("f32", "f16", "bf16")
+    _TO_INTEGER = {("rni",): np.rint, ("rzi",): np.trunc, ("rmi",): np.floor, ("rpi",): np.ceil}
 
     @staticmethod
     def wrap(v, w):
@@ -209,15 +210,28 @@ class Bits:
             if to == "f32" and frm in narrow and not mods:
                 return self.bits(self.widen(a, frm))
             raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the concrete runner")
+        mods = tuple(mods)
+        ftz = mods[1:] == ("ftz",) and mods[:1] in self._TO_INTEGER
+        if ftz:
+            a, mods = self._flush(a), mods[:1]
         if to == "f32" and frm == "f32":
             x = self.f(a)
-            return self.bits(np.clip(x, 0, 1)) if "sat" in mods else a
+            if mods in self._TO_INTEGER:
+                # cvt.{rni,rzi,rmi,rpi}.f32.f32 (rintf, truncf, floorf, ceilf): the integral
+                # binary32 value in the mode; rint rounds ties to even, as .rni does
+                with np.errstate(all="ignore"):
+                    return self.bits(self._TO_INTEGER[mods](x))
+            if "sat" in mods:
+                return self.bits(np.clip(x, 0, 1))
+            if mods in ((), ("rn",), ("rz",), ("rm",), ("rp",)):
+                return a                         # the same binary32 value
+            raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the concrete runner")
         if to == "f32":
             return self.bits(np.float32(self.num(a, frm)))
         if frm == "f32":
             # cvt.{rni,rzi,rmi,rpi}.<int>.f32: round to an integer in the mode, clamp to the
             # destination's range (saturation is the default for float to integer), NaN is 0
-            rnd = {("rni",): np.rint, ("rzi",): np.trunc, ("rmi",): np.floor, ("rpi",): np.ceil}.get(tuple(mods))
+            rnd = self._TO_INTEGER.get(mods)
             if rnd is None or to not in WIDTH or to in FLOATS or to == "pred":
                 raise Refused(f"cvt.{'.'.join((*mods, to, frm))} in the concrete runner")
             x = self.f(a)

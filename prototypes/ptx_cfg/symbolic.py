@@ -156,6 +156,52 @@ def _f32(bits):
 MAX_VAR = "_max"
 
 
+# The binary32 constants `--use_fast_math` multiplies by around `ex2`/`lg2`: expf(x) is
+# `ex2.approx(x * LOG2E)`, logf(x) is `lg2.approx(x) * LN2`, each the binary32 nearest the
+# real constant (bit patterns 0x3FB8AA3B and 0x3F317218).
+LOG2E = _f32(0x3FB8AA3B)
+LN2 = _f32(0x3F317218)
+
+
+def fast_exp(y):
+    """`ex2.approx.f32` of y, which must be x * LOG2E (either factor order) or x * -LOG2E:
+    exp(x) or exp(-x), the shape `expf` has under `--use_fast_math`. Reading it as exp
+    takes the binary32 constant as log2(e), as the real reading takes `.approx` as exact.
+    Any other argument refuses: Lemma has no base-2 exponential."""
+    if isinstance(y, Mul):
+        for x, k in ((y.a, y.b), (y.b, y.a)):
+            if isinstance(k, Const) and k.value == LOG2E:
+                return Fn("exp", x)
+            if isinstance(k, Const) and k.value == -LOG2E:
+                return Fn("exp", Neg(x))
+    raise Unknown("ex2.f32 of a value that is not x * log2(e): no exact real reading "
+                  "(Lemma has no base-2 exp or log)")
+
+
+@dataclass(frozen=True)
+class Lg2:
+    """`lg2.approx.f32 x`, kept apart: only a multiplication by LN2 reads it, as log(x),
+    the shape `logf` has under `--use_fast_math`. Every other consumer refuses (it is not
+    an `F`, and its `e` raises)."""
+    x: object
+
+    @property
+    def e(self):
+        raise Unknown("lg2.f32 not scaled by ln(2): no exact real reading (Lemma has no base-2 exp or log)")
+
+
+def log_of_lg2(name, args, mods, ty, dom):
+    """mul.f32 of `Lg2(x)` and the constant LN2, in either order: log(x)."""
+    if name == "mul" and ty == "f32" and len(args) == 2 and not set(mods) - {"rn", "ftz"}:
+        for a, b in (args, args[::-1]):
+            if isinstance(a, Lg2) and isinstance(b, (F, I)) and not isinstance(b, Lg2):
+                k = dom.as_float(b, ty).e
+                if isinstance(k, Const) and k.value == LN2:
+                    return F(Fn("log", a.x))
+    raise Unknown(f"{name}.{'.'.join(mods)}.{ty} of lg2.f32: only lg2(x) * ln(2) is read, as log(x) "
+                  "(Lemma has no base-2 exp or log)")
+
+
 class Terms:
     """Integers exactly, floats over the reals (dtype-blind, as Lemma's source readers).
 
@@ -163,11 +209,13 @@ class Terms:
     `.rn` rounding, `.ftz` subnormal flushing and the `.approx` hardware approximations
     all denote the exact real operation, and a float-to-float conversion is the
     identity. A float comparison is a 0/1 real indicator built from step (`FP`), and a
-    selection by one is the real `b + ind (a - b)`. What has no real reading refuses:
-    directed rounding (a bit-trick signal), rounding to an integer, saturation,
-    flush-to-zero comparisons (a subnormal flushed to zero changes the outcome, not just
-    the value), an integer chosen by a float comparison, and base-2 exp/log (Lemma has no
-    exp2, and 2^x = exp(x ln 2) needs ln 2, which no binary constant is)."""
+    selection by one is the real `b + ind (a - b)`; `setp.*.ftz.f32` is the same real
+    comparison (as `add.ftz` is the same real sum). What has no real reading refuses:
+    directed rounding (a bit-trick signal), rounding to an integer, saturation, an integer
+    chosen by a float comparison, and base-2 exp/log in general (Lemma has no exp2, and
+    2^x = exp(x ln 2) needs ln 2, which no binary constant is). The two exceptions are the
+    exact shapes `--use_fast_math` gives `expf` and `logf` (`fast_exp`, `Lg2`): the
+    compiler's own expansion of exp and log, read back as Lemma's `exp` and `log`."""
 
     float_types = sem.FLOATS
 
@@ -308,7 +356,13 @@ class Terms:
         return I(self._fit(r, ty, w), w)
 
     def setp_flags(self, cmp, ty, a, b, flags):
-        raise Unknown(f"setp.{cmp}.{'.'.join(flags)}.{ty}: a flushed float comparison has no real reading")
+        # `.ftz` flushes subnormal operands to zero before comparing. Read as the plain real
+        # comparison, as `add.ftz` and `max.ftz` are read as the plain real operation: the
+        # real reading already treats every float format's rounding and flushing as exact.
+        # Any other comparison modifier has no reading here.
+        if ty == "f32" and tuple(flags) == ("ftz",):
+            return self.setp(cmp, ty, a, b)
+        raise Unknown(f"setp.{cmp}.{'.'.join(flags)}.{ty}: comparison modifiers with no real reading")
 
     def setp(self, cmp, ty, a, b):
         if ty in sem.FLOATS:
@@ -407,6 +461,8 @@ class Terms:
         return I(self._fit(p, to, sem.WIDTH[to]), sem.WIDTH[to])
 
     def fop(self, name, args, mods=(), ty="f32"):
+        if any(isinstance(x, Lg2) for x in args):
+            return log_of_lg2(name, args, mods, ty, self)
         if not all(isinstance(x, (F, I)) for x in args):
             raise Unknown(f"{name}.{ty} on a predicate")
         try:
@@ -417,6 +473,10 @@ class Terms:
             raise Unknown(f"{name} with directed rounding")
         if not set(mods) <= {"rn", "ftz", "approx"}:
             raise Unknown(f"{name}.{'.'.join(mods)}.{ty}")
+        if name == "ex2" and ty == "f32":
+            return F(fast_exp(args[0].e))
+        if name == "lg2" and ty == "f32":
+            return Lg2(args[0].e)
         if name in ("ex2", "lg2"):
             raise Unknown(f"{name}.{ty}: no exact real reading (Lemma has no base-2 exp or log)")
         e = [x.e for x in args]
@@ -467,6 +527,54 @@ class Path:
     gathers: list = field(default_factory=list)  # scratch loads: (buffer, element, site, sigma)
 
 
+@dataclass(frozen=True)
+class Element:
+    """What one element of a tensor buffer is in memory. `real`: a float of `nbytes` in
+    format `fmt` (f16, bf16, f32, f64), read as the real it holds. `index`: an integer of
+    `nbytes`, signed or not, holding a natural below the spec's bound."""
+    kind: str
+    nbytes: int
+    fmt: str = ""
+    signed: bool = False
+
+
+# The CUDA element types a tensor buffer may have, by the spec's kind of tensor. One type
+# per buffer; anything else (`unsigned`, plain `char`, `long`, a float as an index, an
+# integer as a real) has no contract.
+REAL_ELEMENTS = {"float": Element("real", 4, "f32"), "double": Element("real", 8, "f64"),
+                 "__half": Element("real", 2, "f16"), "half": Element("real", 2, "f16"),
+                 "__nv_bfloat16": Element("real", 2, "bf16")}
+INDEX_ELEMENTS = {"int": Element("index", 4, signed=True),
+                  "signed char": Element("index", 1, signed=True), "unsigned char": Element("index", 1),
+                  "short": Element("index", 2, signed=True), "unsigned short": Element("index", 2)}
+FLOAT_ELEMENT, INT_ELEMENT = REAL_ELEMENTS["float"], INDEX_ELEMENTS["int"]
+
+
+def buffer_contract(buf, ty, is_index, bound=None):
+    """The element of buffer `buf`, declared in CUDA as `ty`, for a spec tensor that is an
+    index tensor (`index[...] < bound`) or not. `ty` None: no declared type, the legacy
+    contract (`int` for an index tensor, `float` otherwise). An index tensor's bound must
+    be a natural its element type holds, so every element is a natural below the bound in
+    the element's own type (and so in any wider register it is loaded into, see `_Mem.load`)."""
+    table = INDEX_ELEMENTS if is_index else REAL_ELEMENTS
+    if ty is None:
+        ty = "int" if is_index else "float"
+    el = table.get(ty)
+    if el is None:
+        kind = "integer index" if is_index else "float"
+        raise Unknown(f"{buf} is passed as {ty}, but the spec makes it {kind} memory: "
+                      f"VC memory has no typed tensor contract for {buf} ({ty})")
+    if is_index:
+        top = 1 << (8 * el.nbytes - (1 if el.signed else 0))
+        if bound is None or not 0 < bound <= top:
+            raise Unknown(f"index tensor {buf} has no bound that fits a non-negative {ty} ({bound})")
+    return el
+
+
+# Access widths by load/store type: `.b8` names no register type, so sem.WIDTH lacks it.
+ACCESS_BYTES = {**{t: w // 8 for t, w in sem.WIDTH.items() if t != "pred"}, "b8": 1}
+
+
 def in_bounds(R, buf, e, size):
     lo, hi = R.of(e)
     if lo < 0 or hi >= size:
@@ -475,7 +583,21 @@ def in_bounds(R, buf, e, size):
 
 class _Mem:
     """Addresses: a global pointer is a buffer's base (an opaque atom `@name`) plus a
-    byte offset; a shared address is a symbol's atom `&name` plus a byte offset."""
+    byte offset; a shared address is a symbol's atom `&name` plus a byte offset.
+
+    Each global buffer has one element type (`elements`, from `buffer_contract`; absent:
+    4-byte `float`, or 4-byte `int` for an index buffer). An access must move exactly one
+    element (its width the element's), at a byte offset that is a multiple of the element
+    size: no access reads another type's bytes. Shared arrays hold 4-byte words. Vector
+    accesses (`ld.v2`/`ld.v4`, `st.v2`/`st.v4`) are their lanes' scalar accesses at
+    consecutive elements, the first aligned to the vector's whole size (`aligned`)."""
+
+    @property
+    def scalar_types(self):
+        """The access types of the element widths this memory holds (4-byte words always):
+        sem refuses any other width before `load`/`store`, which check the exact element."""
+        widths = {4} | {el.nbytes for el in self.elements.values()}
+        return tuple(t for t, n in ACCESS_BYTES.items() if n in widths)
 
     def __init__(self, kernel, ids: dict, params: dict, shapes: dict, R: Ranges, dom):
         self.k, self.ids, self.params, self.shapes, self.R, self.dom = kernel, ids, params, shapes, R, dom
@@ -488,13 +610,14 @@ class _Mem:
 
     written = ()
     index_bounds = {}           # integer index buffers (spec `index[...] < bound`): name -> bound
+    elements = {}               # global buffer -> Element (buffer_contract); default: 4-byte float/int
     scratch = {}                # scratch buffers an earlier launch wrote: name -> contents (vc._Scratch)
     scratch_out = frozenset()   # scratch buffers this launch writes
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
         m.stores, m.written, m.bounds = list(self.stores), self.written, list(self.bounds)
-        m.index_bounds = self.index_bounds
+        m.index_bounds, m.elements = self.index_bounds, self.elements
         m.phase, m.shared_inv, m.log = self.phase, self.shared_inv, list(self.log)
         m.reads, m.derive = list(self.reads), self.derive
         m.scratch, m.scratch_out, m.gathers = self.scratch, self.scratch_out, list(self.gathers)
@@ -524,16 +647,48 @@ class _Mem:
     def cvta(self, op, a):
         return a
 
-    def _split(self, addr: Poly):
+    def element(self, buf, space="global"):
+        """The element type of a global buffer (shared arrays: 4-byte words)."""
+        if space == "shared":
+            return FLOAT_ELEMENT
+        el = self.elements.get(buf)
+        if el is not None:
+            return el
+        return INT_ELEMENT if buf in self.index_bounds else FLOAT_ELEMENT
+
+    def _base(self, addr: Poly):
         for m, c in addr.terms:
             if len(m) == 1 and m[0].kind == "var" and m[0].name[0] in "@&" and c == 1:
                 base = m[0].name
-                off = addr - ints.var(base)
-                if not divides(4, off):
-                    raise Unknown(f"address {addr} is not a multiple of 4 past {base}")
-                e = Poly.of({mm: k // 4 for mm, k in off.terms})
-                return base[1:], ("shared" if base[0] == "&" else "global"), e
+                return base[1:], ("shared" if base[0] == "&" else "global"), addr - ints.var(base)
         raise Unknown(f"address {addr} is not a buffer plus an offset")
+
+    def _split(self, addr: Poly, ins=None):
+        """(buffer, space, element index) of a scalar access. The access width (the type of
+        `ins`, when it has one) must be the buffer's element width, and the byte offset a
+        multiple of it."""
+        buf, space, off = self._base(addr)
+        n = self.element(buf, space).nbytes
+        ty = ins.op[-1] if getattr(ins, "op", None) else None
+        if ty is not None and ACCESS_BYTES.get(ty) != n:
+            raise Unknown(f"{buf} holds {n}-byte elements, accessed as {ty} (another type's bytes)")
+        if not divides(n, off):
+            raise Unknown(f"address {addr} is not a multiple of {n} past {buf}")
+        return buf, space, Poly.of({mm: k // n for mm, k in off.terms})
+
+    def aligned(self, space, base, offset, nbytes, ins):
+        """A vector access of `nbytes` in all: aligned to its whole size past the buffer's
+        base. A global buffer's base is an allocation's (256-byte aligned); a shared
+        array's is only as aligned as its `.align` declares."""
+        buf, sp, off = self._base(base.p + const(offset))
+        if sp != space:
+            raise Unknown("address space")
+        if sp == "shared" and (getattr(self.k, "shared_align", {}).get(buf) or nbytes - 1) % nbytes:
+            raise Unknown(f"a {nbytes}-byte vector access of shared {buf}, declared .align "
+                          f"{getattr(self.k, 'shared_align', {}).get(buf)} (a misaligned vector access)")
+        if not divides(nbytes, off):
+            raise Unknown(f"a {nbytes}-byte vector access of {buf} at {off}, not a multiple of {nbytes} "
+                          "(a misaligned vector access)")
 
     def index(self, buf, e: Poly, defer=False):
         shape = self.shapes[buf]
@@ -559,7 +714,7 @@ class _Mem:
         self.index(buf, e, True)
 
     def load(self, space, base, offset, ins):
-        buf, sp, e = self._split(base.p + const(offset))
+        buf, sp, e = self._split(base.p + const(offset), ins)
         if sp != space:
             raise Unknown("address space")
         if space == "shared":
@@ -597,25 +752,38 @@ class _Mem:
             return F(value)
         if any(s[1] == buf for s in self.stores) or buf in self.written:
             raise Unknown(f"{buf} is read and written by the kernel")
+        el = self.element(buf)
+        ty = ins.op[-1] if getattr(ins, "op", None) else None
         if buf in self.index_bounds:
-            # A 32-bit integer element of an index tensor: by the spec's contract a natural
-            # below its bound, so its signed and unsigned readings agree. The value is a
+            # An integer element of an index tensor: by the spec's contract a natural below
+            # its bound, which the element's type holds (buffer_contract). A zero-extending
+            # load (.b, .u) gives that natural in the wider register; a sign-extending one
+            # (.s) only when the bound leaves the element's sign bit clear. The value is a
             # data atom over that interval; the VC reads it back as `IRead(buf, ...)`.
-            ty = ins.op[-1] if getattr(ins, "op", None) else None
-            if ty not in ("b32", "s32", "u32"):
-                raise Unknown(f"{buf} holds 32-bit integers (an index tensor), loaded as {ty}")
+            w = 8 * el.nbytes
+            if el.kind != "index" or ty is None or ty[0] not in "bsu":
+                raise Unknown(f"{buf} holds {w}-bit integers (an index tensor), loaded as {ty}")
+            if ty[0] == "s" and self.index_bounds[buf] > 1 << (w - 1):
+                raise Unknown(f"{buf}: a sign-extending {ty} load of naturals below {self.index_bounds[buf]}")
             self.index_of(buf, e)                   # its element in bounds, and not data-indexed
-            return I(self.R.data_var(buf, e, self.index_bounds[buf]), 32)
+            return I(self.R.data_var(buf, e, self.index_bounds[buf]), max(w, 16))
+        if el.kind != "real":
+            raise Unknown(f"{buf} holds integers, but the spec has no index bound for it")
         return F(Read(buf, tuple(ints.to_iexpr(i) for i in self.index(buf, e, True))))
 
     def store(self, space, base, offset, value, ins):
-        buf, sp, e = self._split(base.p + const(offset))
+        buf, sp, e = self._split(base.p + const(offset), ins)
         if self.R.data_atoms(e):
             raise Unknown(f"a store to {buf} at an element that depends on loaded index data (a scatter)")
+        el = self.element(buf, space)
+        if el.kind != "real":
+            raise Unknown(f"a store to {buf}, which holds integers (an index tensor)")
         if isinstance(value, I):
             # float memory: an integer register stored there holds a constant bit pattern,
             # the finite float those bits encode; a computed integer is a bit trick
-            value = self.dom.as_float(value, "f32")
+            value = self.dom.as_float(value, el.fmt)
+        elif isinstance(value, Lg2):
+            value.e                                  # raises its own refusal
         elif not isinstance(value, F):
             raise Unknown(f"a store to {buf} of a predicate")
         self.index(buf, e, True)
@@ -627,6 +795,9 @@ class _Mem:
     def barrier(self, ins):
         self.stores.append(("bar", id(ins), None, None))      # which barrier: its instruction
         self.phase += 1
+
+
+Memory = _Mem
 
 
 _ARM_EFFECTS = ("st", "bar", "bra", "ret", "exit", "shfl", "vote", "cp", "mma", "ldmatrix", "atom", "red")
@@ -692,15 +863,118 @@ def diamond(kernel, block, ins, p, regs, dom, mem):
     return join
 
 
+MAX_PATHS = 512
+
+_FLIP_CMP = {"lt": "ge", "ge": "lt", "le": "gt", "gt": "le", "eq": "ne", "ne": "eq"}
+
+
+def _tri_pred(p, R):
+    """True/False when predicate `p` holds/fails at every point of `R`, else None."""
+    if isinstance(p, P):
+        if not all(isinstance(x, I) for x in (p.a, p.b)):
+            return None
+        lo, hi = R.of(p.a.p - p.b.p)
+        eq = True if lo == hi == 0 else False if hi < 0 or lo > 0 else None
+        v = {"eq": eq, "ne": None if eq is None else not eq,
+             "lt": True if hi < 0 else False if lo >= 0 else None,
+             "le": True if hi <= 0 else False if lo > 0 else None,
+             "gt": True if lo > 0 else False if hi <= 0 else None,
+             "ge": True if lo >= 0 else False if hi < 0 else None}.get(p.cmp)
+        return None if v is None else (not v if p.neg else bool(v))
+    if isinstance(p, PB):
+        vals = [_tri_pred(q, R) for q in p.args]
+        stop = p.op == "or"
+        v = stop if stop in vals else (None if None in vals else not stop)
+        return None if v is None else (not v if p.neg else bool(v))
+    return None
+
+
+def _tighten_le(bounds, v, coef, k):
+    """Tighten `bounds` with integer inequality `coef * v + k <= 0`; return None if empty."""
+    lo, hi = bounds[v]
+    if coef > 0:
+        hi = min(hi, (-k) // coef)
+    elif coef < 0:
+        c = -coef
+        lo = max(lo, (k + c - 1) // c)
+    elif k > 0:
+        return None
+    if lo > hi:
+        return None
+    if (lo, hi) == bounds[v]:
+        return bounds
+    return {**bounds, v: (lo, hi)}
+
+
+def _tighten_bounds(bounds, p, truth):
+    """Soundly tighten per-variable box `bounds` with `(p, truth)`. Returns None if empty."""
+    if bounds is None:
+        return None
+    if isinstance(p, PB):
+        eff = truth != p.neg
+        if p.op == "and" and eff:
+            for q in p.args:
+                bounds = _tighten_bounds(bounds, q, True)
+            return bounds
+        if p.op == "or" and not eff:
+            for q in p.args:
+                bounds = _tighten_bounds(bounds, q, False)
+            return bounds
+        return bounds
+    if not isinstance(p, P) or not all(isinstance(x, I) for x in (p.a, p.b)):
+        return bounds
+    cmp = _FLIP_CMP[p.cmp] if (truth == p.neg) else p.cmp
+    d = p.a.p - p.b.p
+    var_name, coef, k = None, 0, 0
+    for mono, c in d.terms:
+        if not mono:
+            k += c
+        elif len(mono) == 1 and mono[0].kind == "var" and var_name in (None, mono[0].name):
+            var_name = mono[0].name
+            coef += c
+        else:
+            return bounds
+    if var_name is None or var_name.startswith("$") or var_name not in bounds or coef == 0:
+        return bounds
+    if cmp == "le":
+        return _tighten_le(bounds, var_name, coef, k)
+    if cmp == "lt":
+        return _tighten_le(bounds, var_name, coef, k + 1)
+    if cmp == "ge":
+        return _tighten_le(bounds, var_name, -coef, -k)
+    if cmp == "gt":
+        return _tighten_le(bounds, var_name, -coef, -k + 1)
+    if cmp == "eq":
+        return _tighten_le(_tighten_le(bounds, var_name, coef, k), var_name, -coef, -k) if _tighten_le(bounds, var_name, coef, k) is not None else None
+    if cmp == "ne":
+        lo, hi = bounds[var_name]
+        if coef * lo + k == 0:
+            lo += 1
+        if coef * hi + k == 0:
+            hi -= 1
+        if lo > hi:
+            return None
+        return bounds if (lo, hi) == bounds[var_name] else {**bounds, var_name: (lo, hi)}
+    return bounds
+
+
 def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
     """Every path from `start` to the next cutpoint or `ret`, executing symbolically."""
     out = []
+    init_mem = mk_mem()
+    init_bounds = dict(init_mem.dom.R.r)
+    for p, truth in conds:
+        init_bounds = _tighten_bounds(init_bounds, p, truth)
+        if init_bounds is None:
+            return out
 
-    def go(label, regs, conds, mem, first, visited):
+    def go(label, regs, conds, mem, first, visited, bounds):
         while True:
             if label in cutpoints and not first:
                 out.append(Path(start, label, regs, list(conds), mem.stores, mem.bounds, mem.log,
                                 reads=mem.reads, gathers=mem.gathers))
+                if len(out) > MAX_PATHS:
+                    raise Unknown(f"more than {MAX_PATHS} paths from {start}")
                 return
             if label in visited:
                 raise Unknown(f"cycle at {label} without a cutpoint invariant")
@@ -711,6 +985,8 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                 if ins.op[0] == "ret":
                     out.append(Path(start, "ret", regs, list(conds), mem.stores, mem.bounds, mem.log,
                                     reads=mem.reads, gathers=mem.gathers))
+                    if len(out) > MAX_PATHS:
+                        raise Unknown(f"more than {MAX_PATHS} paths from {start}")
                     return
                 if ins.op[0] == "bra":
                     if ins.guard is None:
@@ -723,19 +999,42 @@ def explore(kernel, start, regs, cutpoints, mk_mem, conds=()):
                     if isinstance(p, I) and p.p.const() in (0, 1):     # mov.pred %p, 0
                         label = ins.args[0] if bool(p.p.const()) != ins.negated else block.succ[1]
                         break
-                    if not isinstance(p, P):
+                    if not isinstance(p, (P, PB)):
                         raise Unknown(f"a branch on {ins.guard}, which holds no comparison")
                     if ins.negated:
                         p = negate(p)
                     fall = block.succ[1] if len(block.succ) > 1 else None
-                    m2 = mem.fork()
-                    go(ins.args[0], dict(regs), conds + ((p, True),), m2, False, visited.copy())
-                    conds = conds + ((p, False),)
-                    label = fall
+                    dec = _tri_pred(p, ints.Ranges({**mem.dom.R.r, **bounds}))
+                    if dec is True:
+                        conds = conds + ((p, True),)
+                        label = ins.args[0]
+                        break
+                    if dec is False:
+                        conds = conds + ((p, False),)
+                        label = fall
+                        break
+                    tb = _tighten_bounds(bounds, p, True)
+                    fb = _tighten_bounds(bounds, p, False)
+                    if tb is not None and fb is not None:
+                        m2 = mem.fork()
+                        go(ins.args[0], dict(regs), conds + ((p, True),), m2, False, visited.copy(), tb)
+                        conds = conds + ((p, False),)
+                        bounds = fb
+                        label = fall
+                    elif tb is not None:
+                        conds = conds + ((p, True),)
+                        bounds = tb
+                        label = ins.args[0]
+                    elif fb is not None:
+                        conds = conds + ((p, False),)
+                        bounds = fb
+                        label = fall
+                    else:
+                        return
                     break
                 sem.step(ins, regs, mem.dom, mem)
             else:
                 label = block.succ[0]
 
-    go(start, dict(regs), tuple(conds), mk_mem(), True, set())
+    go(start, dict(regs), tuple(conds), init_mem, True, set(), init_bounds)
     return out

@@ -17,6 +17,7 @@ The finite-launch stem route additionally checks the observed word results in Be
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -42,7 +43,40 @@ class Loop:
     ints: dict          # register -> Poly over the iteration variable and thread variables
     floats: dict        # register -> core.Expr over the same
     post: str | None = None       # the block the loop leaves to, read from the invariant at m = T
-    shared: dict = field(default_factory=dict)   # phase -> shared array -> (element IExpr -> Expr)
+    # phase -> shared array -> what it holds at element ELEM in that phase: a core.Expr over
+    # ELEM, the iteration variable and the grid's block variables only (`phase_contents`)
+    shared: dict = field(default_factory=dict)
+
+
+# The element variable of a shared-memory phase invariant. The invariant is data, an
+# expression the verifier substitutes the element into, never a function it asks: so it
+# is one function of the element's value, whatever expression names the element.
+ELEM = "_elem"
+
+
+def phase_contents(shared: dict, allowed) -> dict:
+    """Each phase invariant (an expression over ELEM, see `Loop.shared`) as the function of
+    the element expression the symbolic memory reads it through: the expression with ELEM
+    replaced by the element. Refused: anything that is not a `core.Expr`, and an expression
+    that names a variable other than ELEM and `allowed` (the iteration variable and the
+    grid's block variables). A thread-in-block variable would mean the storing thread at
+    the store and the loading thread at the load: one element, two values."""
+    import itertools
+    out = {}
+    for ph, arrays in shared.items():
+        for buf, body in arrays.items():
+            if not isinstance(body, core.Expr):
+                raise Unknown(f"the phase {ph} invariant of {buf} is a {type(body).__name__}, not an expression "
+                              f"over the element variable {ELEM}")
+            # every bound variable renamed apart first (`_r0`, ...): a binder cannot hide a
+            # free use of its name, and the element substituted in cannot be captured
+            body = _fresh(body, itertools.count())
+            free = _index_vars(body) - {ELEM} - set(allowed)
+            if free:
+                raise Unknown(f"the phase {ph} invariant of {buf} names {', '.join(sorted(free))}: only the element "
+                              f"{ELEM}, {', '.join(sorted(allowed)) or 'no other variable'} may appear")
+            out.setdefault(ph, {})[buf] = lambda x, body=body: core.subst(body, {ELEM: x})
+    return out
 
 
 @dataclass
@@ -449,13 +483,91 @@ def _proposed_loops(kernel, spec, grid, block, names, scratch_in):
     except (infer_loops.NoProposal, Unknown) as exc:
         infer_loops.REFUSALS[kernel.name] = str(exc)
         return []
-    # A shared-memory phase invariant is a callable that `verify` asks at the store's and
-    # at each load's element expression; nothing checks that it answers as one function of
-    # the element's value. Until it does, none is taken from the proposer.
-    if any(lp.shared for lp in loops):
-        infer_loops.REFUSALS[kernel.name] = "shared-memory phase invariants are not taken from the proposer"
-        return []
     return loops
+
+
+def _cycle_heads(kernel) -> set:
+    """The targets of the back edges of a depth-first search from the entry: every cycle
+    reachable from the entry passes one of them."""
+    out = set()
+    seen, on = {kernel.entry}, {kernel.entry}
+    stack = [(kernel.entry, iter(kernel.blocks[kernel.entry].succ))]
+    while stack:
+        b, succ = stack[-1]
+        nxt = next(succ, None)
+        if nxt is None:
+            stack.pop()
+            on.discard(b)
+        elif nxt in on:
+            out.add(nxt)
+        elif nxt not in seen:
+            seen.add(nxt)
+            on.add(nxt)
+            stack.append((nxt, iter(kernel.blocks[nxt].succ)))
+    return out
+
+
+def _held(p: Poly, w: int, R) -> I:
+    """A register the invariant gives, with the tree of its word for the certificates: the
+    natural `p` itself, or, a 32-bit `p` that may be negative (a counter nvcc runs up from
+    -k to 0), the word `pos - neg` wrapped to 32 bits, whose two's-complement reading is p
+    wherever p is in [-2^31, 2^31). Elsewhere it has no tree (and refuses where one is read)."""
+    if all(c >= 0 for _, c in p.terms) or w != 32:
+        return I(p, w)
+    lo, hi = R.of(p)
+    if lo < -(1 << 31) or hi >= 1 << 31:
+        return I(p, w)
+    pos = Poly.of({m: c for m, c in p.terms if c > 0})
+    neg = Poly.of({m: -c for m, c in p.terms if c < 0})
+    return I(p, w, ("sub", literal.of_poly(pos), literal.of_poly(neg)))
+
+
+# A literal tree over variables whose ranges hold at most this many points is checked by
+# evaluating it at every one of them (a constant tree at its one point), not by Bend.
+EXACT_POINTS = 1 << 12
+
+
+def _exact_certificates(dom, rep, loop_vars=()):
+    """The integer certificates decided by exact evaluation: each literal tree that is
+    constant (`7 & 3`) or varies in loop iteration variables only (a counter over the trips
+    of a short loop), over at most EXACT_POINTS points, is evaluated with PTX's meaning at every point
+    (`bitproof.evaluate`) and compared with the polynomial the VC used there: equal, or,
+    for a negative polynomial and a tree that wraps to 32 bits, the word of its
+    two's-complement reading. Those are removed from the trees Bend checks; a mismatch
+    refuses."""
+    names = {literal.name(v): v for v in dom.R.r}
+    for t, want in list(dom.results.items()):
+        used, seen, todo = set(), set(), [t]
+        while todo:
+            x = todo.pop()
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+            if x[0] == "var":
+                used.add(x[1])
+            todo.extend(a for a in x[1:] if isinstance(a, tuple))
+        if any(v not in names or names[v] not in loop_vars for v in used):
+            continue                    # a thread, base or data variable: Bend decides it
+        axes = [(v, dom.R.r[names[v]]) for v in sorted(used)]
+        npoints = math.prod(hi - lo + 1 for _, (lo, hi) in axes)      # exact: no int64 wrap
+        if npoints > EXACT_POINTS or any(lo < 0 for _, (lo, _) in axes):
+            continue
+        grids = np.meshgrid(*[np.arange(lo, hi + 1, dtype=np.int64) for _, (lo, hi) in axes], indexing="ij")
+        points = list(zip(*[g.reshape(-1).tolist() for g in grids])) if axes else [()]
+        for pt in points:
+            env = dict(zip([v for v, _ in axes], pt))
+            got = bitproof.evaluate(t, env)
+            at = _sub_poly(want, {names[v]: const(x) for v, x in env.items()}, dom.R).const()
+            if at is None:              # the polynomial names more than the tree: Bend decides
+                break
+            # a 32-bit word (its root wraps to 32 bits) read as signed: the reading Terms gives
+            # an s32 or b32 value (and a negative one never reaches an unsigned or wider use)
+            word = t[0] in ("wrap", "sub", "mulhi")
+            if not (got == at or (word and -(1 << 31) <= at < 0 and got == at + (1 << 32))):
+                raise Unknown(f"a literal tree evaluates to {got} where the VC uses {at} ({env})")
+        else:
+            del dom.results[t]
+            rep.int_checks.append((f"literal tree for {want}: evaluated at its {npoints} points", "exact", True))
 
 
 def _thread_atoms(p: Poly, names) -> bool:
@@ -998,7 +1110,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for axis in "xyz":
         ids.setdefault(f"%ctaid.{axis}", I(const(0), 32)); ids.setdefault(f"%tid.{axis}", I(const(0), 32))
         ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
-    params, shapes, scalars, index = {}, {}, {}, {}
+    params, shapes, scalars, index, elements = {}, {}, {}, {}, {}
     for p, ty in kernel.params:
         buf = names[p]
         if isinstance(buf, bool):
@@ -1014,13 +1126,11 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         shapes[buf] = (scratch_out[buf] if buf in scratch_out else
                        (scratch_in[buf].size,) if buf in scratch_in else spec.shape_of(buf))
         inp = next((i for i in spec.inputs if i.name == buf), None)
-        want = "int" if inp is not None and inp.kind == "index" else "float"
-        if types is not None and types.get(buf) != want:
-            raise Unknown(f"{buf} is passed as {types.get(buf)}, but the spec makes it {want} memory"
-                          + (f" (index[...] < {inp.bound})" if want == "int" else ""))
-        if want == "int":
-            if inp.bound is None or not 0 < inp.bound <= 1 << 31:
-                raise Unknown(f"index tensor {buf} has no bound that fits a non-negative int ({inp.bound})")
+        is_index = inp is not None and inp.kind == "index"
+        elements[buf] = symbolic.buffer_contract(
+            buf, None if types is None else types.get(buf, "undeclared"), is_index,
+            inp.bound if is_index else None)
+        if is_index:
             index[buf] = inp.bound
     for s, nbytes in kernel.shared.items():
         ranges["&" + s] = (0, 1 << 16)
@@ -1032,12 +1142,19 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for p, (value, w) in scalars.items():
         params[p] = dom.iconst(value, w)          # with its certificate tree
     heads = {lp.head: lp for lp in loops}
+    if len(heads) != len(loops):
+        raise Unknown("two invariants for one loop head")
+    grid_vars = {v for v, _ in thread_vars if v.startswith("b")}
+    contents = {lp.head: phase_contents(lp.shared, {lp.var} | grid_vars) for lp in loops}
+    # Every cycle of the CFG passes a cutpoint: a loop head with an invariant, or a cycle
+    # head without one, where a path is accepted only when no thread takes it (a dead loop).
+    cuts = set(heads) | _cycle_heads(kernel)
     outputs = set(spec.outputs)
 
     def mem():
         m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
-        m.index_bounds = index
+        m.index_bounds, m.elements = index, elements
         m.scratch, m.scratch_out = scratch_in, frozenset(scratch_out)
         return m
 
@@ -1056,7 +1173,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 if not loops:           # derived contents: _check_derived covers these stores
                     continue
                 phase = int(space.split("@")[1])
-                inv = (lp.shared.get(phase + 1, {}) if lp else {}).get(buf)
+                inv = (contents[lp.head].get(phase + 1, {}) if lp else {}).get(buf)
                 if inv is None or sub:
                     raise Unknown(f"a store to {buf} in phase {phase}: no invariant for what the next phase reads")
                 shared_sites.append((phase, buf, e, vars_, shape_, val, inv))
@@ -1085,20 +1202,36 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     # The threads that take each path are decided symbolically, as boxes over the launch
     # (`threads.decompose`): the boxes are exactly the threads whose path conditions hold.
     # A path no thread takes is dropped; a path some threads take ranges over its boxes,
-    # and its accesses and stores range over them.
+    # and its accesses and stores range over them. The conditions of the path that reached
+    # a loop still hold after it (thread variables do not change), so a path after the loop
+    # is decided under them too.
     full = tuple((0, n - 1) for _, n in thread_vars)
 
-    def boxes_of(path):
+    def boxes_of(path, ctx=()):
         """Which threads take the path, as boxes: None for all of them."""
-        if not path.conds:
+        conds = tuple(ctx) + tuple(path.conds)
+        if not conds:
             return None
-        bs = threads.decompose(path.conds, thread_vars, R, MAX_BOXES)
+        bs = threads.decompose(conds, thread_vars, R, MAX_BOXES)
         return None if bs == [full] else bs
 
-    for contents in scratch_in.values():      # the launch that reads it
-        contents.reader = list(thread_vars)
+    def live(paths, ctx=()):
+        """The paths some thread takes, with their boxes; a path that ends at a cycle head
+        without an invariant is refused unless no thread takes it."""
+        out = []
+        for p in paths:
+            b = boxes_of(p, ctx)
+            if b is not None and not b:
+                continue
+            if p.end != "ret" and p.end not in heads:
+                raise Unknown(f"cycle at {p.end} without a cutpoint invariant")
+            out.append((p, b))
+        return out
+
+    for contents_in in scratch_in.values():      # the launch that reads it
+        contents_in.reader = list(thread_vars)
     if loops:
-        entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), mem)
+        entry_paths = symbolic.explore(kernel, kernel.entry, {}, cuts, mem)
     else:
         # Without loops the shared arrays need no invariant: each phase's contents are
         # derived from the stores of the phase before, one phase at a time, exploring again
@@ -1111,100 +1244,177 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 m = mem()
                 m.shared_inv, m.derive = derived, pending
                 return m
-            entry_paths = symbolic.explore(kernel, kernel.entry, {}, set(heads), dmem)
+            entry_paths = symbolic.explore(kernel, kernel.entry, {}, cuts, dmem)
             if not pending:
                 break
-            taken = [(p, b) for p in entry_paths for b in [boxes_of(p)] if b is None or b]
+            taken = live(entry_paths)
             _check_barriers(taken, rep)
             first = min(ph for ph, _ in pending)
             for ph, buf in sorted(pending):
                 if ph == first:
                     derived.setdefault(ph, {})[buf] = _derive(taken, ph, buf, thread_vars, shapes, R)
-        taken = [(p, b) for p in entry_paths for b in [boxes_of(p)] if b is None or b]
+        taken = live(entry_paths)
         _check_derived(taken, derived, thread_vars, shapes, R, rep)
         if scratch_in:
             _check_scratch_reads(taken, scratch_in, thread_vars, R, rep)
         if scratch_out:
             rep.scratch = _collect_scratch(taken, scratch_out, shapes, thread_vars, R, kernel.name)
 
-    pre = None
-    for path in entry_paths:
-        boxes = boxes_of(path)          # None: every thread takes the path
-        if boxes is not None and not boxes:
-            continue
+    def record(path, boxes):
+        """A path's accesses in bounds and its stores, at the threads that take it."""
         if boxes is None:
             for buf, e, size in path.bounds:
                 symbolic.in_bounds(R, buf, e, size)
-        else:
-            if path.end != "ret":
-                raise Unknown("a thread-dependent condition before a loop (not in this driver)")
-            for buf, e, size in path.bounds:
-                _in_bounds_where(buf, e, size, boxes, R, thread_vars)
-            for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
-                rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
-                                       path.conds, True))
-                store_events(path, vars_, shape_, sub=sub, box=True)
-            continue
-        if path.end == "ret":
             store_events(path, tv, tshape)
-            continue
-        lp = heads[path.end]
+            return
+        for buf, e, size in path.bounds:
+            _in_bounds_where(buf, e, size, boxes, R, thread_vars)
+        for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
+            rep.int_checks.append((f"{path.start}->{path.end}: threads {dict(zip(vars_, shape_))} after {sub}",
+                                   path.conds, True))
+            store_events(path, vars_, shape_, sub=sub, box=True)
+
+    arrivals, order = {}, []        # loop head -> (the one live path into it, its conditions, boxes)
+
+    def arrive(paths, ctx=()):
+        taken = live(paths, ctx)
+        if any(b is not None for _, b in taken):
+            # threads part ways here: every one passes the same barriers (none after a loop
+            # only some of them run, checked there)
+            _check_barriers(taken, rep)
+        for path, boxes in taken:
+            record(path, boxes)
+            if path.end == "ret":
+                continue
+            if path.end in arrivals:
+                raise Unknown(f"the loop at {path.end} is reached by more than one path (not in this driver)")
+            arrivals[path.end] = (path, tuple(ctx) + tuple(path.conds), boxes)
+            order.append(path.end)
+
+    arrive(entry_paths)
+
+    # loops ------------------------------------------------------------------------------
+    def reachable(head, stop=()):
+        """The blocks reachable from `head` without passing a block of `stop`."""
+        seen, todo = set(), [head]
+        while todo:
+            b = todo.pop()
+            if b in seen or b in stop:
+                continue
+            seen.add(b)
+            todo.extend(kernel.blocks[b].succ)
+        return seen
+
+    def written_in(blocks):
+        """Every register an instruction of `blocks` writes."""
+        out = set()
+        for b in blocks:
+            for ins in kernel.blocks[b].instrs:
+                if ins.op[0] not in ("st", "bra", "bar", "ret") and ins.args and isinstance(ins.args[0], str):
+                    out.add(ins.args[0])
+        return out
+
+    lp_loads = {}
+    done = 0
+    while done < len(order):
+        lp = heads[order[done]]
+        done += 1
+        path_in, ctx, boxes = arrivals[lp.head]
+        pre = path_in.regs
+        # The threads that run the loop: every thread, or (a guard before it) a union of
+        # boxes from thread 0 on each axis, each a box of its own below. Only some threads
+        # run it: then no CTA barrier may follow (the others would never meet it) and no
+        # shared memory is read through a phase invariant.
+        if boxes is None:
+            parts = [(tv, tshape, None, {})]
+        else:
+            if lp.shared:
+                raise Unknown(f"the loop at {lp.head} is reached by only some threads, and has shared-memory "
+                              "phase invariants (not in this driver)")
+            after_head = reachable(lp.head)
+            bars = sorted(b for b in after_head if any(i.op[0] == "bar" for i in kernel.blocks[b].instrs))
+            if bars:
+                raise Unknown(f"a CTA barrier ({bars[0]}) in or after the loop at {lp.head}, which only some "
+                              "threads reach (a barrier under a thread-dependent branch)")
+            parts = []
+            for vars_, shape_, sub in _boxes_of(boxes, thread_vars):
+                if any(x.const() is None for x in sub.values()):
+                    raise Unknown(f"the threads that reach the loop at {lp.head} form a box that does not start at "
+                                  f"thread 0 ({sub}; not in this driver)")
+                ranges_ = {v: (0, n - 1) for v, n in zip(vars_, shape_)}
+                ranges_.update({v: (x.const(), x.const()) for v, x in sub.items()})
+                parts.append((vars_, shape_, sub, ranges_))
+            rep.int_checks.append((f"{lp.head}: reached by the threads {[p[3] for p in parts]}, no barrier after it",
+                                   ctx, True))
+
+        def claim(name, lead_vars, lead_shape, got, want, lead_ranges=None):
+            """got = want at every iteration of `lead_vars` and every thread that runs the loop."""
+            for i, (vars_, shape_, sub, _) in enumerate(parts):
+                nm = name if len(parts) == 1 else f"{name}_box{i}"
+                if sub is None:
+                    rep.float_vcs.append((nm, lead_vars + vars_, lead_shape + shape_, got, want))
+                    continue
+                Rb = R.narrowed({**{v: (0, n - 1) for v, n in zip(vars_, shape_)}, **(lead_ranges or {})})
+                cs = {k: ints.to_iexpr(x) for k, x in sub.items()}
+                g = _subst_expr(got, sub, R, Rb) if R.data else ints.canonical(core.subst(got, cs), Rb)
+                w = _subst_expr(want, sub, R, Rb) if R.data else ints.canonical(core.subst(want, cs), Rb)
+                rep.float_vcs.append((nm, lead_vars + vars_, lead_shape + shape_, g, w))
+
+        def stores_over(path, lead_vars, lead_shape, at=None):
+            """The stores of `path` at every thread that runs the loop; `at` fixes the iteration."""
+            for vars_, shape_, sub, _ in parts:
+                if sub is None and at is None:
+                    store_events(path, lead_vars + vars_, lead_shape + shape_, lp=lp)
+                elif sub is None:
+                    store_events(path, vars_, shape_, sub=at, lp=lp)
+                else:
+                    store_events(path, (() if at else lead_vars) + vars_, (() if at else lead_shape) + shape_,
+                                 sub={**sub, **(at or {})}, lp=lp, box=True)
+
         at0 = {lp.var: const(0)}
         for r, want in lp.ints.items():
-            got = path.regs[r].p
+            got = pre[r].p if r in pre and isinstance(pre[r], I) else None
             ok = got == _sub_poly(want, at0, R)
             rep.int_checks.append((f"entry {r}", got, ok))
             if not ok:
                 raise Unknown(f"entry: {r} is {got}, the invariant says {_sub_poly(want, at0, R)}")
         for r, want in lp.floats.items():
-            rep.float_vcs.append((f"entry_{r[1:]}", tv, tshape, path.regs[r].e,
-                                  ints.canonical(core.subst(want, {lp.var: IConst(0)}), R)))
-        store_events(path, tv, tshape)
-        pre = path.regs
+            if r not in pre or not isinstance(pre[r], F):
+                raise Unknown(f"entry: {r} holds no float on reaching {lp.head}")
+            claim(f"entry_{r[1:]}", (), (), pre[r].e, ints.canonical(core.subst(want, {lp.var: IConst(0)}), R))
 
-    # loops ------------------------------------------------------------------------------
-    def written_from(head):
-        """Every register an instruction reachable from `head` writes."""
-        seen, todo, out = set(), [head], set()
-        while todo:
-            b = todo.pop()
-            if b in seen:
-                continue
-            seen.add(b)
-            for ins in kernel.blocks[b].instrs:
-                if ins.op[0] not in ("st", "bra", "bar", "ret") and ins.args and isinstance(ins.args[0], str):
-                    out.add(ins.args[0])
-            todo.extend(kernel.blocks[b].succ)
-        return out
-
-    lp_loads = {}
-    for lp in loops:
-        # a register the loop (or anything after it) may write holds only what the invariant says
-        regs = {r: v for r, v in pre.items() if r not in written_from(lp.head)}
+        # A register the loop may write holds only what the invariant says; one only written
+        # once it has left (from its way out on) keeps its value through the loop.
+        stop = {lp.post} if lp.post else set()
+        changed = written_in(reachable(lp.head, stop))
+        regs = {r: v for r, v in pre.items() if r not in changed}
         for r, p in lp.ints.items():
-            regs[r] = I(p, 64 if r.startswith("%rd") else 32)
+            regs[r] = _held(p, 64 if r.startswith("%rd") else 32, R)
         for r, e in lp.floats.items():
             regs[r] = F(ints.canonical(e, R))
-        mv = (lp.var,) + tv
+        mv = (lp.var,)
         go_round = [(0, lp.trips - 2)] if lp.trips > 1 else []
-        cuts = set(heads) | ({lp.post} if lp.post else set())
 
-        def lmem():
+        def lmem(lp=lp):
             m = mem()
-            m.shared_inv = lp.shared
+            m.shared_inv = contents[lp.head]
             return m
 
-        body = symbolic.explore(kernel, lp.head, regs, cuts, lmem)
-        around = [p for p in body if p.end == lp.head]
+        body = []
+        for path in symbolic.explore(kernel, lp.head, regs, cuts | stop, lmem):
+            runs = _iterations(path.conds, lp, R)      # the iterations that take this path
+            if runs:                                    # none: no iteration of any thread takes it
+                body.append((path, runs))
+        around = [p for p, _ in body if p.end == lp.head]
         # the way out computes the same registers (the test is the body's last instruction):
         # then the step condition holds for every m, the last included
         out_same = bool(lp.post) and len(around) == 1 and all(
             o.end == lp.post and all(o.regs[r] == around[0].regs[r] for r in list(lp.ints) + list(lp.floats))
-            for o in body if o.end != lp.head)
-        for path in body:
-            runs = _iterations(path.conds, lp, R)      # the iterations that take this path
-            if runs:                        # every access in bounds for the iterations that take this path
-                Rp = Ranges({**R.r, lp.var: (runs[0][0], runs[-1][1])})
+            for o, _ in body if o.end != lp.head)
+        for path, runs in body:
+            # every access in bounds for the iterations and the threads that take this path
+            for _, _, _, rng in parts:
+                Rp = R.narrowed({**rng, lp.var: (runs[0][0], runs[-1][1])})
                 for buf, e, size in path.bounds:
                     symbolic.in_bounds(Rp, buf, e, size)
             if path.end == lp.head:
@@ -1221,8 +1431,9 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                         raise Unknown(f"step: {r} is {got}, the invariant says {_sub_poly(want, nxt, R)}")
                 n_step = lp.trips if out_same else lp.trips - 1
                 for r, want in lp.floats.items():
-                    rep.float_vcs.append((f"step_{r[1:]}", mv, (n_step,) + tshape, path.regs[r].e,
-                                          ints.canonical(core.subst(want, {lp.var: IBin("+", IVar(lp.var), IConst(1))}), R)))
+                    claim(f"step_{r[1:]}", mv, (n_step,), path.regs[r].e,
+                          ints.canonical(core.subst(want, {lp.var: IBin("+", IVar(lp.var), IConst(1))}), R),
+                          {lp.var: (0, n_step - 1)})
                 continue
             ok = runs == [(lp.trips - 1, lp.trips - 1)]
             rep.int_checks.append((f"{lp.head}: leaves exactly at m = {lp.trips - 1}", path.conds, ok))
@@ -1232,10 +1443,10 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                 if path.end != lp.post or not out_same:
                     raise Unknown("the way out does not compute what going round does")
             elif path.end != "ret":
-                raise Unknown("one loop per kernel in this driver")
+                raise Unknown(f"the loop at {lp.head} leaves mid-trip, and not to ret (not in this driver)")
         # shared memory: in no phase does a thread load an array that a thread stores, the
         # phase the loop wraps around in (its last and its first) counted as one
-        lp_loads[lp.head] = {(ph, buf) for p in body for ph, buf, kind in p.log if kind == "ld"}
+        lp_loads[lp.head] = {(ph, buf) for p, _ in body for ph, buf, kind in p.log if kind == "ld"}
         for p in around:
             nb = sum(1 for st in p.stores if st[0] == "bar")
             phases = {}
@@ -1249,30 +1460,31 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
                     raise Unknown(f"{buf} is loaded and stored in one phase")
         # stores: those every path of an iteration makes run for every m; those only the path
         # that goes round makes, for m < T - 1; those only the way out makes, at m = T - 1
-        lists = [p.stores for p in body]
+        if not body:
+            raise Unknown(f"no iteration of the loop at {lp.head} takes any path")
+        lists = [p.stores for p, _ in body]
         n = 0
         while all(len(l) > n for l in lists) and all(l[n] == lists[0][n] for l in lists):
             n += 1
-        store_events(symbolic.Path(lp.head, lp.head, {}, [], lists[0][:n]), mv, (lp.trips,) + tshape, lp=lp)
-        for p in body:
+        stores_over(symbolic.Path(lp.head, lp.head, {}, [], lists[0][:n]), mv, (lp.trips,))
+        for p, _ in body:
             if p.end == lp.head:
-                store_events(symbolic.Path(lp.head, lp.head, {}, [], p.stores[n:]), mv, (lp.trips - 1,) + tshape, lp=lp)
+                stores_over(symbolic.Path(lp.head, lp.head, {}, [], p.stores[n:]), mv, (lp.trips - 1,))
             else:
-                store_events(symbolic.Path(lp.head, "ret", {}, [], p.stores[n:]), tv, tshape,
-                             sub={lp.var: const(lp.trips - 1)}, lp=lp)
+                stores_over(symbolic.Path(lp.head, "ret", {}, [], p.stores[n:]), mv, (lp.trips,),
+                            at={lp.var: const(lp.trips - 1)})
         if lp.post:                   # after the loop: the registers are the invariant at m = T
             last = {lp.var: const(lp.trips)}
-            after = {r: v for r, v in regs.items() if r not in lp.ints and r not in lp.floats}
+            after = dict(regs)
             for r, p in lp.ints.items():
-                after[r] = I(_sub_poly(p, last, R), 64 if r.startswith("%rd") else 32)
+                after[r] = _held(_sub_poly(p, last, R), 64 if r.startswith("%rd") else 32, R)
             for r, e in lp.floats.items():
                 after[r] = F(ints.canonical(core.subst(e, {lp.var: IConst(lp.trips)}), R))
-            for path in symbolic.explore(kernel, lp.post, after, set(heads), mem):
-                if path.end != "ret" or path.conds:
-                    raise Unknown("after the loop: straight to ret in this driver")
-                for buf, e, size in path.bounds:
-                    symbolic.in_bounds(R, buf, e, size)
-                store_events(path, tv, tshape)
+            # on to `ret` or to the next loop, decided under the conditions that reached this one
+            if lp.post in cuts:          # the way out is a loop head itself: reached as it is
+                arrive([symbolic.Path(lp.post, lp.post, after, [], [])], ctx)
+            else:
+                arrive(symbolic.explore(kernel, lp.post, after, cuts, mem), ctx)
 
     # shared memory: each phase's stores give the next phase's invariant, every element once
     groups = {}
@@ -1302,7 +1514,9 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         m = mem()
         m.R = R.narrowed({v: (0, n - 1) for v, n in zip(vars_, shape_) if v in R.r})   # this site's box
         idx = symbolic._Mem.index(m, buf, e, defer=True)   # bounds: checked per path
-        want = core.subst(d.body, {v: ints.to_iexpr(i) for v, i in zip(d.vars, idx)})
+        # the spec at the element stored, its closed index arithmetic (0 + 1) evaluated
+        want = core.map_index(core.subst(d.body, {v: ints.to_iexpr(i) for v, i in zip(d.vars, idx)}),
+                              fold_sums.close_i)
         if box:
             # a box of the threads on a guarded path: the spec's own index arithmetic,
             # (v + 16) % 16 or v // 8, in the box's normal form too, as the PTX side is
@@ -1329,6 +1543,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             raise Unknown(f"{out}: {why}")
 
     try:
+        _exact_certificates(dom, rep, {lp.var for lp in loops})
         rep.bit_laws = bitproof.check_symbolic(dom, timeout)
     except bitproof.NoProof as exc:
         raise Unknown(str(exc)) from exc

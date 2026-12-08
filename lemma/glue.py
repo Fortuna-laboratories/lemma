@@ -80,12 +80,13 @@ class _Glue:
                 cand = laws.laid_out
         self.spec, self.cand, self.laws, self.claim = spec, cand, laws, claim
         self.maps = laws.maps
-        self.sdefs = {d.name: core.canon(d) for d in spec.defs}
-        self.cdefs = {d.name: core.canon(d) for d in cand.defs}
+        self.sdefs = {d.name: core.canon(d, fold=False) for d in spec.defs}
+        self.cdefs = {d.name: core.canon(d, fold=False) for d in cand.defs}
         self.claimed = set(em.claimed)
         # The same folding as the obligations' right sides: there the candidate's copy of a
         # claimed tensor is a read of it, here a step proves the two equal.
-        self.folded = prove.fold([d for d in self.cdefs.values() if d.name not in self.lockstep], em.claimed)
+        self.folded = prove.fold([d for d in self.cdefs.values() if d.name not in self.lockstep], em.claimed,
+                                 list(self.sdefs.values()))
         self.todo = set(laws.vars)
         if set(laws.params) - {a for a, _ in prove.PRE + claim.hyps}:
             raise prove.Unsupported("the obligations require hypotheses absent from the claim")
@@ -257,7 +258,7 @@ class _Glue:
         p + 1 is the step over row p (`K.Row`). The laws say the same of the closed form
         (`rec<side>_<name>_base`, `_step`). So row 0 agrees, and row p + 1 agrees once row p
         does: the call of this lemma on p, inside the step, is the induction hypothesis."""
-        d = core.canon(self.solved[side, name])
+        d = core.canon(self.solved[side, name], fold=False)
         row, rest = d.vars[0], list(d.vars[1:])
         place, em, me, before = self.place(side, name), self.em, self.upcoming(), "pr"
         law_side = "L" + side

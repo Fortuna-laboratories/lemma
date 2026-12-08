@@ -12,15 +12,16 @@ i, jj, k = IVar("i"), IVar("j"), IVar("k")
 spec = Program([Input("A", (N, N)), Input("B", (N, N))],
                [Def("C", ("i", "j"), (N, N), Sum("k", N, Mul(Read("A", (i, k)), Read("B", (k, jj)))))], ["C"])
 M, TX, BX, BY = var("m"), var("tx"), var("bx"), var("by")
-m, tx, bx, by, q = IVar("m"), IVar("tx"), IVar("bx"), IVar("by"), IVar("q")
+m, tx, bx, by, q = IVar("m"), IVar("tx"), IVar("bx"), IVar("by"), IVar(vc.ELEM)
 row, col = IBin("//", tx, IConst(16)), IBin("%", tx, IConst(16))
 d = lambda e, c: IBin("//", e, IConst(c))
 r = lambda e, c: IBin("%", e, IConst(c))
 plus = lambda a, b: IBin("+", a, b)
 times = lambda c, a: IBin("*", IConst(c), a)
-# after the first barrier of tile m: a holds A's rows of this block's strip, columns 16m.., b B's
-shared = {1: {"_ZZ2mmE1a": lambda e: Read("A", (plus(times(16, by), d(e, 16)), plus(times(16, m), r(e, 16)))),
-              "_ZZ2mmE1b": lambda e: Read("B", (plus(times(16, m), d(e, 16)), plus(times(16, bx), r(e, 16))))}}
+# after the first barrier of tile m: a holds A's rows of this block's strip, columns 16m.., b B's;
+# at element q (vc.ELEM), an expression vc substitutes each element read or stored into
+shared = {1: {"_ZZ2mmE1a": Read("A", (plus(times(16, by), d(q, 16)), plus(times(16, m), r(q, 16)))),
+              "_ZZ2mmE1b": Read("B", (plus(times(16, m), d(q, 16)), plus(times(16, bx), r(q, 16))))}}
 loop = vc.Loop("$L__BB0_1", "m", T,
     ints={"%r73": M},                                             # %r72 and %rd12 below
     floats={"%r74": Sum("k", times(16, m), Mul(Read("A", (plus(times(16, by), row), k)), Read("B", (k, plus(times(16, bx), col)))))},

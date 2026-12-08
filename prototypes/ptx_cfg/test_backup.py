@@ -93,7 +93,7 @@ class LoweringTest(unittest.TestCase):
         self.assertEqual(decode("ld.global.nc.b8 %rs1, [%rd1]").value.dtype, "b8")
         for bad in ("shfl.sync.bfly.b64 %rd1, %rd2, 1, 31, -1", "shfl.sync.xor.b32 %r1, %r2, 1, 31, -1",
                     "shfl.bfly.b32 %r1, %r2, 1, 31", "popc.b64 %r1, %rd2", "setp.lt.ftz.f64 %p1, %rd1, %rd2",
-                    "setp.lt.f16 %p1, %rs1, %rs2", "cvt.rzi.ftz.s32.f32 %r1, %r2", "cvt.rzi.f32.f32 %r1, %r2",
+                    "setp.lt.f16 %p1, %rs1, %rs2", "cvt.rzi.ftz.s32.f64 %r1, %rd2", "cvt.rzi.f16.f32 %rs1, %r2",
                     "cvt.rni.f32.s32 %r1, %r2", "mov.b8 %rs1, %rs2", "selp.b8 %rs1, %rs2, %rs3, %p1",
                     "vote.sync.ballot.pred %p1, %p2, -1"):
             with self.subTest(bad=bad), self.assertRaises(Refused):
@@ -179,8 +179,9 @@ class RealReadingTest(unittest.TestCase):
         self.assertEqual(self.dom.setp("eq", "f64", F(x), F(y)), FP(eq))
         self.assertEqual(self.dom.setp("ne", "f32", F(x), F(y)), FP(Add(one, Neg(eq))))
         self.assertEqual(self.dom.setp("gt", "f32", F(x), self.dom.fconst(0)), FP(step(x)))
+        self.assertEqual(self.dom.setp_flags("gt", "f32", F(x), F(y), ("ftz",)), FP(step(d)))
         with self.assertRaises(ints.Unknown):
-            self.dom.setp_flags("gt", "f32", F(x), F(y), ("ftz",))
+            self.dom.setp_flags("gt", "f32", F(x), F(y), ("approx",))
 
     def test_selections(self):
         dom = self.dom

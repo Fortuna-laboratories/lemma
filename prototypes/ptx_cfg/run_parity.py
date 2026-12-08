@@ -24,6 +24,7 @@ import lower_ptx
 import machine
 from parity_cases import Case, ParityError, corpus
 import ptx
+import symbolic
 import vc
 
 MODES = {"default": (), "fast": ("--use_fast_math",)}
@@ -199,13 +200,18 @@ def buffer_types(launches):
 
 
 def check_bend(kernels, spec, launches, timeout):
-    # The VC memory reads a float word as a real and an int word of an index input as a
-    # natural below the spec's bound. It certifies no other element representation.
+    # The VC memory reads a float element (half, bfloat16, float, double) as a real and an
+    # integer element of an index input (signed or unsigned char, short, int) as a natural
+    # below the spec's bound (symbolic.buffer_contract). It certifies no other element
+    # representation: `unsigned`, a float index or an integer real has no contract.
     types = buffer_types(launches)
     for buf, ty in types.items():
-        index = spec.input(buf) is not None and spec.input(buf).kind == "index"
-        if (ty, index) not in (("float", False), ("int", True)):
-            raise ParityError(f"VC memory has no typed tensor contract for {buf} ({ty})")
+        inp = spec.input(buf)
+        index = inp is not None and inp.kind == "index"
+        try:
+            symbolic.buffer_contract(buf, ty, index, inp.bound if index else None)
+        except ints.Unknown as exc:
+            raise ParityError(str(exc)) from exc
     reports = vc.verify_launches(spec, [(kernels[l.entry], (l.grid,), (l.block,), l.args) for l in launches],
                                  timeout=timeout, types=types, scratch=scratch_shapes(launches))
     claims = 0
@@ -248,6 +254,12 @@ def replay(kernels, spec, launches):
         if ty not in dtypes:
             raise ParityError(f"unknown concrete buffer element type {ty}")
     rng = np.random.default_rng(42)
+    # A kernel that narrows to half or bfloat16 (in memory or in a register) gets dyadic
+    # inputs k / 8, |k| <= 16, which both formats hold exactly: the reference over the
+    # reals and the narrowed kernel then agree without loosening the tolerance.
+    narrow = {"half", "__half", "__nv_bfloat16"} & set(types.values()) or any(
+        ins.op[0] == "cvt" and len(ins.op) > 2 and ins.op[-2] in ("f16", "bf16", "bf16x2")
+        for launch in launches for block in kernels[launch.entry].blocks.values() for ins in block.instrs)
     data = {}
     for inp in spec.inputs:
         if inp.kind == "index" and inp.name in types:
@@ -262,8 +274,8 @@ def replay(kernels, spec, launches):
             rows = np.unique(data["token"] if "token" in data else data["tokens"])
             table[rows] = rng.standard_normal((len(rows), inp.shape[1]), dtype=np.float32)
             data[inp.name] = table
-        elif types.get(inp.name) in ("half", "__half", "__nv_bfloat16"):
-            # Dyadic inputs keep the reference and the narrow buffer exactly equal.
+        elif narrow:
+            # Dyadic inputs keep the reference and the narrowed values exactly equal.
             data[inp.name] = rng.integers(-16, 17, inp.shape).astype(np.float32) / 8
         else:
             data[inp.name] = rng.uniform(-0.9, 1.1, inp.shape).astype(np.float32)
