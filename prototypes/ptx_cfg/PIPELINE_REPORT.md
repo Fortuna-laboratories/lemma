@@ -146,4 +146,4 @@ LEMMA_STRICT=1 python -m pytest -q test_pipeline.py
 
 No existing file in `prototypes/ptx_cfg` changed. This work adds only `pipeline.py`, `test_pipeline.py`, this report and the PTX cache. `vc.py`, `symbolic.py` and `bitproof.py` are imported, not edited.
 
-EXISTING_TESTS
+`test_pipeline.py` passes 21 tests with 9 subtests in 140 s. The existing `test_*.py` files in this directory pass 301 tests before and after this change. Both runs used `LEMMA_STRICT=1` with no GPU and no Lean toolchain; the elan download was not reachable from this environment. 36 test IDs fail identically on the unmodified base branch (`af0fb32`) and with this branch applied: 28 in `test_loop_infer.py`, 6 in `test_stem.py` and 2 in `test_dtypes_vec_math.py`. The failure lists were diffed and are equal, so this work adds no failures.
