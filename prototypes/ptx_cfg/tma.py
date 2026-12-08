@@ -35,7 +35,8 @@ Soundness rules (each refusal raises `TmaRefused` with its stage):
   initialisation must be ordered before any other use, and a phase may complete only after
   every lane that observed the previous phase did so.
 * Exactly-once global stores, bounds and alignment on every access, no TMA in flight at exit,
-  and a result independent of the lane `elect.sync` elects (the launch is run twice).
+  and the same stored values whichever lane `elect.sync` elects, for each lane in
+  `verify(elect_lanes=...)` (lanes 0 and 31 by default; the tests also run all 32).
 
 The value claim: per CTA, the stored values form a box. An untrusted proposer generalises
 them to one expression over the box's coordinates; `check` (trusted) instantiates it at every
@@ -683,7 +684,7 @@ class _Run:
     """One launch: the parameter and shared layouts, the CTAs one after another, and the
     global stores."""
 
-    def __init__(self, kernel, launch, spec, elect="low", budget=200_000):
+    def __init__(self, kernel, launch, spec, elect=0, budget=200_000):
         self.k, self.launch, self.spec, self.elect, self.budget = kernel, launch, spec, elect, budget
         if len(launch.args) != len(kernel.params):
             refuse("contract", f"{len(launch.args)} arguments for {len(kernel.params)} parameters")
@@ -970,7 +971,7 @@ class _Run:
                 if all(t.state == "elect" for t in lanes) and len(lanes) == 32:
                     if len({tuple(t.info) for t in lanes}) != 1:
                         refuse("protocol", f"warp {w // 32} meets different elect.sync instructions")
-                    leader = 0 if self.elect == "low" else 31
+                    leader = self.elect
                     for t in lanes:
                         pending_send[t.tid] = leader
                         t.state = "run"
@@ -1302,7 +1303,7 @@ def prove_claims(spec, out, boxes, tile, timeout):
     return prove.check(a, b, timeout=timeout), [d.name for d in wants]
 
 
-def verify(text, launch, spec, *, tile=None, timeout=300):
+def verify(text, launch, spec, *, tile=None, timeout=300, elect_lanes=(0, 31)):
     """Read, run and prove one launch of the PTX module `text` against `spec` (one output).
     Never raises for a refusal: the report says which stage refused and why."""
     rep = Report(launch.entry)
@@ -1317,15 +1318,17 @@ def verify(text, launch, spec, *, tile=None, timeout=300):
         if len(spec.outputs) != 1:
             refuse("contract", "one spec output per launch")
         runs = []
-        for elect in ("low", "high"):
-            run = _Run(kernel, launch, spec, elect)
+        for lane in elect_lanes:
+            if not 0 <= lane < 32:
+                refuse("contract", f"elect.sync lane {lane}")
+            run = _Run(kernel, launch, spec, lane)
             runs.append(run.run())
             rep.tmas = run.tma_count
             if not run.has_elect:
                 break
         rep.elect_runs = len(runs)
-        if len(runs) == 2 and (runs[0].keys() != runs[1].keys() or any(
-                canon(runs[0][k][0]) != canon(runs[1][k][0]) for k in runs[0])):
+        if any(r.keys() != runs[0].keys() or any(canon(r[k][0]) != canon(runs[0][k][0]) for k in r)
+               for r in runs[1:]):
             refuse("protocol", "the stored values depend on which lane elect.sync elects")
         stores = runs[0]
         out = spec.outputs[0]

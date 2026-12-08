@@ -10,7 +10,10 @@ Run `python test_tma.py` (add `-v` for each case); `python test_tma.py --summary
 table in TMA_REPORT.md.
 """
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from functools import lru_cache
 
@@ -70,6 +73,9 @@ TILE = PRELUDE + r"""
 #ifndef ISSUE_GUARD
 #define ISSUE_GUARD (threadIdx.x == 0)
 #endif
+#ifndef TMA_GUARD
+#define TMA_GUARD ISSUE_GUARD
+#endif
 #ifndef TX_BYTES
 #define TX_BYTES (8 * 32 * 4)
 #endif
@@ -96,10 +102,10 @@ extern "C" __global__ void __launch_bounds__(256) tma_tile(const __grid_constant
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     INIT_SYNC;
-    if (ISSUE_GUARD) {
+    if (ISSUE_GUARD)
         mbar_expect_tx(smem(&bar), TX_BYTES);
+    if (TMA_GUARD)
         tma_load_2d(smem(tile), &map, COORDS, smem(&bar));
-    }
     WAIT(smem(&bar));
     const int r = r0 + threadIdx.x / 32, c = c0 + threadIdx.x % 32;
     if (STORE_GUARD) {
@@ -272,8 +278,10 @@ NEGATIVES = {
     "gemm: parity inverted": ("gemm", (("PARITY(kt)", "((((kt) >> 1) & 1) ^ 1)"),), (), "protocol",
                               "wrong parity bit"),
     # missing single-thread / elect.sync guard on the TMA issue
-    "tile: every thread issues the TMA": ("tile", (("ISSUE_GUARD", "(true)"),), (), "protocol",
-                                          "missing single-thread / elect.sync guard"),
+    "tile: every thread announces and issues": ("tile", (("ISSUE_GUARD", "(true)"),), (), "protocol",
+                                                 "missing single-thread / elect.sync guard"),
+    "tile: one announcement, every thread issues the TMA": ("tile", (("TMA_GUARD", "(true)"),), (), "protocol",
+                                                            "duplicate TMA issue"),
     "gemm: warp 0 without elect.sync": ("gemm", (("LEADER", "(threadIdx.x / 32 == 0)"),), (), "protocol",
                                         "missing single-thread / elect.sync guard"),
     "gemm: elect.sync in every warp": ("gemm", (("LEADER", "(elect_one() != 0)"),), (), "protocol",
@@ -304,6 +312,7 @@ class Proved(unittest.TestCase):
         self.assertEqual(len(rep.claims), claims)
         self.assertEqual(rep.derived, claims, f"claims accepted verbatim: {rep.identical}")
         self.assertTrue(rep.bend.ok and rep.bend.claim)
+        self.assertEqual(rep.bend.reason, "ALL PROOFS CHECK")
 
     def test_kernel1_single_stage_tile(self):
         rep = run("tile")
@@ -314,6 +323,22 @@ class Proved(unittest.TestCase):
         rep = run("gemm")
         self.assert_proved(rep, 4)
         self.assertEqual((rep.stores, rep.ctas, rep.tmas, rep.elect_runs), (M * N, 4, 32, 2))
+
+    def test_kernel2_any_elected_lane(self):
+        """The same stores whichever of the 32 lanes elect.sync elects (no Bend call: the
+        stores are compared with each other, the claim is test_kernel2's)."""
+        kernel = tma.read_module(ptx_of(GEMM))["tma_gemm"]
+        runs = [tma._Run(kernel, GEMM_LAUNCH, gemm_spec(), lane).run() for lane in range(32)]
+        first = {k: tma.canon(v[0]) for k, v in runs[0].items()}
+        for lane, stores in enumerate(runs[1:], 1):
+            self.assertEqual({k: tma.canon(v[0]) for k, v in stores.items()}, first, f"lane {lane}")
+
+    def test_verbatim_claims_are_not_counted_as_derived(self):
+        """Untiled, kernel 2's expression is the spec's equation verbatim: prove.check accepts
+        it without a Bend derivation, and the report counts none."""
+        rep = tma.verify(ptx_of(GEMM), GEMM_LAUNCH, gemm_spec(), elect_lanes=(0,))
+        self.assertTrue(rep.ok, str(rep))
+        self.assertEqual((sorted(rep.identical), rep.derived), (sorted(rep.claims), 0))
 
     def test_kernel3_1d_shared_cta(self):
         rep = run("row")
@@ -330,6 +355,16 @@ class Refusals(unittest.TestCase):
                 self.assertEqual(rep.stage, stage, f"{name}: {rep}")
                 fragments = fragment if isinstance(fragment, tuple) else (fragment,)
                 self.assertTrue(any(f in rep.reason for f in fragments), f"{name}: {rep}")
+
+
+class RefillOrder(unittest.TestCase):
+    def test_refill_while_lanes_may_still_read(self):
+        """Without the consumer release, with lane 31 elected the leader runs after lanes 0-30
+        have read the stage: the refill itself is refused (not only a later read)."""
+        kernel = tma.read_module(ptx_of(mutate(GEMM, CONSUMER_RELEASE="")))["tma_gemm"]
+        with self.assertRaises(tma.TmaRefused) as caught:
+            tma._Run(kernel, GEMM_LAUNCH, gemm_spec(), 31).run()
+        self.assertIn("may still read it (missing CTA barrier before the stage is reused)", caught.exception.reason)
 
 
 class Reader(unittest.TestCase):
@@ -405,6 +440,18 @@ class Reader(unittest.TestCase):
         text = ptx_of(TILE).replace("@!P1 bra LAB_WAIT;", "{\n@!P1 bra LAB_WAIT;\n}", 1)
         with self.assertRaises(ptx.Unreadable):
             tma.read_module(text)
+
+    @unittest.skipUnless(shutil.which("ptxas"), "ptxas not installed (pip install nvidia-cuda-nvcc)")
+    def test_ptxas_assembles_sm90(self):
+        """The inline-asm spellings NVRTC copies through are valid sm_90 PTX."""
+        with tempfile.TemporaryDirectory() as d:
+            for name, source in (("tile", TILE), ("gemm", GEMM), ("row", ROW)):
+                path = os.path.join(d, name + ".ptx")
+                with open(path, "w") as f:
+                    f.write(ptx_of(source))
+                done = subprocess.run([shutil.which("ptxas"), "-arch=sm_90", path, "-o", path + ".cubin"],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_wait_outside_spin_idiom(self):
         text = ptx_of(TILE)
