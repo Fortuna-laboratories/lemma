@@ -79,19 +79,19 @@ Refused (each by Bend unless noted):
 | T1, kernel drops the peer's partial (y = part) | launch 2 claim | `store_0: bend rejected` |
 | T1, kernel and sharded program both drop the peer (y[u0] = part[u0]): launches prove | composition | `bend rejected the proof of eq_y` |
 | T2, the same at the Llama shape | composition | `bend rejected the proof of eq_y` |
-| one launch stores its partial and reads the peer's (no host sync between them) | VC | `part is read and written by the kernel` |
-| output not sharded: every rank writes one tensor | VC | duplicate writers |
+| one launch stores its partial and reads the peer's (no host sync between them) | VC (before Bend) | `part is read and written by the kernel` |
+| output not sharded: every rank writes one tensor | VC | `16384 written twice` (duplicate writers) |
 
 ## Trusted, beyond the single-GPU gate
 
 * The directives: which rank each pointer points at, that a replicated buffer holds the same
   values on every rank, and that the host waits for every rank to finish a launch before any
   rank starts the next.
-* Coherence of a peer load after that host synchronization: an `ld.global` (including
-  `.nc`) through a peer pointer returns what the peer's earlier, completed launch stored.
-  CUDA guarantees this once the stream or event has synchronized and the next launch starts.
-  The loads in these kernels are `ld.global.nc`, which is sound here because the buffer is
-  read-only for the whole launch.
+* Coherence of a peer load after that host synchronization: an `ld.global` through a peer
+  pointer returns what the peer's earlier, completed launch stored. CUDA guarantees this once
+  the stream or event has synchronized and the next launch starts. In both targets, NVRTC
+  emits only `ld.global.f32` and `st.global.f32` for these accesses, with no `.sys`,
+  `fence` or `atom` (checked on the `.target sm_90` PTX).
 * `ints`' normal form of the sharded program's indices: commutativity and associativity of
   index `+` and `*`. Both Bend proofs are about the normalized program, so nothing relies on
   the author's form being equal to it.
