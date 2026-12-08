@@ -392,7 +392,8 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
                 core.map_reads(site.value, lambda r: carried.add(r.tensor) or r, lambda r: r)
         try:
             stage = stage_spec(spec, outs, [h for h in held if h in bufs or h in carried])
-            rep = verify(kernel, stage, grid=grid, block=block, names=names, loops=[], timeout=timeout,
+            rep = verify(kernel, stage, grid=grid, block=block, names=names, timeout=timeout,
+                         loops=_proposed_loops(kernel, stage, grid, block, names, s_in),
                          types=types, scratch_in=s_in, scratch_out=s_out)
         except Unknown as exc:
             if len(launches) == 1:
@@ -412,6 +413,20 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
         raise Unknown(f"scratch buffer {', '.join(unread)} is written but no later launch reads it "
                       "(its contents would leave the module unproved)")
     return reports
+
+
+def _proposed_loops(kernel, spec, grid, block, names, scratch_in):
+    """Cutpoint invariants for a kernel's loops, from the untrusted proposer: checked by
+    `verify` exactly as hand-written ones. None proposed: `[]`, and `verify` refuses at
+    the loop as before. A kernel without loops gets `[]` without asking."""
+    import infer_loops
+    if not infer_loops.has_loop(kernel):
+        return []
+    try:
+        return infer_loops.propose(kernel, spec, grid=grid, block=block, names=names, scratch_in=scratch_in)
+    except (infer_loops.NoProposal, Unknown) as exc:
+        infer_loops.REFUSALS[kernel.name] = str(exc)
+        return []
 
 
 def _thread_atoms(p: Poly, names) -> bool:
