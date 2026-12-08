@@ -37,6 +37,14 @@ class Pair:
 
 
 @dataclass(frozen=True)
+class TensorRef:
+    """`[%rd, {%r1, %r2}]`: a tensor-map address and its coordinates, innermost first
+    (the source operand of `cp.async.bulk.tensor`). The reader gives no meaning to it."""
+    base: str
+    coords: tuple
+
+
+@dataclass(frozen=True)
 class Instr:
     op: tuple[str, ...]            # "add.s64" -> ("add", "s64")
     args: tuple                    # registers and symbols as str, immediates as int, float bits as ("f32", bits), Mem
@@ -89,7 +97,9 @@ _SHARED = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.b8\s+([\w$]+)\[(\d+)\]")
 # A scalar in shared memory: one element of a 32-bit type, read as a one-element array.
 _SHARED_SCALAR = re.compile(r"\.shared\s+\.align\s+(\d+)\s+\.(?:f32|b32|u32|s32)\s+([\w$]+)")
 _REG = re.compile(r"\.reg\s+\.(\w+)\s+(%\w+)(?:<(\d+)>)?")
-_INSTR = re.compile(r"(?:@(!?)(%\w+)\s+)?([a-z]\w*(?:\.\w+)*)\s*(.*)")
+# `::` joins qualifier parts (`.shared::cta`, `.mbarrier::complete_tx::bytes`); each
+# dot-separated token keeps them, so no existing opcode spelling changes.
+_INSTR = re.compile(r"(?:@(!?)(%\w+)\s+)?([a-z]\w*(?:\.\w+(?:::\w+)*)*)\s*(.*)")
 
 
 def _alignment(token):
@@ -106,6 +116,11 @@ def _operand(s: str):
         if not re.fullmatch(r"\{\s*(?:%\w+|_)(?:\s*,\s*(?:%\w+|_))+\s*\}", s):
             raise Unreadable(f"vector {s}")
         return Vector(tuple(re.findall(r"%\w+|(?<![\w%])_(?!\w)", s)))
+    if s.startswith("[") and (m := re.fullmatch(r"\[\s*(%\w+)\s*,\s*\{([^{}]*)\}\s*\]", s)):
+        coords = tuple(_operand(c) for c in m[2].split(","))
+        if not all(isinstance(c, (str, int)) for c in coords):
+            raise Unreadable(f"tensor coordinates {s}")
+        return TensorRef(m[1], coords)
     if s.startswith("["):
         m = re.fullmatch(r"\[([%\w$]+)(?:\+(-?\d+))?\]", s.replace(" ", ""))
         if not m:
@@ -129,7 +144,8 @@ def read_instruction(stmt: str) -> Instr:
     if not m:
         raise Unreadable(stmt)
     neg, guard, op, rest = m.groups()
-    args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})", rest)) if rest else ()
+    # split at commas outside {} and [] (a tensor operand `[%rd, {%r1, %r2}]` holds both)
+    args = tuple(_operand(a) for a in re.split(r",(?![^{}]*\})(?![^\[\]]*\])", rest)) if rest else ()
     if any(isinstance(a, Vector) and "_" in a.regs for a in args[1:]) or (
             args and isinstance(args[0], Vector) and "_" in args[0].regs and op.split(".")[0] != "mov"):
         raise Unreadable(f"the sink `_` stands only in a destination vector of mov: {stmt}")
