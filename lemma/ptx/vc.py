@@ -3747,6 +3747,8 @@ def _one_writer(stores, size, R):
     radix = list(base)
     if len(offsets) > 1:
         step = offsets[1] - offsets[0]
+        if step == 0:
+            return False, f"two store sites write the same elements (offset {offsets[0]})"
         if offsets != list(range(offsets[0], offsets[0] + step * len(offsets), step)):
             return False, f"store sites at offsets {offsets} are not evenly spaced"
         radix.append((step, len(offsets)))
