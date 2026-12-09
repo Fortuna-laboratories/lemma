@@ -288,8 +288,13 @@ def prove_module(source, spec, reference, *, timeout=120, arch=ARCH, text=None):
     kernels = ptx.read_module(text)
     n, bound = bind(source, kernels, symbols, decls, spec)
     proof = Proof()
-    proof.claims = check_launches(kernels, spec, bound, timeout, proof.checks)
-    proof.composition = compose(spec, reference, n, timeout)
+    # the PTX gate's proof search (`prover_patch`, untrusted: Bend checks what it finds),
+    # in place whatever ran before in this process (`ptx_admit._unpatch` takes it out)
+    from lemma import ptx_admit
+    from . import infer_loops  # noqa: F401  (installs prover_patch when first imported)
+    with ptx_admit._patched():
+        proof.claims = check_launches(kernels, spec, bound, timeout, proof.checks)
+        proof.composition = compose(spec, reference, n, timeout)
     return proof
 
 
