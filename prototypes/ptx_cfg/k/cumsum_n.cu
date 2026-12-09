@@ -1,0 +1,5 @@
+extern "C" __global__ void cumsum(float* ret, const float* x, int n) {
+    int c = threadIdx.x;
+    float s = 0.0f;
+    for (int t = 0; t < n; t++) { s += x[t * 256 + c]; ret[t * 256 + c] = s; }
+}
