@@ -1,0 +1,5 @@
+{"kernel": "paged_attention_v1",
+ "source": "https://github.com/vllm-project/vllm/blob/258f8de91f99b40a4dfb234e55a09e9493c6ece8/csrc/libtorch_stable/attention/attention_kernels.cuh#L78-L489",
+ "instantiation": "paged_attention_v1_kernel<scalar_t=float, cache_t=float, HEAD_SIZE=32, BLOCK_SIZE=8, NUM_THREADS=128, KV_DTYPE=Fp8KVCacheDataType::kAuto, IS_BLOCK_SPARSE=false> (paged_attention_kernel with PARTITION_SIZE=0), as DISPATCH_BY_KV_CACHE_DTYPE dispatches for an fp32 query with kv_cache_dtype='auto'; no ALiBi (alibi_slopes=nullptr), scale=1/sqrt(32), tp_rank=0, blocksparse defaults (vert_stride 0)",
+ "shapes": "q [2, 2, 32] (num_seqs 2, num_heads 2, head_size 32), num_kv_heads 1 (GQA group 2), key_cache [7, 1, 8, 8, 4] (x = 4), value_cache [7, 1, 32, 8], block_tables [2, 5] int32, seq_lens [2] = [37, 13], ret [2, 2, 32]; upstream grid dim3(2, 2, 1), block 128, dynamic shared memory 256 bytes",
+ "license": "Apache-2.0"}

@@ -1,0 +1,5 @@
+{"kernel": "topk",
+ "source": "https://github.com/pytorch/pytorch/blob/7ae3cf1096b3714a72aba1faaaadda1f24dd4c90/aten/src/ATen/native/cuda/TensorTopK.cu#L41-L220",
+ "instantiation": "sbtopk::gatherTopK<float, uint32_t, 2, /*WithKthValues=*/false> (fp32 input, 32-bit index math, 2-D collapsed TensorInfo, single-block path since should_use_multiblock(2, 40) is false), CUDA build (USE_ROCM undefined), largest = true; radixSelect<float, uint32_t, uint32_t> with countRadixUsingMask / findPattern (!USE_ROCM), exclusiveBinaryPrefixScan<uint32_t, true, AddOp<uint32_t>>",
+ "shapes": "x [2, 40] fp32 contiguous, k = 4, dim = -1, largest = True, sorted = False; outputs values ret0 [2, 4] fp32 and indices ret1 [2, 4] int64; grid (2, 1, 1) (getGridFromTiles(2)), block min(ceil(40/32)*32, 1024) = 64 (two warps, the second with 8 lanes in range), no dynamic shared memory",
+ "license": "BSD-3-Clause"}

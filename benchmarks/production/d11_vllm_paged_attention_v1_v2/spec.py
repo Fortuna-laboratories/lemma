@@ -20,7 +20,7 @@ core.Max with an IRead size), as lemma.nn.functional.sum_upto does for one row.
 
 Shapes (fp32, block_size 8, head_size 32, x = 16 / sizeof(float) = 4):
   q [2, 2, 32] (num_seqs 2, num_heads 2), num_kv_heads 1 (GQA group of 2),
-  key_cache [6, 1, 8, 8, 4], value_cache [6, 1, 32, 8], block_tables [2, 4], seq_lens [2] = [29, 13].
+  key_cache [7, 1, 8, 8, 4], value_cache [7, 1, 32, 8], block_tables [2, 5], seq_lens [2] = [37, 13].
 """
 import numpy as np
 
@@ -34,8 +34,8 @@ NUM_KV_HEADS = 1
 HEAD_SIZE = 32
 BLOCK_SIZE = 8
 X = 4                       # 16 bytes / sizeof(float): vLLM's key-cache packing for fp32
-NUM_BLOCKS = 6
-MAX_BLOCKS_PER_SEQ = 4
+NUM_BLOCKS = 7
+MAX_BLOCKS_PER_SEQ = 5
 MAX_TOKENS = MAX_BLOCKS_PER_SEQ * BLOCK_SIZE
 GROUP = NUM_HEADS // NUM_KV_HEADS
 SCALE = HEAD_SIZE ** -0.5
@@ -106,11 +106,12 @@ def paged_attention_v1(q, key_cache, value_cache, block_tables, seq_lens):
     return Tensor(build((NUM_SEQS, NUM_HEADS, HEAD_SIZE), out, [e, den, vals, sl]))
 
 
-# 2 sequences of 29 and 13 tokens (4 and 2 cache blocks of 8; both end in a partial block),
-# 6 physical cache blocks, scattered: sequence 0 uses blocks 3, 0, 5, 1 and sequence 1 blocks 4, 2
-# (its two unused block-table entries are 0, never read for tokens: only blocks < ceil(13 / 8) are).
+# 2 sequences of 37 and 13 tokens (5 and 2 cache blocks of 8; both end in a partial block; with the
+# kernel's 4 warps, warp 0 of sequence 0 takes two blocks), 7 physical cache blocks, scattered:
+# sequence 0 uses blocks 3, 0, 6, 5, 1 and sequence 1 blocks 4, 2 (its three unused block-table
+# entries are 0, never read for tokens: only blocks < ceil(13 / 8) are).
 paged_attention_v1(lm.rand(NUM_SEQS, NUM_HEADS, HEAD_SIZE),
                    lm.rand(NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE // X, BLOCK_SIZE, X),
                    lm.rand(NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE),
-                   lm.tensor(np.array([[3, 0, 5, 1], [4, 2, 0, 0]])),
-                   lm.tensor(np.array([29, 13])))
+                   lm.tensor(np.array([[3, 0, 6, 5, 1], [4, 2, 0, 0, 0]])),
+                   lm.tensor(np.array([37, 13])))

@@ -1,0 +1,5 @@
+{"kernel": "moe_align_block_size",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/moe/moe_align_sum_kernels.cu#L119-L402",
+ "instantiation": "two-kernel path of moe_align_block_size (moe_align_block_size_kernel<int32_t> + count_and_sort_expert_tokens_kernel<int32_t>): scalar_t = int32_t topk_ids, has_expert_map = false (empty expert_map tensor), scatter_idx = nullptr, token_mask = nullptr, model_offset = 0, inactive_expert_id = -1, CUDA WARP_SIZE = 32, experts_per_warp = 32, padded_num_experts = 96; small_batch_expert_mode false because num_experts = 65 > 64",
+ "shapes": "topk_ids [4, 2] int32 (numel 8), num_experts 65, block_size 16; sorted_token_ids (ret0) [128] = min(8 + 65*15, 8*16), expert_ids (ret1) [8], num_tokens_post_pad (ret2) [1], cumsum_buffer [66] private; launches: align grid 2 x block 1024 (+384 B dynamic smem, not expressible), sort grid dim3(1,1) x block 256",
+ "license": "Apache-2.0"}
