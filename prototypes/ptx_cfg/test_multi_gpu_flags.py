@@ -59,6 +59,24 @@ class Directives(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(directives.Reject, why):
                 directives.flags(text)
 
+    def test_epoch_steps(self):
+        text = ("// lemma: ranks 2\n// lemma: flag flag 128 init 0 epoch e\n// lemma: epoch e+1 for fused2\n"
+                "// lemma: epoch e + 2 for fused3\n")
+        self.assertEqual(directives.epoch_steps(text), {"fused2": ("e", 1), "fused3": ("e", 2)})
+        self.assertEqual(directives.epoch_steps("// lemma: ranks 2\n// lemma: flag f 8 init 0\n"), {})
+        base = "// lemma: ranks 2\n// lemma: flag f 8 init 0 epoch e\n"
+        for text, why in [
+            (base + "// lemma: epoch d+1 for k\n", "d is not the epoch of a flag line"),
+            (base + "// lemma: epoch e+0 for k\n", "a step of 0"),
+            (base + "// lemma: epoch e+1 for k\n// lemma: epoch e+2 for k\n", "k is already in an epoch line"),
+            ("// lemma: ranks 2\n// lemma: flag f 8 init 4294967294 epoch e\n// lemma: epoch e+1 for k\n",
+             "leaves no 32-bit value"),
+            (base + "// lemma: epoch e-1 for k\n", "is not a ranks, sharded or peer line"),
+            ("// lemma: epoch e+1 for k\n", "without a `// lemma: ranks N`"),
+        ]:
+            with self.subTest(text=text), self.assertRaisesRegex(directives.Reject, why):
+                directives.epoch_steps(text)
+
 
 class Lowering(unittest.TestCase):
     """Flag accesses lower to their own micro-ops, and every executor but a flag module's
@@ -200,6 +218,66 @@ class Targets(unittest.TestCase):
         p = run(fc.fused_source(unroll=False))
         self.assertEqual((p.claims, p.composition), ([4], ["y"]))
 
+    def test_epoch(self):
+        # `epoch e`: the kernel releases and waits for its parameter e, one variable over
+        # [1, 2^32 - 1]; every flag is below e when the call starts
+        p = run(fc.fused_source(epoch="epoch"))
+        self.assertEqual((p.claims, p.composition), ([2], ["y"]))
+        self.assertIn("flag flag: the release stores e, which no flag holds when the launch starts (every flag is "
+                      "below e, left by the host's init or the call before)", p.checks)
+        self.assertIn("flag flag: when the module returns every flag is at most e + 0, left by launch 1 of 1 "
+                      "(fused): the next call's e is above it (host)", p.checks)
+
+
+def run_two(**variant):
+    return run(fc.two_calls_source(**variant), fc.two_calls_spec(), fc.two_calls_reference())
+
+
+@unittest.skipUnless(BEND, "Bend is not installed")
+class TwoCalls(unittest.TestCase):
+    """The fused call twice on one flag buffer, `fused` then `fused2`, ordered by the host.
+    The VC carries what every flag holds from launch 1 to launch 2: launch 2's release
+    must be a value no flag holds once launch 1 is done (each flag released exactly once
+    there). With `epoch e` and `// lemma: epoch e+1 for fused2`, launch 1 leaves every flag
+    at e and launch 2 releases e + 1. The same VC, with e symbolic, covers every call
+    (MULTI_GPU_STEP2.md, "The epoch")."""
+
+    def test_epoch_then_epoch_plus_one(self):
+        p = run_two()
+        self.assertEqual((p.claims, p.composition), ([2, 2], ["y", "y2"]))
+        for check in [
+            "flag flag: the release stores e, which no flag holds when the launch starts (every flag is below e, "
+            "left by the host's init or the call before)",
+            "flag flag: the release stores e + 1, which no flag holds when the launch starts (each holds e, left by "
+            "launch 1 of 2 (fused))",
+            "flag flag: when the module returns every flag is at most e + 1, left by launch 2 of 2 (fused2): the "
+            "next call's e is above it (host)",
+        ]:
+            self.assertIn(check, p.checks)
+
+    def test_two_literals_without_an_epoch(self):
+        # no epoch: the host resets the flags to 0 before every call; 1, then 2, are fresh
+        p = run_two(epoch=None, values=("1u", "2u"))
+        self.assertEqual((p.claims, p.composition), ([2, 2], ["y", "y2"]))
+        self.assertIn("flag flag: the release stores 2, which no flag holds when the launch starts (each holds 1, "
+                      "left by launch 1 of 2 (fused))", p.checks)
+
+
+@unittest.skipUnless(BEND, "Bend is not installed")
+class Llama(unittest.TestCase):
+    """T3 at the Llama-8B shape (4096 -> 14336 -> 4096, 2 ranks, M=4): `up_proj` as in step
+    1's Target 2, then one fused launch for step 1's `down_proj` and `allreduce_add`. Claims:
+    up_proj's loop entry, step and store; the fused launch's loop entry, step, part store
+    and y store."""
+
+    def test_up_proj_then_fused(self):
+        p = run(fc.llama_fused_source(), mc.llama_mlp_spec(), mc.llama_mlp_reference())
+        self.assertEqual((p.claims, p.composition), ([3, 4], ["y"]))
+
+    def test_up_proj_then_fused_with_an_epoch(self):
+        p = run(fc.llama_fused_source(epoch="epoch"), mc.llama_mlp_spec(), mc.llama_mlp_reference())
+        self.assertEqual((p.claims, p.composition), ([3, 4], ["y"]))
+
 
 class Refused(unittest.TestCase):
     """Each negative of MULTI_GPU_STEP2.md at the small shape, with the stage that refuses
@@ -248,12 +326,43 @@ class Refused(unittest.TestCase):
         self.refused(r"reads flag with ld.acquire.gpu.global.u32, not ld.acquire.sys \(scope .gpu does not hold",
                      reader="gpu")
 
-    def test_flag_buffer_passed_to_two_launches(self):
-        source = fc.fused_source()
-        source = source.replace("// lemma: launch fused", "// lemma: launch fused grid 1 block 128\n"
-                                                          "// lemma: launch fused", 1)
-        with self.assertRaisesRegex(VC, "flag is passed to two launches"):
+    def test_epoch_declared_but_a_literal_released(self):
+        # e may be 2 on this call: a flag may hold 1 from the call before
+        self.refused(r"^flag: the release stores 1, but every flag is only known to be "
+                     r"below e \(1 <= e < 2\^32\): an earlier call may have left it$", epoch="literal")
+
+    def test_epoch_declared_but_a_literal_waited_for(self):
+        source = fc.fused_source(epoch="epoch").replace("!= e)", "!= 1u)")
+        with self.assertRaisesRegex(VC, r"the release of thread \(u0 := \(u0 \+ 1\) % 2\) stores e, the wait reads "
+                                        r"until 1$"):
             run(source)
+
+    def test_epoch_line_for_no_launch(self):
+        source = fc.two_calls_source().replace("for fused2", "for fused3")
+        with self.assertRaisesRegex(ParityError, "epoch line for fused3, which no launch takes with epoch parameter e"):
+            run(source, fc.two_calls_spec(), fc.two_calls_reference())
+
+    def refused_two(self, why, **variant):
+        with self.assertRaisesRegex(VC, why):
+            run_two(**variant)
+
+    @unittest.skipUnless(BEND, "Bend is not installed")
+    def test_two_calls_with_one_literal(self):
+        # no epoch, 1 in both calls: once call 1 is done every flag holds 1, so call 2's
+        # wait could exit on call 1's release (launch 1 proves; launch 2 is refused)
+        self.refused_two(r"^launch 2 of 2 \(fused2\): flag: the release stores 1, but a flag may already hold 1 when "
+                         r"the launch starts, left by launch 1 of 2 \(fused\): a wait could observe that earlier "
+                         r"release$", epoch=None)
+
+    @unittest.skipUnless(BEND, "Bend is not installed")
+    def test_two_calls_with_one_epoch(self):
+        # `epoch e` but no epoch line: both calls release e
+        self.refused_two(r"^launch 2 of 2 \(fused2\): flag: the release stores e, but a flag may already hold e when "
+                         r"the launch starts, left by launch 1 of 2 \(fused\)", step=0)
+
+    def test_two_calls_with_an_epoch_and_literals(self):
+        self.refused_two(r"^launch 1 of 2 \(fused\): flag: the release stores 1, but every flag is only known to be "
+                         r"below e", epoch="literal")
 
     @unittest.skipUnless(BEND, "Bend is not installed")
     def test_drops_the_peers_partial(self):

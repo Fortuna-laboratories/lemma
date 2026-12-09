@@ -2457,8 +2457,8 @@ def _check_sync(taken, flag_bufs, flags, epochs, held, devices, thread_vars, R, 
                         near.append(f"the release of thread (u0 := {text}) stores it on other branch conditions, or "
                                     "on conditions that mention u0 or more than the thread coordinates")
                     elif r.value != ev.value:
-                        near.append(f"the release of thread (u0 := {text}) stores {_ix(r.value)}, the wait "
-                                    f"reads until {_ix(ev.value)}")
+                        near.append(f"the release of thread (u0 := {text}) stores {show(r.value)}, the wait "
+                                    f"reads until {show(ev.value)}")
                     else:
                         found.append((text, rho, r))
             matches[id(path), k] = found

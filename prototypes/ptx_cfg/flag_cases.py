@@ -105,6 +105,56 @@ def fused_reference(M=SMALL["M"], F=SMALL["F"], N=SMALL["N"]):
     return Program([Input("hT", (F, M)), Input("w2", (F, N))], [y], ["y"])
 
 
+# --- Two calls of the fused kernel on one flag buffer --------------------------------------
+#
+# The fused kernel twice, `fused` then `fused2` (the same body, its own part2, y2 and peer2),
+# both passed the one flag buffer. The host orders them as it orders any two launches.
+# With an epoch, `// lemma: epoch e+1 for fused2` says the host passes e + 1 to fused2:
+# launch 1 releases e into every flag, so launch 2's release of e + 1 is fresh, and every
+# flag is at most e + 1 when the module returns. Without the epoch line, or with a literal,
+# launch 2 releases a value every flag already holds: refused.
+
+def two_calls_source(*, epoch="epoch", step=1, values=("1u", "1u")):
+    """`epoch`: "epoch" (both kernels release their parameter e; the epoch line passes
+    fused2 e + `step`, no line when `step` is 0), "literal" (`epoch e` declared, the
+    kernels release `values`) or None (no epoch: the host resets the flags before every
+    call; the kernels release `values`)."""
+    one = fused_source(epoch=epoch)
+    head, kernel = one.split('extern "C"', 1)
+    kernel = 'extern "C"' + kernel
+    if epoch != "epoch":
+        kernel = kernel.replace("1u", "@VALUE@")
+    second = kernel
+    for a, b in [("void fused(", "void fused2("), ("float* y,", "float* y2,"), ("float* part,", "float* part2,"),
+                 ("const float* peer,", "const float* peer2,"), ("part[j]", "part2[j]"), ("peer[j]", "peer2[j]"),
+                 ("y[j]", "y2[j]")]:
+        assert a in second, a
+        second = second.replace(a, b)
+    if epoch != "epoch":
+        kernel, second = kernel.replace("@VALUE@", values[0]), second.replace("@VALUE@", values[1])
+    lines = ("// lemma: sharded part2\n// lemma: sharded y2\n// lemma: peer peer2 part2 rank (u0+1)%2\n")
+    head = head.replace("// lemma: peer flag_peer", lines + "// lemma: peer flag_peer")
+    launch = f"// lemma: launch fused grid 1 block {SMALL['M'] * SMALL['N']}\n"
+    assert launch in head
+    head = head.replace(launch, launch + launch.replace("fused", "fused2") +
+                        (f"// lemma: epoch e+{step} for fused2\n" if epoch == "epoch" and step else ""))
+    return head + kernel + second
+
+
+def two_calls_spec():
+    p = fused_spec()
+    part, y = p.defs
+    i, n, v = IVar("i"), IVar("n"), IVar("v")
+    part2 = Def("part2", part.vars, part.shape, part.body)
+    y2 = Def("y2", y.vars, y.shape, Sum("v", RANKS, Read("part2", (v, i, n))))
+    return Program(list(p.inputs), [part, y, part2, y2], ["y", "y2"])
+
+
+def two_calls_reference():
+    r = fused_reference()
+    (y,) = r.defs
+    return Program(list(r.inputs), [y, Def("y2", y.vars, y.shape, y.body)], ["y", "y2"])
+
 # --- T3 at the Llama-8B shape: up_proj, then one fused launch ---------------------------
 #
 # Step 1's Target 2 (multi_gpu_cases.llama_mlp_*): x (M, 4096) on both ranks; launch 1 is
