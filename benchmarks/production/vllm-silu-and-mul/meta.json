@@ -1,0 +1,5 @@
+{"kernel": "silu_and_mul",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/activation_kernels.cu#L106-L158",
+ "instantiation": "act_and_mul_kernel<float, float2, silu_kernel<float>, packed_silu_kernel<float2>, act_first=true, use_vec=true, HAS_CLAMP=false, use_256b=false> (fp32, 128-bit vector path; limit=0, alpha=1, beta=0 as silu_and_mul passes)",
+ "shapes": "input [2, 16] (num_tokens=2, d=8), out [2, 8]; grid 2, block 2",
+ "license": "Apache-2.0"}
