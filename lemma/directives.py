@@ -57,7 +57,9 @@ _PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)(?:[ \t]+([A-Za
                    r"([\w+*/%()]+)[ \t]*$", re.M)
 _FLAG = re.compile(r"//[ \t]*lemma:[ \t]*flag[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]+init[ \t]+(\d+)"
                    r"(?:[ \t]+epoch[ \t]+([A-Za-z_]\w*))?[ \t]*$", re.M)
-_DEVICE_LINE = re.compile(r"//[ \t]*lemma:[ \t]*(?:rank|shard|peer|flag)[^\n]*$", re.M)
+_EPOCH = re.compile(r"//[ \t]*lemma:[ \t]*epoch[ \t]+([A-Za-z_]\w*)[ \t]*\+[ \t]*(\d+)[ \t]+for[ \t]+(\w+)[ \t]*$",
+                    re.M)
+_DEVICE_LINE = re.compile(r"//[ \t]*lemma:[ \t]*(?:rank|shard|peer|flag|epoch)[^\n]*$", re.M)
 DEVICE_VAR = "u0"
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
 
@@ -225,10 +227,10 @@ def devices(src: str):
     or a peer line on a buffer that is neither sharded nor a flag buffer is refused. The
     flag buffers themselves: `flags`."""
     lines = [m[0].strip() for m in _DEVICE_LINE.finditer(src)]
-    known = {m[0].strip() for r in (_RANKS, _SHARDED, _PEER, _FLAG) for m in r.finditer(src)}
+    known = {m[0].strip() for r in (_RANKS, _SHARDED, _PEER, _FLAG, _EPOCH) for m in r.finditer(src)}
     for line in lines:
         if line not in known:
-            raise Reject(f"`{line}` is not a ranks, sharded or peer line, nor a flag line")
+            raise Reject(f"`{line}` is not a ranks, sharded or peer line, nor a flag or epoch line")
     counts = _RANKS.findall(src)
     if not counts:
         if lines:
@@ -281,4 +283,27 @@ def flags(src: str) -> dict:
                 raise Reject(f"`{line}`: {epoch} is already the epoch of another flag buffer")
             epochs.add(epoch)
         out[name] = (size, init, epoch)
+    return out
+
+
+def epoch_steps(src: str) -> dict:
+    """The `// lemma: epoch P+C for KERNEL` lines, as KERNEL -> (P, C): the host passes the
+    epoch P plus C (C >= 1) as KERNEL's parameter P, so that a later launch of one call
+    releases a value an earlier launch of the call did not leave (`vc.Held`). P is the
+    epoch of a flag line, and its initial value plus 1 plus C stays below 2^32. A kernel
+    in two epoch lines is refused."""
+    ep_flag = {ep: (name, init) for name, (_, init, ep) in flags(src).items() if ep is not None}
+    out = {}
+    for m in _EPOCH.finditer(src):
+        param, step, kernel = m[1], int(m[2]), m[3]
+        line = m[0].strip()
+        if param not in ep_flag:
+            raise Reject(f"`{line}`: {param} is not the epoch of a flag line")
+        if step < 1:
+            raise Reject(f"`{line}`: a step of 0 is the epoch itself (no epoch line)")
+        if ep_flag[param][1] + 1 + step > (1 << 32) - 1:
+            raise Reject(f"`{line}`: {param} + {step} leaves no 32-bit value above init {ep_flag[param][1]}")
+        if kernel in out:
+            raise Reject(f"`{line}`: {kernel} is already in an epoch line")
+        out[kernel] = (param, step)
     return out
