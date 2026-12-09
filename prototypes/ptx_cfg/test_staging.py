@@ -16,8 +16,10 @@
 * Shared memory after a loop: derived as in a launch without loops when nothing before the
   loop's way out passed a barrier or touched shared memory; a store by the one thread a
   guard admits (`if (i == 0) s[0] = ...`) is read as that thread's.
-* Binary32 immediates (`vc._faithful`): the f32 of 1e-6 reads as 1e-06, only where the
-  decimal rounds back to the same binary32; 2^-10 and FLT_MIN keep their exact values.
+* Binary32 immediates (`vc._faithful`, applied to the spec when `vc.verify` starts): the
+  spec's constants read as Lemma reads a literal (`core.real_literal`, a double rounded to
+  binary32), so the spec's 1e-06 is the f32 of 1e-6; the kernel's constants keep their exact
+  values, and 0.00098 is still not 2^-10.
 
 Run `python test_staging.py`.
 """
@@ -367,20 +369,20 @@ def f32(bits):
 
 
 class FaithfulLiteralTest(unittest.TestCase):
-    def test_a_decimal_that_rounds_back_names_the_constant(self):
+    def test_a_spec_decimal_reads_as_the_binary32_it_stores(self):
         for bits, decimal in ((0x358637BD, 1e-06), (0x322BCC77, 1e-08), (0xBDCCCCCD, -0.1),
                               (0x3A83126F, 0.001), (0x3E800000, 0.25)):
-            self.assertEqual(vc._faithful(Const(f32(bits))), Const(decimal))
+            self.assertEqual(vc._faithful(Const(decimal)), Const(f32(bits)))
 
     def test_a_decimal_of_another_binary32_is_not_used(self):
-        # real_literal reads 2^-10 (exactly a bfloat16) as 0.00098 and FLT_MIN as 1.18e-38:
-        # other reals, whose binary32 is another constant. Both keep their exact value.
+        # 0.00098 is stored as its own binary32, not as 2^-10 (exactly a bfloat16); 2^-10 and
+        # FLT_MIN are binary32 values and read as themselves
+        self.assertNotEqual(vc._faithful(Const(0.00098)), Const(f32(0x3A800000)))
         for bits in (0x3A800000, 0x00800000):
             v = f32(bits)
-            self.assertNotEqual(float(np.float32(core.real_literal(v))), v)
             self.assertEqual(vc._faithful(Const(v)), Const(v))
-        # a double that is no binary32 is left as it is
-        self.assertEqual(vc._faithful(Const(1 / 3)), Const(1 / 3))
+        # a double is the binary32 Lemma runs it as
+        self.assertEqual(vc._faithful(Const(1 / 3)), Const(float(np.float32(1 / 3))))
 
     def test_distinct_binary32_constants_stay_distinct(self):
         rng = np.random.default_rng(0)
@@ -408,11 +410,12 @@ class FaithfulLiteralTest(unittest.TestCase):
         self.assertEqual((r.passed, r.claims), (4, 1), r.reason)
 
     def test_exp_and_log_still_read_the_exact_constants(self):
-        # the claim-time reading never reaches the bit-exact tests of symbolic.Terms
+        # the kernel's log2(e) keeps its exact value (the spec reading never reaches it), so the
+        # bit-exact tests of symbolic.Terms still recognize it; a nearby constant is refused
         self.assertEqual(symbolic.fast_exp(Mul(Read("x", ()), Const(symbolic.LOG2E))), Fn("exp", Read("x", ())))
-        self.assertNotEqual(vc._faithful(Const(symbolic.LOG2E)).value, symbolic.LOG2E)
+        self.assertEqual(vc._faithful(Const(symbolic.LOG2E)), Const(symbolic.LOG2E))
         with self.assertRaises(vc.Unknown):
-            symbolic.fast_exp(Mul(Read("x", ()), vc._faithful(Const(symbolic.LOG2E))))
+            symbolic.fast_exp(Mul(Read("x", ()), Const(float(np.nextafter(np.float32(symbolic.LOG2E), np.float32(2))))))
 
 
 if __name__ == "__main__":

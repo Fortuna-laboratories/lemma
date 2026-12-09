@@ -411,7 +411,7 @@ class ChooseTest(unittest.TestCase):
     (selp: 0 + step(y) * y) read as the spec's relu(y) (`_relu_of_step`)."""
 
     def check(self, fast):
-        rep = one_launch("attend_decode-0dbb914bad07", 8, fast)
+        rep = one_launch("attend_decode-af7b3e03ca0b", 8, fast)
         self.assertEqual(derived([rep]), [])
         self.assertTrue(rep.temps)
         self.assertIn("vc._relu_of_step", [why for _, why, _ in rep.int_checks])

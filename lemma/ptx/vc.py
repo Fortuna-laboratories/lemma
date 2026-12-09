@@ -21,7 +21,7 @@ from collections import Counter
 import math
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass, replace as dc_replace
 
 import numpy as np
 
@@ -1035,35 +1035,32 @@ def _lin(e):
 
 
 def _faithful(e):
-    """`e` with each constant c read as Lemma's sources read a literal (`core.real_literal`,
-    the shortest decimal for it), only where that decimal rounds back to c itself in binary32:
-    then it is within half an ulp of c and names c alone (binary32's rounding is monotone),
-    so no two constants become one. `9.999999974752427e-07` (the f32 of 1e-6) reads 1e-06.
-    Where real_literal names another number it is not applied: it reads 2^-10 (exactly a
-    bfloat16) as 0.00098, which no binary32 rounds to 2^-10, and FLT_MIN as 1.18e-38.
-    Applied to a claim only, after every bit-exact test of a constant (`fast_exp`'s
-    log2(e), `log_of_lg2`'s ln(2), `recip`'s powers of two) has read the exact value."""
-    def const(v):
-        if not math.isfinite(v) or v == 0.0 or float(np.float32(v)) != v:
-            return v                    # not a binary32 value: left as it is
-        r = core.real_literal(v)
-        return r if float(np.float32(r)) == v else v
-
-    def go(x):
-        if isinstance(x, core.Const):
-            return core.Const(const(x.value))
-        if isinstance(x, (core.Add, core.Mul)):
-            return type(x)(go(x.a), go(x.b))
-        if isinstance(x, core.Neg):
-            return core.Neg(go(x.a))
-        if isinstance(x, core.Fn):
-            return core.Fn(x.name, go(x.a))
-        if isinstance(x, core.Select):
-            return core.Select(x.i, x.j, go(x.a), go(x.b))
-        if isinstance(x, core.Reduction):
-            return type(x)(x.var, x.size, go(x.body), go(x.init))
-        return x
-    return go(e)
+    """The spec `e` (a program, a definition or an expression) with each constant read as
+    Lemma reads a literal (`core.real_literal`): the number the program stores, a double
+    rounded to binary32 as Lemma runs it, as `core.normalize` reads every program it compares.
+    So the spec's 1e-06 is the f32 of 1e-6 (`9.999999974752427e-07`), the constant a kernel's
+    `0f358637BD` holds, and a recurrence's 0.9 is the f32 a kernel multiplies by, while 0.00098
+    stays another binary32 than 2^-10 and is still refused against it. Applied to the spec
+    only, once, before any claim is made: the kernel's constants keep their exact value (an
+    `f64` immediate is not rounded, so no two of them become one), and every bit-exact test of
+    a kernel constant (`fast_exp`'s log2(e), `log_of_lg2`'s ln(2), `recip`'s powers of two)
+    reads it as the PTX wrote it. Only constants change: the spec keeps its shape."""
+    if isinstance(e, core.Const):
+        v = e.value
+        return core.Const(core.real_literal(v)) if math.isfinite(v) and v != 0.0 else e
+    if isinstance(e, (tuple, list)):
+        out = [_faithful(x) for x in e]
+        return e if all(a is b for a, b in zip(out, e)) else type(e)(out)
+    if is_dataclass(e) and not isinstance(e, type):
+        changed = {}
+        for f in fields(e):
+            if f.init:
+                old = getattr(e, f.name)
+                new = _faithful(old)
+                if new is not old:
+                    changed[f.name] = new
+        return dc_replace(e, **changed) if changed else e
+    return e
 
 
 MAX_PERMUTE = 1 << 16          # the largest sum `_unpermute` enumerates
@@ -2213,6 +2210,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     `shared_temps`: read derived contents (shared arrays, and global buffers a one-CTA
     launch reads back) from named definitions (`_Temps`), not inlined at every read. Off by
     default; a claim past the flat gate's budget with derived contents retries with it."""
+    spec = _faithful(spec)          # the spec's constants as Lemma stores them (`core.real_literal`)
     scratch_in, scratch_out = dict(scratch_in or {}), dict(scratch_out or {})
     if kernel.aggregates or kernel.extern_shared:
         raise Unknown("aggregate parameters and dynamic shared memory require a bounded launch ABI")
@@ -3234,17 +3232,6 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             # the claim and in the named intermediates it reads.
             again, ts = rerolled()
             res = attempt(again, want, ts, ROLL) or res
-        if not (res and res[0].ok and res[0].claim):
-            # Still not: a binary32 immediate (the f32 of 1e-6) against the decimal a spec
-            # writes (1e-06). Each constant read as its literal where that is exact in
-            # binary32 (`_faithful`), both sides, as they are and with reductions rerolled.
-            for g, ts in ((got, rep.temps), rerolled()):
-                r = attempt(_faithful(g), _faithful(want), [Def(d.name, d.vars, d.shape, _faithful(d.body)) for d in ts],
-                            ("each binary32 constant is the decimal that names it (core.real_literal, exact "
-                             "in binary32)", "vc._faithful"))
-                res = r or res
-                if res and res[0].ok and res[0].claim:
-                    break
         if not (res and res[0].ok and res[0].claim):
             # Still not: a sum taken as partial sums (`sum[k:8](ps[k])`, each partial sum a
             # named intermediate `ps[k] = sum[j:16](g)`), against the spec's one sum over
