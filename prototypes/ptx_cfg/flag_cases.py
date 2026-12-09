@@ -103,3 +103,54 @@ def fused_reference(M=SMALL["M"], F=SMALL["F"], N=SMALL["N"]):
     i, n, f = IVar("i"), IVar("n"), IVar("f")
     y = Def("y", ("i", "n"), (M, N), Sum("f", F, Mul(Read("hT", (f, i)), Read("w2", (f, n)))))
     return Program([Input("hT", (F, M)), Input("w2", (F, N))], [y], ["y"])
+
+
+# --- T3 at the Llama-8B shape: up_proj, then one fused launch ---------------------------
+#
+# Step 1's Target 2 (multi_gpu_cases.llama_mlp_*): x (M, 4096) on both ranks; launch 1 is
+# the column-parallel up projection h_u = relu(x W1_u^T) over rank u's 7168 hidden units.
+# Launch 2 replaces step 1's down_proj and allreduce_add: part = h_u W2_u, st.global part,
+# release the flag, spin on the peer's flag, y = acc + the peer's part.
+
+LLAMA = dict(M=4, D=4096, F=14336, N=4096)
+
+
+def llama_fused_source(M=LLAMA["M"], D=LLAMA["D"], F=LLAMA["F"], N=LLAMA["N"], *, epoch=None, add_peer=True):
+    Fl = F // RANKS
+    total = "acc + p" if add_peer else "acc"
+    value = "e" if epoch == "epoch" else "1u"
+    epoch_line, epoch_param = (" epoch e", ", unsigned e") if epoch else ("", "")
+    return f"""// lemma: ranks {RANKS}
+// lemma: sharded w1
+// lemma: sharded w2
+// lemma: sharded h
+// lemma: sharded part
+// lemma: sharded y
+// lemma: peer peer part rank (u0+1)%2
+// lemma: flag flag {M * N} init 0{epoch_line}
+// lemma: peer flag_peer flag rank (u0+1)%2
+// lemma: launch up_proj grid {M * Fl // 256} block 256
+// lemma: launch fused grid {M * N // 256} block 256
+{_ASM}
+extern "C" __global__ void up_proj(float* h, const float* x, const float* w1) {{
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= {M * Fl}) return;
+  int i = j / {Fl}, k = j % {Fl};
+  float acc = 0.0f;
+  for (int d = 0; d < {D}; ++d) acc += x[i * {D} + d] * w1[k * {D} + d];
+  h[j] = fmaxf(acc, 0.0f);
+}}
+extern "C" __global__ void fused(float* y, float* part, const float* peer, unsigned* flag, const unsigned* flag_peer,
+                                 const float* h, const float* w2{epoch_param}) {{
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= {M * N}) return;
+  int i = j / {N}, n = j % {N};
+  float acc = 0.0f;
+  for (int k = 0; k < {Fl}; ++k) acc += h[i * {Fl} + k] * w2[k * {N} + n];
+  part[j] = acc;
+  st_release(flag + j, {value});
+  while (ld_acquire(flag_peer + j) != {value}) {{}}
+  float p = peer[j];
+  y[j] = {total};
+}}
+"""
