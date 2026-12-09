@@ -370,5 +370,69 @@ class Refused(unittest.TestCase):
         self.refused(r"store_1: bend rejected", stage=ParityError, add_peer=False)
 
 
+# A reviewer's kernel: pointers to rank 0's and rank 1's blocks by constant rank lines, and
+# a load past the end of rank 0's block of part (p0[j + 128]). On the GPU that is past the
+# end of rank 0's allocation, not rank 1's part[j]. Before the per-block check, the VC
+# read it as rank 1's part[j], matched it with the wait on f1 and Bend proved the kernel.
+PAST_THE_BLOCK = """// lemma: ranks 2
+// lemma: sharded hT
+// lemma: sharded w2
+// lemma: sharded part
+// lemma: sharded y
+// lemma: peer p0 part rank 0
+// lemma: flag flag 128 init 0
+// lemma: peer f0 flag rank 0
+// lemma: peer f1 flag rank 1
+// lemma: launch fused grid 1 block 128
+""" + fc._ASM + """
+extern "C" __global__ void fused(float* y, float* part, const float* p0, unsigned* flag, const unsigned* f0,
+                                 const unsigned* f1, const float* hT, const float* w2) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= 128) return;
+  int i = j / 64, n = j % 64;
+  float acc = 0.0f;
+  for (int k = 0; k < 32; ++k) acc += hT[k * 2 + i] * w2[k * 64 + n];
+  part[j] = acc;
+  st_release(flag + j, 1u);
+  while (ld_acquire(f0 + j) != 1u) {}
+  while (ld_acquire(f1 + j) != 1u) {}
+  y[j] = p0[j] + p0[j + 128];
+}
+"""
+
+
+class Blocks(unittest.TestCase):
+    """Each pointer to a sharded or flag buffer points at one rank's block, its own
+    allocation on its own GPU: every access through it stays inside that block, for every
+    thread and rank (`vc.device_axis`, `symbolic._Mem.blocks`). All refused by the VC."""
+
+    def test_load_past_the_end_of_a_peer_block(self):
+        with self.assertRaisesRegex(VC, r"part through fused_param_2 \(rank 0's block, in bytes\): element "
+                                        r"512 \+ 4\*tx may be outside \[0, 512\)"):
+            run(PAST_THE_BLOCK)
+
+    def test_pointer_difference_between_blocks(self):
+        # part + (flag_peer - flag): the peer's part block by pointer arithmetic on flags
+        source = fc.fused_source().replace(
+            "float p = peer[j];", "const float* pp = (const float*)((const char*)part + "
+                                  "((const char*)flag_peer - (const char*)flag));\n  float p = pp[j];")
+        with self.assertRaisesRegex(VC, r"is not one buffer plus an offset \(it mixes buffer bases\)"):
+            run(source)
+
+    def test_two_releases_of_one_flag(self):
+        source = fc.fused_source().replace("  st_release(flag + j, 1u);\n",
+                                           "  st_release(flag + j, 1u);\n  st_release(flag + j, 2u);\n")
+        with self.assertRaisesRegex(VC, r"^flag flag: two store sites write the same elements"):
+            run(source)
+
+    def test_wait_before_the_release(self):
+        # every thread would wait before it releases: a deadlock, refused
+        source = fc.fused_source().replace(
+            "  st_release(flag + j, 1u);\n  while (ld_acquire(flag_peer + j) != 1u) {}\n",
+            "  while (ld_acquire(flag_peer + j) != 1u) {}\n  st_release(flag + j, 1u);\n")
+        with self.assertRaisesRegex(VC, r"the release of thread \(u0 := \(u0 \+ 1\) % 2\) is not before the wait"):
+            run(source)
+
+
 if __name__ == "__main__":
     unittest.main()
