@@ -1,0 +1,5 @@
+{"kernel": "reshape_and_cache",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/cache_kernels.cu#L265-L333",
+ "instantiation": "reshape_and_cache_kernel<float, float, Fp8KVCacheDataType::kAuto> (fp32 key/value, kv_cache_dtype=\"auto\"), x = 16 / sizeof(float) = 4, VEC_SIZE = 4, interleaved_v = false, contiguous key/value (key_stride = value_stride = num_heads * head_size)",
+ "shapes": "key, value [2, 2, 8] (num_tokens=2, num_heads=2, head_size=8); key_cache [2, 2, 2, 2, 4] (num_blocks=2, num_heads, head_size/x=2, block_size=2, x=4); value_cache [2, 2, 8, 2]; slot_mapping int64 [2] = [3, 0]; k_scale, v_scale [1] (unused for kAuto); grid 2, block 4 (= min(2 * 8 / 4, 512))",
+ "license": "Apache-2.0"}

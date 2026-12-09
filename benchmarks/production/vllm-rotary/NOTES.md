@@ -1,0 +1,145 @@
+# vllm-rotary
+
+vLLM `rotary_embedding` (`torch.ops._C.rotary_embedding`), NeoX-style RoPE applied **in place** to
+query and key, with cos/sin rows gathered from `cos_sin_cache` at `positions[token]`:
+for each token t, head h, j < rot_dim/2, with c = cache[pos[t], j], s = cache[pos[t], rot_dim/2 + j]:
+`x' = x*c - y*s`, `y' = y*c + x*s`, where x = q[t, h, j], y = q[t, h, rot_dim/2 + j].
+
+## Provenance (vllm-project/vllm @ 8fd55d77fceec38d4d3367dbfca98f33733f88fc, Apache-2.0)
+
+- `csrc/pos_encoding_kernels.cu`
+  - L8-L33 `apply_token_rotary_embedding` -> inlined (as a device function)
+  - L35-L74 `apply_rotary_embedding` -> inlined (as a device function)
+  - L76-L99 `rotary_embedding_kernel` -> the kernel
+  - L103-L203 `rotary_embedding` (host launcher: grid = num_tokens, block = min(num_heads * rot_dim / 2, 512),
+    no dynamic shared memory; strides; `VLLM_STABLE_DISPATCH_FLOATING_TYPES` over query and cache dtype)
+  - L205-L373 `rotary_embedding_out` / `rotary_embedding_out_kernel`: a different (out-of-place) op, not ported.
+- `csrc/core/cuda_compat.h` L40-L44: `VLLM_LDG(arg)` = `__ldg(arg)` (non-ROCm).
+- `csrc/dispatch_utils.h` L39-L46: dispatch over Float, Half, BFloat16.
+- `vllm/_custom_ops.py` L170-L195: `rotary_embedding(..., rope_dim_offset=0, inverse=False)`.
+- Reference semantics: `vllm/model_executor/layers/rotary_embedding/base.py` `RotaryEmbedding.forward_static`
+  and `common.py` `ApplyRotaryEmb.forward_static` (index_select, chunk, x1*cos - x2*sin, x2*cos + x1*sin, cat).
+
+## Instantiation and why
+
+`rotary_embedding_kernel<float, float, true>`.
+- fp32 query and fp32 cache: both dispatched by `VLLM_STABLE_DISPATCH_FLOATING_TYPES`; fp32 preferred by the rules.
+- IS_NEOX = true: the NeoX layout (rotate halves) used by Llama-family models; GPT-J (`IS_NEOX = false`) is the
+  other dispatched instantiation and differs only in `x_index`/`y_index`.
+- rope_dim_offset = 0, inverse = false: the defaults of `vllm._custom_ops.rotary_embedding` (the call every
+  `RotaryEmbedding.forward_cuda` makes).
+- key present (`key != nullptr`), flat layout `[num_tokens, heads * head_size]`, so
+  `head_stride = head_size` (the launcher's `query_ndim == positions_ndim + 2 ? ... : head_size`).
+
+## Shapes
+
+positions int64 [2], query [2, 16], key [2, 8], cos_sin_cache [4, 8]; num_tokens = 2 (two blocks),
+num_heads = 2, num_kv_heads = 1 (GQA, `num_heads % num_kv_heads == 0`), head_size = rot_dim = 8 (full rotary,
+`rot_dim + rope_dim_offset <= head_size`), max_position = 4.
+Launch as the host launcher computes: grid = num_tokens = 2, block = min(2 * 8 / 2, 512) = 8, no shared memory.
+Strides: query_stride = query.stride(0) = 16, key_stride = 8, head_stride = head_size = 8.
+With block 8: the query loop (nq = 8) gives each lane one (head, rot_offset) pair; the key loop (nk = 4) runs
+only on lanes 0-3, so both "all lanes" and "some lanes idle" roles occur. Partial rotary (rot_dim < head_size)
+is not exercised: the kernel leaves the tail untouched, which this instantiation shows no differently.
+
+## Changes made while flattening (check against upstream)
+
+1. Templates instantiated: `scalar_t` -> `float`, `cache_t` -> `float`, `IS_NEOX` -> `true`; `template<>` headers
+   dropped; explicit template argument lists at the two helper calls dropped
+   (`apply_token_rotary_embedding<scalar_t, cache_t, IS_NEOX>(...)` -> `apply_token_rotary_embedding(...)`,
+   same for `apply_rotary_embedding`). `static_cast<scalar_t>` -> `static_cast<float>`,
+   `static_cast<float>` kept.
+2. In `apply_token_rotary_embedding`, `if (IS_NEOX) { A } else { B }` (a plain `if` on the template constant)
+   resolved to `A`; the GPT-J branch `B` (x_index = 2*rot_offset ...) dropped as dead for IS_NEOX = true.
+   Declarations `int x_index, y_index; float cos_f, sin_f;` kept and the assignments kept as assignments.
+3. `VLLM_LDG(p)` macro expanded to `__ldg(p)` (cuda_compat.h, non-ROCm branch).
+4. `namespace vllm { }` dropped (the kernel and helpers are at top level).
+5. Kernel renamed `rotary_embedding_kernel` -> `rotary_embedding` (the spec function). Pointer parameters
+   `positions`, `query`, `key`, `cos_sin_cache` keep their upstream names, which are the spec's input names.
+6. Scalar parameters removed from the kernel's parameter list and declared as const locals at the top of the body
+   with the values the launcher passes at these shapes:
+   `const int rot_dim = 8; const int64_t query_stride = 16; const int64_t key_stride = 8;
+   const int64_t head_stride = 8; const int num_heads = 2; const int num_kv_heads = 1; const int head_size = 8;
+   const int64_t rope_dim_offset = 0; const bool inverse = false;` (types as upstream).
+   The helpers keep their full parameter lists; the kernel passes these locals as upstream passes its parameters.
+7. Added `// lemma: shape` lines for the four buffers, `// lemma: update ret0 query`, `// lemma: update ret1 key`
+   (the spec returns the rotated query and key; the kernel writes them into query's and key's own memory), and
+   `// lemma: launch rotary_embedding grid 2 block 8`. Host code dropped.
+No other change: `__restrict__`, `inline`, `__ldg`, `int64_t` positions and strides, the `key != nullptr` test,
+the `if (inverse)` negation, both block-stride loops, the in-place stores through `arr`, and all arithmetic are
+as upstream.
+
+## Spec
+
+`spec.py` follows `RotaryEmbedding.forward_static`: `F.embedding(cos_sin_cache, positions)` for `index_select`,
+slices for `chunk`, `unflatten` for `view(num_tokens, -1, head_size)`, `o1 = x1*c - x2*s`, `o2 = x2*c + x1*s`,
+`cat((o1, o2), -1)`, and returns `(query, key)` as ret0, ret1. Positions are `lm.tensor([3, 1])` (an index
+tensor).
+
+Spec gaps:
+- Lemma has no `torch.cat`. The spec writes it with a small helper (`cat_halves`) that builds the element
+  directly as `core.Select(half == 0, o1, o2)` over a [.., 2, rot_dim/2] tensor, then flattens; this uses
+  `lemma.tensor.build` and `lemma.core.Select` rather than a public `lemma.nn.functional` call.
+- In-place semantics: Lemma's spec is functional; the kernel's in-place update of query/key is expressed as
+  returning new tensors plus `// lemma: update` lines, but Lemma's update form only covers one row replaced at a
+  data position (`F.put_row`), not a whole tensor rewritten from its own old value.
+- Positions are int64 upstream; Lemma's index tensors carry no dtype width (fine for the spec; the kernel side
+  is a blocker, below).
+
+Numerical check: the lifter never reached a candidate, so Lemma's interpreter could not be used on the kernel.
+A numpy emulation of the flattened kernel (block-stride loops over 2 blocks x 8 lanes, in-place updates; scratch,
+not in the repo) agrees with the traced spec's eager output on 5 random inputs (max abs diff ~3e-7, float32).
+
+## Baseline verdict
+
+`python benchmarks/production/run.py vllm-rotary -v --timeout 300`:
+**refused, 0.2 s, stage front-end**:
+`candidate rejected by the front-end: the name '__restrict__' is reserved`.
+
+Further failures found with scratch-only probes (modified copies outside the repo, never this kernel.cu), in order:
+1. drop `__restrict__` -> `the name '__ldg' is reserved`
+2. `__ldg(p)` -> `*(p)` -> `clang: unknown type name 'int64_t'`
+3. `int64_t` -> `int` -> `apply_token_rotary_embedding: unsupported unary operator * on const float*`
+   (after `__ldg(p)` became `*(p)`; with `p[x_index]` it goes on)
+4. -> `apply_rotary_embedding: unsupported type std::nullptr_t` (`key != nullptr`)
+5. drop the test -> `rotary_embedding: unsupported type for inverse` (bool local / parameter)
+6. drop `inverse` -> `rotary_embedding: a condition on the thread compares one index with a constant`
+   (the key loop `i < nk` with nk = 4 < block 8 splits the lanes inside a device-function call; `split()` refuses
+   when `self.calls` is non-empty)
+7. helpers inlined by hand -> `rotary_embedding: the launch that stores a row of query reads nothing from it`
+   (the update form forbids reading the updated buffer: in-place read-modify-write)
+8. made out of place (const query/key, separate ret0/ret1) ->
+   `store to ret0: the index q2 * 16 + q5 + q6 * 8 skips or repeats elements` (each output is written by two
+   stores, x half and y half, so neither store alone covers the output one-to-one).
+
+## Blockers (whole kernel)
+
+1. `__restrict__` on every pointer parameter: reserved name. Needs: accept and ignore (no-alias hint).
+2. `__ldg(cos_ptr + x_index)` (via `VLLM_LDG`): reserved name. Needs: read `__ldg(p)` as `*p`; and `*p` itself
+   (unary `*` on a pointer) is not read, only `p[i]`.
+3. `int64_t`: `const int64_t* positions` (an int64 index buffer), `int64_t pos = positions[token_idx]`,
+   `int64_t` strides/offsets and `token_head`. Not in the prelude; index buffers are `const int*` or narrower.
+4. Data-dependent address: `cos_sin_cache + pos * rot_dim` with `pos` loaded from `positions` (a gather by an
+   index read from memory, i.e. `F.embedding`). Needs a pointer offset by a loaded index, bounded by the index
+   buffer's bound (max_position), for the in-bounds proof.
+5. `bool` values: `const bool inverse` parameter of the helpers and the kernel, and `if (inverse) { sin_f = -sin_f; }`
+   (a branch on a uniform runtime flag, constant false here).
+6. `key != nullptr`: comparison of a pointer with `nullptr` (`std::nullptr_t`). Needs: a non-null buffer
+   parameter compares unequal to nullptr (constant-true branch).
+7. Device functions with pointer arguments offset by thread-dependent amounts (`query + token_head` passed as `arr`)
+   and storing through them (`arr[x_index] = ...` writes the caller's buffer).
+8. Block-stride loops whose bound is below the block size (`for (i = threadIdx.x; i < nk; i += blockDim.x)`,
+   nk = 4 < 8) inside a called device function: the lane split is refused inside calls.
+9. In-place read-modify-write: each thread reads `arr[x_index]`, `arr[y_index]` and writes both back in the same
+   launch. Lemma's `// lemma: update` covers only a row stored at a data position by a launch that does not read
+   the buffer. Needs: an in-place update form where an output is "the input's memory after the launch", with each
+   element read and written only by the same thread (no cross-thread hazards).
+10. Two stores define one output: `arr[x_index]` (first half of each head) and `arr[y_index]` (second half),
+    each from the same thread. Lemma requires one store per output covering it one-to-one. Needs: several stores
+    whose index sets partition the output (x half = rot_offset, y half = embed_dim + rot_offset).
+11. Index arithmetic: `token_idx * query_stride + head_idx * head_stride + rope_dim_offset` with
+    `head_idx = i / embed_dim`, `rot_offset = i % embed_dim` from a block-stride counter; probably readable once
+    the above are, not reached.
+12. Claim level: the spec's `select(half == 0, o1, o2)` (the cat) must be matched to the two stores; and
+    `x_f * cos_f - y_f * sin_f` vs the spec's `x1*c - x2*s` (the same terms).
+Not present in this kernel: warp shuffles, shared memory, atomics, inline PTX, reductions.

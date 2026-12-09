@@ -1,0 +1,5 @@
+{"kernel": "rotary_embedding",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/pos_encoding_kernels.cu#L76-L99",
+ "instantiation": "rotary_embedding_kernel<float, float, IS_NEOX=true> (fp32 query/key and fp32 cos_sin_cache; rope_dim_offset=0, inverse=false as vllm._custom_ops.rotary_embedding passes by default; key present)",
+ "shapes": "positions int64 [2] (num_tokens=2), query [2, 16] (num_heads=2, head_size=8), key [2, 8] (num_kv_heads=1), cos_sin_cache [4, 8] (max_position=4, rot_dim=8 = head_size); grid 2, block 8",
+ "license": "Apache-2.0"}

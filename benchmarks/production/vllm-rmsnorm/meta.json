@@ -1,0 +1,5 @@
+{"kernel": "rms_norm",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/layernorm_kernels.cu#L14-L101",
+ "instantiation": "rms_norm_kernel<float, VEC_SIZE=4, NUM_DIMS=2, HasWeight=true> (fp32, 2-D input, 1-D weight so weight_stride=0, epsilon=1e-6; CUB_VERSION >= 200800 so CubAddOp = cuda::std::plus<>)",
+ "shapes": "input [2, 8] (num_tokens=2, hidden_size=8), weight [8], out [2, 8]; grid 2, block 2 (= min(8 / 4, 1024))",
+ "license": "Apache-2.0"}
