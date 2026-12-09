@@ -1,0 +1,7 @@
+{
+  "kernel": "quantize_q8_1",
+  "source": "https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml-cuda/quantize.cu#L104-L153",
+  "instantiation": "quantize_q8_1<src_t = float>, sm_86 (no PDL, warp_reduce_sum(int) = __reduce_add_sync), launched by quantize_row_q8_1_cuda for the mmvq src1",
+  "shapes": "src1 [1, 512] fp32 (ne00 = ne0 = 512, ne1 = ne2 = ne3 = 1), 16 block_q8_1 out; grid (2,1,1), block (256,1,1)",
+  "license": "MIT"
+}

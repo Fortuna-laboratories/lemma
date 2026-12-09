@@ -1,0 +1,7 @@
+{
+  "kernel": "mmvq_q4_K",
+  "source": "https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml-cuda/mmvq.cu#L722-L993",
+  "instantiation": "mul_mat_vec_q<GGML_TYPE_Q4_K, ncols_dst=1, has_fusion=false, small_k=false, halve_iters=false> (GGML_OP_MUL_MAT, src0 Q4_K, one fp32 activation column pre-quantized to q8_1, no ids, no fusion), NVIDIA sm_86 (MMVQ_PARAMETERS_GENERIC: nwarps=4, rows_per_cuda_block=1, warp 32, __dp4a, no PDL)",
+  "shapes": "W Q4_K [2, 2048] (vx: 16 block_q4_K = x_dm [16,2] fp16, x_scales [16,12] u8, x_qs [16,128] u8); y q8_1 [2048] (vy: 64 block_q8_1 = y_d [64] fp16 (+ unused ds.y), y_qs [64,32] int8); ret [2] fp32; grid (2,1,1) block (32,4,1)",
+  "license": "MIT"
+}

@@ -1,0 +1,5 @@
+{"kernel": "roi_align",
+ "source": "https://github.com/pytorch/vision/blob/4174d08e42fb04453a373a1208bb086913347adf/torchvision/csrc/ops/cuda/roi_align_kernel.cu#L25-L154",
+ "instantiation": "roi_align_forward_kernel_impl<T = float> (THO_DISPATCH_V2 over AT_FLOATING_TYPES + Half), spatial_scale = 0.5, pooled_height = pooled_width = 2, sampling_ratio = 2, aligned = false (Mask R-CNN MultiScaleRoIAlign config)",
+ "shapes": "input [2, 2, 5, 5] (N, C, H, W); rois [3, 5] fixed values (inside / sticking out / malformed); ret (output) [3, 2, 2, 2]; nthreads = 24; grid 1, block 512",
+ "license": "BSD-3-Clause"}

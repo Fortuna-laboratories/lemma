@@ -1,0 +1,7 @@
+{
+  "kernel": "scaled_mm",
+  "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cuh#L40-L96",
+  "instantiation": "cutlass_scaled_mm_sm80, ScaledEpilogue (no bias), out fp16, sm80_config_M16: cutlass_2x_gemm<Sm80, enable_sm80_to_sm89, int8_t, cutlass::half_t, c2x::ScaledEpilogue, GemmShape<16,64,128>, GemmShape<16,64,64>, GemmShape<16,8,32>, 5 stages>; int32 accumulate (OpMultiplyAddSaturate, mma.sync m16n8k32 s8), A RowMajor / B ColumnMajor, ThreadblockSwizzleStreamK in mode kGemmSplitKParallel (data-parallel only); device kernel = CUTLASS v4.7.1 Kernel2<enable_sm80_to_sm89<GemmWithEpilogueVisitorStreamk<MmaMultistage, EpilogueWithVisitorCallbacks, ThreadblockSwizzleStreamK>>>; a_scales per token, b_scales per channel",
+  "shapes": "a [16, 256] int8 (M x K row-major); b [128, 256] int8 (B is K x N column-major, stored as N x K); a_scales [16, 1] fp32; b_scales [1, 128] fp32; ret (out) [16, 128] fp16; grid 2 (2 output tiles of 16 x 64), block 64 (2 warps, slice-K), 51200 bytes dynamic shared memory",
+  "license": "Apache-2.0 (vLLM); BSD-3-Clause (CUTLASS)"
+}
