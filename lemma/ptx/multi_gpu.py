@@ -53,6 +53,7 @@ ARCH = "compute_90"           # H100 (sm_90): NVRTC emits PTX for it on a machin
 class Proof:
     claims: list = field(default_factory=list)       # per launch: Bend-derived store claims
     composition: list = field(default_factory=list)  # per output: Bend-derived (sharded = reference)
+    checks: list = field(default_factory=list)       # the VC's integer checks, all passed (their names)
 
     @property
     def total(self):
@@ -74,11 +75,12 @@ def bind(source, kernels, symbols, decls, spec):
         raise ParityError("no `// lemma: ranks N` line: not a module on several GPUs")
     n, sharded, peers = found
     flags = directives.flags(source)
+    steps = directives.epoch_steps(source)
     known = {m.start() for r in (clang._LAUNCH, clang._SIZE, directives._RANKS, directives._SHARDED,
-                                 directives._PEER, directives._FLAG) for m in r.finditer(source)}
+                                 directives._PEER, directives._FLAG, directives._EPOCH) for m in r.finditer(source)}
     for m in clang._DIRECTIVE.finditer(source):
         if m.start() not in known:
-            raise ParityError(f"`{m[0].strip()}` is not a launch, size, ranks, sharded, peer or flag line "
+            raise ParityError(f"`{m[0].strip()}` is not a launch, size, ranks, sharded, peer, flag or epoch line "
                               "(a module on several GPUs has no scratch or update lines yet)")
     if clang._UPDATE.search(source):
         raise ParityError("in-place update lines are not read on several GPUs")
@@ -107,7 +109,7 @@ def bind(source, kernels, symbols, decls, spec):
     if len(launches) > rp.MAX_LAUNCHES:
         raise ParityError(f"{len(launches)} launches exceed the per-source budget of {rp.MAX_LAUNCHES}")
     entry_of = {name: entry for entry, name in symbols.items()}
-    used = set()
+    used, stepped = set(), set()
     out = []
     for name, grid, block in launches:
         grid, block = (clang.size_value(v, sizes, f"launch of {name}") for v in (grid, block))
@@ -129,7 +131,11 @@ def bind(source, kernels, symbols, decls, spec):
                     if cname in sizes or elem not in ("unsigned", "unsigned int") or ty not in ("u32", "b32"):
                         raise ParityError(f"epoch {cname} of {epoch_of[cname]} is `{decl.strip()}`, not a by-value "
                                           "`unsigned` parameter")
-                    args[param] = vc.Epoch(epoch_of[cname])
+                    # `// lemma: epoch e+C for KERNEL`: the host passes e + C to this kernel
+                    step = steps[name][1] if steps.get(name, (None,))[0] == cname else 0
+                    if step:
+                        stepped.add(name)
+                    args[param] = vc.Epoch(epoch_of[cname], step)
                     continue
                 if cname in sizes and ty in ("s32", "u32", "b32"):
                     args[param] = sizes[cname]
@@ -155,18 +161,22 @@ def bind(source, kernels, symbols, decls, spec):
             if types.setdefault(buf, elem) != elem:
                 raise ParityError(f"{buf} is passed as two element types")
         for flag, (_, _, ep) in flags.items():
-            if flag in args.values() and ep is not None and vc.Epoch(flag) not in args.values():
+            if flag in args.values() and ep is not None and not any(
+                    isinstance(a, vc.Epoch) and a.flag == flag for a in args.values()):
                 raise ParityError(f"{name} takes flag buffer {flag}, but not its epoch {ep}")
         out.append((rp.Launch(entry_of[name], grid, block, args, types), vc.Devices(n, ranks, dict(flags))))
+    for kernel in sorted(set(steps) - stepped):
+        raise ParityError(f"epoch line for {kernel}, which no launch takes with epoch parameter {steps[kernel][0]}")
     unused = sorted(set(peers) - used)
     if unused:
         raise ParityError(f"peer line on {', '.join(unused)}, which no launched kernel takes as a pointer")
     return n, out
 
 
-def check_launches(kernels, spec, bound, timeout):
+def check_launches(kernels, spec, bound, timeout, checks=None):
     """Proof 1: the launches against the sharded program, by `vc` and Bend. The number of
-    Bend-derived claims of each launch."""
+    Bend-derived claims of each launch. `checks`, a list: the names of the VC's integer
+    checks are appended to it (all passed)."""
     flagged = any(d.flags for _, d in bound)
     for kernel in kernels.values():
         for b in kernel.blocks.values():
@@ -195,6 +205,8 @@ def check_launches(kernels, spec, bound, timeout):
         for name, _, ok in report.int_checks:
             if not ok:
                 raise ParityError(f"failed integer check: {name}")
+            if checks is not None:
+                checks.append(name)
         counts.append(len(report.result))
     return counts
 
@@ -276,7 +288,7 @@ def prove_module(source, spec, reference, *, timeout=120, arch=ARCH, text=None):
     kernels = ptx.read_module(text)
     n, bound = bind(source, kernels, symbols, decls, spec)
     proof = Proof()
-    proof.claims = check_launches(kernels, spec, bound, timeout)
+    proof.claims = check_launches(kernels, spec, bound, timeout, proof.checks)
     proof.composition = compose(spec, reference, n, timeout)
     return proof
 

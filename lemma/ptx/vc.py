@@ -18,7 +18,9 @@ The finite-launch stem route additionally checks the observed word results in Be
 from __future__ import annotations
 
 from collections import Counter
+import dataclasses
 import math
+import re
 import os
 import sys
 from dataclasses import dataclass, field
@@ -68,15 +70,42 @@ class Devices:
     # is split by rank as a sharded buffer is (a pointer to it is moved by `ranks`), is no
     # spec tensor, and proves nothing by itself: `_check_sync` reads its releases and waits.
     flags: dict = field(default_factory=dict)
+    # What every flag may hold when this launch starts: flag buffer -> `Held`, carried by
+    # `verify_launches` from the launches before it. Empty: the module's start (`Held.start`).
+    held: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class Epoch:
     """A by-value `unsigned` parameter that is the epoch of flag buffer `flag`
-    (`// lemma: flag ... epoch P`): bound to one variable over [init + 1, 2^32 - 1], held in
-    a register as is, so that one VC covers every call. Trusted (the host): it is above
-    `init` on the first call and larger on every later one, with no wrap."""
+    (`// lemma: flag ... epoch P`): bound to one variable e over [init + 1, 2^32 - 1 - top],
+    held in a register as e + `offset`, so that one VC covers every call. `offset` is C of a
+    `// lemma: epoch P+C for KERNEL` line, else 0; `top` is the largest offset of the
+    module. Trusted (the host): e is above `init` on the first call, the host passes e + C
+    to the kernel of an epoch line, and every later call's e is above e + top of the call
+    before (no wrap)."""
     flag: str
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class Held:
+    """What every flag of a buffer may hold when a launch starts. `values` None: every flag
+    is below the epoch e (the module's first launch on an epoch buffer: the host's init
+    on the first call, else at most e + top of the call before, below this call's e).
+    Else every flag holds one of `values` (Polys over the epoch variable): the host's
+    `init` (no epoch: reset before every call), or the values the last launch on the
+    buffer released (each flag released exactly once there). `by` names who left them;
+    `top` is the module's largest epoch offset (the epoch's range)."""
+    values: tuple | None
+    by: str
+    top: int = 0
+
+    @staticmethod
+    def start(init, epoch, top=0):
+        if epoch is not None:
+            return Held(None, "the host's init or the call before", top)
+        return Held((const(init),), f"the host (init {init})", top)
 
 
 def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, params):
@@ -177,6 +206,7 @@ class Report:
     scratch: dict = field(default_factory=dict)       # scratch buffer this launch wrote -> _Scratch
     scratch_reads: list = field(default_factory=list) # (buffer, element, site, sigma) it read
     temps: list = field(default_factory=list)         # the PTX side's named intermediates (_Temps)
+    flags_left: dict = field(default_factory=dict)    # flag buffer -> the values its releases stored
 
 
 def verify_one_barrier(kernel, *, grid_x, block_x, make_mem):
@@ -660,17 +690,20 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     for name in scratch:
         if name in spec_names:
             raise Unknown(f"scratch buffer {name} is a spec tensor: its contents must be proved, not carried")
-    flags_used = {}                    # flag buffer -> the launch that was passed it
+    # flags: what every flag may hold when each launch starts (`Held`), carried from launch
+    # to launch: the host's initial state, then the values the last launch on it released
+    flag_state, tops = {}, {}
     for (kernel, _, _, names), dev in zip(launches, devices):
         flag_bufs = set(dev.flags) if dev is not None else set()
         for name in flag_bufs:
             if name in spec_names or name in scratch:
                 raise Unknown(f"flag buffer {name} is a spec tensor or a scratch buffer")
-        for b in dict.fromkeys(b for b in names.values() if isinstance(b, str) and b in flag_bufs):
-            if b in flags_used:
-                raise Unknown(f"{b} is passed to two launches ({flags_used[b]} and {kernel.name}): a flag buffer "
-                              "is set to its initial value by the host before one launch only")
-            flags_used[b] = kernel.name
+            if flag_state.setdefault(name, dev.flags[name]) != dev.flags[name]:
+                raise Unknown(f"flag buffer {name} is declared two ways")
+        for b in names.values():
+            if isinstance(b, Epoch):
+                tops[b.flag] = max(tops.get(b.flag, 0), b.offset)
+    flag_state = {b: Held.start(init, ep, tops.get(b, 0)) for b, (_, init, ep) in flag_state.items()}
     held = [i.name for i in spec.inputs]
     written, read = {}, set()          # scratch buffer -> contents; scratch buffers some launch read
     reports = []
@@ -689,6 +722,8 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
                 core.map_reads(site.value, lambda r: carried.add(r.tensor) or r, lambda r: r)
         try:
             stage = stage_spec(spec, outs, [h for h in held if h in bufs or h in carried])
+            if dev is not None and dev.flags:
+                dev = dataclasses.replace(dev, held={b: flag_state[b] for b in dev.flags})
             rep = verify(kernel, stage, grid=grid, block=block, names=names, timeout=timeout,
                          loops=_proposed_loops(kernel, stage, grid, block, names, s_in, s_out, devices=dev),
                          types=types, scratch_in=s_in, scratch_out=s_out, devices=dev)
@@ -698,6 +733,9 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
             raise Unknown(f"launch {len(reports) + 1} of {len(launches)} ({kernel.name}): {exc}") from exc
         if not outs and not s_out:
             raise Unknown(f"launch of {kernel.name} writes no buffer")
+        for b, values in rep.flags_left.items():
+            flag_state[b] = Held(values, f"launch {len(reports) + 1} of {len(launches)} ({kernel.name})",
+                                 flag_state[b].top)
         reports.append(rep)
         held.extend(outs)
         written.update(rep.scratch)
@@ -705,6 +743,23 @@ def verify_launches(spec: Program, launches, *, timeout=600, types=None, scratch
     missing = [o for o in spec.outputs if o not in held]
     if missing:
         raise Unknown(f"no launch writes {', '.join(missing)}")
+    # an epoch buffer when the module returns: every flag is at most e + top, so the next
+    # call, whose e the host passes above e + top (trusted), starts with every flag below it
+    for b, h in sorted(flag_state.items()):
+        if h.values is None:
+            continue                   # no launch takes it (one that does releases every flag)
+        ep = next(d.flags[b][2] for d in devices if d is not None and b in d.flags)
+        if ep is None:
+            continue                   # no epoch: the host resets the flags before every call
+        e = var(f"epoch_{b}")
+        offs = [(v - e).const() for v in h.values]
+        ok = all(o is not None and 0 <= o <= h.top for o in offs)
+        reports[-1].int_checks.append((f"flag {b}: when the module returns every flag is at most {ep} + {h.top}, "
+                                       f"left by {h.by}: the next call's {ep} is above it (host)",
+                                       ", ".join(_ix(v) for v in h.values), ok))
+        if not ok:
+            raise Unknown(f"flag {b}: when the module returns, a flag may hold "
+                          f"{', '.join(_ix(v) for v in h.values)}, not at most {ep} + {h.top}")
     unread = [b for b in written if b not in read]
     if unread:
         raise Unknown(f"scratch buffer {', '.join(unread)} is written but no later launch reads it "
@@ -2278,14 +2333,17 @@ def _ix(p: Poly) -> str:
     return core.pi(ints.to_iexpr(p))
 
 
-def _check_sync(taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, exactly_once):
+def _check_sync(taken, flag_bufs, flags, epochs, held, devices, thread_vars, R, rep, exactly_once):
     """The flag argument of MULTI_GPU_STEP2.md, over the paths some thread takes that make
     flag events (`taken`: (path, its conditions with the context that reached it, boxes)).
 
     1. Each flag element is released exactly once, over the threads of every rank, and
        every flag store is a release (`symbolic._Mem` refuses any other store to a flag).
-    2. Every release stores a fresh value: a constant other than the flags' initial value,
-       or (with an epoch) exactly the epoch, which is above every flag when the call starts.
+    2. Every release stores a fresh value: a constant, or (with an epoch) exactly the epoch
+       the host passes this launch, e + C (`Epoch`), that no flag holds when the launch
+       starts (`held`, a `Held` per buffer: the host's init, below e at the module's first
+       launch on an epoch buffer, or the values the last launch on the buffer released,
+       which this check returns in `rep.flags_left`).
     3. Each wait is matched: for σ = (u0 := ρ(u0)), ρ the launching rank or a rank of a
        peer line, a release whose flag element at σ is the element the wait reads (in
        normal form), on a path whose conditions are the wait's and do not mention u0 (so
@@ -2300,6 +2358,13 @@ def _check_sync(taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, e
 
     Equality is checked, never assumed: the choice of ρ cannot make a proof wrong."""
     tv = [v for v, _ in thread_vars]
+
+    def show(p):
+        """A flag value as Lemma writes it, the epoch variable by its parameter's name."""
+        text = _ix(p)
+        for b, (name, _) in epochs.items():
+            text = re.sub(rf"\b{name}\b", flags[b][2], text)
+        return text
     # 1. each flag element released exactly once
     released, domains = {b: [] for b in flag_bufs}, []
     for path, _, boxes in taken:
@@ -2327,25 +2392,48 @@ def _check_sync(taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, e
         rep.int_checks.append((f"flag {buf}: every element released exactly once", why, ok))
         if not ok:
             raise Unknown(f"flag {buf}: {why}")
-    # 2. every release stores a fresh value
+    # 2. every release stores a fresh value: with an epoch, exactly the epoch the host
+    #    passes this launch; without, a constant. Fresh: no flag holds it when the launch
+    #    starts (`Held`: the module's start, or what the last launch on the flag released)
+    left = {b: [] for b in flag_bufs}
     for path, _, _ in taken:
         for ev in path.sync:
             if ev.kind != "release":
                 continue
             _, init, ep = flags[ev.buf]
             if ep is not None:
-                ok = ev.value == var(epochs[ev.buf])
-                lo, hi = R.r[epochs[ev.buf]]
-                why = (f"{ev.buf}: the release stores {_ix(ev.value)}, but every flag is only known to be "
-                       f"below {ep} ({lo} <= {ep} < 2^32): an earlier call may have left it")
+                name, off = epochs[ev.buf]
+                ok = ev.value == var(name) + const(off)
+                lo, _ = R.r[name]
+                why = (f"{ev.buf}: the release stores {show(ev.value)}, but every flag is only known to be "
+                       f"below {ep} ({lo} <= {ep} < 2^32): an earlier call may have left it" if not off else
+                       f"{ev.buf}: the release stores {show(ev.value)}, not {ep} + {off}, the epoch the host "
+                       "passes this launch")
             else:
-                c = ev.value.const()
-                ok = c is not None and c != init
-                why = (f"{ev.buf}: the release stores {_ix(ev.value)}, not a constant other than the "
-                       f"initial value {init} (a flag may already hold it)")
-            rep.int_checks.append((f"flag {ev.buf}: the release stores a fresh value", _ix(ev.value), ok))
+                ok = ev.value.const() is not None
+                why = f"{ev.buf}: the release stores {show(ev.value)}, not a constant"
+            rep.int_checks.append((f"flag {ev.buf}: the release stores the epoch or a constant", show(ev.value), ok))
             if not ok:
                 raise Unknown(why)
+            h = held.get(ev.buf) or Held.start(init, ep)
+            if h.values is None:
+                ok = R.of(ev.value - var(epochs[ev.buf][0]))[0] >= 0
+                why = (f"{ev.buf}: the release stores {show(ev.value)}, but every flag is only known to be "
+                       f"below {ep}: an earlier call may have left it")
+            else:
+                bad = [v for v in h.values if R.of(ev.value - v)[0] <= 0 <= R.of(ev.value - v)[1]]
+                ok = not bad
+                why = (f"{ev.buf}: the release stores {show(ev.value)}, but a flag may already hold "
+                       f"{show(bad[0]) if bad else ''} when the launch starts, left by {h.by}: a wait could "
+                       "observe that earlier release")
+            rep.int_checks.append((f"flag {ev.buf}: the release stores {show(ev.value)}, which no flag holds when "
+                                   f"the launch starts (" + ("every flag is below " + ep if h.values is None else
+                                   "each holds " + " or ".join(show(v) for v in h.values)) + f", left by {h.by})",
+                                   show(ev.value), ok))
+            if not ok:
+                raise Unknown(why)
+            left[ev.buf].append(ev.value)
+    rep.flags_left = {b: tuple(dict.fromkeys(vs)) for b, vs in left.items()}
     # 3. every wait matched with a release of the thread its σ names
     rhos = [(DEVICE_VAR, var(DEVICE_VAR))]
     for rank in devices.ranks.values():
@@ -2448,7 +2536,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         ids.setdefault(f"%ntid.{axis}", I(const(1), 32)); ids.setdefault(f"%nctaid.{axis}", I(const(1), 32))
     params, shapes, scalars, index, elements = {}, {}, {}, {}, {}
     flags = devices.flags if devices is not None else {}
-    epochs = {}                        # flag buffer -> the variable of its epoch
+    epochs = {}                        # flag buffer -> (the variable e of its epoch, the C of e + C)
     for p, ty in kernel.params:
         buf = names[p]
         if isinstance(buf, bool):
@@ -2466,9 +2554,14 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
             name = f"epoch_{buf.flag}"
             if name in ranges:
                 raise Unknown(f"{name} is already a variable of the launch")
-            ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1)
-            params[p] = I(var(name), 32)
-            epochs[buf.flag] = name
+            held_ = devices.held.get(buf.flag)
+            top = max(buf.offset, held_.top if held_ is not None else 0)
+            if buf.offset < 0 or flags[buf.flag][1] + 1 > (1 << 32) - 1 - top:
+                raise Unknown(f"the epoch of {buf.flag} plus {top} leaves no 32-bit value above its init")
+            # e over [init + 1, 2^32 - 1 - top]: e + offset is a 32-bit value, never wrapped
+            ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1 - top)
+            params[p] = I(var(name) + const(buf.offset), 32)
+            epochs[buf.flag] = (name, buf.offset)
             continue
         if not isinstance(buf, str):
             raise Unknown(f"parameter {p} bound to {buf!r}")
@@ -3396,7 +3489,8 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
 
     # flags: every element released exactly once, and every wait and guarded load matched
     if flag_bufs:
-        _check_sync(sync_taken, flag_bufs, flags, epochs, devices, thread_vars, R, rep, exactly_once)
+        _check_sync(sync_taken, flag_bufs, flags, epochs, devices.held, devices, thread_vars, R, rep,
+                    exactly_once)
     elif sync_taken:
         raise Unknown("flag events in a launch without flag buffers")
 
