@@ -13,6 +13,7 @@ Reference material behind the top-level [README](../README.md).
 | [../lemma/AGENT_GUIDE.md](../lemma/AGENT_GUIDE.md) | Using the verifier from any coding agent (Claude Code, Codex): `lemma spec`, `lemma verify`, `lemma prover`, `lemma equiv`; also printed by `lemma guide` |
 | [false-negatives.md](false-negatives.md) | What to do when the verifier rejects a valid kernel (`.lemma/prover/` overlay, `propose_proof()`, and Tier 1 PRs) |
 | [qwen.md](qwen.md) | A pretrained 494M-parameter transformer (Qwen2.5-0.5B): what is compiled, the CUDA and its proof, the check against Hugging Face |
+| [multi-gpu.md](multi-gpu.md) | Several GPUs (design): a Llama-3-8B layer in Megatron's tensor-parallel style, per-rank CUDA, collectives, what is proved and trusted |
 | [granite.md](granite.md) | A pretrained mixture of experts (Granite 3.1 1B-A400M): how experts are chosen, the CUDA and its proof; real weights and timings still to come |
 | [pipeline.py](pipeline.py) | Generates `pipeline-{light,dark}.svg` |
 | [speedup.py](speedup.py) | Generates `speedup-{light,dark}.svg`, the animated chart at the top of the README |
