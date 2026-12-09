@@ -31,7 +31,7 @@ import warnings
 
 import numpy as np
 
-from . import core, cuda, gpu, kernels, prove, prover_overlay
+from . import core, cuda, devices, gpu, kernels, prove, prover_overlay
 
 
 class NumericMismatch(RuntimeWarning):
@@ -372,6 +372,9 @@ def prove_text(spec, d, src, lines) -> Verdict:
             cand, plan = kernels.lift(src, spec)
         else:
             cand = cuda.lift(src, spec)
+        if plan is not None and plan.ranks:
+            # Several GPUs: what every rank holds of an output is claimed to be the spec's.
+            spec = devices.widen(spec, cand)
     except cuda.Reject as e:
         v.detail = f"candidate rejected by the front-end: {e}"
         return v
