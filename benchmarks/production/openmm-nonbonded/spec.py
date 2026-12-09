@@ -18,6 +18,15 @@ Inputs, named after the kernel's buffers:
   so the spec does not read them: it states the exclusion set they encode for this system
   directly (see below). They are taken as inputs only so that every kernel buffer has a name.
 
+PRECONDITION ON INPUT CONTENTS: kernel == spec holds only when exclusions / exclusionTiles hold
+exactly the values built at the bottom of this file (the chain exclusion set, tile list
+(0,0) (1,0) (1,1) (2,1) (2,2)). The kernel reads both as data, and its compile-time defines
+NUM_TILES_WITH_EXCLUSIONS = LAST_EXCLUSION_TILE = 5 are derived by the host from the same data
+(CudaNonbondedUtilities.cpp lines 709-715, exclusionTiles.getSize()). For any other contents the
+kernel computes a different function, so equality for ALL inputs is false. Proving this port
+needs Lemma to state or assume concrete input values (a data precondition), which it cannot
+today; this is separate from the lack of bit operations.
+
 The system (fixed here, as the data in exclusions / exclusionTiles encodes): N = 96 atoms in a
 chain, each atom excluded from itself (OpenMM always does that) and from its two chain
 neighbours (a NonbondedForce exception with chargeProd = 0, epsilon = 0 for every bond i, i+1).

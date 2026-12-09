@@ -214,3 +214,16 @@ TypedefDecl` (then namespaces, structs, constexpr globals). Probing stopped ther
 15. Prover/claim: ret1 is a max over 64 terms split as 16 per lane x 256 lanes (xor butterfly within a
     warp, sequential fold across 8 warps, then an atomic max with the memset 0); ret0 depends on ret1
     through `1.0f / scale` vs the spec's `recip(ret1[0])`, and the clamp of 6.
+16. (added after review) The CUDA device `min(int, int)` overload in `vectorize_with_alignment`
+    (`prefix_elems = min(prefix_elems, len);`): an integer min on data-dependent (address-derived) values.
+17. (added after review) `vout_t tmp;` is an uninitialised struct local. It is filled only through the
+    out-parameter call `vec_op(tmp, src)`, then copied whole to global memory with `v_out[i] = tmp`. The
+    reader has to track per-member definedness through a by-reference call and a whole-struct store.
+
+## Review follow-up
+The adversarial review had no must_fix items: the kernel was judged faithful, and the shapes and launches
+valid. Its `spec_correct: false` refers only to the recorded fp8 rounding gap (the spec stops at the real
+value before `.to(float8_e4m3fn)`), which Lemma cannot express today. So spec.py and kernel.cu are
+unchanged. The two blockers it found that were implied but not named are added above as 16 and 17.
+Soundness note for later verifier work: treating `c10::Float8_e4m3fn` / `__nv_cvt_float_to_fp8` as the
+identity would wrongly prove ret0 equal to this spec. The claim needs a round-to-e4m3 (SATFINITE) model.

@@ -60,11 +60,21 @@ KV head (no KV partition since seq_len <= 256).
 
 ## Shapes
 
-q [8, 64] (num_qo_heads = 8), k, v [48, 2, 64] (kv_len 48, num_kv_heads 2, NHD), output [8, 64].
-num_kv_heads = 2 -> two blocks. kv_len = 48 = 3 iterations of the 16-key main loop, so both smem stages are
-used and stage 0 is reused (prefetch of tile 2 inside iteration 0 really loads, the prefetches of tiles 3 and 4
-are predicated off). Every lane role is populated (8 dim lanes, 4 heads, 4 key slices). 48 <= 256: the
-single-chunk launch, `kv_chunk_size = seq_len = 48`.
+q [8, 64] (num_qo_heads = 8), k, v [38, 2, 64] (kv_len 38, num_kv_heads 2, NHD), output [8, 64].
+num_kv_heads = 2 -> two blocks. kv_len = 38 -> ceil(38 / 16) = 3 iterations of the 16-key main loop, so both
+smem stages are used and stage 0 is reused (the prefetch of tile 2 inside iteration 0 really loads, rows 32-37
+only; the prefetches of tiles 3 and 4, rows 48-79, are predicated off). Every lane role is populated (8 dim
+lanes, 4 heads, 4 key slices). 38 <= 256: the single-chunk launch, `kv_chunk_size = seq_len = 38`.
+kv_len is deliberately NOT a multiple of the 16-key tile (nor of the 4-key slice), so the bounds logic that
+upstream runs on real inputs is live: in the last tile (keys 32-47) slice tz=0 (keys 32-35) is fully valid,
+tz=1 (36-39) is half masked (36, 37 valid; 38, 39 masked), tz=2 and tz=3 (40-47) are fully masked. So the
+`(iter_base + tz * 4 + j < iter_bound && mask) ? s[j] : -math::inf` select fires, K rows 38-47 of the tile
+are not copied (kNoFill: the stage-0 slots keep the stale rows of tile 0, which `compute_qk` reads and the
+`-inf` select discards), and V rows 38-47 are zero-filled (kFillZero, src-size 0) and multiplied by
+`exp2(-inf - m) = 0`. (Shapes changed from kv_len 48 after review; 48 left all of this dead.)
+Not reached at any kv_len with more than one iteration: the `m_scaled` clamp (`st.m == -inf`) and the
+`sync_state` merge with a `-inf` state need a key slice with no valid key at all, i.e. kv_len <= 12, which
+has a single iteration and never reuses a stage. 38 keeps the pipeline; those paths stay dead here.
 Upstream launch: grid dim3(1, 2), block dim3(8, 4, 4), dynamic shared memory
 `max(2*2*4*1*4*64*2, 4*4*64*4) + 2*4*4*4 = 8320` bytes.
 
@@ -119,10 +129,10 @@ Upstream launch: grid dim3(1, 2), block dim3(8, 4, 4), dynamic shared memory
    Because the variant, `compute_qk` and the scalar reads still take `params`, a local `Params params;` is
    declared at the top of the kernel and its scalar fields are set to what the host sets for these shapes
    (single_decode.cu setter lines + `ADDITIONAL_PARAMS_SETTER` + `params.kv_chunk_size = seq_len` from
-   `SingleDecodeWithKVCacheDispatched`): `lse = nullptr`, `maybe_alibi_slopes = nullptr`, `kv_len = 48`,
+   `SingleDecodeWithKVCacheDispatched`): `lse = nullptr`, `maybe_alibi_slopes = nullptr`, `kv_len = 38`,
    `num_qo_heads = 8`, `num_kv_heads = 2`, `q_stride_n = 8 * 64`, `q_stride_h = 64`, `kv_stride_n = 2 * 64`,
    `kv_stride_h = 64`, `window_left = -1`, `logits_soft_cap = 0.0`, `sm_scale = 0.125`,
-   `rope_rcp_scale = 1.0`, `rope_rcp_theta = 0.0001`, `kv_chunk_size = 0` then `= 48`. The pointer fields
+   `rope_rcp_scale = 1.0`, `rope_rcp_theta = 0.0001`, `kv_chunk_size = 0` then `= 38`. The pointer fields
    `q, k, v, o` are left unset (never read now). The lines `const uint32_t q_stride_n = params.q_stride_n;`
    etc. stay verbatim. The `Params` struct is the jinja template rendered with this config
    (`double` scalars as generated). `__grid_constant__` gone with the parameter.
@@ -136,9 +146,14 @@ Upstream launch: grid dim3(1, 2), block dim3(8, 4, 4), dynamic shared memory
    (constexpr body, as libstdc++; used in the constant `smem_kv_region`). `#include <cuda_fp16.h>` kept
    (Lemma allows it). The file parses with clang 18 (`-x cuda --cuda-device-only -std=c++14/17`) with
    Lemma's prelude and no errors.
-9. `// lemma: launch SingleDecodeWithKVCacheKernel grid 2 block 128` added: Lemma's launch grammar is
-   one-dimensional and has no dynamic shared memory field. The real geometry (dim3(1, 2) x dim3(8, 4, 4),
-   8320 bytes of dynamic shared memory) is in the header comment only.
+9. `// lemma: launch SingleDecodeWithKVCacheKernel grid dim3(1,2) block dim3(8,4,4) smem 8320` added: this is
+   upstream's launch exactly (SingleDecodeWithKVCacheDispatched, seq_len <= 256 branch: nblks dim3(1,
+   num_kv_heads), nthrs dim3(bdx, bdy, bdz), smem_size 8320 B, under the 48 KB default so the host's
+   cudaFuncSetAttribute(MaxDynamicSharedMemorySize) is a no-op here). Lemma's launch grammar today is
+   `grid G block B` (1-D) with no dynamic-smem field, so the line does not match it. It is written in the
+   form a 3-D + smem extension would take, NOT as a 1-D stand-in: an earlier version used `grid 2 block 128`,
+   which is a different launch (threadIdx.x 0..127, threadIdx.y = threadIdx.z = blockIdx.y = 0, so
+   `q + qo_head_idx * q_stride_h + tx * 8` would read past q) and was removed after review.
 No other change: `#pragma unroll` / `#pragma unroll 2`, inline PTX (`ex2.approx`, `rcp.approx`,
 `shfl.sync.bfly`, `cp.async.*`), `cg` barriers, shared-memory layout and pointer casts
 (`(half*)smem`, `reinterpret_cast<float*>(smem)`, `(float*)(smem + smem_kv_region)`), `-math::inf`
@@ -151,19 +166,28 @@ masking, `max` clamps, index arithmetic and loop bounds (`ceil_div(kv_chunk_size
 softmax). No spec gap for the math itself: fp16 inputs/outputs and the fp32 accumulation are reals to
 Lemma. What the claim side must bridge: the kernel uses base 2 (`exp2(x * sm_scale * log2e - m)` with
 `log2e = 1.44269504f`), the spec `exp(x * 0.125 - max)`; the online softmax plus a 4-way merge of partial
-states; `rcp.approx(d)` for `1 / d`; masking by `-inf` for keys beyond the chunk (none at these shapes,
-the guard is still in the code).
+states; `rcp.approx(d)` for `1 / d`; masking by `-inf` for keys beyond the chunk (keys 38-47 of the last tile
+at these shapes).
 
 Numerical check: the reader stops at the front end, so the interpreter could not be used. A float64
 numpy emulation of the flattened kernel (scratch: smem stages, predicated loads, per-thread online
-softmax, butterfly sums, `sync_state` merge, `OutputTransform`) agrees with the spec formula to 3.3e-16
-on random inputs (scratch file `/tmp/claude-0/s/887521186631/scratchpad/emulate.py`).
+softmax, butterfly sums, `sync_state` merge, `OutputTransform`) agrees with the spec formula to 2.8e-16
+at kv_len 38 (also 2.2e-16 at 33, 3.3e-16 at 40 and 48) on random inputs (scratch file `/tmp/claude-0/s/887521186631/scratchpad/emulate.py`).
 
 ## Baseline verdict
 
 `python benchmarks/production/run.py flashinfer-decode -v --timeout 300`: **refused, 0.2 s, stage
-front-end**: `candidate rejected by the front-end: no backslashes (line continuations)` (the `"\n"` in the
-inline-PTX strings of `cp_async.cuh`).
+front-end**: `candidate rejected by the front-end: no preprocessor (but for #include <cuda_fp16.h> or
+<cuda_bf16.h>)`.
+
+Why that message: `lemma verify` routes a candidate to the clang reader only if it has a line matching the 1-D
+`// lemma: launch K grid G block B` grammar (`kernels.has_launches`). The real 3-D + smem launch line does not
+match, so the file falls to the older single-function reader (`cuda.py`), whose screen refuses any `#` other than the include
+(here `#define __host__`, `#define FLASHINFER_INLINE`, `#pragma unroll`). So the first failure is, in substance, "no launch line
+the reader understands": a 3-D launch grammar with dynamic smem is the first thing to add.
+Scratch probe (copy outside the repo with the line replaced by the old 1-D `grid 2 block 128`): the clang reader
+refuses with `no backslashes (line continuations)` (the `"\n"` in the inline-PTX strings of
+`cp_async.cuh`), as before the review.
 
 Further failures, found with scratch-only probes (copies outside the repo, never this kernel.cu): with
 the `\n` removed -> `no string literals` (the asm strings); with every `asm` statement deleted and the
@@ -188,12 +212,15 @@ accept non-function top-level declarations first.
    = the tile being consumed has landed) across a 2-stage ring buffer (`stage_idx = (stage_idx + 1) % 2`),
    K prefetched 2 tiles ahead while V of the current tile is in flight. Needs a model of async copies
    and group waits.
+0. Launch description (first failure): 3-D geometry grid dim3(1, 2) x block dim3(8, 4, 4) and 8320 bytes of
+   dynamic shared memory. The grammar has neither, and without a matching launch line the file is sent to
+   the legacy reader. Needs `grid`/`block` with up to three dimensions and an `smem` field (lifter, Tier 2).
 4. Dynamic shared memory: `extern __shared__ uint8_t smem[]` (8320 bytes) carved by pointer casts into
    `half* k_smem`, `half* v_smem` and `float* smem_md`, and reused by `sync_state` as `float*` storage for
    the 16 partial `o` vectors (type punning of the same bytes as half then float), plus `smem_md` at
-   byte offset `smem_kv_region`. Launch grammar needs a dynamic-smem field.
+   byte offset `smem_kv_region`. Launch grammar needs a dynamic-smem field (see 0).
 5. Multi-dimensional launch: `blockIdx.y`, `threadIdx.y`, `threadIdx.z` with grid dim3(1, 2) and block
-   dim3(8, 4, 4); the launch line grammar is 1-D only.
+   dim3(8, 4, 4); the reader must give each its own range (see 0).
 6. Cooperative groups: `cg::this_thread_block()`, `block.sync()` (as `__syncthreads`), `cg::this_grid()`
    (unused value).
 7. Structs and member functions: `vec_t_float_8` (`float4 data[2]` accessed as `float*` via
@@ -229,9 +256,36 @@ accept non-function top-level declarations first.
     four barriers in its body, and its bound is a runtime value).
 15. Shared-memory state merge (`sync_state`): lane `tx == 0` writes `m`, `d` to `smem_md`, all lanes write
     `o`, barrier, every thread re-inits and merges the 4 `tz` states with `exp2` rescaling (an online
-    softmax combine across threads). Claim side must relate that to one softmax over 48 keys.
+    softmax combine across threads). Claim side must relate that to one softmax over 38 keys.
 16. Prover / claim: base-2 softmax (`exp2(x * sm_scale * log2e)` vs the spec `exp(x * 0.125)`, with
     `log2e` a float constant, so `exp2(log2e * y) = exp(y)` holds only up to the rounding of `log2e`),
     online softmax across 3 tiles and 4 key slices, split dot product (8 lanes x 8 dims, butterfly),
     `rcp(d)` for `1 / d`, GQA index mapping (`qo_head_idx = blockIdx.y * 4 + threadIdx.y`, keys shared by
     the 4 heads of a group) and the NHD strides (`row * 128 + head * 64 + tx * 8`).
+17. Out-of-range global addresses under predicated-off `cp.async`: the K/V prefetches form
+    `k + (producer_kv_idx_base + (tz * 4 + ty) * 1 + j) * kv_stride_n + ...` for rows up to 79 of a 38-row
+    buffer (rows 38-47 in iteration 0, 48-63 in iteration 1, 64-79 in iteration 2). kNoFill issues no copy
+    (`@p cp.async`), but kFillZero issues `cp.async` with src-size 0 at that address. The reader must model a
+    predicated-off or zero-size copy as no read of global memory (not refuse it as out of bounds, and not
+    treat it as a read) and the kFillZero one as writing 16 zero bytes to shared memory.
+18. Reads of stale shared memory whose values are discarded: in the last tile `compute_qk` reads K slots of
+    rows 38-47 that kNoFill left holding tile-0 rows (and, at other shapes, slots never written at all), and
+    the result is dropped only by the `-inf` select; `update_local_state` reads zero-filled V rows that are
+    multiplied by `exp2(-inf - m) = 0`. The reader must not require those smem values to be defined (or must
+    track that they are selected away), and the prover must use `exp2(-inf) = 0` and `0 * v = 0`.
+
+## Review response
+
+- Launch line: accepted. The 1-D placeholder was a different launch; replaced by upstream's real geometry and
+  smem size (change 9), recorded as blocker 0. Consequence noted under Baseline verdict (legacy-reader route).
+- Shapes: accepted with kv_len 38 instead of the suggested 40 or 33: still 3 iterations reusing stage 0, no
+  larger, and the last tile has a fully valid, a partially masked and two fully masked key slices, so the mask
+  fires both within a slice and for whole slices. The reviewer's further claim that a non-multiple of 16
+  makes the `m_scaled` clamp and the merge-with-`-inf` paths live is not right: those need a slice with no
+  valid key in any tile (kv_len <= 12, one iteration); see Shapes.
+- Blockers: added 17 (OOB addresses under predicated cp.async, src-size 0) and 18 (stale/zero-filled smem
+  read and discarded). Upstream checked at f1d6774a (decode.cuh lines 218-381, the mask at compute_qk line
+  ~98, cp_async.cuh pred_load_128b).
+- Optional `const Params params = {...}` aggregate init: not applied (the sequential writes mirror the host
+  setter lines one for one, which is easier to check against single_decode.cu).
+

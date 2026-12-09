@@ -48,12 +48,24 @@ K = 40, `launch ... grid dim3(2, 2)`, leftover = 8 in the second y-block.
 ## Spec
 
 Written from the definition, not from the kernel:
-`ret[m, k] = sum_{e < rowptr[m+1]} value[e] * mat[col[e], k] - sum_{e < rowptr[m]} value[e] * mat[col[e], k]`.
-Lemma's index expressions have no subtraction or comparison, so the data-dependent range is the
-difference of two prefix sums with data-dependent lengths (as torch-embeddingbag does). Equal to the
-segment sum over the reals when rowptr is non-decreasing.
+`ret[m, k] = sum_{e < rowptr[m+1]} [rowptr[m] <= e] * value[e] * mat[col[e], k]`, with the indicator
+`[rowptr[m] <= e]` written as `sum_{t < e + 1} delta(t, rowptr[m])` (Lemma's index expressions have no
+subtraction or comparison). This is the segment sum over `[rowptr[m], rowptr[m+1])` for EVERY rowptr,
+monotone or not: when `rowptr[m] > rowptr[m+1]` the range is empty and the value is 0, which is exactly
+what the kernel writes (its `c` loop runs zero times and `result = 0` is stored). So kernel == spec
+holds without any CSR monotonicity precondition; only the bounds `rowptr <= nnz` and `col < N`
+(carried by Lemma index tensors as bounds) are needed.
 
-Numerical check (scratchpad `check_spmm.py`): the traced spec (Lemma's reference evaluation), a
+Review fix (adversarial review): the first version of this spec used the prefix difference
+`sum_{e < rowptr[m+1]} - sum_{e < rowptr[m]}`, which disagrees with the kernel for a decreasing rowptr
+(negative sum vs 0), so a sound verifier could never prove it. Checked against upstream lines 41-45
+(`for (int c = row_start; c < row_end; c += 32)` with row_start/row_end read from rowptr): the review is
+right, and the spec was replaced by the indicator form above. Re-checked in scratchpad
+`upstream/pyg-spmm/check2/chk.py`: the traced spec matches a direct CSR loop (with empty range for
+`rowptr[m] >= rowptr[m+1]`) to 2e-6 on the spec.py rowptr, a random sorted rowptr, and a NON-monotone
+rowptr `[0,10,5,20,20,40,30,35,38,40]`.
+
+Earlier numerical check of the first spec version (scratchpad `check_spmm.py`): the traced spec (Lemma's reference evaluation), a
 direct loop over the CSR definition, and a Python simulation of the kernel (per warp: the `c` loop,
 the sentinel, the 32 broadcasts, `lane_idx < leftover`, `batch_idx < B`) agree to 2e-6 on 5 random
 inputs, including the 34-nonzero row-0 pattern of spec.py and random row-length distributions.
@@ -77,7 +89,9 @@ inputs, including the 34-nonzero row-0 pattern of spec.py and random row-length 
 8. `out_data` renamed `ret` (the spec output). `rowptr_data`, `col_data`, `value_data`, `mat_data`,
    `arg_out_data` keep their names.
 9. `int64_t arg;` kept as written (now unused).
-10. Declarations added for clang, not upstream code: `typedef long long int64_t;` and prototypes of the
+10. Declarations added for clang, not upstream code: `typedef long long int64_t;` (note: on Linux/CUDA
+    `int64_t` is `long`, not `long long`; same width and harmless for the reals reading, but not the
+    exact type upstream compiles with; the front-end rejects both the typedef and `const long long *`) and prototypes of the
     CUDA builtins `__ldg(const int64_t*)`, `__ldg(const float*)`, `__shfl_sync(unsigned, int, int)`,
     `__shfl_sync(unsigned, float, int)`.
 11. Lemma header lines added (shapes, launch); host code and the backward kernel
@@ -88,7 +102,8 @@ No arithmetic, loop, index, synchronisation, memory-space or type change; `#prag
 
 ## Baseline verdict
 
-`python benchmarks/production/run.py pyg-spmm -v --timeout 300`: **refused, front-end, 0.2 s**.
+`python benchmarks/production/run.py pyg-spmm -v --timeout 300`: **refused, front-end, 0.1 s** (re-run after the spec fix; unchanged, the
+kernel is refused before the spec is consulted).
 
 First failure: `candidate rejected by the front-end: the name '__ldg' is reserved`
 
@@ -127,16 +142,19 @@ The later stages (data-dependent loop, prover) were not reached.
     chosen K = 24 grid.y = 1, but the reader must still accept `blockIdx.y` (= 0). (lifter / launch grammar)
 11. Unused pointer parameter `arg_out_data` (nullptr from the host for SUM) and the unused uninitialised
     `int64_t arg;`: the launcher has no buffer to bind; needs a way to accept an unbound, never-dereferenced
-    pointer parameter. (lifter)
-12. Proof: equate a per-warp chunked range sum (chunk c, lane i, sentinel lanes contributing nothing)
-    to the spec's difference of prefix sums; this needs the CSR precondition rowptr non-decreasing,
-    which Lemma cannot state (with a decreasing rowptr the kernel writes 0 while the spec gives a
-    negative sum). (prover / claim)
+    pointer parameter. The uninitialised `int64_t arg;` is passed by address to `Reducer::update/write`
+    upstream; after SUM inlining it is dead, but the reader must still accept an unused, uninitialised
+    int64 local. (lifter)
+12. Proof: equate a per-warp chunked range sum (chunk c, lane i, sentinel lanes contributing nothing,
+    zero trips when row_start >= row_end) to the spec's indicator-weighted prefix sum
+    `sum_{e < rowptr[m+1]} [rowptr[m] <= e] * ...`. No CSR monotonicity precondition is needed (both sides
+    are 0 for a decreasing rowptr); only the index bounds `rowptr <= nnz`, `col < N`. (prover / claim)
 
 ## Spec gaps
 
-- No range-sum over `[a, b)` with data bounds: written as `sum_{e<b} - sum_{e<a}` (needs `a <= b`).
-- No way to state the CSR invariant (rowptr non-decreasing, rowptr[M] = nnz) as a precondition.
+- No range-sum over `[a, b)` with data bounds and no index comparison: written as
+  `sum_{e<b} [a <= e] * ...` with the indicator encoded as `sum_{t < e+1} delta(t, a)` (exact, but an
+  O(nnz^2) encoding a prover has to collapse).
 - int64 index tensors are int32 in Lemma.
 - reduce = mean (count -> real conversion with max(count, 1)), min/max (arg_out integer output,
   empty-row zero) are not expressible; only sum is specified.

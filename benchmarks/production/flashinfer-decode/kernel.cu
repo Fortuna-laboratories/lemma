@@ -11,7 +11,7 @@
 //   vec_size = max(16 / sizeof(half), 64 / 32) = 8, bdx = 64 / 8 = 8,
 //   GROUP_SIZE = num_qo_heads / num_kv_heads = 4 -> bdy = 4, num_threads = max(128, 8 * 4) = 128,
 //   bdz = 128 / (8 * 4) = 4, tile_size_per_bdx = 1 (GROUP_SIZE != 1),
-//   seq_len = 48 <= 256 -> no KV partition: kv_chunk_size = seq_len, one chunk.
+//   seq_len = 38 <= 256 -> no KV partition: kv_chunk_size = seq_len, one chunk.
 // Helpers inlined from the same commit: math.cuh (log2e, inf, ptx_exp2, ptx_rcp, shfl_xor_sync), cp_async.cuh
 // (commit_group, wait_group, pred_load_128b, pred_load), utils.cuh (ceil_div), vec_dtypes.cuh (FLASHINFER_INLINE,
 // vec_cast<float, half>, vec_cast<half, float>, cast_from_impl, cast_load_impl, cast_store_impl,
@@ -24,11 +24,13 @@
 //   nblks = dim3(1, num_kv_heads) = dim3(1, 2), nthrs = dim3(bdx, bdy, bdz) = dim3(8, 4, 4),
 //   dynamic shared memory smem_size = max(2 * 2 * 4 * 1 * 4 * 64 * sizeof(half), 4 * 4 * 64 * sizeof(float))
 //                                     + 2 * 4 * 4 * sizeof(float) = 8192 + 128 = 8320 bytes.
-// The launch grammar has only one-dimensional grid/block and no dynamic-shared-memory field: the line below gives
-// the same number of blocks (2) and threads per block (8 * 4 * 4 = 128); the 3-D geometry and the 8320 bytes are
-// recorded here only.
+// The line below is upstream's launch exactly: grid dim3(1, 2), block dim3(8, 4, 4), 8320 bytes of dynamic shared
+// memory. Lemma's launch grammar today is one-dimensional (`grid G block B`) and has no dynamic-shared-memory field,
+// so the front end does not accept this line yet; it is written in the form a 3-D + smem extension would take
+// rather than as a 1-D stand-in (a 1-D `grid 2 block 128` would be a DIFFERENT launch: threadIdx.x 0..127,
+// threadIdx.y = threadIdx.z = blockIdx.y = 0).
 //
-// lemma: launch SingleDecodeWithKVCacheKernel grid 2 block 128
+// lemma: launch SingleDecodeWithKVCacheKernel grid dim3(1,2) block dim3(8,4,4) smem 8320
 
 #include <cuda_fp16.h>
 
@@ -532,7 +534,7 @@ __global__ void SingleDecodeWithKVCacheKernel(const half* q, const half* k, cons
   Params params;
   params.lse = nullptr;
   params.maybe_alibi_slopes = nullptr;
-  params.kv_len = 48;
+  params.kv_len = 38;
   params.num_qo_heads = 8;
   params.num_kv_heads = 2;
   params.q_stride_n = 8 * 64;
@@ -545,7 +547,7 @@ __global__ void SingleDecodeWithKVCacheKernel(const half* q, const half* k, cons
   params.sm_scale = 0.125;
   params.rope_rcp_scale = 1.0;
   params.rope_rcp_theta = 0.0001;
-  params.kv_chunk_size = 48;
+  params.kv_chunk_size = 38;
 
   const uint32_t q_stride_n = params.q_stride_n;
   const uint32_t q_stride_h = params.q_stride_h;

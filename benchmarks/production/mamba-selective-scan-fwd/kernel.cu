@@ -14,8 +14,8 @@
 //
 // Buffers (spec names): u_ptr, delta_ptr, z_ptr [batch 2, dim 2, seqlen 128]; A_ptr [dim 2, dstate 2];
 // B_ptr, C_ptr [batch 2, n_groups 1, dstate 2, seqlen 128]; D_ptr, delta_bias_ptr [dim 2];
-// ret0 = out [2, 2, 128]; ret1 = out_z [2, 2, 128]; x_ptr = x [2, 2, n_chunks 1, 2 * dstate 4] (private:
-// float2 running prefixes, a result of the op that the spec does not constrain).
+// ret0 = out [2, 2, 128]; ret1 = x [2, 2, n_chunks 1, dstate 2, 2] (float2 running prefixes (.x, .y),
+// i.e. upstream's [2, 2, 1, 2 * dstate 4] floats); ret2 = out_z [2, 2, 128] (upstream result order out, x, out_z).
 //
 // lemma: shape u_ptr 2 2 128
 // lemma: shape delta_ptr 2 2 128
@@ -26,8 +26,8 @@
 // lemma: shape z_ptr 2 2 128
 // lemma: shape delta_bias_ptr 2
 // lemma: shape ret0 2 2 128
-// lemma: shape ret1 2 2 128
-// lemma: shape x_ptr 2 2 1 4
+// lemma: shape ret1 2 2 1 2 2
+// lemma: shape ret2 2 2 128
 //
 // Upstream launch: grid dim3(params.batch, params.dim / kNRows) = dim3(2, 2), block kNThreads = 32,
 // dynamic shared memory kSmemSize = Ktraits::kSmemSize + kNRows * MAX_DSTATE * sizeof(float2)
@@ -288,7 +288,7 @@ __global__ __launch_bounds__(Ktraits::kNThreads, Ktraits::kMinBlocks)
 void selective_scan_fwd_kernel(const float* u_ptr, const float* delta_ptr, const float* A_ptr,
                                const float* B_ptr, const float* C_ptr, const float* D_ptr,
                                const float* z_ptr, const float* delta_bias_ptr,
-                               float* ret0, float* ret1, float* x_ptr) {
+                               float* ret0, float* ret1, float* ret2) {
     // The kernel argument SSMParamsBase params, as set_ssm_params_fwd (selective_scan.cpp) fills it for
     // these shapes (memset to 0 first; the fields not set below stay 0).
     SSMParamsBase params = {};
@@ -310,9 +310,9 @@ void selective_scan_fwd_kernel(const float* u_ptr, const float* delta_ptr, const
     params.D_ptr = const_cast<float *>(D_ptr);
     params.delta_bias_ptr = const_cast<float *>(delta_bias_ptr);
     params.out_ptr = ret0;
-    params.x_ptr = x_ptr;
+    params.x_ptr = ret1;
     params.z_ptr = const_cast<float *>(z_ptr);
-    params.out_z_ptr = ret1;
+    params.out_z_ptr = ret2;
     params.A_d_stride = 2;
     params.A_dstate_stride = 1;
     params.B_batch_stride = 256;

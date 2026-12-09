@@ -11,15 +11,17 @@
 // See NOTES.md for every change.
 //
 // Upstream launch: grid = 1024, block = dim3(32, 8) (!USE_ROCM), no dynamic shared memory.
-// The lemma launch line takes a 1-D block, so the block is written as its 256 threads
-// (blocker: threadIdx.y / blockDim.y are not read as a second block axis).
+// PLACEHOLDER: the lemma launch grammar takes only a 1-D block, so `block 256` below means
+// blockDim = (256, 1, 1). That is a DIFFERENT launch from the upstream dim3(32, 8) (it would give
+// chunksPerBag = 1, chunkStride = 1024), not an equivalent rewriting; the line stands in for
+// dim3(32, 8) until the grammar can state a 2-D block (blocker: 2-D thread block).
 //
-// lemma: shape input 7
-// lemma: shape offsets 3
+// lemma: shape input 10
+// lemma: shape offsets 5
 // lemma: shape weight 10 40
-// lemma: shape ret 3 40
-// lemma: shape offset2bag 7
-// lemma: shape bag_size 3
+// lemma: shape ret 5 40
+// lemma: shape offset2bag 10
+// lemma: shape bag_size 5
 // lemma: launch EmbeddingBag_updateOutputKernel_sum_mean grid 1024 block 256
 
 #include <cstdint>
@@ -41,8 +43,8 @@ __device__ int64_t ceil_div(int64_t a, int64_t b) {
 __global__ void EmbeddingBag_updateOutputKernel_sum_mean(
     const int *input, const int *offsets, const float *weight, float *ret,
     int *offset2bag, int *bag_size) {
-  const int64_t numIndices = 7;
-  const int64_t numBags = 3;
+  const int64_t numIndices = 10;
+  const int64_t numBags = 5;
   const int64_t featureSize = 40;
   const int64_t weight_stride0 = 40;
   const int64_t weight_stride1 = 1;

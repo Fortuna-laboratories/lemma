@@ -1,0 +1,5 @@
+{"kernel": "deform_conv2d_columns",
+ "source": "https://github.com/pytorch/vision/blob/4174d08e42fb04453a373a1208bb086913347adf/torchvision/csrc/ops/cuda/deform_conv2d_kernel.cu#L122-L234",
+ "instantiation": "deformable_im2col_kernel<scalar_t = float, index_t = int> (THO_DISPATCH_V2 over AT_FLOATING_TYPES + Half; use_64bits_indexing = false), 3x3 kernel, stride 1, padding 1, dilation 1, n_offset_grps = 2, use_mask = true (DCNv2)",
+ "shapes": "input [2, 2, 3, 3] (N, C, H, W; n_parallel_imgs = 2, one chunk); offset [2, 36, 3, 3]; mask [2, 18, 3, 3]; ret (columns) [18, 18] = [C*KH*KW, N*OH*OW]; n = 36 threads; grid 1, block 512",
+ "license": "BSD-3-Clause (torchvision); file header also carries the Caffe BSD-2 notice and MIT (Microsoft, 2018)"}

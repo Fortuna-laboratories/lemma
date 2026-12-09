@@ -123,7 +123,12 @@ Launch: `grid 2 block 64`, plus 51200 bytes of dynamic shared memory, which a le
      opaque `ScaledEpilogueFusionCallbacks_f16`. That stands for `Sm80EVT<VisitorAuxStore<..., half_t, ...>,
      Sm80EVT<Compute1(multiplies), ColOrScalarBroadcast(a_scales), Sm80EVT<Compute0(multiplies),
      RowOrScalarBroadcast(b_scales), VisitorAccFetch>>>`.
-   - `ThreadblockSwizzle` is `ThreadblockSwizzleStreamK`. ElementA/B = `int8_t`, ElementC = `cutlass::half_t`.
+   - `ThreadblockSwizzle` is `ThreadblockSwizzleStreamK`. ElementA/B = `int8_t`, ElementC = `float` (upstream `Epilogue::OutputTileIterator::Element`; vLLM's
+     `cutlass_2x_gemm` passes `float, RowMajor, AlignmentCD` as ElementC_ to `DefaultGemmWithVisitor`, so the
+     `DefaultEpilogueTensorOp` / `LinearCombination<float, 4, int32_t, float>` output element is float; fp16 is
+     written only by the `VisitorAuxStore` D visitor). The opaque epilogue's `OutputTileIterator::Element` is
+     float too. ElementC is used on device only through `sizeof` in host-side swizzle setup, so this changes no
+     device behaviour. (Corrected after review: an earlier version wrongly had `cutlass::half_t`.)
    - `kThreadCount = 32 * WarpCount::kCount` is written `32 * 2`.
    - `Base` (`GemmUniversalStreamk<Mma, Epilogue, Swizzle>`) became `GemmUniversalStreamk_Base`. It holds only
      the two member types the visitor kernel uses: `TileWorkDesc`, lines 471-504, and `SharedStorage`,
@@ -246,6 +251,20 @@ I ran further probes on scratch copies only (never this kernel.cu). Each step re
    The CUDA device `max` / `min` are not in the prelude.
 4. With `max` / `min` removed: `only function definitions may appear at the top level, found
    UnsupportedNAMESPACE cute`. This is the structural wall: the reader takes only free functions.
+
+## Review fixes
+
+An adversarial review raised two must-fix items, both checked against vLLM 8fd55d77 `scaled_mm_c2x.cuh`
+(`cutlass_2x_gemm` passes `float, cutlass::layout::RowMajor, AlignmentCD` as ElementC_) and CUTLASS v4.7.1
+`default_gemm_universal_with_visitor.h` (`LinearCombination<ElementC_, kAlignmentC, ...>`). Both were right
+and are applied:
+1. `GemmWithEpilogueVisitorStreamk::ElementC` is now `float` (was `cutlass::half_t`). The opaque
+   `EpilogueWithVisitorCallbacks_s8_16x64x128::OutputTileIterator::Element` and its type comment
+   (`LinearCombination<float, 4, int32_t, float>`) were fixed the same way.
+2. The Kernel2 comment giving the `ThreadblockSwizzleStreamK(...)` arguments now has `sizeof(ElementC) = 4`.
+   The computed Params values do not depend on it in kGemmSplitKParallel mode (no stream-K, no workspace).
+ElementC is not used in device code, so the rerun verdict is unchanged: refused, front-end,
+`no backslashes (line continuations)`.
 
 ## Blockers (whole kernel, including what the opaque components do in this instantiation)
 

@@ -187,3 +187,25 @@ No numerical check against a lifted candidate was possible (nothing lifted).
     spec's `above[b, j]`, and the rejection rule `above < top_p` to `step(top_p - above)`, would need the
     probabilistic argument of blocker 4; the per-thread split over `(i * 1024 + tx) * 4 + j` of 4100 terms with a
     guard also needs the guarded-split-sum rewrite. [prover]
+15. Integer narrowing and mixed signedness (checked against upstream sampling.cuh at f1d6774, lines 633, 1029,
+    1052, 1066): `temp_storage.sampled_id = d;` stores `uint32_t d` into the `int32_t` shared field;
+    `sampled_id == d` compares `int` with `uint32_t` (usual arithmetic conversions to unsigned);
+    `probs[row_idx * d + sampled_id]` converts the `int sampled_id` to unsigned for the index; and
+    `atomicMin(int*, (i * BLOCK_THREADS + tx) * VEC_SIZE + j)` passes a `uint32_t` expression as `int`. The reader
+    must model these conversions (all values here are in range, 0..4100, so they are value-preserving, but this
+    has to be established, not assumed). [lifter]
+16. Range of the random draw: `curand_uniform` returns values in (0, 1] (0 excluded, 1 included, per the cuRAND
+    documentation), so `u = curand_uniform(&state) * q` can equal `q` exactly. In that case no prefix sum need
+    exceed u (and with floating-point the total can also fall short), so the `sampled_id == d` branch, which falls
+    back to `last_valid_id` from the int max-reduce (and the `last_valid_id == -1` early return), is a reachable
+    path. Any later stochastic model of this kernel has to use the (0, 1] range and cover that fallback.
+    [spec + lifter]
+
+## Adversarial review (applied)
+
+The review found the kernel faithful, the shapes and launch valid, and listed no must_fix items. It marked the
+spec "not correct" only because no spec output corresponds to a kernel output (the kernel writes Philox-random
+int/bool samples, the spec states the sampling distribution `ret`). This is the gap recorded in blockers 3, 4 and
+11 and under "Spec gaps"; no closer faithful spec is expressible today, so spec.py is unchanged and the entry is
+gap-blocked, not only reader-blocked. The review's two missed blockers were checked against the pinned upstream
+source and added as blockers 15 and 16. kernel.cu, spec.py and meta.json are unchanged.

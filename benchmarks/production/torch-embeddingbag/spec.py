@@ -28,8 +28,8 @@ from lemma.tensor import Tensor, build, fresh
 
 NUM_ROWS = 10      # weight rows (num_embeddings)
 FEATURES = 40      # embedding_dim: two chunks of blockDim.x = 32, the second one partial
-NUM_INDICES = 7
-NUM_BAGS = 3
+NUM_INDICES = 10
+NUM_BAGS = 5      # 5 bags x 2 chunks = 10 chunks > blockDim.y = 8: blocks 0 and 1 both work
 
 
 @lm.compile
@@ -59,7 +59,7 @@ def embedding_bag(input, offsets, weight):
     return Tensor(build((NUM_BAGS, FEATURES), element, [o, e]))
 
 
-# bags {3, 7}, {0, 3, 9}, {1, 5}: offsets [0, 2, 5]; index 3 appears in two bags.
-embedding_bag(lm.tensor(np.array([3, 7, 0, 3, 9, 1, 5], dtype=np.int32)),
-              lm.tensor(np.array([0, 2, 5], dtype=np.int32)),
+# bags {3, 7}, {0, 3, 9}, {1, 5}, {2}, {8, 4}: offsets [0, 2, 5, 7, 8]; index 3 is in two bags.
+embedding_bag(lm.tensor(np.array([3, 7, 0, 3, 9, 1, 5, 2, 8, 4], dtype=np.int32)),
+              lm.tensor(np.array([0, 2, 5, 7, 8], dtype=np.int32)),
               lm.rand(NUM_ROWS, FEATURES))

@@ -10,9 +10,11 @@ Inputs are named after the kernel's buffers (rowptr_data, col_data, value_data, 
 
 Spec gaps (see NOTES.md):
 - Lemma's index expressions have no subtraction and no comparison, so the sum over the
-  data-dependent range [rowptr[m], rowptr[m + 1]) is written as the difference of two prefix
-  sums with data-dependent lengths, sum_{e < end} - sum_{e < begin}: equal over the reals
-  whenever rowptr is non-decreasing (the CSR invariant, assumed, not checked, as upstream).
+  data-dependent range [rowptr[m], rowptr[m + 1]) is written as a prefix sum up to rowptr[m + 1]
+  whose terms are weighted by the indicator rowptr[m] <= e, itself written as
+  sum_{t < e + 1} delta(t, rowptr[m]). This is exactly the segment sum for every rowptr: when
+  rowptr[m] > rowptr[m + 1] it is 0, which is what the kernel writes for that row (its c loop
+  runs zero times). No CSR monotonicity precondition is needed.
 - rowptr / col are int64 upstream; Lemma's index tensors are int32 naturals, every col entry
   below N and every rowptr entry at most nnz assumed (upstream does not check them either).
 - Only reduce = "sum" is specified. "mean" needs an index count turned into a real; "min"/"max"
@@ -34,17 +36,16 @@ NNZ = 40    # nonzeros; row 0 holds 34 of them, so its warp runs the c loop twic
 def spmm_sum(rowptr_data, col_data, value_data, mat_data):
     rp, c, v, x = rowptr_data._v, col_data._v, value_data._v, mat_data._v
 
-    def prefix(length, k):
-        """sum_{e < length} value[e] * mat[col[e], k]"""
-        e = fresh("e")
-        return core.Sum(e, length, core.Mul(
-            core.Read(v.name, (core.IVar(e),)),
-            core.Read(x.name, (core.IRead(c.name, (core.IVar(e),)), k))))
-
     def element(m, k):
-        end = core.IRead(rp.name, (core.IBin("+", m, core.IConst(1)),))
+        e, t = fresh("e"), fresh("t")
         begin = core.IRead(rp.name, (m,))
-        return core.Add(prefix(end, k), core.Neg(prefix(begin, k)))
+        end = core.IRead(rp.name, (core.IBin("+", m, core.IConst(1)),))
+        # indicator begin <= e, as sum_{t < e + 1} delta(t, begin)
+        ind = core.Sum(t, core.IBin("+", core.IVar(e), core.IConst(1)),
+                       core.delta(core.IVar(t), begin))
+        term = core.Mul(core.Read(v.name, (core.IVar(e),)),
+                        core.Read(x.name, (core.IRead(c.name, (core.IVar(e),)), k)))
+        return core.Sum(e, end, core.Mul(ind, term))
 
     return Tensor(build((M, K), element, [rp, c, v, x]))
 

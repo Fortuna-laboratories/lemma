@@ -47,6 +47,17 @@ The validity tests and the stop (S) are piecewise constant and contribute no gra
 gaussian's gradient is the sum of these over every pixel of every image and every intersection
 j with flatten_ids[j] = g.
 
+Domain (the precondition under which this spec equals the kernel): every index input is a
+natural number below its bound, which Lemma infers from the spec and enforces on every call
+(`lemma spec` prints `flatten_ids < 16`, `last_ids < 85`, `isect_offsets < 86`). So
+0 <= last_ids < n_isects and 0 <= isect_offsets <= n_isects, which the forward kernel
+(last_ids is the tile-local offset of the last composited intersection) and isect_offset_encode
+guarantee. Outside it the two differ: `as_real` reads a last_ids >= 85 as 0 (only j = start),
+while the kernel's `batch_end_offset - t > bin_final` test then admits the whole tile, and a
+negative int32 last_ids (which the kernel reads as "none") cannot be stated at all. Within it,
+non-monotone offsets agree: an empty or negative run gives zero batches in the kernel and an
+empty start <= j < end in the spec.
+
 Spec gaps (see NOTES.md): comparisons are written with step(); (float)x as sum[k: x] 1; the
 range tests a <= j < b and j <= a + last as sums of index equalities (index expressions have
 no subtraction or ordering); 1 / (1 - a) as recip.

@@ -1,5 +1,7 @@
-{"kernel": "topk_softmax",
+{
+ "kernel": "topk_softmax",
  "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/moe/topk_softmax_kernels.cu#L361-L729",
  "instantiation": "topkGating<VPT=4, NUM_EXPERTS=8, WARPS_PER_CTA=4, BYTES_PER_LDG=16, WARP_SIZE_PARAM=32, IndType=int, InputType=float, SF=SCORING_SOFTMAX, FULL_WARP_SELECT=false, PADDED=false> (fp32 gating, int32 topk_ids, softmax scoring, LAUNCH_TOPK(8, 4, 16) case of topkGatingKernelLauncher; device code for sm_80; k=2, renormalize=true, no bias, no is_padding, routed_scaling_factor=1.0, start_expert=0, end_expert=8)",
- "shapes": "gating_output (input) [65, 8] (65 tokens, 8 experts as in Mixtral); topk_weights (ret) [65, 2], topk_ids [65, 2] int32, token_expert_indices [65, 2] int32; grid 2 (num_warps = 5, 4 warps per block), block dim3(32, 4) written as 128",
- "license": "Apache-2.0"}
+ "shapes": "gating_output (input) [65, 8] (65 tokens, 8 experts as in Mixtral); outputs ret0 = topk_weights [65, 2] float, ret1 = topk_ids [65, 2] int32, ret2 = token_expert_indices [65, 2] int32; grid 2 (num_warps = 5, 4 warps per block), block dim3(32, 4) written as 128",
+ "license": "Apache-2.0"
+}

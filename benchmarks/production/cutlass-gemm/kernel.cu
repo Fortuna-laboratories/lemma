@@ -1,3 +1,5 @@
+// NOT A FAITHFUL FLATTENING: the MmaPipelined main loop, the Epilogue and LinearCombination below are
+// porter-written declarations without bodies (no GEMM arithmetic is in this file). See NOTES.md, Status.
 // NVIDIA CUTLASS @ 53cf432ba9159479f80a175964ba06265c1e41a7
 //   include/cutlass/gemm/kernel/gemm_universal.h, lines 465-693
 //     (GemmUniversal<Mma, Epilogue, ThreadblockSwizzle>::invoke / operator() / run_with_swizzle, 2.x API)
@@ -404,30 +406,32 @@ void Kernel2(const float* A, const float* B, const float* C, float* ret) {
   // is a local holding exactly the values that constructor computes for the chosen arguments
   // (M = 256, N = 128, K = 16, kGemm, batch_count 1, lda = 16, ldb = ldc = ldd = 128, alpha = 1,
   // beta = 1, no workspace, no gather/scatter); the four buffers it points to are the parameters.
-  Params params;
-  params.problem_size = cutlass::gemm::GemmCoord(256, 128, 16);
-  params.grid_tiled_shape = cutlass::gemm::GemmCoord(2, 1, 1);
-  params.swizzle_log_tile = 0;
-  params.mode = cutlass::gemm::GemmUniversalMode::kGemm;
-  params.batch_count = 1;
-  params.gemm_k_size = 16;
-  params.batch_stride_D = 0;
-  params.semaphore = nullptr;
-  params.params_A = typename Mma::IteratorA::Params(cutlass::layout::RowMajor(16));
-  params.params_B = typename Mma::IteratorB::Params(cutlass::layout::RowMajor(128));
-  params.params_C = typename Epilogue::OutputTileIterator::Params(cutlass::layout::RowMajor(128));
-  params.params_D = typename Epilogue::OutputTileIterator::Params(cutlass::layout::RowMajor(128));
-  params.output_op = typename EpilogueOutputOp::Params(1.0f, 1.0f);
-  params.ptr_A = const_cast<float *>(A);
-  params.ptr_B = const_cast<float *>(B);
-  params.ptr_C = const_cast<float *>(C);
-  params.ptr_D = ret;
-  params.batch_stride_A = 0;
-  params.batch_stride_B = 0;
-  params.batch_stride_C = 0;
-  params.ptr_gather_A_indices = nullptr;
-  params.ptr_gather_B_indices = nullptr;
-  params.ptr_scatter_D_indices = nullptr;
+  Params params_host;
+  params_host.problem_size = cutlass::gemm::GemmCoord(256, 128, 16);
+  params_host.grid_tiled_shape = cutlass::gemm::GemmCoord(2, 1, 1);
+  params_host.swizzle_log_tile = 0;
+  params_host.mode = cutlass::gemm::GemmUniversalMode::kGemm;
+  params_host.batch_count = 1;
+  params_host.gemm_k_size = 16;
+  params_host.batch_stride_D = 0;
+  params_host.semaphore = nullptr;
+  params_host.params_A = typename Mma::IteratorA::Params(cutlass::layout::RowMajor(16));
+  params_host.params_B = typename Mma::IteratorB::Params(cutlass::layout::RowMajor(128));
+  params_host.params_C = typename Epilogue::OutputTileIterator::Params(cutlass::layout::RowMajor(128));
+  params_host.params_D = typename Epilogue::OutputTileIterator::Params(cutlass::layout::RowMajor(128));
+  params_host.output_op = typename EpilogueOutputOp::Params(1.0f, 1.0f);
+  params_host.ptr_A = const_cast<float *>(A);
+  params_host.ptr_B = const_cast<float *>(B);
+  params_host.ptr_C = const_cast<float *>(C);
+  params_host.ptr_D = ret;
+  params_host.batch_stride_A = 0;
+  params_host.batch_stride_B = 0;
+  params_host.batch_stride_C = 0;
+  params_host.ptr_gather_A_indices = nullptr;
+  params_host.ptr_gather_B_indices = nullptr;
+  params_host.ptr_scatter_D_indices = nullptr;
+  // Upstream run_with_swizzle sees `Params const &params` (bound to Kernel2 argument); same here.
+  Params const &params = params_host;
 
   // Dynamic shared memory base pointer
   extern __shared__ int SharedStorageBase[];

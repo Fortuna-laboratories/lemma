@@ -98,22 +98,28 @@ that matched this spec would only be checked against the distributions, not agai
    branch (the BlockScan branch dropped); `cast_load_impl`'s `if constexpr (std::is_same_v<float, float>)` resolved
    to `dst.load`; `vec_t<float, 4>` keeps only the members this kernel (and its helpers) use: `store_global_*`,
    `load_global_*`, `cast_from`, `cast_store`, `memcpy` and the `static_assert` were dropped; `ceil_div` instantiated
-   for `<uint32_t, uint32_t>`; `ValueCount<float>` -> `ValueCount_float`. `ieee_mul` / `ieee_add` are not used by this
+   for `<uint32_t, uint32_t>`; `ValueCount<float>` -> `ValueCount_float`. Call-site / member template arguments
+   dropped by the same instantiation: `DeterministicInclusiveSum<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM,
+   REDUCE_ALGORITHM>(...)` (sampling.cuh 611) -> `DeterministicInclusiveSum(...)` (the definition is the
+   `<4, 1024, BLOCK_SCAN_WARP_SCANS, BLOCK_REDUCE_WARP_REDUCTIONS>` instantiation), and the member template
+   `template <typename T> cast_load(const T* ptr)` of `vec_t` (vec_dtypes.cuh 2350-2353) -> the non-template
+   `cast_load(const float* ptr)` (T = float, the only use). `ieee_mul` / `ieee_add` are not used by this
    kernel and were not inlined.
 4. Minimal declarations, not upstream code (each one a blocker): `#define __host__`, `#define __align__(n)`,
    typedefs for `size_t`, `uint8_t`, `int32_t`, `uint32_t`, `uint64_t` (in place of `<cstdint>`), `__shfl_sync`,
    `__shfl_up_sync`, `__shfl_xor_sync`, `atomicMin`, `make_float4`, `max(float, float)`, curand
    (`curandStatePhilox4_32_10_t`, `curand_init`, `curand_uniform`), `cuda::maximum<>`, CUB `BlockReduce`,
    `BlockScan`, `BlockAdjacentDifference` and the two algorithm enums.
-5. Added `// lemma: shape` / `// lemma: launch` lines; comments rephrased to avoid apostrophes (the front-end screen
-   refuses a `'` anywhere in the file, comments included).
+5. Added `// lemma: shape` / `// lemma: launch` lines; my own added comments are written without apostrophes (the
+   front-end screen refuses a `'` anywhere in the file, comments included). No upstream comment was changed: the
+   upstream line 2352 already reads `// accept the draft models output` (checked against the raw pinned file).
 6. Nothing else: arithmetic, loops, `#pragma unroll 2`, `break`s, synchronisation, shared-memory layout and the
    RNG calls are as upstream.
 
 ## Verdict (baseline, main 2fbbc46)
 
 `python benchmarks/production/run.py d12_flashinfer_chain_speculative_sampling -v --timeout 300`:
-**refused**, 0.2 s, stage `front-end`:
+**refused**, 0.2 s, stage `front-end` (re-run after review: same refusal, 0.1 s):
 `candidate rejected by the front-end: `#define __host__` redefines a reserved name`.
 
 The spec traces (15 tensors, outputs ret0 [2,2], ret1 [2,2,4100], ret2 [2,1,4100]). The first refusal is the
@@ -124,6 +130,14 @@ one in the same screen is the function-like `#define __align__(n)` (CUDA built-i
 refuses at the first top-level non-function: `only function definitions may appear at the top level, found
 TypedefDecl size_t` (then structs, namespaces, classes, templates). No numerical check was possible: nothing gets
 past the front end.
+
+## Review follow-up
+
+The adversarial review had no must_fix items. Of its missed-blocker notes: (a) the buffer-set mismatch is real and
+is added as blocker 14; (b) the claim that the upstream comment `draft model's output` was rewritten is wrong:
+the raw pinned sampling.cuh line 2352 is `// accept the draft models output`, which kernel.cu copies verbatim;
+(c) the dropped template arguments at the `DeterministicInclusiveSum` call site and on `vec_t::cast_load` are now
+listed in flattening change 3.
 
 ## Blockers (whole kernel, not only the first failure)
 
@@ -169,3 +183,8 @@ past the front end.
     one writer per element must accept benign same-value races.
 13. Shared-memory union reuse (type punning across phases): `block_prim` is reused by the reduce, the deterministic scan, the adjacent difference
     and the int reduce, separated only by `__syncthreads()`.
+14. Kernel and spec buffer sets do not line up: no kernel parameter is named `ret0` / `ret1` / `ret2`, and the
+    kernel reads `output_accepted_token_num` / `output_emitted_draft_token_num` before writing them (in-place
+    `+=`), so those two are inputs as well as outputs, with no matching spec inputs. As structured, no verifier
+    improvement alone can prove this pair: it needs a spec with integer and sampled outputs (and in-out counters),
+    i.e. the spec-side gaps above.

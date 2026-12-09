@@ -1,5 +1,7 @@
-{"kernel": "selective_scan_fwd",
+{
+ "kernel": "selective_scan_fwd",
  "source": "https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/csrc/selective_scan/selective_scan_fwd_kernel.cuh#L72-L308",
  "instantiation": "selective_scan_fwd_kernel<Selective_Scan_fwd_kernel_traits<kNThreads=32, kNItems=4, kNRows=1, kIsEvenLen=true, kIsVariableB=true, kIsVariableC=true, kHasZ=true, input_t=float, weight_t=float>> (fp32, real A), as dispatched by selective_scan_fwd_cuda<float, float> (CUDA branch, seqlen <= 128) -> selective_scan_fwd_launch<32, 4, float, float> for selective_scan_fn(u, delta, A, B, C, D, z, delta_bias, delta_softplus=True) with B, C of shape [batch, 1, dstate, seqlen]",
- "shapes": "u, delta, z [2, 2, 128]; A [2, 2]; B, C [2, 1, 2, 128]; D, delta_bias [2] -> out (ret0), out_z (ret1) [2, 2, 128], x [2, 2, 1, 4] (private); batch 2, dim 2, seqlen 128, dstate 2, n_groups 1, n_chunks 1; grid dim3(2, 2) (launch line grid 4), block 32, dynamic shared memory 3096 bytes (1024 + 24 + 2048 with the CUB TempStorage sizes assumed in kernel.cu)",
- "license": "Apache-2.0"}
+ "shapes": "u, delta, z [2, 2, 128]; A [2, 2]; B, C [2, 1, 2, 128]; D, delta_bias [2] -> out (ret0) [2, 2, 128], x (ret1) [2, 2, 1, 2, 2] (upstream [2, 2, 1, 4] float2 pairs), out_z (ret2) [2, 2, 128]; batch 2, dim 2, seqlen 128, dstate 2, n_groups 1, n_chunks 1; grid dim3(2, 2) (launch line grid 4), block 32, dynamic shared memory 3096 bytes (1024 + 24 + 2048 with the CUB TempStorage sizes assumed in kernel.cu)",
+ "license": "Apache-2.0"
+}

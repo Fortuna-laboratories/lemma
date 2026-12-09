@@ -128,10 +128,34 @@ Spec gaps:
 - absgrad (`v_means2d_abs`, |per-pixel gradient| summed) is not in this instantiation and not specified (Lemma
   has `relu`, so |x| = relu(x) + relu(-x) could express it).
 - last_ids is an integer input (fine); the kernel's int32/int64 semantics are read as naturals.
+- Domain / precondition (spec == kernel only on it): every index input is a natural below the bound Lemma infers
+  from the spec and enforces on each call (`lemma spec` prints `flatten_ids: index[85] < 16`,
+  `last_ids: index[2,9,12] < 85`, `isect_offsets: index[2,2,2] < 86`), i.e. 0 <= last_ids < n_isects and
+  0 <= isect_offsets <= n_isects. The forward kernel (last_ids = tile-local `last_intersection_offset`, Fwd.cu
+  lines 186, 263, 295) and isect_offset_encode guarantee this. Outside it the two differ: `as_real` reads a
+  last_ids >= 85 as 0 (only j = start passes), while the kernel's `batch_end_offset - t > bin_final` admits the
+  whole tile; a negative int32 last_ids (kernel: nothing composited) is not expressible. Inside it, non-monotone
+  offsets agree (kernel: `(num_intersections + 63) / 64 <= 0` batches; spec: empty start <= j < end). Stated in
+  the spec docstring too.
+
+## Review response (adversarial review, round 1)
+
+- must_fix "spec domain of last_ids / isect_offsets": checked against upstream at 512d366 (Fwd.cu stores
+  last_ids as the tile-local offset; Bwd.cu line 141 reads `bin_final = last_ids[pix_id]`, line 193 tests `batch_end_offset - t > bin_final`). The
+  divergence the reviewer describes is real for last_ids >= n_isects and for negative int32 values, but those
+  inputs are already outside the spec's domain: Lemma infers `last_ids < 85` and `isect_offsets < 86` from the
+  spec (`compiler._bounds`) and enforces the bound on every call, so a proof's claim is stated only over
+  0 <= last_ids < 85, 0 <= isect_offsets <= 85, where the spec equals the kernel. Applied as documentation: the
+  precondition is now stated in the spec docstring and under Spec gaps above. No change to the spec's
+  semantics (saturating the encoding would only matter outside the enforced domain).
+- Missed blockers accepted: the int64 isect_offsets vs. Lemma's int32 launcher buffers (blocker 16; the spec
+  traces OFFSETS from an int32 numpy array, which becomes a natural index input either way) and the 1-D launch
+  line vs. upstream's {8, 8, 1} block and dynamic smem (blocker 17). kernel.cu unchanged (the grammar cannot
+  express either; the kernel keeps upstream's `int64_t` as the rules require).
 
 ## Baseline verdict
 
-`python benchmarks/production/run.py gsplat-raster-bwd -v --timeout 300`: **refused, 0.2 s, stage front-end**:
+`python benchmarks/production/run.py gsplat-raster-bwd -v --timeout 300`: **refused, 0.2 s, stage front-end** (re-run after the review: same):
 `candidate rejected by the front-end: no character literals` (the apostrophe in the upstream comment
 `// batch_end_offset is relative to this tile's first intersection.`, kernel.cu line 276).
 
@@ -202,6 +226,15 @@ atomics, data-dependent loops) sits behind top-level declarations the reader doe
 14. Index conditions mixing block and lane: `inside = (i < image_height && j < image_width)` with
     `i = block_index.y * tile_size + thread_index().y`; `pix_id = min(..., image_width * image_height - 1)`;
     `(float)j + 0.5f` (int-to-float of a position).
+16. Index element width at launch: the kernel's `const int64_t *isect_offsets` (as upstream) is fed by Lemma's
+    launcher, which runs only float and int (32-bit) buffers, so an actual run would read int32 memory through
+    an int64 pointer. The reader needs int64 index buffers (and the launcher an int64 upload), or a declared
+    element type per buffer; the spec side is unaffected (an index input is a natural).
+17. Launch grammar: `// lemma: launch ... block N` has one block dimension and no dynamic shared memory field.
+    Upstream launches threads {8, 8, 1} with 2560 B of dynamic smem, and the kernel reads the 2-D layout through
+    `block.thread_index().x / .y` (i = row, j = column, and `tiled_partition<32>` takes lanes row-major over
+    y, x). Under the 1-D `block 64` line, thread_index().y would be 0 and .x would run 0..63, which is a
+    different pixel mapping; the line must gain `block 8 8` (and a smem size) for the launch to be faithful.
 15. Claim / prover: the scatter (sum over every pixel and intersection with `flatten_ids[j] == g`) against warp
     sums plus atomics; real step-encoded comparisons in the spec against integer comparisons in the kernel;
     float32 literals (`0.99f`, `1.f / 255.f`, `1e-6f`).

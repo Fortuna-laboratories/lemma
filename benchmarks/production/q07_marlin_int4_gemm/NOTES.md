@@ -77,7 +77,8 @@ M = 16, K = 256, N = 256, groupsize 128 (2 groups). `sms = 4` is passed explicit
    site.
 5. [rule 5] Includes: `<iostream>` was dropped (host only). `<cuda.h>`, `<cuda_fp16.h>` and `<cuda_runtime.h>`
    were kept as upstream has them. The include guard `#ifndef MARLIN_CUDA_KERNEL_CUH` / `#define` / `#endif` was
-   dropped (always taken). The licence header was replaced by the provenance comment. Host code was not copied:
+   dropped (always taken). The upstream Apache-2.0 copyright/licence header (L1-L15) is kept verbatim at the top of
+   kernel.cu (Apache-2.0 §4(c)), followed by the added provenance comment. Host code was not copied:
    L703-L819, the `THREADS`/`STAGES`/`SHARED_MEM` constants, `CALL_IF`, `ERR_*` and `marlin_cuda`.
 6. [rule 4] `// lemma:` shape and launch lines and the provenance comments were added.
 
@@ -113,10 +114,12 @@ magnitude about 2.5 (fp32 only). A wrong permutation would give O(1) errors. The
 - The `- 8` zero point is spec arithmetic. In the kernel it is folded into fp16 magic constants (`SUB =
   0x64086408`, `ADD = 0xd480d480`).
 
-## Verdict (baseline)
+## Verdict (baseline, re-run after review fixes)
 
 `python benchmarks/production/run.py q07_marlin_int4_gemm -v --timeout 300`:
-**refused, 0.4 s, stage front-end**.
+**refused, 0.3-0.4 s, stage front-end** (unchanged after restoring the licence header).
+The restored header adds more quotes inside a comment (`"License"`, `"AS IS"`), which the front-end would
+also reject as string literals (see item 1 below).
 First failure: `candidate rejected by the front-end: no backslashes (line continuations)`. The cause is the
 `\n` inside the inline-PTX string literals.
 
@@ -155,7 +158,16 @@ lambda, which is a rewrite.
    `__syncthreads`, `global_reduce` (read C fp16 partials, add, write C), and `barrier_release` (`red.add` on
    the lock, or `lock[0] = 0` reset by the last block). The output buffer is read and written by several
    blocks in one launch, ordered only by the lock protocol. This needs the locks to start at zero and needs
-   reasoning about inter-block ordering. [lifter/claim]
+   reasoning about inter-block ordering.
+   Two further assumptions sit outside any claim Lemma can state today:
+   - Forward progress / co-residency: `barrier_acquire` terminates only if every block that shares a column
+     slice is resident or eventually scheduled while earlier blocks spin. Upstream relies on launching
+     `blocks = sms` (one resident block per SM). A verifier needs this occupancy / forward-progress
+     assumption separately from the lock protocol.
+   - The `locks` workspace contract: it must be zero on entry (precondition) and the last block of each
+     slice resets it to zero (postcondition, so the workspace can be reused by the next call). Here it is
+     modelled as private memory (`// lemma: shape locks 32`), so neither side is checked.
+   [lifter/claim]
 6. **Runtime-dependent control flow**:
    - `while (slice_iters)` around `for (int pipe = 0; pipe < 4;)` (no increment clause; `pipe++` inside a
      conditional) with `break`.
@@ -209,3 +221,13 @@ lambda, which is a rewrite.
 15. **Spec side**: packed signed int32 weights as an unbounded natural-number index input. The proof would
     have to equate the kernel's bit-level dequant (blocker 7) with the spec's `//`/`%`/`select` decode of the
     Marlin permutation. [spec/claim]
+
+## Review fixes
+
+- Accepted (must-fix): kernel.cu had dropped upstream's Apache-2.0 header (L1-L15). Checked against a fresh
+  fetch of the pinned file; it is now restored byte-identically at the top of kernel.cu, and change 5 above
+  was corrected. No code changed; the verdict is the same front-end refusal.
+- Accepted (missed blockers): the forward-progress / co-residency assumption behind the inter-block
+  spin-wait, and the zero-on-exit postcondition of `locks`, were added to blocker 5.
+- Not changed (reviewer's judgment call, not a must-fix): N=128 with sms=2 would be smaller, but
+  marlin `Layer` requires outfeatures % 256 == 0, so N=256 with sms=4 is kept.

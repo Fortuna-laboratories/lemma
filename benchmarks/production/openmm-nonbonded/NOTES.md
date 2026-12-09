@@ -159,6 +159,15 @@ the spec's evaluation on the traced inputs:
 
 ### Spec gaps
 
+- **Input-content precondition (the theorem is not "for all inputs").** The kernel reads `exclusions` and
+  `exclusionTiles` as data, and the compile-time defines `NUM_TILES_WITH_EXCLUSIONS = 5` and
+  `LAST_EXCLUSION_TILE = 5` are computed by the host from that same data (`CudaNonbondedUtilities.cpp` lines
+  709-715: `numExclusionTiles = exclusionTiles.getSize()`, `endExclusionIndex = (contextIndex+1)*numExclusionTiles/
+  numContexts`). The spec hard-codes the chain exclusion set and drops both buffers. kernel == spec therefore holds
+  only when those buffers contain exactly the values built in spec.py (tiles (0,0) (1,0) (1,1) (2,1) (2,2) and the
+  matching 160 flag words), consistent with the baked-in defines. With any other contents the kernel computes a
+  different function. A proof needs Lemma to state or assume concrete input values (a data precondition) and to
+  bind kernel parameters that have no spec counterpart; adding bit operations alone would not be enough.
 - **Exclusion bit flags.** Lemma has no bitwise operations, so the spec cannot derive the exclusion set from
   `exclusions` and `exclusionTiles`. It states the chain pattern instead: i == j, |i - j| == 1. Both buffers are
   inputs of the function but are not read, so the traced spec drops them, and the kernel's buffers of those names
@@ -207,7 +216,7 @@ the benchmark:
 2. Warp shuffles (`__shfl_sync` through `real_shfl`):
    - broadcast from lane `j` on diagonal tiles (posq and sigmaEpsilon);
    - rotation `tgx+1` of `shflPosq`, `shflForce` and `shflnonbonded0_sigmaEpsilon` on off-diagonal and second-loop
-     tiles. Each lane's partial force for atom j travels round the warp and is stored by the lane that ends up
+     tiles (lane 31 reads lane 32, which `__shfl_sync` wraps to lane 0; see blocker 15). Each lane's partial force for atom j travels round the warp and is stored by the lane that ends up
      holding it.
 
    The lifter needs lane-permutation semantics, and the prover needs the rotation as a reindexing of the pair sum.
@@ -258,5 +267,27 @@ the benchmark:
     (`0.5f*tempEnergy`), off-diagonal tiles count full weight, and the second loop covers the rest. The prover would
     need these three tile families to equal the spec's `sum_{j != i}` per atom and `sum_{j < i}` energy, modulo the
     exclusions.
-14. Spec gaps: the bit-flag exclusions cannot be expressed, the energy output is a per-thread partition rather than a
+14. Input-content precondition: the equality holds only for the specific `exclusions`/`exclusionTiles` contents,
+    which must also agree with the baked-in `NUM_TILES_WITH_EXCLUSIONS`/`LAST_EXCLUSION_TILE`. Lemma cannot state
+    or assume concrete input data, and the spec cannot bind those two kernel parameters to any spec buffer.
+15. Modular `srcLane` of `__shfl_sync`: the rotation is `real_shfl(v, tgx+1)`, so lane 31 asks for lane 32, which
+    `__shfl_sync` reduces modulo the width 32 to lane 0. The lifter must model this wrap-around for the rotation to be
+    a permutation of the warp (and the prover must use it as a cyclic reindexing).
+16. Element-type and layout mapping: `const float4*`, `const float2*` and `const int2*` parameters are indexed by
+    element (`posq[atom1]`, `exclusionTiles[pos]`), which is not the `*(const float4*)(p+i)` form, and must bind to
+    spec inputs of shape [96,4], [96,2] and [5,2]. The element types themselves do not match the spec's real
+    tensors: `ret0` is `unsigned long long*` (bound to a real output), `exclusions` is `unsigned int*` and
+    `exclusionTiles` is `int2*` (integers), beyond the fixed-point rounding itself.
+17. Spec gaps: the bit-flag exclusions cannot be expressed, the energy output is a per-thread partition rather than a
     total, and the fixed-point forces are truncated integers (see above).
+
+## Review follow-up
+
+- Must-fix (state the input-content precondition): checked against the pinned `CudaNonbondedUtilities.cpp` lines
+  709-715 and accepted. Added as its own spec gap (above), its own blocker (14), and in the spec.py docstring. No code
+  change: kernel.cu and the traced spec are unchanged.
+- Missed blockers accepted and added: the modular `srcLane` wrap of `__shfl_sync` (blocker 15; CUDA defines srcLane
+  outside [0, width-1] as taken modulo width) and the element-type/layout mapping of struct-typed and integer buffers
+  (blocker 16).
+- Re-run after the fix: **refused** in 0.2 s at stage **front-end**, `candidate rejected by the front-end: no string
+  literals` (unchanged).

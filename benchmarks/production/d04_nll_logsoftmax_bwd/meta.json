@@ -1,0 +1,7 @@
+{
+ "kernel": "nll_loss_backward",
+ "source": "https://github.com/pytorch/pytorch/blob/7ae3cf1096b3714a72aba1faaaadda1f24dd4c90/aten/src/ATen/native/cuda/Loss.cu#L413-L478",
+ "instantiation": "launch 1: grad_input.zero_() = vectorized_elementwise_kernel<vec_size=4, FillFunctor<float>(0), std::array<char*,1>> (CUDA build, tws=8, num_threads=128); launch 2: nll_loss_backward_reduce_cuda_kernel_2d<scalar_t=float, index_t=int64_t> (bwd_index_t=uint64_t), weight defined, reduction=Mean (size_average=true), ignore_index=-100",
+ "shapes": "input [33, 5] (nframe=33, ndim=n_classes=5), target int64 [33], weight [5], grad_output [] (as [1]), total_weight [] (as [1]); ret = grad_input [33, 5]; launches: fill grid 1 x block 128 (N=165), nll grid 1 x block 32 (nll_loss_threads(33) = 32); no dynamic smem",
+ "license": "BSD-3-Clause"
+}

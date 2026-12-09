@@ -39,14 +39,33 @@ constant differs.
 
 ## Shapes
 
-weight [10, 40] (num_embeddings 10, embedding_dim 40); input int32 [7] = [3, 7, 0, 3, 9, 1, 5];
-offsets int32 [3] = [0, 2, 5] (bags of sizes 2, 3, 2; index 3 used by two bags); output
-(spec `ret`) [3, 40]; offset2bag int32 [7] and bag_size int32 [3] (kernel outputs, not
-specified). featureSize = 40 gives chunksPerBag = 2 with a partial second chunk, so the
-`featureDim < featureSize` guard is exercised; 3 bags cover the first-bag (begin forced to 0),
-middle, and last-bag (end = numIndices) cases. numChunks = 6 < 1024 * 8, so the grid-stride
-loop runs at most once per thread; upstream always launches grid 1024 regardless of size.
-Launch: grid 1024, block dim3(32, 8), written as `block 256` (1-D launch grammar).
+weight [10, 40] (num_embeddings 10, embedding_dim 40); input int32 [10] =
+[3, 7, 0, 3, 9, 1, 5, 2, 8, 4]; offsets int32 [5] = [0, 2, 5, 7, 8] (bags of sizes 2, 3, 2, 1, 2;
+index 3 used by two bags; one single-index bag); output (spec `ret`) [5, 40]; offset2bag int32
+[10] and bag_size int32 [5] (kernel outputs, not specified). featureSize = 40 gives
+chunksPerBag = ceil(40 / 32) = 2 with a partial second chunk, so the `featureDim < featureSize`
+guard is exercised; the first bag (begin forced to 0), middle bags, and the last bag
+(end = numIndices) are all covered. numChunks = 5 * 2 = 10 > blockDim.y = 8, so under the
+upstream dim3(32, 8) launch block 0 handles chunks 0-7 (all 8 threadIdx.y rows) and block 1
+handles chunks 8-9: the `blockIdx.x * blockDim.y + threadIdx.y` mapping really spans two
+blocks. numChunks < chunkStride = 1024 * 8, so the grid-stride loop runs at most once per thread
+(upstream always launches grid 1024 regardless of size).
+
+Launch: upstream is grid 1024, block dim3(32, 8). The lemma launch grammar states only a 1-D
+block, so kernel.cu says `grid 1024 block 256`. Under the current grammar that means
+blockDim = (256, 1, 1), which is a DIFFERENT launch from upstream (it would give chunksPerBag = 1
+and chunkStride = 1024): the line is a placeholder until the grammar can state a 2-D block, not
+an equivalent rewriting of the launch (blocker 9).
+
+### Review fixes (post-review)
+- Shapes enlarged from 3 bags / 7 indices (numChunks = 6 < 8: only block 0, threadIdx.y 0-5,
+  did any work) to 5 bags / 10 indices (numChunks = 10). Checked against the pinned launcher
+  (EmbeddingBag.cu L402-404: `dim3 block = dim3(32, 8); int grid = 1024;`). Updated the shape
+  lines, `numIndices`/`numBags` const locals, spec.py, meta.json. The spec was re-checked
+  against a NumPy embedding_bag(sum) at the new shapes: max abs error 4.8e-7.
+- The kernel.cu header and this file now state plainly that `block 256` is a non-equivalent
+  placeholder for dim3(32, 8). (The header comment avoids an apostrophe: the front-end rejects
+  `'` even in comments as a character literal.)
 
 ## Flattening changes (each checkable against upstream lines 111-178)
 
@@ -65,7 +84,7 @@ Launch: grid 1024, block dim3(32, 8), written as `block 256` (1-D launch grammar
    `weight`, `offset2bag`, `bag_size` keep their names (`offset2bag`, `bag_size` are private
    memory: the spec cannot name integer outputs).
 6. [rule 3] Scalar parameters moved to const locals with the same names and the values the
-   chosen shapes give: `numIndices = 7`, `numBags = 3`, `featureSize = 40`, `weight_stride0 = 40`,
+   chosen shapes give: `numIndices = 10`, `numBags = 5`, `featureSize = 40`, `weight_stride0 = 40`,
    `weight_stride1 = 1`, `mode = 0` (SUM), `per_sample_weights_stride = 0`, `padding_idx = -1`
    (type index_t = int), `numRows = 10`. `per_sample_weights` (a pointer parameter, nullptr when
    undefined, as the launcher passes) is likewise a const local `const float* per_sample_weights
@@ -76,7 +95,8 @@ Launch: grid 1024, block dim3(32, 8), written as `block 256` (1-D launch grammar
    `has_invalid_index` is kept (it is reachable code; its result is now unused).
 8. [rule 4] Added `// lemma: shape` lines for every buffer and
    `// lemma: launch EmbeddingBag_updateOutputKernel_sum_mean grid 1024 block 256`
-   (upstream block dim3(32, 8); the grammar states only a 1-D block).
+   (upstream block dim3(32, 8); the grammar states only a 1-D block, so this line, read as
+   blockDim (256, 1, 1), is a non-equivalent placeholder, see Shapes).
 
 Nothing else changed: loop structure, the grid-stride chunk loop, the `featureDim < featureSize`
 guard, index arithmetic, the `pad` select, the MEAN branch, the `offset2bag`/`bag_size` stores
@@ -107,7 +127,7 @@ weights/indices/offsets: max abs error <= 1e-6 (fp32 rounding).
 ## Baseline verdict
 
 `python benchmarks/production/run.py torch-embeddingbag -v --timeout 300`:
-**refused, 0.2 s, stage front-end**. First failure:
+**refused, 0.2 s, stage front-end** (re-run after the review fixes: unchanged). First failure:
 `candidate rejected by the front-end: the only preprocessor directive is an object-like #define NAME value`
 (the `#include <cstdint>`).
 
@@ -158,5 +178,12 @@ the refusal it produced.
     in the body is refused` for carried loops; plus the uniform `if (mode == MEAN)` branch with
     `if (bag_size_ != 0)` and a float division by `static_cast<float>(bag_size_)` (dead for SUM;
     reader must take `mode == 1` as a uniform false condition).
-16. `static_cast<float>(...)` / `static_cast<accscalar_t>(...)` casts float->float and
+16. Mixed-width signed integer arithmetic: `input_idx * weight_stride0` (int * int64) and
+    `mode == static_cast<int64_t>(EmbeddingBagMode::MEAN)` (int vs int64 compare) need implicit
+    int -> int64 promotion; constant propagation through the `const int64_t` scalar locals
+    (numIndices etc.) is needed to fold them (part of blocker 3). (Found by review.)
+17. Unsigned/signed mixing: `blockIdx.x * blockDim.y + threadIdx.y` and
+    `(chunk % chunksPerBag) * blockDim.x + threadIdx.x` promote unsigned builtins to int64.
+    (Found by review.)
+18. `static_cast<float>(...)` / `static_cast<accscalar_t>(...)` casts float->float and
     `static_cast<float>(0)` int->float literal (not yet reached in probing; likely fine or minor).

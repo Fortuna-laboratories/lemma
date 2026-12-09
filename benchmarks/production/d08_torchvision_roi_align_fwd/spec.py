@@ -21,9 +21,10 @@ floor(yc) (weight 1 - frac) and floor(yc) + 1 (weight frac), and yc = H - 1 give
 weight 1, as the reference's y_low = y_high = H - 1 case does.
 
 Spec gaps (see NOTES.md):
-- No real -> index conversion: the batch row b = int(rois[n, 0]) is selected densely by the
-  indicator [b <= rois[n, 0] < b + 1] (= truncation for rois[n, 0] >= 0, which every valid
-  roi has), and the gather at floor(y), floor(x) is written as the dense tent-weighted sum
+- No real -> index conversion: the batch row b = int(rois[n, 0]) (truncation toward zero) is
+  selected densely by the indicator [b <= v < b + 1] + [b == 0] * [-1 < v < 0], v = rois[n, 0]
+  (row 0 covers (-1, 1), as truncation does). It matches the kernel for every v in (-1, B);
+  v <= -1 or v >= B is an out-of-bounds read in the kernel, which no spec can match. The gather at floor(y), floor(x) is written as the dense tent-weighted sum
   over all H x W pixels above.
 - No index -> real conversion: ph, pw, iy, ix, h, w as reals are sum[k: i] 1.
 - Comparisons y < -1, y > H are written with step(); clamps and max(size, 1) with Max/relu.
@@ -110,11 +111,19 @@ def roi_align(input, rois):
     wy = build((K, PH, SR, H), axis_weight(0, H), [r])
     wx = build((K, PW, SR, W), axis_weight(1, W), [r])
 
-    # bsel[n, b] = [b <= rois[n, 0] < b + 1]: int(rois[n, 0]) == b for rois[n, 0] >= 0.
+    # bsel[n, b] = [int(rois[n, 0]) == b], int() truncating toward zero (C float -> int):
+    #   [b <= v < b + 1] + [b == 0] * [-1 < v < 0]
+    # so row 0 covers the open interval (-1, 1) and rows b >= 1 cover [b, b + 1).
+    # [b == 0] is relu(1 - b) for the integer b >= 0.
     def batch_sel(n, b):
         v = roi(n, 0)
         rb = _real_of(b)
-        return core.Mul(_not(core.Fn("step", _sub(rb, v))), core.Fn("step", _sub(core.Add(rb, _c(1.0)), v)))
+        main = core.Mul(_not(core.Fn("step", _sub(rb, v))),                    # not (v < b)
+                        core.Fn("step", _sub(core.Add(rb, _c(1.0)), v)))       # v < b + 1
+        neg = core.Mul(core.Fn("step", core.Add(v, _c(1.0))),                   # v > -1
+                       core.Fn("step", core.Neg(v)))                            # v < 0
+        is_zero = core.Fn("relu", _sub(_c(1.0), rb))                            # [b == 0]
+        return core.Add(main, core.Mul(is_zero, neg))
 
     bsel = build((K, B), batch_sel, [r])
 

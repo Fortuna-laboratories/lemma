@@ -48,8 +48,10 @@ as a float2) to `x` for the backward pass. `delta' = softplus(delta + delta_bias
 ## Shapes
 
 batch 2, dim 2, seqlen 128, dstate 2, n_groups 1 (dim_ngroups_ratio 2), n_chunks 1.
-u, delta, z `[2, 2, 128]`; A `[2, 2]`; B, C `[2, 1, 2, 128]`; D, delta_bias `[2]`; out, out_z `[2, 2, 128]`;
-x `[2, 2, 1, 4]` (float2 pairs).
+u, delta, z `[2, 2, 128]`; A `[2, 2]`; B, C `[2, 1, 2, 128]`; D, delta_bias `[2]`; outputs in upstream
+order (`result = {out, x, out_z}` in selective_scan.cpp): ret0 = out `[2, 2, 128]`, ret1 = x `[2, 2, 1, 2, 2]`
+(upstream's `[2, 2, n_chunks 1, 2 * dstate 4]` floats, same memory, written as `[b, d, chunk, n, (.x, .y)]`),
+ret2 = out_z `[2, 2, 128]`.
 
 - seqlen 128 is the smallest length that fills the warp (32 lanes x 4 items) and takes the even-length,
   direct-IO path; any seqlen <= 124 leaves lanes empty and switches to the `!kIsEvenLen` warp-transpose
@@ -59,6 +61,10 @@ x `[2, 2, 1, 4]` (float2 pairs).
 - n_chunks = 1: a second chunk needs seqlen > 2048 (the host's chunk size is 2048, and the kernel's
   `kChunkSize = kNThreads * kNItems` only reaches 2048 for `<128, 16>`, seqlen > 1024). So the chunk loop runs
   once and the `chunk > 0` running-prefix read from shared memory is never taken at these shapes.
+- One warp: with kNThreads = 32 the `BlockScan<float2, 32, WARP_SCANS>` has a single warp, so CUB's
+  cross-warp combine (warp aggregates through shared memory, the prefix callback called by warp 0 with the
+  block aggregate) is not exercised. Multi-warp scans need seqlen > 128 (`<64, 4>` / `<64, 8>` / `<64, 16>`
+  for 129..1024, `<128, 16>` above). This is inside CUB, not kernel text, but these shapes do not cover it.
 
 Upstream launch: `grid dim3(params.batch, params.dim / kNRows) = dim3(2, 2)`, block 32, dynamic shared memory
 `kSmemSize = Ktraits::kSmemSize + kNRows * MAX_DSTATE * sizeof(float2)`. `Ktraits::kSmemSize` depends on CUB
@@ -98,14 +104,17 @@ line is 1-D and has no shared-memory field: written `grid 4 block 32`, the dynam
    Ternaries on constants (`!kIsVariableB ? ... : ...`, `!kIsComplex ? 1 : 2`, `smem_load_weight_C`) are
    ordinary expressions and stay verbatim.
 4. Kernel parameter `SSMParamsBase params` replaced by the buffers `const float* u_ptr, delta_ptr, A_ptr,
-   B_ptr, C_ptr, D_ptr, z_ptr, delta_bias_ptr, float* ret0, float* ret1, float* x_ptr`, and a local
+   B_ptr, C_ptr, D_ptr, z_ptr, delta_bias_ptr, float* ret0, float* ret1, float* ret2`, and a local
    `SSMParamsBase params = {};` filled at the top of the body with what `set_ssm_params_fwd` sets for these
    shapes (the `= {}` stands for its `memset(&params, 0, sizeof(params))`; `B_d_stride`, `C_d_stride` stay 0
    as upstream for variable B/C). Pointer fields are set from the parameters (`const_cast<float *>` for the
    inputs, since the fields are `void *`). So every `params.X` use in the body stays verbatim (rule 3, as in
    flashinfer-decode). The buffer parameters are named after the struct fields (`u_ptr`, ...) because the
-   body keeps locals named `u`, `delta`, `A`, `B`, `C`, `x`; the outputs are `ret0` (`out_ptr`, out) and
-   `ret1` (`out_z_ptr`, out_z); `x_ptr` is private memory.
+   body keeps locals named `u`, `delta`, `A`, `B`, `C`, `x`; the outputs, in upstream's result order, are
+   `ret0` (`out_ptr`, out), `ret1` (`x_ptr`, x) and `ret2` (`out_z_ptr`, out_z).
+   Note: this setup block (a mutable local struct written field by field, `const_cast<float *>` from const
+   buffer parameters into `void *__restrict__` fields) goes beyond rule 3's const scalar locals; it is the
+   closest form that keeps every `params.X` use verbatim, and is listed as blocker 5a.
 5. Helpers inlined from the same commit as non-template functions/structs, bodies verbatim:
    - `load_input`, `load_weight`, `store_output`: `template<typename Ktraits>` dropped; `if constexpr
      (Ktraits::kIsEvenLen)` / `(!Ktraits::kIsComplex)` resolved to their true branches (the `else`
@@ -150,7 +159,12 @@ calls are as upstream. The only text differences in the kernel body are items 2-
 
 `spec.py` follows `selective_scan_ref` (the library's reference): softplus(delta + delta_bias), deltaA =
 exp(delta' A), deltaB_u = delta' B u, the recurrence `x = deltaA * x + deltaB_u` from 0, y = sum_n x C,
-out = y + u D, out_z = out * silu(z). It returns (out, out_z) as ret0, ret1.
+out = y + u D, out_z = out * silu(z). It returns (out, x, out_z) as ret0, ret1, ret2, the op's results in
+upstream order. x (n_chunks = 1) is the final running prefix of the chunk, as float2 pairs:
+`x[b, d, 0, n, 0] = prod_{l<L} exp(delta'[b,d,l] A[d,n])` (written as a `core.Scan` with base 1 and step
+`deltaA * prev`) and `x[b, d, 0, n, 1] = h[L][b, d, n]` (the state the library returns as `last_state =
+x[:, :, -1, 1::2]`), selected on the last index with `core.Select`. (Review fix: the first port left x as
+private memory, so any write to it would have been accepted; x is a result of the op and saved for backward.)
 
 Spec gaps:
 
@@ -162,11 +176,9 @@ Spec gaps:
 - softplus with torch's threshold is written with `step`: `s * x + (1 - s) * log(1 + exp(x))`,
   `s = step(x - 20)` (1 exactly when x > 20, as the kernel's `x <= 20.f ? log1pf(expf(x)) : x`). Lemma has no
   `log1p` (`log(1 + .)` is the same real) and no comparison-select on floats beyond step/max/min/relu.
-- The op's third result `x` (`[B, D, n_chunks, 2 * dstate]`, float2 pairs `(prod_l exp(delta' A), h[L])`)
-  is not a spec output: it has no single tensor in the reference (its `.y` halves are `last_state`, its `.x`
-  halves are never computed by the reference), and a buffer holding interleaved pairs cannot be named after
-  one spec tensor. It is private memory in kernel.cu. A future spec could add `last_state` (h[L]) and the
-  product as two outputs if Lemma learns to read a float2 store as two tensors.
+- x's `.x` half (the product of exp(delta' A)) is not computed by `selective_scan_ref`; it is specified
+  from the kernel's documented meaning of x (the running prefix of `SSMScanOp`, `(prod a, h)`), which the
+  backward kernel consumes. Not a Lemma gap.
 - The kernel computes `exp2f(delta * (A * (float)M_LOG2E))`; the spec says `exp(delta * A)`. These are equal
   only if the float constant 1.44269502f is read as log2(e): over the reals they differ (by a relative
   ~2e-8 in the exponent). Lemma would need `exp2` and a law `exp2(x * log2e) = exp(x)` with M_LOG2E
@@ -174,6 +186,9 @@ Spec gaps:
 - Inputs are traced at `lm.rand` (A positive), where the recurrence overflows float32 at L = 128 (a
   harmless RuntimeWarning while tracing); real Mamba has A = -exp(A_log) < 0. The spec is symbolic, so this
   does not affect the proof.
+
+After the x fix, the spec was checked again (scratch `chk.py`) against a NumPy float64 loop computing
+out, (prod, h[L]) and out_z: max abs error 1.8e-6 / 8.7e-7 / 5.8e-7 (float32).
 
 Numerical check (scratch, `/tmp/claude-0/s/887521186631/scratchpad/numcheck.py`): the traced spec, run with
 Lemma's interpreter (`core.run`) on random inputs (A < 0, one delta above the threshold), against a NumPy
@@ -185,7 +200,7 @@ candidate itself could not be evaluated.
 ## Verdict (baseline, Lemma main 2fbbc46)
 
 `python benchmarks/production/run.py mamba-selective-scan-fwd -v --timeout 300`:
-**refused, front-end, 0.2 s**. First failure:
+**refused, front-end, 0.2 s** (re-run after the x fix: refused, front-end, 0.1 s, same message). First failure:
 
     candidate rejected by the front-end: no character literals
 
@@ -216,6 +231,10 @@ non-function declaration.
    are read everywhere (`params.seqlen`, `params.u_batch_stride`, `reinterpret_cast<input_t *>(params.u_ptr)`).
    The reader would need to fold struct fields that hold constants and pointers. 64-bit unsigned index
    arithmetic (`index_t = uint64_t`). [lifter]
+5a. The added parameter setup (not upstream text): a mutable local `SSMParamsBase params = {}` written
+   field by field, with `const_cast<float *>` from the const buffer parameters into `void *__restrict__`
+   fields, read back through `reinterpret_cast<input_t *>(params.u_ptr)`. The reader needs const_cast and
+   pointers stored in and loaded from struct fields. [lifter]
 6. Pointer locals derived by `reinterpret_cast` from `void *` and advanced in the chunk loop (`u +=
    kChunkSize; delta += kChunkSize; Bvar += ...; Cvar += ...`), pointer arithmetic passed to helpers
    (`u + r * params.u_d_stride`). [lifter]
@@ -241,7 +260,8 @@ non-function declaration.
    linear-recurrence/affine-composition law) and that the CUB scan is a fold in order of that monoid.
    [prover / claim]
 10. `float2` values: `make_float2`, `.x` / `.y` fields, float2 arrays (`scan_t thread_data[4]`), float2 stores
-    to global memory (`x[...] = prefix_op.running_prefix`, interleaved pairs) and to shared memory. Only float4
+    to global memory (`x[...] = prefix_op.running_prefix`: one float2 store that the reader must split into
+    two scalar stores along the last axis of ret1 `[2, 2, 1, 2, 2]`) and to shared memory. Only float4
     loads from const pointers are read today. [lifter]
 11. Struct values with member functions: `SSMScanPrefixCallbackOp<float> prefix_op(running_prefix)` (a
     constructor, a mutable field read after the scan), `SSMScanOp<float>()` functor object, references

@@ -95,13 +95,21 @@ was changed.
 Written from the definition (QLoRA NF4; `quantize_4bit` + `get_4bit_type("nf4")`): per block of 128,
 `absmax = max |A|`; `x = A / absmax`; the code is the index of the nearest NF4 level, i.e. the number of
 midpoints `(nf4[k] + nf4[k+1]) / 2` that x exceeds (written as a sum of 15 `step(x - m_k)`); two codes per
-byte, even element in the high nibble: `ret0[j] = 16 * code[2j] + code[2j+1]`. The midpoints computed in
-Python float64 from the NF4 table are bit-identical to the kernel's literal thresholds (checked), so both
-sides use the same float32 constants.
+byte, even element in the high nibble: `ret0[j] = 16 * code[2j] + code[2j+1]`.
 
-Numerical check: the traced spec, evaluated by Lemma's interpreter on 20 random inputs (normal, scales
+Threshold constants. The kernel's thresholds are `f`-suffixed literals, i.e. float32 constants. The
+midpoints computed in Python float64 from the NF4 table equal the *decimal text* of those literals
+(checked for all 15), but as float64 numbers they are not the float32 values (e.g. -0.8480964004993439
+vs fp32 -0.8480963706970215). spec.py therefore rounds each midpoint to float32 explicitly
+(`_fp32(m) = struct.unpack('f', struct.pack('f', m))[0]`), which is also the faithful definition:
+`get_4bit_type("nf4")` builds a float32 tensor. (Post-review change, see below.)
+
+Numerical check (pre-review): the traced spec, evaluated by Lemma's interpreter on 20 random inputs (normal, scales
 1..20), agrees exactly (0 mismatches over 20 x 128 bytes and 20 x 2 absmax values) with a NumPy
 transcription of the kernel's own path (fp32 `1/absmax`, product, `dQuantizeNF4` tree, `hi << 4 | lo`).
+This check could not have caught a threshold-constant mismatch: random inputs essentially never land in
+the ~1e-8-wide gap between a float64 midpoint and its float32 rounding (and the interpreter rounds
+constants to float32 anyway, see below).
 
 ### Spec gaps
 - No integer / uint8 output type and no bit operations: the packed byte is specified as the real
@@ -117,10 +125,33 @@ transcription of the kernel's own path (fp32 `1/absmax`, product, `dQuantizeNF4`
 - absmax = 0 (all-zero block): upstream computes `1/0 = inf` and `0 * inf = NaN`, and the tree then
   returns code 0 for NaN; the spec divides by zero. Lemma's real semantics leaves this out.
 
+## Review response
+
+1. "spec thresholds are float64 midpoints, not the fp32 values the kernel compares against" - applied
+   (spec.py now uses `_fp32(midpoint)`), with one correction to the reviewer's mechanism, checked in the
+   code: the previous spec was not unprovable. Lemma maps *every* constant to the real it stores in
+   float32 (`core.real_literal`): spec `Const`s are rounded in `core.normalize_def`
+   (`Const(real_literal(x.value))`) and in `lower_claim.constant`; kernel literals are read by
+   `kernels.py` as `Const(core.real_literal(float32(v)))`, whether they come in as the source text or
+   as clang's 9-digit printing (`libclang_tree._nine_digits`). For all 15 thresholds
+   `real_literal(float64 midpoint) == real_literal(9-digit text of the fp32 literal) == fp32 literal`
+   (checked), so both sides were already the same 15 reals. The traced spec is byte-identical before and
+   after the fix (same spec hash `87363cf25ad7`). The fix makes the float32 intent explicit and does not
+   rely on that normalisation.
+2. "NOTES claims the float64 midpoints are bit-identical to the kernel's literals" - corrected above:
+   they equal the literals' decimal text, not their float32 values; the 20-input check could not detect
+   such a gap (noted above).
+3. Missed blocker (CUB Reduce num_valid) - accepted, added to blocker 5.
+4. Missed blocker (spec constants vs fp32 literals for threshold kernels) - recorded as a spec-gap note
+   (blocker 11), with the caveat that today's `real_literal` normalisation already rounds every spec
+   constant to float32, so the hazard only appears for a spec constant that is *meant* as a real not
+   representable in float32, or if that normalisation ever changes.
+
 ## Verdict (baseline)
 
 `python benchmarks/production/run.py q03_bnb_blockwise_nf4_fp4 -v --timeout 300`:
-**refused, 0.2 s, stage front-end**.
+**refused, 0.2 s, stage front-end**. Re-run after the review fix: **refused, 0.1 s, stage front-end**,
+same first failure (spec hash unchanged, 87363cf25ad7).
 First failure: `candidate rejected by the front-end: the only preprocessor directive is an object-like
 `#define NAME value`` (the `#include <cstdint>` / `#include <float.h>` lines and upstream's
 `#pragma unroll 2`).
@@ -147,6 +178,9 @@ namespace / class templates).
    - `cub::BlockReduce<float, 64>::Reduce(local_abs_max, cuda::maximum<>{}, valid_items)`: block max
      over the first `valid_items` *threads*' partials (result valid in thread 0 only) - a warp-shuffle /
      shared-memory block reduction.
+     Upstream passes `num_valid = valid_items = 128` (counted in items) to a 64-thread BlockReduce;
+     CUB treats `num_valid >= BLOCK_THREADS` as a full-tile reduction, and the lifter's CUB model must
+     do the same (a partial-tile model reading 128 as "threads 0..127" would be out of range).
    - `cub::BlockStore<unsigned char, 64, 1, BLOCK_STORE_WARP_TRANSPOSE>::Store(&ret0[i / 2], qvals, (valid_items + 1) / 2)`:
      guarded store of uint8 through shared memory.
    - `typename X::TempStorage` `__shared__` objects, `typedef`s of class templates, `static constexpr auto`
@@ -166,6 +200,10 @@ namespace / class templates).
    tolerate them).
 10. Rounding: fp32 reciprocal-then-multiply before a discontinuous threshold - real-arithmetic proof is sound
     for the real-number claim but says nothing about boundary cases under fp32 (noted, not a proof blocker).
+11. Threshold constants (spec/claim layer): the kernel's thresholds are fp32 literals read as clang's 9-digit
+    decimal; a discontinuous (piecewise-constant) spec must use exactly the same reals. Lemma currently
+    rounds both sides' constants to float32 (`core.real_literal`), so they agree here; a spec threshold
+    that is not a float32 value would otherwise be a real-arithmetic mismatch, not a rounding artifact.
 
 Not present in this instantiation (README first-pass list): random numbers (only the
 `STOCHASTIC = 1` General8bit/blocksize-4096 instantiation reads `rand`), rounding/saturation to an

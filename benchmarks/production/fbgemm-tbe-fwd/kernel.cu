@@ -1,7 +1,7 @@
 // FBGEMM fbgemm_gpu/codegen/training/forward/embedding_forward_split_kernel_template.cu
 // @ 8fb890967b91dbdf07ae75d9ddd26cce01fbb1d9, lines 560-868 (the kernel template) with the
-// Jinja macros it expands (embedding_pool_or_store, load_and_accumulate, lines 64-141 and
-// 287-548), rendered for the generated file
+// Jinja macros it expands (embedding_pool_or_store, load_and_accumulate, lines 282-549 and
+// 65-139 respectively), rendered for the generated file
 //   gen_embedding_forward_split_unweighted_codegen_cuda.cu
 // (dense = False, weighted = False, nobag = False, vbe = False, ssd = False, is_gwd = False,
 //  is_index_select = False, is_rocm = False), and instantiated as
@@ -33,7 +33,7 @@
 // T = 2 tables, B = 2: table 0 has 4 rows of D = 8, table 1 has 4 rows of D = 4.
 // lemma: shape dev_weights 48
 // lemma: shape uvm_weights 0
-// lemma: shape lxu_cache_weights 0 4
+// lemma: shape lxu_cache_weights 0 0
 // lemma: shape weights_placements 2
 // lemma: shape weights_offsets 2
 // lemma: shape D_offsets 3

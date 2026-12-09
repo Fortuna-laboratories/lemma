@@ -241,7 +241,7 @@ class ScaledEpilogueFusionCallbacks_f16 {
 
 // cutlass::epilogue::threadblock::EpilogueWithVisitorCallbacks<
 //   DefaultEpilogueTensorOp<GemmShape<16, 64, 128>, MmaTensorOp<GemmShape<16, 64, 64>, ...>, 2,
-//     LinearCombination<half_t, 4, int32_t, float>, 4>::Epilogue,
+//     LinearCombination<float, 4, int32_t, float>, 4>::Epilogue,
 //   ScaledEpilogueFusionCallbacks_f16, 1>. Opaque.
 class EpilogueWithVisitorCallbacks_s8_16x64x128 {
  public:
@@ -253,7 +253,7 @@ class EpilogueWithVisitorCallbacks_s8_16x64x128 {
   using Params = typename FusionCallbacks::Params;
   class OutputTileIterator {
    public:
-    using Element = half_t;
+    using Element = float;
     using Layout = layout::RowMajor;
     class Params {
      public:
@@ -882,7 +882,7 @@ public:
 
   using ElementA = int8_t;
   using ElementB = int8_t;
-  using ElementC = cutlass::half_t;
+  using ElementC = float;
 
   /// The per-thread tile of raw accumulators
   using AccumulatorTile = typename Mma::FragmentC;
@@ -1484,7 +1484,7 @@ void Kernel2(const int8_t* a, const int8_t* b, const float* a_scales, const floa
   params.batch_stride_A = 0;
   params.batch_stride_B = 0;
   params.mode = cutlass::gemm::GemmUniversalMode::kGemmSplitKParallel;
-  // ThreadblockSwizzleStreamK(kGemmSplitKParallel, {16, 128, 256}, {16, 64, 128}, 1, 3, 108, 108, 1, 1, 2, 2):
+  // ThreadblockSwizzleStreamK(kGemmSplitKParallel, {16, 128, 256}, {16, 64, 128}, 1, 3, 108, 108, 1, 1, 4, 2):
   // tiled shape 1 x 2 x 1, iters_per_tile 2, no stream-K (mode != kGemm), dp_blocks 2, no cohort raster.
   // FastDivmod(d) for d != 1 stores multiplier ceil(2^(31 + log2 d) / d) and shift log2 d - 1.
   params.block_mapping.problem_size = cutlass::gemm::GemmCoord(16, 128, 256);

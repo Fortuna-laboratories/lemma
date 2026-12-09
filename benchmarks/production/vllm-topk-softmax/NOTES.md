@@ -36,8 +36,8 @@ only guards `FullWarpTopk`/`selectTopkFullWarp` and the `if constexpr (FULL_WARP
 
 ## Shapes
 
-input (gating_output) [65, 8]; ret (topk_weights) [65, 2]; topk_indices [65, 2] int; token_expert_indices
-[65, 2] int. 65 tokens is the smallest count that gives more than one block (ROWS_PER_CTA = 64): upstream grid =
+input (gating_output) [65, 8]; ret0 (topk_weights) [65, 2] float; ret1 (topk_ids) [65, 2] int32; ret2
+(token_expert_indices) [65, 2] int32. 65 tokens is the smallest count that gives more than one block (ROWS_PER_CTA = 64): upstream grid =
 `num_blocks = ((65 + 15) / 16 + 3) / 4 = 2`, block `dim3(32, 4)`, no dynamic shared memory. In block 1 only warp 0
 lanes 0-1 own a row (row 64); all other threads take the `thread_row >= num_rows` early exit. Every warp of block 0
 is full (16 rows, 2 lanes per row), so both lane roles (thread_group_idx 0 = writer, 1 = helper) and the
@@ -70,9 +70,10 @@ The launch grammar states only a 1-D block, so the launch line says `block 128` 
    `using VecType = AlignedArray<float, ELTS_PER_LDG>;` -> `using VecType = AlignedArray_float_4;`.
 3. Macro `VLLM_SHFL_XOR_SYNC_WIDTH(var, mask, THREADS_PER_ROW)` expanded verbatim (CUDA branch of
    cuda_compat.h) to `__shfl_xor_sync(uint32_t(-1), var, mask, THREADS_PER_ROW)` at its five uses.
-4. Parameters alpha-renamed to spec / buffer names: `output` -> `ret` (the spec output, topk_weights),
-   `indices` -> `topk_indices`, `source_rows` -> `token_expert_indices` (vLLM's names for them; private buffers
-   for Lemma, as the spec cannot state integer outputs), `input` kept (the spec argument is named `input`).
+4. Parameters alpha-renamed to the spec's names: `output` -> `ret0` (topk_weights), `indices` -> `ret1`
+   (topk_ids), `source_rows` -> `ret2` (token_expert_indices), `input` kept (the spec argument is named `input`).
+   The spec returns the tuple (topk_weights, topk_ids, token_expert_indices), so the three buffers the kernel
+   writes are the spec outputs ret0 / ret1 / ret2. Types unchanged (`float*`, `int*`, `int*`).
 5. Runtime parameters removed from the list and declared as const locals of the same name and type at the top of
    the body: `const bool* finished = nullptr;`, `const int num_rows = 65;`, `const int k = 2;`,
    `const int start_expert = 0;`, `const int end_expert = 8;`, `const bool renormalize = true;`,
@@ -93,20 +94,36 @@ the `-10000.f` clearing, the in-place renormalization `ret[idx] = ret[idx] * sca
 ## Spec
 
 `spec.py` follows `torch_topk` from vLLM's test: `scores = softmax(gating_output)`, `topk(scores, 2)`, divided by
-their sum. Lemma has no top-k / sort / argmax and no max reduction on the surface, so the two values `torch.topk`
-returns are written with the core calculus (`lemma.tensor.build` with `core.Max`, `core.Select`):
-`first = max_e p[e]`; `second = max over pairs e > f of min(p[e], p[f])` (the second-largest element counted with
-multiplicity, which is torch.topk's second value, ties included), `min(a, b) = -max(-a, -b)`.
-Checked on the CPU (scratch script): the spec equals numpy `sort` top-2 renormalized to 1.2e-7, ties included.
+their sum, and returns all three outputs the op writes: `(topk_weights, topk_ids, token_expert_indices)` ->
+`ret0`, `ret1`, `ret2`. Lemma has no top-k / sort / argmax primitive and no max reduction on the surface, so they
+are written with the core calculus (`lemma.tensor.build` with `core.Max`, `core.Sum`, `core.Select`, `step`):
+- values: `first = max_e p[e]`; `second = max over pairs e > f of min(p[e], p[f])` (the second-largest element
+  counted with multiplicity, which is torch.topk's second value, ties included), `min(a, b) = -max(-a, -b)`;
+- positions (ret1, as reals): the rank of each expert under (value descending, index ascending),
+  `rank[e] = sum_f step(p[f] - p[e]) + sum_{f<e} (1 - step(p[f] - p[e]) - step(p[e] - p[f]))`, then
+  `id_0 = sum_e e * (1 - step(rank[e]))`, `id_1 = sum_e e * (step(rank[e]) - step(rank[e] - 1))`; rank is
+  integer-valued (a sum of 0/1 steps), so the indicators are exact. Ties go to the lower expert index: torch.topk
+  leaves the order of ties unspecified, and this is the convention the kernel implements (strict `>` over
+  ascending columns in a thread, `other_expert < expert` across lanes, and the cleared winner set to -10000 <
+  every softmax value), the same as a stable sort. In this instantiation the kernel's `-1` (is_pad_row) and
+  `ncols` (expert outside [start_expert, end_expert)) branches are dead (is_padding = nullptr, start_expert = 0,
+  end_expert = 8), so ids are exactly these positions;
+- token_expert_indices (ret2, as reals): `k * 65 + n`, written as `sum[j: n + k * 65] 1`.
+Checked on the CPU (scratch script, `upstream/vllm-topk-softmax/check/chk.py`) on random logits and on integer
+logits in {0,1,2} (many ties): weights equal numpy stable-argsort top-2 renormalized to 1.1e-7; ids and
+token_expert_indices equal exactly.
 A numpy emulation of the flattened kernel (warp-synchronous, 2 blocks x dim3(32,4); scratch only) agrees with the
 spec to 6e-8 and its indices / token_expert_indices with stable argsort / `k_idx * 65 + row`, ties included.
 The reader does not get past the front end, so no interpreter check of a lifted candidate was possible.
 
 ### Spec gaps
-1. No top-k selection, sort or argmax: the k-th largest value is only expressible by the pairwise-min trick for
-   k = 2 (k-subsets in general), and the *positions* (topk_ids) not at all.
-2. No integer outputs: `topk_indices` (argmax positions, data-dependent) and `token_expert_indices`
-   (`k_idx * num_rows + row`, data-independent) are not specified; the kernel's stores to them are unchecked.
+1. No general top-k / sort / argmax primitive. For k = 2 the values are stated with Max and a pairwise min, and
+   the positions with a rank built from `step` (both from the definitions); this does not scale to large k
+   (k-subsets for values) without such a primitive.
+2. No typed integer output buffer: topk_ids and token_expert_indices are int32 in the kernel and are stated as
+   real-valued spec outputs (ret1, ret2) whose values are the integers. The index values themselves are
+   expressible; what is missing is an int-typed output (and, for the claim, reading an `int*` store as the real
+   it denotes).
 3. The NaN/Inf -> 0 clamp (`isnan || isinf`) and `selected_sum > 0.f ? selected_sum : 1.f` have no meaning over
    the reals (softmax values are finite and positive), so the spec has neither; IEEE-specific behaviour is out of scope.
 4. The `-10000.f` sentinel relies on softmax values being in [0, 1]; over reals it is a range fact the prover
@@ -162,13 +179,16 @@ composite early exit). Probing stopped there.
 8. Rounding / IEEE: `isnan(row_chunk[ii]) || isinf(row_chunk[ii])` clamp to 0; `selected_sum > 0.f ? selected_sum
    : 1.f` (float ternary that is not max/min/relu/step); `static_cast<float>(routed_scaling_factor)` from `double`;
    `scale /= denom` then `* scale` (the prover must see `x * (1 / s)` as the spec's `x / s`), `1.f / row_sum`.
-9. Types: `bool` locals and `const bool*`/`const float*` null pointers (`finished ? !finished[thread_row] : true`,
+9. Types (also `uint32_t(-1)`, a functional cast with unsigned wrap-around to 0xffffffff, as the full shuffle
+   mask; and `sizeof(float)` evaluated in `static constexpr int ELTS_PER_LDG = 16 / sizeof(float)` and in
+   `alignas(sizeof(float) * 4)`): `bool` locals and `const bool*`/`const float*` null pointers (`finished ? !finished[thread_row] : true`,
    `bias != nullptr`, `is_padding != nullptr && is_padding[thread_row]`), `double`, `int64_t row_stride`,
    `static constexpr int` locals, `using VecType = ...`, `struct alignas(16)` with member array,
    `reinterpret_cast<VecType*>(&row_chunk)` / `reinterpret_cast<const VecType*>(thread_read_ptr)` (16-byte struct
    load through a local pointer into a register array), pointer locals (`thread_row_ptr`, `thread_read_ptr`),
    `max(float, float)` (CUDA overload), `isnan`, `isinf`, `FLT_MAX`.
-10. Integer outputs `int* topk_indices`, `int* token_expert_indices` (private int buffers are refused) and integer
+10. Integer outputs `int* ret1`, `int* ret2` (int-typed spec outputs; the reader refuses `int*` buffers, and the
+    claim would have to read an int store as the real-valued spec output) and integer
     ternaries (`is_pad_row ? static_cast<int>(-1) : (should_process_row ? (expert - start_expert) : ncols)`,
     `false ? num_cols : 8`); `bool` logic `expert >= start_expert && expert < end_expert`.
 11. Thread conditions on composite positions: early exit `if (thread_row >= num_rows) return;` with thread_row =
@@ -180,3 +200,17 @@ composite early exit). Probing stopped there.
     `max[v2:8]`/`sum[v2:8]` (split as `lane * 4 + slot`), and the selected top-2 values must be proved equal to the
     spec's `max` / pairwise-min `max` formulation (needs a lemma relating iterated argmax-and-clear to order
     statistics), with renormalization `max_val * (1 / (v1 + v2))` against `t7 / t8`.
+14. Prover/claim for ret1: the iterated argmax-and-clear (with the lower-index tie-break across lanes) must be
+    proved equal to the spec's rank-based positions `sum_e e * [rank[e] == c]`; for ret2, `k_idx * num_rows +
+    thread_row` stored per (row, k_idx) against `sum[j: n + k * 65] 1`.
+
+## Review response
+
+- must_fix 1 (spec must state every output the kernel writes): accepted. Checked against the pinned upstream:
+  the live path (lines 690-696) stores `output[idx]`, `indices[idx] = is_pad_row ? -1 : (should_process_row ?
+  expert - start_expert : ncols)` and `source_rows[idx] = k_idx * num_rows + thread_row`; argmax ties go to the
+  lower expert (lines 653, 673); the cleared winner gets `-10000.f` (line 712). The spec now returns all three
+  outputs; kernel parameters renamed to ret0/ret1/ret2 (rule 3) with matching `// lemma: shape` lines.
+- must_fix 2 (docstring / spec gaps): accepted; spec gaps 1-2 and the spec.py docstring rewritten.
+- Missed blockers (`uint32_t(-1)` cast, `sizeof`): real; added under blocker 9.
+- Baseline after the fix: unchanged, refused at the front end (`no string literals`), 0.2 s.

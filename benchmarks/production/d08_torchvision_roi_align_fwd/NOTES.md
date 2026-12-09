@@ -84,21 +84,25 @@ The bilinear interpolation is written densely over the reals as
 `sum_{h,w} img[h, w] * tent(clamp(y) - h) * tent(clamp(x) - w)` with `tent(d) = relu(1 - |d|)`,
 which equals the corner-gather form exactly (only floor(yc) and floor(yc) + 1 get nonzero
 weight, 1 - frac and frac; yc = H - 1 gives weight 1 on row H - 1). The image row is selected by
-`bsel[n, b] = [b <= rois[n, 0] < b + 1]`.
+`bsel[n, b] = [b <= v < b + 1] + [b == 0] * [-1 < v < 0]` with v = rois[n, 0] and
+`[b == 0] = relu(1 - b)`: C's float -> int conversion truncates toward zero, so row 0 takes the
+open interval (-1, 1) and each row b >= 1 takes [b, b + 1).
 
 Numerical check (scratch script, not in the repo): the spec evaluated by Lemma's interpreter vs a
 line-by-line NumPy transliteration of the CUDA kernel, on 41 random cases (random rois in
 [-6, 16] including integer-valued boxes that hit the tent kinks exactly, random batch indices,
-random inputs) plus the traced rois: max abs difference 1.2e-7 (fp32 rounding).
+random inputs) plus the traced rois: max abs difference 1.2e-7 (fp32 rounding). After the review
+fix to the batch selector, a second check (30 cases with rois[:, 0] drawn from
+{-0.9, -0.5, -0.01, 0, 0.4, 0.99, 1, 1.7}) gave max abs difference 2.4e-7.
 
 ### Spec gaps
 - No real -> index conversion: `int roi_batch_ind = offset_rois[0]` (float truncated to an
   address) and `(int)y`, `(int)x` (truncation to gather corners) cannot be written. The spec
   uses a dense indicator over all batch rows and a dense tent-weighted sum over all H x W pixels
   instead, equal over the reals but O(B * H * W) per sample instead of 4 reads.
-- The batch indicator equals truncation only for rois[n, 0] >= 0 (valid rois; a negative
-  batch index is an out-of-bounds read in the kernel). The precondition "rois[:, 0] is an
-  integer in [0, N)" cannot be stated.
+- The batch indicator equals C truncation for every v = rois[n, 0] in (-1, B). For v <= -1 or
+  v >= B the kernel reads out of bounds, and no spec can match that. The precondition
+  "rois[:, 0] is in (-1, N)" (in practice an integer in [0, N)) cannot be stated.
 - No index -> real conversion: ph, pw, iy, ix, h, b as reals are written `sum[k: i] 1`.
 - Comparisons y < -1, y > H are written with step(); clamps and max(size, 1) with Max.
 - Adaptive sampling (sampling_ratio <= 0, the op's default): roi_bin_grid = ceil(roi_size /
@@ -106,10 +110,21 @@ random inputs) plus the traced rois: max abs difference 1.2e-7 (fp32 rounding).
   real-derived length, so only sampling_ratio > 0 is specified.
 - aligned = True is expressible (offset 0.5, no max); not chosen.
 
+## Review fixes
+
+- must_fix (accepted, applied to spec.py): upstream line 101 is `int roi_batch_ind = offset_rois[0];`,
+  a float -> int conversion that truncates toward zero, so any rois[n, 0] in (-1, 0) selects
+  batch 0, an in-bounds read with a defined result. The old selector `[b <= v < b + 1]` gave all
+  zeros there. Row 0 now covers (-1, 1) through the added term `relu(1 - b) * step(v + 1) * step(-v)`.
+  The docstring and the spec-gap text no longer claim that every negative index reads out of bounds.
+  kernel.cu is unchanged.
+- Missed blockers from the review (accepted, added as blockers 15 and 16 below).
+
 ## Baseline verdict
 
 `python benchmarks/production/run.py d08_torchvision_roi_align_fwd -v --timeout 300`:
-**refused, 0.1 s, stage front-end**. First failure:
+**refused, 0.1 s, stage front-end** (rerun after the review fix: refused, 0.2 s, same stage and
+same message). First failure:
 `candidate rejected by the front-end: no backslashes (line continuations)`
 (the `CUDA_1D_KERNEL_LOOP_T` macro copied from cuda_helpers.h).
 
@@ -163,3 +178,13 @@ the complete front-end list for this kernel text.
     dense tent sum; equality needs a lemma "gather at floor = sum_h img[h] * relu(1 - |yc - h|)"
     (piecewise over the reals with floor) plus the guard/step correspondence, and the batch
     gather vs the dense `bsel` indicator. Spec gap and prover gap together.
+15. Implicit integral -> floating conversions of non-literal ints, beyond those in 7:
+    `const float count = max(roi_bin_grid_h * roi_bin_grid_w, 1);` (an int `max` of a product
+    of locals, implicitly converted to float, then used as the divisor in `output_val /= count`),
+    and `y > height` / `x > width` in `bilinear_interpolate` (float compared with an int
+    parameter, so `height` and `width` are implicitly converted to float). The lifter has to read
+    int locals and parameters as reals (constant-folded here, since all of them are constants).
+16. `bilinear_interpolate` takes an unused `int index` parameter (debug only) and is passed the
+    grid-stride loop variable. The reader has to accept and ignore an unused parameter. This is
+    probably already handled; it is listed so the inventory is complete.
+

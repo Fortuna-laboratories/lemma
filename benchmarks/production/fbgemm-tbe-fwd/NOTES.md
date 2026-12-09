@@ -77,8 +77,9 @@ column offsets are non-trivial). dev_weights fp32 [48]; weights_offsets int64 [0
 D_offsets int32 [0, 8, 12]; weights_placements int32 [0, 0] (DEVICE); indices int32 [14] =
 [1, 3, 0, 2, 3, 1, 0, 2, 2, 3, 1, 3, 0, 3]; offsets int32 [5] = [0, 2, 11, 11, 14], i.e. bag
 sizes 2, 9 (> 8, so the `l_start` loop runs twice and the second chunk is partial), 0 (an
-empty bag), 3. uvm_weights [0], lxu_cache_weights [0, 4], lxu_cache_locations [0] (empty, as
-upstream allocates them without UVM/cache). Output ret [2, 12].
+empty bag), 3. uvm_weights [0], lxu_cache_weights [0, 0], lxu_cache_locations [0] (empty, as
+upstream allocates them without UVM/cache; lxu_cache_weights is `torch.zeros(0, 0)`,
+split_table_batched_embeddings_ops_training.py lines 4590-4594). Output ret [2, 12].
 Launch: total_B = 4; grid = cap_grid_dim_x(ceil(4 / (512 / 8))) = 1; block = dim3(8, 64),
 written as `block 512` because the launch grammar takes a 1-D block. No dynamic shared memory.
 Only 4 of the 64 lane groups have a bag; upstream would also use one block at this size (more
@@ -175,7 +176,7 @@ Spec gaps:
 
 ## Verdict
 
-`python benchmarks/production/run.py fbgemm-tbe-fwd -v --timeout 300`: **refused** in 0.2 s at
+`python benchmarks/production/run.py fbgemm-tbe-fwd -v --timeout 300`: **refused** in 0.1 s (re-run after the review fixes; unchanged) at
 stage `front-end`:
 
     candidate rejected by the front-end: no backslashes (line continuations)
@@ -244,3 +245,39 @@ Semantics the reader / prover would need:
     path; with pooling_mode const 0 this is the constant 1.0, and the prover must then see
     `x * 1.0 = x`).
 16. Spec side: constant metadata buffers and data-dependent output columns (see spec gaps).
+17. Launch grammar has no 2-D block. Upstream launches `block = dim3(8, 64)`
+    (kThreadGroupSize x kForwardMaxThreads / kThreadGroupSize). The `// lemma: launch` grammar
+    takes only a 1-D block, so the line `block 512` states only the thread count. Under a 1-D
+    reading every thread has threadIdx.y = 0 and blockDim.y = 1, so every thread would loop
+    b_t = 0..3 with threadIdx.x = 0..511 inside 8-lane shuffles: a different program. A proof
+    of that 1-D reading would NOT be a proof of upstream. The line cannot be corrected until
+    the grammar (and the reader) support `block X Y` with threadIdx.y / blockDim.y.
+18. 64-bit warp shuffle: `offset_idx` is `overflow_safe_int_t` = int64_t, so
+    `__shfl_sync(mask, offset_idx, j, 8)` exchanges a 64-bit integer (two 32-bit shuffles in
+    hardware). Lane-exchange semantics must cover a 64-bit integer payload.
+19. `fd_B` is a struct argument built on the host (`FixedDivisor(B)`; its constructor and
+    `CalcSignedMagic` are host-only, not `__device__`), so rule 3 cannot turn it into a
+    const device local. The verifier would need a way to bind a struct-valued kernel argument
+    built from B (or to accept magic_/shift_ as given values).
+20. Missing preconditions on index inputs: `&weights[idx * D]` is in bounds only if
+    0 <= indices[k] < E_t, and the offsets reads need offsets monotone with
+    offsets[T * B] = numel(indices). Lemma has no way to state such preconditions on
+    index-tensor inputs, so in-bounds and unique-writer checks cannot be discharged.
+21. Unused parameters absent from the spec: `const int32_t* lxu_cache_conflict_misses` (host
+    value nullptr or a stats element), `lxu_cache_locations`, `lxu_cache_weights`,
+    `uvm_weights` (never read with all tables on the device). The verifier must accept kernel
+    parameters that are not spec inputs and are never read in the chosen instantiation.
+22. More front-end items: `UINT64_C` / `UINT32_C` macros from `<cstdint>`, `explicit`
+    constructors, member default initializers (`int32_t d_ = 1;`,
+    `float2 qparams_ = make_float2(...)`), `[[maybe_unused]]` attributes on parameters and locals.
+
+## Review fixes (adversarial review, applied)
+
+- `lxu_cache_weights` shape `0 4` -> `0 0`: checked at the pinned commit,
+  split_table_batched_embeddings_ops_training.py lines 4590-4594 register
+  `torch.zeros(0, 0)` when there is no cache. Applied in kernel.cu, meta.json, Shapes.
+- 2-D launch: accepted; added blocker 17 (the launch line cannot express dim3(8, 64)).
+- kernel.cu header line ranges corrected to embedding_pool_or_store 282-549 and
+  load_and_accumulate 65-139 (checked `{%- macro ... %}` / `{%- endmacro %}` lines at the
+  pinned commit), matching the provenance table.
+- Missed blockers 18-22 added; all checked against the kernel text.

@@ -1,0 +1,5 @@
+{"kernel": "nms",
+ "source": "https://github.com/pytorch/vision/blob/4174d08e42fb04453a373a1208bb086913347adf/torchvision/csrc/ops/cuda/nms_kernel.cu#L40-L147",
+ "instantiation": "nms_kernel_impl<T = float> (THO_DISPATCH_V2 over AT_FLOATING_TYPES + Half; AccType<float> = float) + gather_keep_from_mask; iou_threshold = 0.5",
+ "shapes": "boxes (dets_sorted) [65, 4]; dev_mask (private, unsigned long long) [65 * 2]; ret (keep, bool) [65]; nms_kernel_impl grid (2, 2) block 64; gather_keep_from_mask grid 1 block 2 dynamic smem 16 B",
+ "license": "BSD-3-Clause"}

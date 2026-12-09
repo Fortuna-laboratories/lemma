@@ -19,6 +19,8 @@ the nearest-level rule with ties sent to the lower level; there is no abs and no
 on the surface, so |x| = relu(x) + relu(-x) and the block maximum is a core Max reduction.
 A block of zeros (absmax 0) divides by zero here; upstream gives 1/0 = inf there too.
 """
+import struct
+
 import lemma as lm
 from lemma import core
 from lemma.tensor import Tensor, build, fresh
@@ -44,7 +46,15 @@ NF4 = [
     0.7229568362236023,
     1.0,
 ]
-MIDPOINTS = [(NF4[k] + NF4[k + 1]) / 2 for k in range(15)]
+
+
+def _fp32(v):
+    """v rounded to float32: get_4bit_type("nf4") is a float32 tensor and the thresholds are fp32."""
+    return struct.unpack("f", struct.pack("f", v))[0]
+
+
+# The 15 decision thresholds: the midpoints of consecutive levels, as float32 constants.
+MIDPOINTS = [_fp32((NF4[k] + NF4[k + 1]) / 2) for k in range(15)]
 
 
 def _I(x):

@@ -29,9 +29,7 @@ namespace cub {
 template <typename T, int BLOCK_DIM_X>
 class BlockReduce {
  public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X];
-  };
+  struct TempStorage {};
   __device__ BlockReduce(TempStorage& temp_storage);
   template <typename ReductionOp>
   __device__ T Reduce(T input, ReductionOp reduction_op, int num_valid);

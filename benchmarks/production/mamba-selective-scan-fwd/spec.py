@@ -21,9 +21,14 @@ ys transposed), while the op returns [B, D, L]; so h is written directly as a re
 Lemma's core calculus (core.Scan: row 0 the base, row t + 1 from row t), the tensor the loop
 reader itself produces. y then reads its rows 1..L.
 
-The function returns (out, out_z): ret0 [2, 2, 128] and ret1 [2, 2, 128]. The op's third
-result, x (the per-chunk running prefix, [B, D, n_chunks, 2 * dstate] floats = float2 pairs
-(prod exp(delta A), h[L])), is not a spec output: see NOTES.md (spec gaps).
+The function returns the op's results in upstream order (selective_scan.cpp: result = {out, x, out_z}):
+ret0 = out [2, 2, 128], ret1 = x [2, 2, 1, 2, 2], ret2 = out_z [2, 2, 128].
+x is the per-chunk running prefix, [B, D, n_chunks, 2 * dstate] floats holding float2 pairs; with
+n_chunks = 1 it is, as [B, D, 1, dstate, 2] (the same memory layout):
+    x[b, d, 0, n, 0] = prod_{l < L} exp(delta'[b, d, l] * A[d, n])     (the pair's .x)
+    x[b, d, 0, n, 1] = h[L][b, d, n]                                    (the pair's .y, the last state
+                                                                          selective_scan_fn reads as x[:, :, -1, 1::2])
+The product is written as a recurrence p[0] = 1, p[t + 1] = exp(delta' A)[t] * p[t].
 """
 import lemma as lm
 import lemma.nn.functional as F
@@ -47,6 +52,31 @@ def _scan_states(dA, dBu):
         return core.Scan(core.Const(0.0), step)
 
     return Tensor(build((L + 1, Bt, Dm, N), element, [a, bu]))
+
+
+def _products(dA):
+    """p[t, b, d, n]: p[0] = 1, p[t + 1] = dA[b, d, t, n] * p[t] (the running product of exp(delta A))."""
+    Bt, Dm, L, N = dA.shape
+    a = dA._v
+
+    def element(t, b, d, n):
+        return core.Scan(core.Const(1.0), core.Mul(core.Read(a.name, (b, d, t, n)), core.Prev((b, d, n))))
+
+    return Tensor(build((L + 1, Bt, Dm, N), element, [a]))
+
+
+def _last_state(p, h):
+    """x[b, d, 0, n, k]: the op's x result with n_chunks 1, stored as float2 pairs, (.x, .y) =
+    (prod_l exp(delta'[b,d,l] A[d,n]), h[L][b,d,n]); k = 0 is .x, k = 1 is .y."""
+    L1, Bt, Dm, N = h.shape
+    pv, hv = p._v, h._v
+    last = core.IConst(L1 - 1)
+
+    def element(b, d, c, n, k):
+        return core.Select(k, core.IConst(0), core.Read(pv.name, (last, b, d, n)),
+                           core.Read(hv.name, (last, b, d, n)))
+
+    return Tensor(build((Bt, Dm, 1, N, 2), element, [pv, hv]))
 
 
 def _outputs_of_states(h, C):
@@ -77,7 +107,8 @@ def selective_scan_fwd(u_ptr, delta_ptr, A_ptr, B_ptr, C_ptr, D_ptr, z_ptr, delt
     y = _outputs_of_states(h, C.select(1, 0))
     out = y + u * D.unflatten(0, (Dm, 1))
     out_z = out * F.silu(z)
-    return out, out_z
+    x = _last_state(_products(deltaA), h)
+    return out, x, out_z
 
 
 # batch 2 (grid.x 2), dim 2 (grid.y 2), seqlen 128 (= kNThreads 32 * kNItems 4: kIsEvenLen, one

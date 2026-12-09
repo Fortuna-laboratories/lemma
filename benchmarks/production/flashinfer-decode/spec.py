@@ -9,7 +9,7 @@ flashinfer.decode.single_decode_with_kv_cache) is, per query head h with kv head
 with sm_scale = 1 / sqrt(head_dim) (the Python default), no positional encoding (pos_encoding_mode
 "NONE"), no sliding window (window_left = -1), no logits soft cap.
 
-Shapes: num_qo_heads = 8, num_kv_heads = 2 (group size 4), head_dim = 64, kv_len = 48.
+Shapes: num_qo_heads = 8, num_kv_heads = 2 (group size 4), head_dim = 64, kv_len = 38.
 """
 import lemma as lm
 import lemma.nn.functional as F
@@ -17,7 +17,7 @@ import lemma.nn.functional as F
 NUM_KV_HEADS = 2
 GROUP_SIZE = 4
 HEAD_DIM = 64
-KV_LEN = 48
+KV_LEN = 38
 
 
 @lm.compile

@@ -83,6 +83,12 @@ has both a dense and a hashed level; N has no alignment precondition.
      `(uvec, unsigned int)` expanded to their first line only (the alias templates used).
    - `TCNN_PRAGMA_UNROLL` (`_Pragma("unroll")` on device) expanded at every use and written `#pragma unroll`.
    - `PARAMS_ALIGNED`: the `#if defined(TCNN_PARAMS_UNALIGNED)` resolved to its `#else` branch.
+   - `tvec` partial specializations `tvec<T, 1, A>` (vec.h 126-131) and `tvec<T, 4, A>` (vec.h 157-172) NOT copied:
+     only the primary template and the `N = 2` / `N = 3` specializations are present. Consequence: every `tvec<T, 4>`
+     named inside the expanded `TVEC_BODY` (the return types of `xyzw()` / `rgba()`) and any `tvec<T, 1>` refer to the
+     primary template instead of upstream's specialization. These members are never called by the kernel and a
+     reference return type needs no complete type, so nothing reachable changes; the omission is listed so a
+     reviewer can check it (found in review).
    - `MatrixView`: only constructors, `signed_index_t`/`unsigned_index_t`, both `operator()` and the data members
      copied; `advance*`, `row`, `col`, `set_row`, `set_col`, `operator bool` (unused) omitted.
    - `pos_fract` kept a template (its parameters are the functor types; the kernel calls it with
@@ -136,6 +142,7 @@ and 1.0: max abs difference 9.3e-8 (float32 rounding).
 ## Baseline verdict
 
 `python benchmarks/production/run.py tcnn-hashgrid-fwd -v --timeout 300`: **refused, 0.4 s, stage front-end**:
+(re-run after the review fix: same result, refused, 0.4 s, front-end, same message)
 `candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value``
 (the `#include <cstddef>` line). Earlier screen refusals, each of upstream text, were removed only by allowed
 flattening (macro expansion of `TVEC_BODY` for `no backslashes (line continuations)`, of `TCNN_PRAGMA_UNROLL` and
@@ -188,3 +195,22 @@ every struct, template, enum and constexpr global below would be refused next).
 17. Prover/claim: even with the reading done, the proof must show that the kernel's hashed index of the floor
     cell equals the spec's enumerated constant index on each cell, i.e. a case split over data-dependent floor
     values with integer (xor/wrap) evaluation per case, under the domain precondition.
+
+Blockers added after the adversarial review (each confirmed against kernel.cu):
+
+18. `constexpr` local arrays indexed by a loop counter or constant: `MAX_BASES[3]` in `grid_index`, and
+    `factors[7]` in `coherent_prime_hash` passed into the array-typed parameter `const uint32_t primes[7]` of
+    `lcg_hash` (array-to-pointer decay across a call), then read as `primes[i]` in the loop.
+19. C++ class features beyond plain structs: `alignas(ALIGNMENT)` on `tvec`, anonymous unions (`x/r`, `y/g`, `z/b`)
+    aliased through `((T*)this)[idx]`, defaulted constructors and value-initialization `result = {}`, member
+    functions/operators taking and returning references, a variadic constructor gated by SFINAE
+    (`enable_if_size_and_type_match_t`).
+20. `MatrixView::operator()` overload resolution between the signed and unsigned overloads, default argument
+    `j = 0`, casts to `std::ptrdiff_t` / `size_t` (64-bit index arithmetic), all through a by-value struct holding
+    a pointer.
+21. `fmaf` as the accumulation primitive inside the expanded CWISE `fma` (`result[i] = fma(a, b[i], c[i])` ->
+    `fmaf`), and `fma` overloaded scalar/vector, resolved by C++ overload rules; also `fmaf(scale, input, 0.5f)` in
+    `pos_fract`.
+22. Function templates taking function names as by-value functor arguments: `pos_fract<F, FPRIME>` called with
+    `identity_fun`/`identity_derivative` and `smoothstep`/`smoothstep_derivative` (function pointers / template
+    argument deduction).

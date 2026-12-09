@@ -29,12 +29,11 @@
 
 // ---------------------------------------------------------------------------------------------------
 // Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit
-// or GLM. Each is a blocker: a library type or a CUDA built-in outside Lemma's prelude.
+// or GLM. Each is a blocker: a library type or a CUDA built-in outside the Lemma prelude.
 // ---------------------------------------------------------------------------------------------------
 #include <cstdint>
 #define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
-#define __restrict__ __restrict
-// CUDA built-ins (device_functions, sm_20/sm_30 intrinsics) outside Lemma's prelude
+// CUDA built-ins (device_functions, sm_20/sm_30 intrinsics) outside the Lemma prelude
 __device__ float __expf(float);
 __device__ float min(float, float);
 __device__ void __syncwarp(unsigned int mask = 0xffffffff);

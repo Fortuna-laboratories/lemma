@@ -1,0 +1,5 @@
+{"kernel": "accumulate",
+ "source": "https://github.com/supranational/sppark/blob/08033103c14ff3c742e710b9463dde42acc0f058/msm/pippenger.cuh#L145-L223",
+ "instantiation": "accumulate<bucket_t = xyzz_t<fp_t>, affine_h = Affine_t<fp_t>::mem_t> as in poc/msm-cuda/cuda/pippenger.cu: BLS12-381 G1, fp_t = mont_t<381, BLS12_381_P, BLS12_381_M0, BLS12_381_RR, BLS12_381_one, BLS12_381_Px8> (12 x 32-bit limbs, Montgomery form), scalar_t = fr_t (255 bits); device build for sm_80+ (sm_86 chosen; LARGE_L1_CODE_CACHE = 1, ACCUMULATE_NTHREADS = 384), MSM_NSTREAMS = 8, sid = 0",
+ "shapes": "npoints = 32 -> wbits = 10, nwins = 26, 512 buckets per window; points_ [32] affine (spec [32, 2]), digits [26, 32] uint32 (index | sign << 31, sorted per window), histogram [26, 512] uint32 (bucket end offsets), buckets_in = old bucket memory [26 * 512] xyzz (spec [26, 512, 4]), ret = the same memory after the launch (update ret buckets_in); cooperative launch grid 28 (sm_count of an sm_86 device with 28 SMs, e.g. RTX 3060; 28 x 384 < 13312 items so the warp-level work-stealing loop runs) x block 384",
+ "license": "Apache-2.0 (sppark LICENSE and SPDX headers)"}

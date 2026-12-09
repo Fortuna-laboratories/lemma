@@ -68,8 +68,14 @@ image 1 has 17 intersections, several tiles are empty).
    copied verbatim; `vec2` / `vec3` aliases copied verbatim, with a minimal GLM declaration (data members only,
    `template <int L, typename T> struct vec;` and the two specializations) since GLM is an external library.
    Minimal declarations added for CUDA built-ins outside Lemma's prelude: `__expf`, `min(float, float)`,
-   `__syncwarp(unsigned)`, `__syncthreads_count(int)`; `#include <cstdint>`; `#define __launch_bounds__(...)` and
-   `#define __restrict__ __restrict` (CUDA keywords not in the prelude), as in benchmarks/production/deepgemm-fp8.
+   `__syncwarp(unsigned)`, `__syncthreads_count(int)`; `#include <cstdint>` (for `int64_t` / `int32_t` /
+   `uint32_t`); `#define __launch_bounds__(...)` (the CUDA keyword is not in the prelude; without it clang reads
+   `__launch_bounds__(16)` as an unknown attribute-like token and misparses the kernel head). Each was checked
+   necessary with clang-18 `-fsyntax-only` on PRELUDE + kernel.cu with Lemma's `_ARGS` (removing either gives an
+   error). `__restrict__` needs no declaration: clang accepts it natively (an earlier version of this port added
+   `#define __restrict__ __restrict`; it was removed after review, see "Review fixes").
+   The comments of these added declarations are written without apostrophes, so they add no character-literal
+   refusal of their own; all remaining quotes are upstream's.
 3. Parameters: scalar runtime parameters removed from the list and declared as const locals with the same names
    and the values the chosen shapes give, at the top of the body: `N = 4` (unused upstream too),
    `n_isects = 20`, `packed = false` (unused upstream too), `image_width = 6`, `image_height = 5`, `I = 2`,
@@ -129,9 +135,9 @@ literal is the same float32 value; in exact reals (1 - 0.99)^2 = 1e-4 and `<=` s
 
 ## Baseline verdict
 
-`python benchmarks/production/run.py gsplat-raster-fwd -v --timeout 300`: **refused, 0.2 s, stage front-end**:
-`candidate rejected by the front-end: non-ASCII character` (the em dash in the upstream comment
-`then return — so no output buffer ...`).
+`python benchmarks/production/run.py gsplat-raster-fwd -v --timeout 300` (after the review fixes): **refused,
+0.1 s, stage front-end**: `candidate rejected by the front-end: non-ASCII character` (the em dash in the upstream
+comment `then return — so no output buffer ...`, kernel.cu line 182).
 
 Further failures found with scratch-only probes (copies outside the repo, each step cumulative, never this
 kernel.cu): comments and static_asserts stripped -> `the only preprocessor directive is an object-like #define
@@ -151,9 +157,25 @@ reached.
 
 ## Blockers (whole kernel)
 
-1. Front-end screen: non-ASCII character and double quotes in upstream comments / static_assert messages;
-   `#include <cstdint>`; function-like `#define`; `#pragma unroll` / `#pragma unroll 1`; `__launch_bounds__(16)`;
-   `__restrict__`; `static_assert` and `constexpr` locals; `__builtin_ctz(4)` in a constexpr.
+1. Front-end screen (`lemma/clang.py` `screen`, after `without_compiler_hints`), exactly what remains, each
+   found with a scratch script that runs those two functions over kernel.cu:
+   - non-ASCII: the em dash in the upstream masks comment (line 182);
+   - quotes: `"` in the upstream comment `... standard deviations."` (Common.h L98, kernel.cu line 54) and the
+     two upstream `static_assert` messages (lines 119, 121); `'` in the upstream comment `We can't directly OOB
+     return` (line 167). The screen refuses quotes in comments too;
+   - preprocessor: `#include <cstdint>` (only `cuda_fp16.h` / `cuda_bf16.h` are allowed) and the function-like
+     `#define __launch_bounds__(...)` (both minimal declarations, needed by clang);
+   - reserved names: `__launch_bounds__`, `__attribute__`, `__VA_ARGS__`, `__expf`, `__syncwarp`,
+     `__syncthreads_count`, `__builtin_ctz` (in the `TILE_SHIFT` constexpr), and `__restrict__` (11 uses).
+     `#pragma unroll` / `#pragma unroll 1` are NOT blockers (`_PRAGMA_UNROLL` blanks them). `__restrict__` on a
+     `float*` / `int*` kernel parameter is normally blanked, but here none is: `_KERNEL_HEAD` requires
+     `__global__ void NAME(`, and upstream writes `__global__ void __launch_bounds__(16) NAME(`, so no parameter of
+     this kernel is recognised. Even with that matched (scratch probe), 6 remain because their pointee is not
+     `float`/`int`: `const vec2 *__restrict__ means2d`, `const vec3 *__restrict__ conics`, `const int64_t
+     *__restrict__ isect_offsets`, `const int32_t *__restrict__ flatten_ids`, `int32_t *__restrict__ last_ids`,
+     and the local `const bool *__restrict__ masks` (not a parameter at all);
+   - after the screen: `static_assert` and `constexpr` locals (`BATCH_SIZE`, `PIXELS_PER_THREAD`, `ROW_STRIDE`,
+     `TILE_MASK`, `TILE_SHIFT`, `ALL_DONE`) must be read.
 2. Library / aggregate types: `glm::vec<2, float>` / `glm::vec<3, float>` as buffer element types
    (`const vec2 *means2d`, `const vec3 *conics`, `means2d[g]` read as a struct of two floats), struct locals
    (`const vec3 conic = conic_batch[t]`), brace assignment `xy_opacity_batch[tid] = {xy.x, xy.y, opac}`; the
@@ -183,7 +205,9 @@ reached.
    block (the result does not change the outputs, but the reader must model the vote or prove the exit is
    output-neutral).
 9. Warp-level sync: `__syncwarp()` as the barrier for the shared batch (valid because the CTA is one warp).
-10. Null-pointer tests: `backgrounds != nullptr`, `backgrounds == nullptr ? ... : ...`, `masks != nullptr` and
+10. Pointer-typed local: `const bool *__restrict__ masks = nullptr;` is a non-buffer pointer variable initialised
+    to `nullptr` (the absent optional input); the reader would have to accept a local pointer and fold it as null.
+    Null-pointer tests: `backgrounds != nullptr`, `backgrounds == nullptr ? ... : ...`, `masks != nullptr` and
     `masks != nullptr && !masks[tile_id]` (folding a const local null pointer; comparing a buffer parameter to null).
 11. Pointer arithmetic on parameters: `isect_offsets += ...`, `ret0 += ...`, `ret1 += ...`, `last_ids += ...`,
     `backgrounds += image_id * 3` (per-image base offsets from `image_id = blockIdx.x / 4`), and the local
@@ -193,3 +217,20 @@ reached.
 13. Index / mixing conditions: `out_x >= image_width`, `out_y[p] >= image_height` with positions mixing block and
     lane digits (`tile_x * 4 + thread_x`), and `(float)out_x + 0.5f` (int-to-float conversion of a position).
 14. Intrinsics `__expf` (fast exp) and CUDA `min(float, float)` (read as expf / fminf over reals).
+
+## Review fixes
+
+Adversarial review must-fix items, each checked against the pinned upstream and `lemma/clang.py`:
+1. Remove `#define __restrict__ __restrict`: ACCEPTED. clang-18 `-fsyntax-only` on PRELUDE + kernel.cu with
+   Lemma's `_ARGS` parses cleanly without it; it was an added directive the screen refuses on top of upstream.
+   Removed from kernel.cu and from the change list. (The other two minimal declarations, `#include <cstdint>` and
+   `#define __launch_bounds__(...)`, were re-checked the same way and are needed.)
+2. Correct Blockers item 1: ACCEPTED with one correction. `#pragma unroll` / `#pragma unroll 1` are indeed
+   accepted, and `#include <cstdint>` is a blocker. But the review's statement that `__restrict__` on the
+   `float*` parameters is accepted does not hold for this kernel: the parameter list is only found by
+   `_KERNEL_HEAD` (`__global__ void NAME(`), which upstream's `__global__ void __launch_bounds__(16) NAME(` does
+   not match, so all 11 `__restrict__` remain (6 even if the head were matched). Item 1 now lists the exact
+   remaining front-end blockers.
+Also found while re-checking: the two port-added comments `outside Lemma's prelude` contained an apostrophe that
+the screen refuses as a character literal; reworded to `outside the Lemma prelude` (comment-only, not upstream
+text). Missed blocker from the review recorded: the pointer-typed local `masks` (Blockers item 10).

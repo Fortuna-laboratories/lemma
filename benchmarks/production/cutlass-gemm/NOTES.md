@@ -1,5 +1,44 @@
 # cutlass-gemm
 
+## Status: NOT a faithful flattening. This kernel cannot be flattened under the rules in this phase, and the entry cannot be proved as it stands
+
+`kernel.cu` contains only the orchestration code of the kernel: Kernel2, GemmUniversal::invoke,
+operator() and run_with_swizzle, verbatim, plus the swizzle, the semaphore and the warp-index helpers.
+**It contains none of the GEMM arithmetic.** The threadblock main loop (`MmaPipelined` with its
+`PredicatedTileIterator`/`RegularTileIterator` and the warp-level `MmaSimt` / `thread::Mma`), the
+`Epilogue` (`FragmentIteratorSimt`, `TileIteratorSimt`, `SharedLoadIterator`, the epilogue
+`PredicatedTileIterator`) and `LinearCombination` appear only as declarations I wrote, with no bodies.
+Those declarations are not upstream code. The bodies that write `ret` are not in the file, so no
+improvement to the verifier could soundly prove this entry. A correct verifier must refuse it, at the
+latest because of calls to undefined functions.
+
+Adversarial review (accepted): rule 2's "CUTLASS stays as calls" exception is for kernels that call
+into CUTLASS from another library. Here the kernel *is* CUTLASS, so these components are device code
+"from the SAME pinned commit of the same repo" and must be inlined, instantiated verbatim. I checked
+this against the pinned headers, and the reviewer is right.
+
+Why they were not inlined in this pass: the components for this one instantiation are spread over
+about 25 pinned headers. Some line counts at 53cf432: transform/threadblock/predicated_tile_iterator.h
+1887, predicated_tile_access_iterator.h 2118, regular_tile_iterator_pitch_linear.h 552,
+transform/pitch_linear_thread_map.h 926, gemm/warp/mma_simt_tile_iterator.h 1890, mma_simt.h 263,
+gemm/thread/mma_sm50.h 540, gemm/threadblock/mma_pipelined.h 439 plus mma_base.h 236,
+epilogue/threadblock/epilogue.h 550 plus epilogue_base.h 236, epilogue/threadblock/predicated_tile_iterator.h
+1414 plus _params.h 483, shared_load_iterator.h 223, epilogue/warp/fragment_iterator_simt.h 164,
+tile_iterator_simt.h 785, output_tile_thread_map.h 646, linear_combination.h 527, array.h 2887,
+numeric_conversion.h 8540, layout/matrix.h 1349, plus coord/tensor_ref/pitch_linear. Each is a
+class template with partial specialisations chosen by layout and thread map. A verbatim
+instantiation means choosing the right specialisation of each by hand and writing out an estimated
+3000-6000 lines of member functions, `Array<>` operators, `NumericArrayConverter`s and thread-map
+constants. Every one of those choices is a place where the port could silently stop being
+upstream. That rewrite is far larger than a flattening and could not be checked with a compiler here
+(no CUDA toolkit or CUTLASS build), so it was not done in this pass. Whatever form a later port
+takes, the reader also stops much earlier, at namespaces/classes/templates (see the probes below), so
+the verdict of the benchmark entry would not change today.
+
+**Benchmark consequence:** treat this entry as "cannot be flattened under the rules (orchestration
+only)". Its refusal is correct, but it is not evidence about the GEMM. To make it a real entry, a
+later port must inline the components listed above for the instantiation below, verbatim, from 53cf432.
+
 ## Provenance
 
 All files are from NVIDIA CUTLASS @ 53cf432ba9159479f80a175964ba06265c1e41a7 (BSD-3-Clause).
@@ -106,7 +145,7 @@ memory (not expressible in a lemma launch line).
      `__forceinline__ __device__ __host__` and `CUTLASS_GLOBAL` became `__global__ static`.
    - `CUTLASS_PRAGMA_MMA_THROUGHPUT` expands to nothing (CUDA < 13.3), so it was dropped.
    - `CUTLASS_GRID_CONSTANT` is not used by Kernel2.
-2. **CUTLASS library components left as calls (rule 2), with minimal declarations and no bodies.**
+2. **RULE VIOLATION (see Status): CUTLASS library components left as calls, with porter-written declarations and no bodies.** Rule 2 does not allow this for a kernel that is itself CUTLASS.
    This covers:
    - The threadblock main loop `MmaPipelined` (its `IteratorA`/`IteratorB` = `PredicatedTileIterator`
      and their `Params(Layout)`, `FragmentC` = `Array<float, 64>` with `clear()`, `SharedStorage`,
@@ -143,17 +182,22 @@ memory (not expressible in a lemma launch line).
    Nothing else in the body changed. That includes the dead mode branches (kBatched, kArray,
    kGemmSplitKParallel) and the split-K semaphore code (dead at grid_tiled_shape.k() = 1). Those
    branches are selected by run-time Params fields, so they were kept.
-5. **The kernel parameter `typename Operator::Params params` was replaced (rules 3 and 5, stretched).**
+5. **RULE DEVIATION (not an allowed transformation): the by-value kernel parameter
+   `typename Operator::Params params` was replaced.** Rule 3 allows only scalar runtime parameters to
+   become const locals with the same name. `Params` is a struct, so this change is outside the rules.
+   It was needed because a by-value struct parameter has no lemma launch form.
    - The kernel takes the four buffers `const float* A, const float* B, const float* C, float* ret`.
-   - `Params params;` is a local. Its fields (struct `Params` = UniversalParamsBase members followed by
-     GemmUniversal::Params members, same names and types, no default member initialisers) are assigned
-     at the top of the body, with the values the host constructor computes for the chosen arguments.
-     For the pointers this includes `const_cast<void*>` as in the host constructor.
-   - Iterator params are written as `IteratorX::Params(layout::RowMajor(ld))`, as
-     `make_Coord_with_padding(ld)` / the stride would give.
+   - A local `Params params_host;` is filled field by field at the top of the body (struct `Params` =
+     UniversalParamsBase members followed by GemmUniversal::Params members, same names and types, no
+     default member initialisers). The values are the ones the host constructor computes for the
+     chosen arguments. For the pointers this includes `const_cast<void*>`, as in the host constructor.
+   - The body then sees only `Params const &params = params_host;`. This matches upstream, where
+     run_with_swizzle receives `Params const &params`, and it means no write to `params` after
+     initialisation is possible. This was added after review. Before it, `params` itself was a mutable
+     local.
+   - Iterator params are written `IteratorX::Params(layout::RowMajor(ld))`, as
+     `make_Coord_with_padding(ld)` / the stride would give. Those constructors are opaque (see change 2).
 
-   This is the one change that is not a pure renaming. A Params struct passed by value has no lemma
-   launch form.
 6. `#include <cstdint>` was added for `int64_t` (upstream gets it through `cutlass/cutlass.h`).
 7. `// lemma: shape` / `// lemma: launch Kernel2 grid 2 block 256` lines were added, together with a
    comment stating the 16640-byte dynamic shared memory. Host code was dropped. One comment of mine
@@ -167,7 +211,7 @@ per-thread fma accumulation over k is a reordering of the same sum. No numerical
 kernel against spec was possible: the reader stops at the front end, and the arithmetic sits entirely
 inside the opaque CUTLASS components.
 
-## Baseline verdict
+## Baseline verdict (re-run after the review fixes: unchanged)
 
 `python benchmarks/production/run.py cutlass-gemm -v --timeout 300`: **refused, 0.1-0.2 s, stage
 front-end**: `candidate rejected by the front-end: no backslashes (line continuations)`. The cause is
@@ -245,3 +289,22 @@ Inside those components (what a full inlining would expose, SIMT fp32 instantiat
 - The 16640-byte shared memory size was computed by hand from the CUTLASS headers. It could not be
   checked with a compiler.
 - I chose fp32 SIMT, while the README row lists fp16 tensor-op. alpha = beta = 1 is my choice.
+
+Blockers added after the adversarial review (real, checked against the pinned headers):
+
+12. **Run-time path selection in the epilogue**: `Epilogue::operator()` branches on
+    `output_op.is_source_needed()` (beta != 0, a Params value), so whether C is read at all depends
+    on a parameter. `LinearCombination::set_k_partition` makes beta effectively 1 for k-partitions > 0.
+13. **Byte-offset pointer arithmetic**: the tile iterators' predicate masks depend on Params-derived
+    extents and on `clear_mask`. The iterators advance by precomputed byte increments (`inc_strided`,
+    `inc_next`, `inc_advance` in the iterator Params) through `char*` / `LongIndex` casts.
+14. **Shared-memory 128-bit vector loads**: `AlignedBuffer` / `AlignedArray<float, 4>` with
+    `alignas(16)`. `MmaSimtTileIterator` (LaneMmaShape 4x4) reads float4 from shared memory. The
+    reader allows float4 reads only from inputs or from earlier-launch buffers.
+
+## Review response
+
+- must_fix 1 (inline the CUTLASS components): accepted as correct. Not carried out in this pass; see
+  Status. The entry is marked as not flattenable under the rules.
+- must_fix 2 (Params): accepted. Change 5 is now labelled a rule deviation. The body sees
+  `Params const &params`.

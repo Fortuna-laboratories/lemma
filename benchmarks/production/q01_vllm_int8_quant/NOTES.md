@@ -70,7 +70,14 @@ Launch `grid 2 block 32`.
    `scalar_t` -> `float` (`[&] __device__(const float& src)`, `[=] __device__(int8_t& dst, const float& src)`).
 7. `CubMaxOp` = `cuda::maximum<>` (CUB_VERSION >= 200800 branch of cub_helpers.h). Minimal declarations
    added for `cuda::maximum<void>` and `cub::BlockReduce<T, BLOCK_DIM_X>` (TempStorage, constructor,
-   `Reduce(T, Op, int)`), no bodies: the CUB call stays a call.
+   `Reduce(T, Op, int)`), no bodies: the CUB call stays a call. `TempStorage` is declared as an empty
+   `struct TempStorage {};`: an opaque type, enough for clang to parse
+   `__shared__ typename BlockReduce::TempStorage tmp;`. It invents no shared-memory layout. (Real CUB's
+   TempStorage is opaque `Uninitialized<_TempStorage>` byte storage. An earlier draft invented a
+   `T storage[BLOCK_DIM_X]` member, which was removed after review.) Any layout or semantics the verifier
+   gives `tmp` must come from a trusted CUB model, not from this declaration.
+   `cuda::maximum<void>` is declared only with an `operator()` signature and no body. Binding it to
+   max semantics is a separate trusted-model item (blocker 3b).
 8. Includes: upstream's (torch / dispatch / utils / cub_helpers) dropped; `<cstdint>`,
    `<type_traits>` (std::decay_t) and `<utility>` (std::forward) added, which upstream gets through its
    include chain.
@@ -110,7 +117,7 @@ reader did not get far enough for a Lemma-interpreter check of the lifted candid
 
 ## Baseline verdict
 
-`python benchmarks/production/run.py q01_vllm_int8_quant -v --timeout 300`: **refused, 0.2 s, stage front-end**:
+`python benchmarks/production/run.py q01_vllm_int8_quant -v --timeout 300` (re-run after the review fix to TempStorage): **refused, 0.1 s, stage front-end**:
 `candidate rejected by the front-end: non-ASCII character` (the `≤` in upstream's comment
 `// 0 ≤ prefix < 16` inside vectorize_with_alignment, kept verbatim).
 
@@ -132,6 +139,12 @@ reserved`. Probing stopped there (the same front-end sequence as vllm-rmsnorm).
    `__shared__ typename BlockReduce::TempStorage tmp;` and `CubMaxOp = cuda::maximum<>`: library block
    max reduction (warp shuffles + shared memory inside CUB). Needs a trusted model "lane 0 receives the
    max of the first num_valid lanes' values"; BLOCK_DIM_X = 256 template constant while blockDim.x = 32.
+   Future-shape caveat: at these shapes block = 32 (one warp), so CUB's cross-warp combine
+   (BLOCK_DIM_X = 256 means up to 8 warps) never runs. A trusted BlockReduce model must also cover
+   num_valid > 32 (multi-warp, e.g. hidden_size >= 64 gives block = min(hidden, 256) > 32). Otherwise a
+   proof at the small shape says nothing about the multi-warp path.
+3b. `cuda::maximum<>` (`CubMaxOp{}`): the libcu++ functor has only a minimal declaration here. The
+   verifier must bind it to real max semantics (a trusted-model item separate from BlockReduce).
 4. `__shared__ float absmax` written by lane 0 only, read by all lanes after `__syncthreads()`; the
    second output `ret1[blockIdx.x] = absmax / 127.f` stored by lane 0 only.
 5. Data-dependent real select `(absmax == 0.f) ? 0.f : 127.f / absmax` (comparison of a real with 0).

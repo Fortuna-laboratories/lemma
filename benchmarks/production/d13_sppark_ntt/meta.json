@@ -1,0 +1,5 @@
+{"kernel": "ntt",
+ "source": "https://github.com/supranational/sppark/blob/08033103c14ff3c742e710b9463dde42acc0f058/ntt/kernels/ct_mixed_radix_narrow.cu#L5-L239",
+ "instantiation": "FEATURE_BABY_BEAR (fr_t = bb31_t = mont32_t<31, 0x78000001, 0x77ffffff, 0x45dddde3, 0x0ffffffe>), MAX_LG_DOMAIN_SIZE = 27, nvcc >= 11 device build; NTT::Base order RN, forward, standard -> CT_NTT -> one CT_launcher::step(7) -> _CT_NTT<z_count = 1, coalesced = false, bb31_t> with stage = 0, iterations = 7, is_intt = false",
+ "shapes": "lg_domain_size = 7: d_inout x [128] (bit-reversed input, transformed in place into ret [128], natural order), inner_twiddles [512], partial_twiddles [5, 64] and plus_one_twiddles [12, 1024] (read only on dead paths); grid 1, block 64 (two warps), dynamic shared memory 256 bytes",
+ "license": "Apache-2.0"}

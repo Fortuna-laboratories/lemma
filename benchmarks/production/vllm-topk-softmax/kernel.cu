@@ -16,9 +16,9 @@
 // 1-D block only, so 32 * 4 = 128 is written below).
 //
 // lemma: shape input 65 8
-// lemma: shape ret 65 2
-// lemma: shape topk_indices 65 2
-// lemma: shape token_expert_indices 65 2
+// lemma: shape ret0 65 2
+// lemma: shape ret1 65 2
+// lemma: shape ret2 65 2
 // lemma: launch topkGating grid 2 block 128
 
 #include <cfloat>
@@ -32,7 +32,7 @@ struct alignas(sizeof(float) * 4) AlignedArray_float_4 {
 // --- csrc/moe/topk_softmax_kernels.cu lines 361-729: topkGating<4, 8, 4, 16, 32, int, float, SCORING_SOFTMAX,
 // false, false>
 __launch_bounds__(4 * 32) __global__
-    void topkGating(const float* input, float* ret, int* topk_indices, int* token_expert_indices)
+    void topkGating(const float* input, float* ret0, int* ret1, int* ret2)
 {
     const bool* finished = nullptr;
     const int num_rows = 65;
@@ -245,10 +245,10 @@ __launch_bounds__(4 * 32) __global__
             // The lead thread from each sub-group will write out the final results to global memory. (This will be a
             // single) thread per row of the input/output matrices.
             const int idx = k * thread_row + k_idx;
-            ret[idx] = max_val;
-            topk_indices[idx] = is_pad_row ? static_cast<int>(-1)
+            ret0[idx] = max_val;
+            ret1[idx] = is_pad_row ? static_cast<int>(-1)
                                        : (should_process_row ? (expert - start_expert) : ncols);
-            token_expert_indices[idx] = k_idx * num_rows + thread_row;
+            ret2[idx] = k_idx * num_rows + thread_row;
             if (renormalize) {
                 selected_sum += max_val;
             }
@@ -279,7 +279,7 @@ __launch_bounds__(4 * 32) __global__
       }
       for (int k_idx = 0; k_idx < k; ++k_idx) {
         const int idx = k * thread_row + k_idx;
-        ret[idx] = ret[idx] * scale;
+        ret0[idx] = ret0[idx] * scale;
       }
     }
 }

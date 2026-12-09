@@ -5,15 +5,25 @@ Written from the op's definition, vLLM's reference in tests/kernels/moe/test_fus
 `topk_weights, topk_ids = torch.topk(scores, k=topk, dim=-1)`,
 `topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)`; not from the kernel.
 
-Lemma has no topk / sort / argmax and no integer outputs, so (see NOTES.md, spec gaps):
-- only topk_weights is specified; topk_ids and token_expert_indices (int32 outputs) are not;
-- the two values torch.topk returns for k = 2 are written from their definitions:
-    first  = max_e scores[e]
-    second = max over pairs e > f of min(scores[e], scores[f])
-  (the second largest element counted with multiplicity, which is what torch.topk returns
-  as its second value, ties included), with min(a, b) = -max(-a, -b).
-These are written with Lemma's core calculus (Max reductions with a bound that depends on
-the outer index), since the surface has no max reduction.
+Outputs (the three buffers the op writes, in the order topk_softmax takes them):
+- ret0 [N, 2] topk_weights: the two largest scores, renormalized by their sum.
+- ret1 [N, 2] topk_ids: their expert positions, as reals (the buffer is int32).
+- ret2 [N, 2] token_expert_indices: k_idx * N + row (data-independent), as reals (int32 buffer).
+
+Lemma has no top-k / sort / argmax primitive and no max reduction on the surface, so these are
+written from their definitions in the core calculus (`build`, `core.Max`, `core.Sum`, `step`):
+    first value  = max_e p[e]
+    second value = max over pairs e > f of min(p[e], p[f])   (min(a, b) = -max(-a, -b))
+(the second largest element counted with multiplicity, ties included). Positions use the rank of
+each expert under (value descending, index ascending), i.e. ties go to the lower expert index:
+    rank[e] = sum_f step(p[f] - p[e]) + sum_{f < e} [p[f] == p[e]],
+    [p[f] == p[e]] = 1 - step(p[f] - p[e]) - step(p[e] - p[f]),
+    id_0 = sum_e e * [rank[e] == 0] = sum_e e * (1 - step(rank[e])),
+    id_1 = sum_e e * [rank[e] == 1] = sum_e e * (step(rank[e]) - step(rank[e] - 1)).
+rank is integer-valued over the reals (a sum of 0/1 steps), so these indicators are exact.
+torch.topk does not fix an order among ties; the lower-index rule is the convention vLLM's kernel
+uses (and the one a stable sort gives), so it is what is stated here.
+An index value e or k * N + n is written as a real by `sum[j: e] 1`.
 """
 import lemma as lm
 import lemma.nn.functional as F
@@ -70,11 +80,60 @@ def _stack2(a, b):
                         [va, vb]))
 
 
+def _step(x):
+    return core.Fn("step", x)
+
+
+def _count(size):
+    """The index expression `size` as a real: sum[j: size] 1."""
+    return core.Sum(fresh("c"), size, core.Const(1.0))
+
+
+def _rank(p):
+    """[N, E]: how many experts come before e in (value descending, index ascending) order."""
+    v = p._v
+    e = v.shape[-1]
+
+    def g(n, i):
+        f, h = fresh("f"), fresh("h")
+        pi = core.Read(v.name, (n, i))
+        greater = core.Sum(f, e, _step(core.Add(core.Read(v.name, (n, core.IVar(f))), core.Neg(pi))))
+        ph = core.Read(v.name, (n, core.IVar(h)))
+        equal = core.Add(core.Const(1.0), core.Neg(core.Add(_step(core.Add(ph, core.Neg(pi))),
+                                                             _step(core.Add(pi, core.Neg(ph))))))
+        return core.Add(greater, core.Sum(h, i, equal))
+
+    return Tensor(build(v.shape, g, [v]))
+
+
+def _topk_ids(rank):
+    """[N, 2]: column c is the expert whose rank is c (sum_e e * [rank[e] == c])."""
+    r = rank._v
+    e = r.shape[-1]
+
+    def g(n, c):
+        i = fresh("e")
+        x = core.Read(r.name, (n, core.IVar(i)))
+        is0 = core.Add(core.Const(1.0), core.Neg(_step(x)))
+        is1 = core.Add(_step(x), core.Neg(_step(core.Add(x, core.Const(-1.0)))))
+        return core.Sum(i, e, core.Mul(_count(core.IVar(i)), core.Select(c, core.IConst(0), is0, is1)))
+
+    return Tensor(build((r.shape[0], 2), g, [r]))
+
+
+def _token_expert_indices(n_rows):
+    """[N, 2]: k * N + n."""
+    return Tensor(build((n_rows, 2),
+                        lambda n, c: _count(core.IBin("+", core.IBin("*", c, core.IConst(n_rows)), n)), []))
+
+
 @lm.compile
 def topk_softmax(input):
     scores = F.softmax(input, -1)
     topk_weights = _stack2(_top1(scores), _top2(scores))
-    return topk_weights / topk_weights.sum(-1, keepdim=True)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+    topk_ids = _topk_ids(_rank(scores))
+    return topk_weights, topk_ids, _token_expert_indices(input.shape[0])
 
 
 # 65 tokens (two blocks of 4 warps x 16 rows), 8 experts (Mixtral), top-2

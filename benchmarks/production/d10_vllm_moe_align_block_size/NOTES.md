@@ -72,6 +72,14 @@
 8. Shape lines for topk_ids, ret0, ret1, ret2, cumsum_buffer. No shape line for `expert_map` (size 0).
 9. Removed: host code, `STD_TORCH_CHECK`s, the batched kernel, small-batch kernel, LoRA kernels, moe_sum.
    No arithmetic, loop, index, synchronization or memory-space change.
+10. Namespace removed: upstream defines the helpers and both kernels inside
+   `namespace vllm { namespace moe { ... } }` (L19-20 open, L665-666 close; the host refers to them as
+   `vllm::moe::moe_align_block_size_kernel<scalar_t>` and `vllm::moe::count_and_sort_expert_tokens_kernel<scalar_t>`).
+   kernel.cu defines them at file scope with no namespace. This is a scoping-only change (no name inside
+   the bodies is qualified with `vllm::` or `moe::`, so every use resolves identically); it is not one of
+   the listed flattening rules, it is recorded here so a reviewer can re-wrap the file if strictness
+   requires it. Lemma's reader refuses namespaces (`UnsupportedNAMESPACE`, seen with `cub`), so keeping
+   them would only add that refusal in front of the others (see blocker 17).
 
 ## Spec
 
@@ -116,6 +124,16 @@ refusal): `#include`/function-like macro -> `the name '__restrict__' is reserved
 atomicAdd is refused (`only function definitions may appear at the top level, found FunctionDecl
 atomicAdd`; typedefs likewise) -> with atomics replaced by plain `+=`: `UnsupportedNAMESPACE cub`.
 
+Re-run after the adversarial review (NOTES-only changes; kernel.cu, spec.py, meta.json unchanged):
+**refused, stage front-end, 0.2 s**, same first failure.
+
+## Review follow-up
+
+Both must-fix items were checked against the pinned upstream file and accepted: the namespace removal is
+now recorded (flattening change 10), and `expert_map` is listed as a blocker (14). The reviewer's missed
+blockers were also accepted (15, 16, 17). The namespace was not re-added to kernel.cu: it is pure scoping
+and the reader refuses namespaces anyway; the change is documented so it can be reversed.
+
 ## Blockers (whole kernel read)
 
 1. Preprocessor: function-like macro `CEILDIV(x, y)` and `#include <cstdint>/<cstddef>` (front-end screen).
@@ -146,5 +164,20 @@ atomicAdd`; typedefs likewise) -> with atomics replaced by plain `+=`: `Unsuppor
 12. Null-pointer tests on runtime pointers: `token_mask == nullptr ? 1 : token_mask[i / topk_num]`,
     `if (scatter_idx != nullptr)`, nullptr passed as an argument; `if (int x = f(...); x != -1)`
     (C++17 if-with-initializer); default argument `int32_t* scatter_idx = nullptr`.
-13. Spec side: see Spec gaps (nondeterministic order within segments is a correctness-claim gap,
+14. `expert_map` kernel parameter (both kernels, and every helper): an `int32_t* __restrict__` pointer that
+    the host binds to an empty (size 0) int32 tensor in this configuration. It is neither a spec input nor
+    a spec output nor private memory with a shape line, so it cannot be named after a spec buffer and the
+    launch form cannot bind it. It is only dereferenced under `has_expert_map` (false here). Lemma needs a
+    way to bind an unused / zero-size pointer argument (or prove it is never dereferenced).
+15. `__shared__ typename BlockScan::TempStorage temp_storage;`: a block-scope static `__shared__` variable of
+    a struct type, declared through a `using BlockScan = cub::BlockScan<int32_t, 1024>;` alias inside a
+    `__device__` function (a separate construct from the `extern __shared__` array of blocker 4).
+16. The `cub::BlockScan` stub in kernel.cu (flattening change 3) declares `TempStorage` as
+    `T storage[BLOCK_DIM_X]`: that layout is invented, not CUB's. A future CUB model must key on the
+    `BlockScan(temp_storage).ExclusiveSum(...)` call, never on the stub's shared-memory layout. The stub's
+    member declarations without bodies also hit the reader's "only function definitions may appear at the
+    top level" rule (the same refusal as an `atomicAdd` declaration).
+17. Namespaces: upstream's `namespace vllm { namespace moe { ... } }` (removed, change 10) and `cub::`
+    are refused by the reader (`UnsupportedNAMESPACE`).
+18. Spec side: see Spec gaps (nondeterministic order within segments is a correctness-claim gap,
     not just a reader gap).
