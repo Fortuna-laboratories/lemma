@@ -71,6 +71,32 @@ def cuda_path() -> str | None:
         return None
 
 
+def nvrtc_ptx(source: str, name: str, options, names=()) -> tuple[str, dict[str, str]]:
+    """PTX text from NVRTC for `source`, and each of `names` (C++ name expressions) keyed by
+    the lowered symbol it compiles to. A compile error raises RuntimeError with NVRTC's log.
+    The one place the PTX verifier reaches NVRTC (through cupy), so `lemma.ptx` imports no
+    array library."""
+    from cupy_backends.cuda.libs import nvrtc
+    program = nvrtc.createProgram(source, name, (), ())
+    try:
+        for n in names:
+            nvrtc.addNameExpression(program, n)
+        nvrtc.compileProgram(program, list(options))
+        symbols = {nvrtc.getLoweredName(program, n): n for n in names}
+        return nvrtc.getPTX(program).decode().removesuffix("\0"), symbols
+    except nvrtc.NVRTCError as exc:
+        raise RuntimeError(nvrtc.getProgramLog(program).strip() or str(exc)) from exc
+    finally:
+        nvrtc.destroyProgram(program)
+
+
+def nvrtc_version() -> str:
+    """CuPy's and NVRTC's versions, as the parity report states them."""
+    import cupy
+    from cupy_backends.cuda.libs import nvrtc
+    return f"CuPy {cupy.__version__}, NVRTC {'.'.join(map(str, nvrtc.getVersion()))}"
+
+
 def check_ptx(ptx_text, ptx_sha256) -> None:
     """The PTX handed to the GPU is the PTX that was proved: its SHA-256 must be the one the
     proof recorded. Anything else (a missing text, a missing digest, one changed byte) is

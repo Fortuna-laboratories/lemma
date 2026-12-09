@@ -1372,15 +1372,8 @@ def compile_ptx(src, arch="compute_120", cache=HERE.parents[1] / "prototypes" / 
     path = cache / f"{key}.ptx"
     if path.exists():
         return path.read_text()
-    from cupy_backends.cuda.libs import nvrtc
-    prog = nvrtc.createProgram(src, "pipeline.cu", (), ())
-    try:
-        nvrtc.compileProgram(prog, ["--std=c++17", f"--gpu-architecture={arch}"])
-        text = nvrtc.getPTX(prog).decode().rstrip("\0")
-    except nvrtc.NVRTCError as exc:
-        raise RuntimeError(nvrtc.getProgramLog(prog)) from exc
-    finally:
-        nvrtc.destroyProgram(prog)
+    from .. import gpu
+    text = gpu.nvrtc_ptx(src, "pipeline.cu", ["--std=c++17", f"--gpu-architecture={arch}"])[0]
     cache.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return text

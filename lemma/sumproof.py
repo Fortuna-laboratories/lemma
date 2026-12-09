@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 
 from . import core, normal, prove
 from .core import IBin, IConst, IRead
@@ -314,6 +314,25 @@ def _sum_permutation(left, right, render):
 
 WRITTEN_OUT_NODES = 4096     # nodes of a written-out side (`written_out`)
 WRITTEN_OUT_SEARCH = 2000    # its own proof search budget
+# Nodes (`_nodes`) of both written-out sides together that go to the normalizer. Its rewriting
+# is not counted against the search budget and grows much faster than the terms: the kernels
+# this is for (unrolled max.f32 chains, nvcc's written-out sums, a 3 x 3 stencil) stay below
+# 2,200, while a Mamba step written out is over 5,500 and takes minutes, where it otherwise
+# proves in 2 s (tests/test_recurrent_blocks.py).
+WRITTEN_OUT_NORMALIZED = 4000
+
+
+def _nodes(x) -> int:
+    """Nodes of an expression tree (its index expressions included)."""
+    seen, stack = 0, [x]
+    while stack:
+        y = stack.pop()
+        if isinstance(y, tuple):
+            stack.extend(y)
+        elif is_dataclass(y):
+            seen += 1
+            stack.extend(getattr(y, f.name) for f in fields(y))
+    return seen
 
 
 class _GiveUp(Exception):
@@ -524,6 +543,9 @@ def _written_out(left, right, axes, prover) -> str | None:
         del prover.helpers[checkpoint:]
         return None
     pl, pr = _plain(wl), _plain(wr)
+    if _nodes(pl) + _nodes(pr) > WRITTEN_OUT_NORMALIZED:
+        del prover.helpers[checkpoint:]
+        return None
     concrete = small | unfold.made
     with _numerals(prover, concrete):
         middle = normal.proof(pl, pr, axes, prover)

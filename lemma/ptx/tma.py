@@ -1353,16 +1353,8 @@ def verify(text, launch, spec, *, tile=None, timeout=300, elect_lanes=(0, 31)):
 def compile_sm90(source, name="tma.cu"):
     """PTX for `compute_90` from NVRTC, as Lemma loads it (no GPU needed)."""
     from pathlib import Path
-    import cupy
-    from cupy.cuda import nvrtc
+    from .. import gpu
     options = ["--std=c++17", "--gpu-architecture=compute_90"]
-    if cupy.cuda.get_cuda_path():
-        options.append("-I" + str(Path(cupy.cuda.get_cuda_path()) / "include"))
-    program = nvrtc.createProgram(source, name, (), ())
-    try:
-        nvrtc.compileProgram(program, options)
-        return nvrtc.getPTX(program).decode().removesuffix("\0")
-    except nvrtc.NVRTCError as exc:
-        raise RuntimeError(nvrtc.getProgramLog(program).strip() or str(exc)) from exc
-    finally:
-        nvrtc.destroyProgram(program)
+    if gpu.cuda_path():
+        options.append("-I" + str(Path(gpu.cuda_path()) / "include"))
+    return gpu.nvrtc_ptx(source, name, options)[0]

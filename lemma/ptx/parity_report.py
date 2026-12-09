@@ -3,9 +3,7 @@ from collections import Counter
 from hashlib import sha256
 import re
 
-import cupy
-from cupy_backends.cuda.libs import nvrtc
-from lemma import clang
+from lemma import clang, gpu
 
 GROUPS = ("Shipped candidate/spec pairs", "Other tracked CUDA files", "Saved CUDA tests", "Inline tests", "Runtime")
 
@@ -54,8 +52,7 @@ def render(runs, arch, timeout, all_entries):
         out.extend([title, ""])
 
     heading("## Measured coverage")
-    version = ".".join(map(str, nvrtc.getVersion()))
-    out.extend([f"CuPy {cupy.__version__}, NVRTC {version}, `{arch}`, C++14, "
+    out.extend([f"{gpu.nvrtc_version()}, `{arch}`, C++14, "
                 f"{timeout} seconds per Bend invocation. Paired values give default math / "
                 "`--use_fast_math`. A single value applies to both builds.", ""])
     summary = []

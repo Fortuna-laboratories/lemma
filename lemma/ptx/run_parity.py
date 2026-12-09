@@ -10,8 +10,6 @@ import re
 import sys
 import tempfile
 
-import cupy
-from cupy_backends.cuda.libs import nvrtc
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -50,17 +48,10 @@ class Result:
 
 
 def compile_ptx(source, names, options):
-    program = nvrtc.createProgram(source, "parity.cu", (), ())
     try:
-        for name in names:
-            nvrtc.addNameExpression(program, name)
-        nvrtc.compileProgram(program, options)
-        symbols = {nvrtc.getLoweredName(program, name): name for name in names}
-        return nvrtc.getPTX(program).decode().removesuffix("\0"), symbols
-    except nvrtc.NVRTCError as exc:
-        raise ParityError(nvrtc.getProgramLog(program).strip() or str(exc)) from exc
-    finally:
-        nvrtc.destroyProgram(program)
+        return gpu.nvrtc_ptx(source, "parity.cu", options, names)
+    except RuntimeError as exc:
+        raise ParityError(str(exc)) from exc
 
 
 def lower(ins):
@@ -479,7 +470,7 @@ def main():
         parser.error("--update-report requires the whole corpus and the standard tables")
     from .parity_report import render
     options = ["--std=c++14", "--gpu-architecture=" + args.arch]
-    cuda = cupy.cuda.get_cuda_path()
+    cuda = gpu.cuda_path()
     if cuda:
         options.append("-I" + str(Path(cuda) / "include"))
     with tempfile.TemporaryDirectory(prefix="lemma-parity-") as directory:
