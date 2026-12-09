@@ -5,11 +5,13 @@ only on the host, between launches. Step 2 proves a fused one-shot all-reduce on
 one launch: each thread stores its partial, raises a flag, waits for the peer's flag, and
 then adds the peer's partial, read through a peer pointer. This answers the report's open
 questions 1 to 3 for one shape of kernel: one flag per thread, release/acquire at system
-scope, and an epoch for reuse across calls. Phase 1 is implemented: the VC machinery
+scope, and an epoch for reuse across calls. Phase 1 built the VC machinery
 (`lemma/ptx/waits.py`, flag events in `symbolic._Mem`, `vc._check_sync`) and the small
-target with its negatives (`flag_cases.py`, `test_multi_gpu_flags.py`). The epoch is bound
-(`vc.Epoch`) but not tested yet, and the Llama shape is not run yet. The results table at
-the end is a placeholder.
+target with its negatives (`flag_cases.py`, `test_multi_gpu_flags.py`). Phase 2 proved the
+Llama-8B shape (`up_proj`, then one fused launch), and made the epoch a tested proof over
+two consecutive calls on one flag buffer (`vc.Held`, `// lemma: epoch e+1 for KERNEL`).
+It also closed a hole a reviewer found, shared with step 1: an access through a pointer
+to one rank's block is now checked to stay in that block. The results are at the end.
 
 ## The kernel and its directives
 
@@ -48,6 +50,7 @@ Directives, with step 1's lines unchanged:
 // lemma: flag flag 16384 init 0               new: a flag buffer
 // lemma: peer flag_peer flag rank (u0+1)%2    a peer line on a flag buffer
 // lemma: launch fused grid 64 block 256
+// lemma: epoch e+1 for fused2                 new: the host passes e + 1 to fused2 (two calls)
 ```
 
 `// lemma: flag NAME SIZE init N [epoch PARAM]` declares a flag buffer. It holds SIZE
@@ -56,8 +59,11 @@ spec tensor and proves nothing by itself. `init N` says every flag is N when the
 called. Without `epoch`, the host resets the flags to N before every call. With
 `epoch PARAM`, the host sets them to N once, and passes the by-value `unsigned` parameter
 PARAM, above N on the first call and larger on each later call (see "The epoch"). A peer
-line may name a flag buffer as it names a sharded buffer. A flag buffer is passed to one
-launch of the module at most.
+line may name a flag buffer as it names a sharded buffer. A flag buffer may be passed to
+several launches of the module. The VC then carries what every flag holds from one launch
+to the next (see "The epoch"). `// lemma: epoch PARAM+C for KERNEL` (C ≥ 1) says the host
+passes the epoch plus C as KERNEL's parameter PARAM. It is how one call of the module runs
+the fused kernel twice on one flag buffer.
 
 The spec is step 1's sharded program. The fused launch writes both `part` and `y`:
 
@@ -146,10 +152,11 @@ The VC checks three things:
 1. **One store per flag.** Every store to a flag buffer is a release pattern. Over the
    threads of all ranks, each flag element is stored exactly once (the check that output
    elements get today, so every element of the flag buffer is released).
-2. **v is fresh.** No flag holds v when the launch starts: with `init 0` and no epoch,
-   v ≠ 0; with an epoch, v is the epoch (see below). The VC checks this of every release,
-   whether a wait observes it or not: its value is a constant other than `init`, or
-   exactly the epoch.
+2. **v is fresh.** No flag holds v when the launch starts. Without an epoch, v is a
+   constant, and it differs from `init` (at the module's first launch on the buffer) or
+   from every value the last launch on the buffer released. With an epoch, v is exactly
+   the epoch the host passes this launch (see below). The VC checks this of every release,
+   whether a wait observes it or not.
 3. **No other writer.** Nothing outside the launch writes the flags or `part` during it
    (trusted, host).
 
@@ -180,6 +187,21 @@ expressions of the module's peer lines, or u0 itself. The VC requires:
 * **The order in R.** The guarded load is on the same path as the wait, after it. Both are
   in the same stretch between cutpoints, outside any counted loop. (A flag access, a fence
   or a wait in a counted loop's body is refused, `_Mem.no_sync`.)
+* **The order in W.** W takes the wait's path too. On that path the release comes before
+  the wait. Otherwise every thread would wait before it releases, and the kernel would
+  deadlock. This does not prove the wait ends, but it refuses that kernel.
+
+**Each pointer stays in its block.** Every pointer to a sharded or flag buffer points at
+one rank's block, which is its own allocation on its own GPU. `vc.device_axis` gives each
+such pointer its own base, `@buf~p`. `symbolic._Mem.blocks` turns an access through it into
+the buffer's element rank · block + offset, and checks, per path, for every thread and
+rank, that the offset stays inside the block. An access past the end of rank 0's block is
+past the end of an allocation, not in rank 1's block, so it is refused. An address that
+mixes two bases (`part + (flag_peer - flag)`) is refused too. Before phase 2 the VC read a
+sharded buffer as one array, and a constant rank line let `p0[j + 128]` read rank 1's
+block: a reviewer's kernel (`Blocks.test_load_past_the_end_of_a_peer_block`) proved with
+Bend. Step 1 had the same hole (`test_multi_gpu.py`, `test_load_past_the_end_of_a_peer_block`).
+The per-block check adds no trust: it only refuses more.
 
 A load of a buffer the kernel also writes, that is not guarded this way, keeps today's
 refusal, `part is read and written by the kernel`. Each failed match says what is missing.
@@ -249,24 +271,63 @@ before it (the K loop) is proposed and checked as today.
 
 ## The epoch
 
-`// lemma: flag flag 16384 init 0 epoch e`. Abstract state of a flag buffer at the start
-of call k: every element is below e_k.
+`// lemma: flag flag 16384 init 0 epoch e`. The proof is an induction over calls. Its
+invariant: at the start of call k, every flag is below e_k.
 
-* Call 1: every element is 0 (init) and e_1 ≥ 1 (host).
-* In the launch: every flag store writes exactly e. The VC checks the stored value's
-  polynomial against the epoch's variable. Every wait compares with e. So v = e is fresh
-  (all flags are below it), and after the call every flag is at most e_k.
-* Between calls the host passes e_{k+1} > e_k, with no wrap: fewer than 2^32 - 1 calls.
-  So call k+1 starts with every flag below e_{k+1}.
+* Call 1: every flag is 0 (init), and e_1 ≥ 1 (host).
+* In the call: every flag store writes exactly the epoch the host passes that launch,
+  e + C (C from an epoch line, else 0). The VC checks the stored value's polynomial
+  against the epoch's variable. Every wait compares with the same value (check 3). So the
+  value is fresh, and after the call every flag is at most e + top, where top is the
+  largest C of the module. The VC states this bound as an integer check.
+* Between calls the host passes e_{k+1} > e_k + top, with no wrap. So call k+1 starts with
+  every flag below e_{k+1}.
 
-Today every by-value scalar is a constant. `multi_gpu.bind` refuses any scalar that is not
+Every other by-value scalar is a constant: `multi_gpu.bind` refuses any scalar that is not
 a `// lemma: size`, and `verify` binds it with `dom.iconst`. The epoch is bound instead
-the way a buffer base is: a variable with a range, here [init + 1, 2^32 - 1], held in a
-register (`I(var(e))`). One VC then covers every call. Freshness is "v - e ≥ 0 over the
-range" and the invariant is "v - e ≤ 0". A literal 1 fails the first: when e can be 2,
-the flags may already hold 1. Binding e_1 = 1 and e_2 = 2 as constants would prove two
-calls only, so we do not do it. A branch on e, or a float that depends on e, is refused
-as today, because a condition may mention only thread and loop variables.
+the way a buffer base is: a variable e with a range, here [init + 1, 2^32 - 1 - top], held
+in a register as e + C. A literal 1 fails check 2: when e can be 2, the flags may already
+hold 1. A branch on e, or a float that depends on e, is refused as today, because a
+condition may mention only thread and loop variables.
+
+**What every flag holds (`vc.Held`).** `verify_launches` carries, for each flag buffer,
+what every flag may hold when a launch starts:
+
+* At the module's first launch on the buffer: below e (with an epoch), or exactly `init`
+  (without one: the host resets the flags before every call).
+* After a launch on the buffer: one of the values that launch released. Check 1 makes the
+  launch release every flag exactly once. Nothing else writes the flags (trusted). The
+  host lets every rank finish a launch before any rank starts the next (trusted, step 1).
+
+Check 2 then asks, for each release of value v: if every flag is below e, that v - e ≥ 0
+over the ranges; otherwise, that v - h is never 0 over the ranges, for each value h a flag
+may hold. Both are interval bounds of `ints`, so they may refuse a valid kernel but never
+accept a stale value.
+
+**Two consecutive calls.** `flag_cases.two_calls_source` runs the fused kernel twice in one
+call of the module, `fused` then `fused2`, on one flag buffer, each with its own `part`
+and `y`. `// lemma: epoch e+1 for fused2` says the host passes e + 1 to the second. The VC
+checks, and `TwoCalls.test_epoch_then_epoch_plus_one` asserts these checks by name:
+
+* launch 1 releases e, and every flag is below e when it starts;
+* launch 2 releases e + 1, and every flag holds e when it starts, left by launch 1:
+  (e + 1) - e = 1 is never 0;
+* when the module returns every flag is at most e + 1, so the next call needs e' > e + 1.
+
+So the second call cannot consume a flag the first left: the only flags with value e + 1
+are the second call's releases. Without the epoch line both launches release e, and launch
+2 is refused (`a flag may already hold e when the launch starts, left by launch 1 of 2
+(fused)`). Without an epoch, the literal 1 in both launches is refused the same way.
+Literals 1 then 2 prove.
+
+**Why one symbolic VC covers call 1 and call 2 of a module.** The VC holds for every e in
+the range at once, under the invariant "every flag is below e". Call 1 meets it from
+`init`. Call 2 meets it because call 1 left every flag at most e_1 + top (checked) and the
+host passes e_2 > e_1 + top (trusted). So the same VC, with e := e_2, proves call 2. This
+step between calls of the module is arithmetic on a checked bound and the trusted host
+rule. It is the same freshness step that the two-launch module checks inside the VC, with
+the host's e_2 > e_1 + top in place of the directive's e + 1. Binding e_1 = 1 and e_2 = 2
+as constants would prove two calls only, so we do not do it.
 
 The epoch proves that no call reads a flag left by an earlier call. It does not prove
 that a rank which runs ahead into call k+1 does not overwrite its `part` while the peer
@@ -289,8 +350,14 @@ switching buffers each call.
 | fence or acquire at `.gpu` scope (`__threadfence()`, `membar.gl`) | VC | `scope .gpu does not hold the peer GPU` |
 | kernel drops the peer's partial (`y = acc`) | Bend, `y` claim | `store_1: bend rejected` |
 | kernel and sharded program both drop it | Bend, composition | `bend rejected the proof of eq_y` (step 1) |
-| epoch declared, kernel stores or waits a literal 1 | VC, epoch | `flag: the release stores 1, but every flag is only known to be below e (1 <= e < 2^32): an earlier call may have left 1` |
-| two launches of the module share a flag buffer | VC | `flag is passed to two launches` |
+| epoch declared, kernel stores a literal 1 | VC, epoch | `flag: the release stores 1, but every flag is only known to be below e (1 <= e < 2^32): an earlier call may have left it` |
+| epoch declared, kernel waits for a literal 1 | VC, matching | `the release of thread (u0 := (u0 + 1) % 2) stores e, the wait reads until 1` |
+| two calls on one flag buffer, literal 1 in both, no epoch | VC, launch 2 | `the release stores 1, but a flag may already hold 1 when the launch starts, left by launch 1 of 2 (fused)` |
+| two calls on one flag buffer, epoch e in both (no epoch line) | VC, launch 2 | `the release stores e, but a flag may already hold e when the launch starts, left by launch 1 of 2 (fused)` |
+| load past the end of a peer block (`rank 0` lines, `p0[j + 128]`) | VC, block | `part through fused_param_2 (rank 0's block, in bytes): element 512 + 4*tx may be outside [0, 512)` |
+| peer block by pointer difference (`part + (flag_peer - flag)`) | VC, address | `... is not one buffer plus an offset (it mixes buffer bases)` |
+| two releases of one flag element in one thread | VC, flag | `flag flag: two store sites write the same elements (offset 0); ...` |
+| wait before the release | VC, matching | `the release of thread (u0 := (u0 + 1) % 2) is not before the wait on the path they both take` |
 
 ## Trusted, beyond step 1
 
@@ -306,20 +373,27 @@ switching buffers each call.
 * **Generic is global.** A generic address of global memory is its global address
   (`cvta.to.global` is the identity), as the flag asm uses it.
 * **Termination of spin-waits.** Every rank launches the fused kernel, each thread raises
-  its flag before it waits, and all CTAs of both ranks' grids are resident at once (64
+  its flag before it waits (the VC checks this order on the thread's path), and all CTAs of both ranks' grids are resident at once (64
   CTAs at the Llama shape). Otherwise a run may deadlock. A timeout catches that. It is
   never a wrong result.
 * **Flag initial values.** The host sets them to `init`: before every call without an
   epoch, and once with one.
-* **The epoch.** The host passes a larger epoch on every call, starting above `init`, and
-  never wraps (fewer than 2^32 - 1 calls).
+* **The epoch.** The host passes e above `init` on the first call. It passes e + C to the
+  kernel of each `// lemma: epoch e+C for KERNEL` line, and e to every other kernel that
+  takes the epoch. Every later call's e is above e + top of the call before, where top is
+  the largest C (0 without epoch lines). It never wraps: e + top < 2^32. (Phase 1 trusted
+  "a larger epoch on every call". The new part is the per-kernel e + C, and the step of
+  more than top.)
+* **One epoch on every rank.** In one call the host passes the same e to every rank's
+  launch. The VC binds one epoch variable for both ranks.
 * **No other writer.** During the launch, nothing but the launch writes the flag buffers
   or `part`.
 * **Host ordering between calls.** As in step 1: every rank's launch of one call has
   finished before any rank's next launch writes the same buffers. Within the fused call,
   the ranks run at the same time (they wait for each other).
 * **The new directives.** Which buffers are flags, their size and initial value, which
-  parameter is the epoch, and the rank of each peer flag pointer.
+  parameter is the epoch, the C the host adds for a kernel (epoch lines), and the rank of
+  each peer flag pointer.
 
 ## Open questions left
 
@@ -331,8 +405,8 @@ switching buffers each call.
 3. **More acquire forms.** `ld.volatile` / `ld.relaxed.sys` followed by a fence. Exits on
    `r != init` (what NVRTC makes of `< 1u`) and on `r >= v`. Both are sound under the same
    freshness argument, but are not admitted yet.
-4. **The end barrier.** Proving the write-after-read order across calls needs a model of
-   two consecutive calls, not one launch.
+4. **The end barrier.** Proving the write-after-read order across calls. The VC now
+   carries the flags' values from launch to launch, but not who still reads a buffer.
 5. **Liveness.** A proof that the wait ends (each peer's release is reached), with
    co-residency as a stated assumption.
 6. **Other protocols.** NCCL's LL/LL128 pack the flag with the data in one 8- or 16-byte
@@ -340,17 +414,61 @@ switching buffers each call.
    (`red.release.sys`, counters) and two-shot reduce-scatter + all-gather.
 7. **PCIe peers.** Whether to admit them, and what to cite.
 
-## Results (to fill in once the proofs run)
+## Results (NVRTC 13.5, `compute_90`, `LEMMA_STRICT=1`, CPU only)
+
+Times are one test's wall time (NVRTC, VC and Bend) in the final run of
+`test_multi_gpu_flags.py`: 45 tests, 714 s. Phase 1's are from its own runs.
+`test_multi_gpu.py` (step 1, now 16 tests with the block regression): 308 s.
+
+`multi_gpu.prove_module` now runs with the PTX gate's proof search in place
+(`ptx_admit._patched`, `prover_patch`, untrusted: Bend checks what it finds). A
+single-GPU check earlier in the process (`FailClosed.test_single_gpu_gate`) takes that
+search out, and the Llama loop step was then rejected by Bend.
+Claims per launch: a launch with a kept loop has its loop entry and step, then its stores.
 
 | kernel module | launches (Bend claims per launch) | composition | time |
 |---|---|---|---|
-| small, `st.release.sys` writer | — | — | — |
-| small, `fence.acq_rel.sys` + `st.relaxed.sys` writer | — | — | — |
-| small, wait with a load before the loop | — | — | — |
-| Target 1 shape, fused (part = hᵤ W2ᵤ, y = part + peer) | — | — | — |
-| Target 2, Llama-8B: `up_proj`, then fused | — | — | — |
-| Target 2 with an epoch | — | — | — |
+| small, `st.release.sys` writer (phase 1) | proved (2) | proved (y) | 65 s |
+| small, `fence.acq_rel.sys` + `st.relaxed.sys` writer (phase 1) | proved (2) | proved (y) | 62 s |
+| small, wait with a load before the loop (phase 1) | proved (2) | proved (y) | 58 s |
+| small, K loop kept (`#pragma unroll 1`) (phase 1) | proved (4) | proved (y) | 9 s |
+| small, `epoch e` (phase 1 by hand, phase 2 in `Targets.test_epoch`) | proved (2) | proved (y) | 59 s / 52 s |
+| small, two calls on one flag: `fused` (e), then `fused2` (e + 1, epoch line) | proved (2, 2) | proved (y, y2) | 95 s |
+| small, two calls on one flag without an epoch: 1, then 2 | proved (2, 2) | proved (y, y2) | 97 s |
+| Target 1 shape, fused | not run (phase 2 ran the Llama shape) | — | — |
+| Llama-8B: `up_proj` (h = relu(x W1ᵤᵀ)), then fused (part = hᵤ W2ᵤ, release, wait, y = acc + peer) | proved (3, 4) | proved (y) | 58 s |
+| Llama-8B with `epoch e` | proved (3, 4) | proved (y) | 57 s |
+
+The Llama fused launch's 4 claims are its K loop's entry and step, the `part` store and
+the `y` store. Bend handles the shape, about as fast as step 1's `down_proj` and
+`allreduce_add` (40 s for all of step 1's Target 2).
 
 | negative | refused by | reason |
 |---|---|---|
-| (each row of the table above) | — | — |
+| flag raised before `part` is stored | VC | `part is read and written by the kernel: ... no store of part comes before the release ...` |
+| plain `st.global` to the flag | VC | `a store to flag buffer flag that is no release pattern` |
+| reader spins with `ld.volatile` | VC | `the spin-wait at $L__BB0_2 reads flag with ld.volatile.global.u32, not ld.acquire.sys` |
+| reader spins with a plain load (hoisted) | VC | `flag is a flag buffer: read only by the ld.acquire.sys of a spin-wait` |
+| waits on its own flag | VC | `... observes its own thread's release, which stores part at u0 * 128 + tx` |
+| flag and data of different ranks (`flag_peer` at rank 1) | VC | `... observes the release of thread (u0 := 1)` |
+| `part` read before the wait | VC | `part is read and written by the kernel` |
+| peer read through `ld.global.nc` | VC | `part is written by the kernel and read through the non-coherent cache` |
+| release, fence or acquire at `.gpu` scope | VC | `scope .gpu does not hold the peer GPU` |
+| flag line with no ranks, sharded flag, bad init, two epochs | directives | `directives.Reject` (`Directives.test_refusals`) |
+| kernel drops the peer's partial (`y = acc`) | Bend, `y` claim | `store_1: bend rejected` |
+| epoch declared, kernel releases a literal 1 | VC | `flag: the release stores 1, but every flag is only known to be below e (1 <= e < 2^32): an earlier call may have left it` |
+| epoch declared, kernel waits for a literal 1 | VC | `the release of thread (u0 := (u0 + 1) % 2) stores e, the wait reads until 1` |
+| two calls, literal 1 in both, no epoch (reuse without a reset) | VC, launch 2 | `launch 2 of 2 (fused2): flag: the release stores 1, but a flag may already hold 1 when the launch starts, left by launch 1 of 2 (fused): a wait could observe that earlier release` |
+| two calls, epoch e in both (no epoch line) | VC, launch 2 | `launch 2 of 2 (fused2): flag: the release stores e, but a flag may already hold e when the launch starts, left by launch 1 of 2 (fused)` |
+| two calls, epoch declared, literals | VC, launch 1 | `flag: the release stores 1, but every flag is only known to be below e` |
+| epoch line for a kernel no launch takes | binder | `epoch line for fused3, which no launch takes with epoch parameter e` |
+| bad epoch lines (not an epoch, step 0, a kernel twice, wraps) | directives | `directives.Reject` (`Directives.test_epoch_steps`) |
+| load past the end of a peer block (reviewer's kernel) | VC | `part through fused_param_2 (rank 0's block, in bytes): element 512 + 4*tx may be outside [0, 512)` |
+| peer block by pointer difference | VC | `address ... is not one buffer plus an offset (it mixes buffer bases)` |
+| two releases of one flag element | VC | `flag flag: two store sites write the same elements (offset 0); ...` |
+| wait before the release (deadlock) | VC | `the release of thread (u0 := (u0 + 1) % 2) is not before the wait on the path they both take` |
+| step 1: `peer[j] + peer[j + 16384]` with `rank 0` | VC | `part through allreduce_add_param_2 (rank 0's block, in bytes): element 65536 + ...` |
+
+Before the per-block check, the reviewer's kernel proved with Bend, though on a GPU it
+reads past the end of rank 0's allocation. The step 1 kernel has the same hole (its sum
+is right if the two blocks were one array); it was not run on the old code.
