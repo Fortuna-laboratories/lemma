@@ -11,7 +11,7 @@ Written from the op's definition, the reference loop of vLLM's tests/kernels/att
 
 key_cache is [num_blocks, num_heads, head_size // x, block_size, x] and value_cache
 [num_blocks, num_heads, head_size, block_size]. A slot is block * block_size + offset, so the
-element of the cache at (block, offset) takes token i's value exactly where
+element of the cache at (block, offset), slot s = block * block_size + offset, takes token i's value exactly where
 block * block_size + offset == slot_mapping[i]; a later token wins, as in the reference loop
 (slots are distinct in vLLM, so the order never matters). Elements no token's slot names keep
 the cache's old value. The function returns (key_cache, value_cache) updated: ret0 and ret1,
@@ -38,30 +38,42 @@ BLOCK_SIZE = 2
 NUM_BLOCKS = 2
 
 
-def scatter_tokens(cache, slot_mapping, rows, block_axis, offset_axis, row_index):
-    """cache with token i's row written wherever block * BLOCK_SIZE + offset == slot_mapping[i]
-    (block and offset being the indices along block_axis and offset_axis); row_index maps
-    (token, cache index) to the index of the token's element in rows."""
+def scatter_tokens(cache, slot_mapping, rows, row_index):
+    """cache with token i's row written at slot slot_mapping[i]. The cache is read as slots first:
+    by_slot[s, ...] is the cache at block s // BLOCK_SIZE, offset s % BLOCK_SIZE (axes 0 and 3),
+    or token i's row where s == slot_mapping[i]; row_index maps (token, (s, *rest)) to the index
+    of the token's element in rows. The result is by_slot laid back out as the cache:
+    out[b, h, j, o, ...] = by_slot[b * BLOCK_SIZE + o, h, j, ...]."""
     c, s, r = cache._v, slot_mapping._v, rows._v
+    nb, bs = cache.shape[0], cache.shape[3]
+    rest = cache.shape[1:3] + cache.shape[4:]
 
-    def element(*i):
-        slot = core.IBin("+", core.IBin("*", i[block_axis], core.IConst(BLOCK_SIZE)), i[offset_axis])
-        e = core.Read(c.name, i)
+    def slot_element(*i):
+        sl, (h, j), tail = i[0], i[1:3], i[3:]
+        old = (core.IBin("//", sl, core.IConst(BLOCK_SIZE)), h, j,
+               core.IBin("%", sl, core.IConst(BLOCK_SIZE)), *tail)
+        e = core.Read(c.name, old)
         for t in range(NUM_TOKENS):          # later tokens outermost: the last write wins
-            e = core.Select(slot, core.IRead(s.name, (core.IConst(t),)),
+            e = core.Select(sl, core.IRead(s.name, (core.IConst(t),)),
                             core.Read(r.name, row_index(core.IConst(t), i)), e)
         return e
 
-    return Tensor(build(cache.shape, element, [c, s, r]))
+    by_slot = build((nb * bs,) + rest, slot_element, [c, s, r])
+
+    def element(*i):
+        sl = core.IBin("+", core.IBin("*", i[0], core.IConst(BLOCK_SIZE)), i[3])
+        return core.Read(by_slot.name, (sl, i[1], i[2], *i[4:]))
+
+    return Tensor(build(cache.shape, element, [by_slot]))
 
 
 @lm.compile
 def reshape_and_cache(key, value, key_cache, value_cache, slot_mapping):
-    # key_cache[b, h, hb, o, xx] = key[t, h, hb * X + xx]
-    k = scatter_tokens(key_cache, slot_mapping, key, 0, 3,
-                       lambda t, i: (t, i[1], core.IBin("+", core.IBin("*", i[2], core.IConst(X)), i[4])))
-    # value_cache[b, h, d, o] = value[t, h, d]
-    v = scatter_tokens(value_cache, slot_mapping, value, 0, 3, lambda t, i: (t, i[1], i[2]))
+    # key_cache[b, h, hb, o, xx] = key[t, h, hb * X + xx]   (by slot: [s, h, hb, xx])
+    k = scatter_tokens(key_cache, slot_mapping, key,
+                       lambda t, i: (t, i[1], core.IBin("+", core.IBin("*", i[2], core.IConst(X)), i[3])))
+    # value_cache[b, h, d, o] = value[t, h, d]              (by slot: [s, h, d])
+    v = scatter_tokens(value_cache, slot_mapping, value, lambda t, i: (t, i[1], i[2]))
     return k, v
 
 

@@ -1,0 +1,5 @@
+{"kernel": "causal_conv1d_fwd",
+ "source": "https://github.com/Dao-AILab/causal-conv1d/blob/cd81f0413cad2fc1e6f17e785ac39f59aae690cd/csrc/causal_conv1d_fwd.cu#L46-L137",
+ "instantiation": "causal_conv1d_fwd_kernel<Causal_conv1d_fwd_kernel_traits<kNThreads=128, kWidth=4, kIsVecLoad=true, input_t=float, weight_t=float>> (fp32 x and weight, channel-first layout, bias present, silu_activation=true; kNElts=4, vec_t=uint4, kSmemSize=2048)",
+ "shapes": "x [2, 2, 516] (batch 2, dim 2, seqlen 516 = two chunks of 512, the second partial), weight [2, 4], bias [2], out [2, 2, 516]; grid dim3(2, 2), block 128, 2048 bytes dynamic shared memory",
+ "license": "BSD-3-Clause"}

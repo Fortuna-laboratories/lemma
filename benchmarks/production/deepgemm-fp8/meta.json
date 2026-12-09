@@ -1,0 +1,5 @@
+{"kernel": "fp8_gemm_nt",
+ "source": "https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh#L37-L448",
+ "instantiation": "sm90_fp8_gemm_1d2d_impl<kMajorSFB=K, SHAPE_M=0, SHAPE_N=32, SHAPE_K=256, kNumGroups=1, BLOCK_M=64, BLOCK_N=16, BLOCK_K=128, kSwizzleAMode=128, kSwizzleBMode=128, kSwizzleDMode=32, kNumStages=16, kNumTMAThreads=128, kNumMathThreads=128, kNumTMAMulticast=1, kIsTMAMulticastOnA=false, kNumSMs=132, GemmType::Normal, cd=bf16>: fp8 e4m3 A and B, fp32 (1x128) SFA and (128x128) SFB, bf16 D, no C; the config DeepGEMM's SM90 heuristics pick for these shapes on a 132-SM H100 with compiled_dims=\"nk\"",
+ "shapes": "a [64, 256] fp8, sfa [2, 64] fp32 (MN-major, TMA-aligned), b [32, 256] fp8, sfb [1, 2] fp32 (K-major), ret [64, 32] bf16; grid 132 (persistent, 2 CTAs get a tile), block 256, cluster 1, 170248 bytes dynamic shared memory",
+ "license": "MIT"}

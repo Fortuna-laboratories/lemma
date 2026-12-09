@@ -1,0 +1,5 @@
+{"kernel": "scatter_sum",
+ "source": "https://github.com/rusty1s/pytorch_scatter/blob/f514c10f920b5aeed2eb162092f0ad20d3edee52/csrc/cuda/scatter_cuda.cu#L13-L32",
+ "instantiation": "scatter_kernel<float, SUM> as launched by scatter_cuda for torch_scatter::scatter_sum (reduce = \"sum\"), dim = 0, out given (updated in place, no fill), 1-D int64 index broadcast to src's shape",
+ "shapes": "src_data [40, 8] (B = 1, E = 40, K = 8); index [40] (int64 upstream, int32 here, values < 12) broadcast to [40, 8] with strides (1, 0); out_data [12, 8] (N = 12) updated in place as ret; numel = 320, grid BLOCKS(320) = 2, block THREADS = 256",
+ "license": "MIT"}

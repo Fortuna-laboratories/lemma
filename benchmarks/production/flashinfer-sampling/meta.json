@@ -1,0 +1,5 @@
+{"kernel": "top_p_sampling",
+ "source": "https://github.com/flashinfer-ai/flashinfer/blob/f1d6774a7565e5fe4645d80833353ae399ef643a/include/flashinfer/sampling.cuh#L1000-L1124",
+ "instantiation": "TopPSamplingFromProbKernel<BLOCK_THREADS=1024, SCAN_ALGORITHM=BLOCK_SCAN_WARP_SCANS, REDUCE_ALGORITHM=BLOCK_REDUCE_WARP_REDUCTIONS, VEC_SIZE=4, DETERMINISTIC=true, DType=float, IdType=int> (fp32 probs, int32 ids; sm_80 so BLOCK_THREADS=1024 and no SM90 split-row cluster path; deterministic=True is the Python default; top_p a Python float 0.9 -> top_p_arr=nullptr; indices=nullptr; seed/offset scalars from the generator, seed_val=42, offset_val=0, seed_arr=offset_arr=nullptr, strides 0)",
+ "shapes": "probs [2, 4100] (batch 2 -> grid 2; vocab 4100 = 1025 float4 vectors -> two passes of the 1024 x 4 tile loop, VEC_SIZE = gcd(4, 4100) = 4); output int32 [2], valid bool [2]; block 1024; dynamic shared memory 2080 bytes (sizeof SamplingTempStorage with CCCL 2.8); spec output ret [2, 4100] (the top-p renormalised distribution the token is drawn from)",
+ "license": "Apache-2.0"}

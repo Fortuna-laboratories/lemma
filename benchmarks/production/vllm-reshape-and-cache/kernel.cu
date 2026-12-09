@@ -57,7 +57,7 @@ struct DefaultVecOp_4_float_float_CopyWithScaleOp {
   }
 };
 
-// --- csrc/quantization/vectorization_utils.cuh lines 19-110:
+// --- csrc/quantization/vectorization_utils.cuh lines 19-105:
 // vectorize_with_alignment<4, float, float, DefaultVecOp<...>, CopyWithScaleOp<...>&>
 __device__ inline void vectorize_with_alignment(
     const float* in, float* out, int len, int tid, int stride,
@@ -143,7 +143,7 @@ __device__ inline void vectorize_with_alignment(
   }
 }
 
-// --- csrc/quantization/vectorization_utils.cuh lines 112-120:
+// --- csrc/quantization/vectorization_utils.cuh lines 106-115:
 // vectorize_with_alignment<4, float, float, CopyWithScaleOp<...>&> (the overload with only a scalar_op)
 __device__ __forceinline__ void vectorize_with_alignment(const float* in,
                                                          float* out, int len,

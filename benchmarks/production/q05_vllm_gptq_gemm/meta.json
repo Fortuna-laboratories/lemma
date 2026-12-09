@@ -1,0 +1,7 @@
+{
+  "kernel": "gptq_gemm",
+  "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/quantization/gptq/q_gemm.cu#L126-L253",
+  "instantiation": "gemm_half_q_half_gptq_4bit_kernel<first_block=true, m_count=2> (gptq_gemm bit=4, use_exllama=true, use_v2_format=false, fp16 activations/scales/output, exllama-shuffled int4 weights packed in uint32), CUDA path __CUDA_ARCH__ >= 700 (native half2 atomicAdd)",
+  "shapes": "a [2, 256] fp16; b_q_weight [32, 512] uint32 (K=256, N=512); b_gptq_qzeros [4, 64] uint32 (groups=4, group size 64); b_gptq_scales [4, 512] fp16; ret (c) [2, 512] fp16; grid (1, 1, 2) x block 128",
+  "license": "Apache-2.0"
+}

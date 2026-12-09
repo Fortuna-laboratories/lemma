@@ -1,0 +1,5 @@
+{"kernel": "layer_norm",
+ "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L143-L378",
+ "instantiation": "vectorized_layer_norm_kernel<T=float, T_ACC=acc_type<float,true>=float, rms_norm=false> (fp32 LayerNorm with weight and bias; N % vec_size(4) == 0, 16-byte aligned buffers, N < 2^24, so LayerNormKernelImplInternal takes the vectorized path; !USE_ROCM, warp 32, num_threads() = 128; eps = 1e-5)",
+ "shapes": "X [2, 260], gamma [260], beta [260]; ret0 = Y [2, 260], ret1 = mean [2], ret2 = rstd [2]; grid M = 2 blocks, block dim3(32, 4, 1) (written as 128), dynamic shared memory 24 bytes",
+ "license": "BSD-3-Clause"}

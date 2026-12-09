@@ -1,0 +1,5 @@
+{"kernel": "custom_all_reduce",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/custom_all_reduce.cuh#L7-L23",
+ "instantiation": "cross_device_reduce_1stage<float, 2> (fp32, world_size = 2, CUDA non-ROCm, sm_80; barrier_at_start<2>, barrier_at_end<2, final_sync=true>, packed_t<float>::P = A = array_t<float, 4>)",
+ "shapes": "x [2, 2052] split over 2 tp ranks (2052 floats = 513 packed array_t<float,4> per rank), ret [2052] on every rank; grid 2, block 512",
+ "license": "Apache-2.0"}

@@ -1,0 +1,5 @@
+{"kernel": "dynamic_scaled_int8_quant",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/quantization/w8a8/int8/scaled_quant.cu#L10-L263",
+ "instantiation": "dynamic_scaled_int8_quant_kernel<float, float> (fp32 input, fp32 per-token scales, int8 output; symmetric: azp absent; CUDA path, USE_ROCM undefined; CUB_VERSION >= 200800 so CubMaxOp = cuda::maximum<>; vectorize_with_alignment / vectorize_read_with_alignment with VEC_SIZE = 16)",
+ "shapes": "input [2, 32] (num_tokens = 2, hidden_size = 32), ret0 (int8 output) [2, 32], ret1 (scales) [2, 1]; grid 2, block 32 (= min(32, 256))",
+ "license": "Apache-2.0"}

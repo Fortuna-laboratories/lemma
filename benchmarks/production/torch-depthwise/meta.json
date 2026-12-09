@@ -1,0 +1,5 @@
+{"kernel": "conv_depthwise2d",
+ "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/DepthwiseConv2d.cu#L32-L138",
+ "instantiation": "conv_depthwise2d_forward_kernel_generic<float, int> (fp32, index_t = int from int32_t n, acc_t = float); kernel 2x3 (generic path: not 5x5/3x3/1x1), stride 1, padding 0, dilation 1, depthwise multiplier 1, bias enabled",
+ "shapes": "input [2, 2, 3, 4], weight [2, 1, 2, 3], bias [2], out [2, 2, 2, 2]; totalElements 16; grid 1 (GET_BLOCKS(16)), block 1024 (CUDA_NUM_THREADS)",
+ "license": "BSD-3-Clause"}

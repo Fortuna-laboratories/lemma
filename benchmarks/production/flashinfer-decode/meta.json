@@ -1,0 +1,5 @@
+{"kernel": "single_decode",
+ "source": "https://github.com/flashinfer-ai/flashinfer/blob/f1d6774a7565e5fe4645d80833353ae399ef643a/include/flashinfer/attention/decode.cuh#L218-L381",
+ "instantiation": "SingleDecodeWithKVCacheKernel<PosEncodingMode::kNone, num_stages_smem=2, tile_size_per_bdx=1, vec_size=8, bdx=8, bdy=4, bdz=4, DefaultAttention<false,false,false,false>, Params> with DTypeQ=DTypeKV=DTypeO=half (fp16; the decode JIT dispatches no fp32), HEAD_DIM=64, GQA group size 4, sm_80+ (2 smem stages, cp.async enabled), NHD layout, sm_scale=1/sqrt(64), window_left=-1, logits_soft_cap=0, return_lse=False (lse=nullptr), no KV partition (seq_len <= 256)",
+ "shapes": "q [8, 64] (num_qo_heads 8), k/v [48, 2, 64] (kv_len 48, num_kv_heads 2, NHD), ret [8, 64]; upstream launch grid dim3(1, 2), block dim3(8, 4, 4) = 128 threads, dynamic shared memory 8320 bytes; 48 keys = 3 iterations of the 16-key pipelined loop over 2 smem stages",
+ "license": "Apache-2.0"}

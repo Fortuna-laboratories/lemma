@@ -1,0 +1,7 @@
+{
+  "kernel": "quantize_4bit_nf4",
+  "source": "https://github.com/bitsandbytes-foundation/bitsandbytes/blob/003a9ca6fd6f5b350aac40bd456f3a68d5cbd083/csrc/kernels.cu#L59-L518",
+  "instantiation": "kQuantizeBlockwise<float, BLOCK_SIZE=128, NUM_PER_TH=2, STOCHASTIC=0, DATA_TYPE=NF4> (quantize_4bit fp32, quant_type nf4, blocksize 128), CUDA path (BNB_WARP_SIZE 32, CCCL >= 2.8.2 BNB_MAX_OP)",
+  "shapes": "A [256] fp32 (n=256: 2 quantization blocks of 128 -> grid 2, block 64); ret0 (packed uint8 out) [128, 1]; ret1 (absmax) [2]",
+  "license": "MIT"
+}

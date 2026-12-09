@@ -1,0 +1,5 @@
+{"kernel": "nonbonded",
+ "source": "https://github.com/openmm/openmm/blob/e724cf9a5d7188ed19529c9ce856001268af69d8/platforms/cuda/src/kernels/nonbonded.cu#L104-L524",
+ "instantiation": "computeNonbonded as assembled by CudaNonbondedUtilities::createInteractionKernel for one NonbondedForce (prefix nonbonded0_), NoCutoff, Coulomb + Lennard-Jones (coulombLennardJones.cc, no Ewald, no switch), charges in posq.w, single precision (real = mixed = float), USE_EXCLUSIONS + USE_SYMMETRIC + INCLUDE_FORCES + INCLUDE_ENERGY, one context; macros expanded as the host builds them",
+ "shapes": "N = 96 atoms (PADDED_NUM_ATOMS 96, NUM_BLOCKS 3, TILE_SIZE 32), chain exclusions (self + i,i+1) in 5 exclusion tiles, 6 tiles total; posq [96] float4, sigmaEpsilon [96] float2, exclusions [160] uint, exclusionTiles [5] int2; ret0 forceBuffers [3*96] unsigned long long fixed point; ret1 energyBuffer [1024]; grid 4 (4 * 1 SM) block 256",
+ "license": "LGPL-3.0 (OpenMM CUDA platform); MIT for the common platform sources"}

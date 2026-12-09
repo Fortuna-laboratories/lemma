@@ -1,0 +1,5 @@
+{"kernel": "rnnt_alphas_betas_costs",
+ "source": "https://github.com/pytorch/audio/blob/efaadd2ab0a31d871c9bb6b05262e302d07d4fe8/src/libtorchaudio/rnnt/gpu/gpu_kernels.cuh#L71-L332",
+ "instantiation": "ComputeAlphasBetasCosts<DTYPE=float, CAST_DTYPE=float> (fp32 logits; dispatched by rnnt/gpu/compute.cu for ScalarType::Float), H = 1, sm_80 CUDA (not USE_ROCM)",
+ "shapes": "B = 2, max_T = 34, max_U = 3 (num_targets D = 5, blank = 0, unused by this kernel); logProbs [2, 34, 3, 2]; srcLengths = [34, 34], tgtLengths = [2, 2]; outputs alphas [2, 34, 3], betas [2, 34, 3], costs [2]; grid dim3(2, 3, 2), block dim3(32, 2)",
+ "license": "BSD-2-Clause"}

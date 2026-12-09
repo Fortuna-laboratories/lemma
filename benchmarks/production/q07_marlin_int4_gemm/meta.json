@@ -1,0 +1,7 @@
+{
+  "kernel": "marlin_gemm",
+  "source": "https://github.com/IST-DASLab/marlin/blob/1f25790bdd49fba53106164a24666dade68d7c90/marlin/marlin_cuda_kernel.cu#L189-L700",
+  "instantiation": "Marlin<threads=256, thread_m_blocks=1, thread_n_blocks=8, thread_k_blocks=8, stages=4, group_blocks=8> (CALL_IF(1, 8, 8, 8): prob_m <= 16 -> thread_k = thread_n = 128; groupsize 128), fp16 A/C/scales, Marlin-packed symmetric int4 weights in int32, sm80 (cp.async, mma.sync m16n8k16, ldmatrix)",
+  "shapes": "A [16, 256] fp16; B [16, 512] int32 (K=256, N=256 Marlin-packed); s [2, 256] fp16 (groupsize 128, Marlin-permuted); ret (C) [16, 256] fp16; locks (workspace) [32] int32 zero; grid sms=4 x block 256, dynamic smem 98304 B",
+  "license": "Apache-2.0"
+}

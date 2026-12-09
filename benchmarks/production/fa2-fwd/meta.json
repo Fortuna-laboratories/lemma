@@ -1,0 +1,5 @@
+{"kernel": "flash_attn_fwd",
+ "source": "https://github.com/Dao-AILab/flash-attention/blob/c3d14b2d2a112236824c13106848dbfb73d10087/csrc/flash_attn/src/flash_fwd_kernel.h#L56-L503",
+ "instantiation": "flash_fwd_kernel<Flash_fwd_kernel_traits<32, 128, 128, 4, false, false, cutlass::half_t>, Is_dropout=false, Is_causal=false, Is_local=false, Has_alibi=false, Is_even_MN=true, Is_even_K=true, Is_softcap=false, Return_softmax=false> (sm80; what run_mha_fwd_hdim32<cutlass::half_t, false> launches for flash_attn_func(q, k, v) in fp16 with dropout_p=0, causal=False, window (-1,-1), softcap 0, no alibi, softmax_scale = 32 ** -0.5; num_splits heuristic = 1)",
+ "shapes": "q, k, v, out (ret0) [1, 256, 1, 32] fp16 (batch 1, seqlen_q = seqlen_k = 256, 1 head, head_dim 32); softmax_lse (ret1) [1, 1, 256] fp32; grid 2 (256 / kBlockM 128) x 1 x 1, block 128 (4 warps), 24576 bytes dynamic shared memory",
+ "license": "BSD-3-Clause"}

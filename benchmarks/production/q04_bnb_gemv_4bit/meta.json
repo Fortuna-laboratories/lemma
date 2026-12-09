@@ -1,0 +1,7 @@
+{
+  "kernel": "gemv_4bit_fp32",
+  "source": "https://github.com/bitsandbytes-foundation/bitsandbytes/blob/003a9ca6fd6f5b350aac40bd456f3a68d5cbd083/csrc/kernels.cu#L1444-L1559",
+  "instantiation": "kgemm_4bit_inference_naive<float, THREADS=128, BITS=32> (gemm_4bit_inference_naive<float, 32>, cgemm_4bit_inference_naive_fp32: fp32 act/out), CUDA path (BNB_WARP_SIZE 32, BNB_BF16_AVAILABLE true i.e. sm_80+), NF4 code table, blocksize 64",
+  "shapes": "A [1, 64] fp32; B packed uint8 [256, 1] (W [8, 64]); absmax [8] fp32; datatype (code) [16] fp32; ret [1, 8]; m=8, k=64, ldb=32, blocksize=64 -> grid 2, block 128",
+  "license": "MIT"
+}

@@ -1,0 +1,156 @@
+# torch-depthwise
+
+## Provenance
+
+- Kernel: PyTorch `aten/src/ATen/native/cuda/DepthwiseConv2d.cu` @ 7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962,
+  lines 32-138 (`at::native::<anon>::conv_depthwise2d_forward_kernel_generic<scalar_t, index_t>`).
+- Host launcher: same file, lines 360-451 (`conv_depthwise2d_forward_out`): one thread per output element,
+  `n = output.numel()` (int32_t, so `index_t = int`), `grid = GET_BLOCKS(n)`, `block = CUDA_NUM_THREADS`, no
+  dynamic shared memory; dispatch `AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, ...)`; the templated
+  `conv_depthwise2d_forward_kernel<kSize>` is used for 5x5, 3x3 and 1x1 kernels, the generic kernel for every
+  other kernel size. Caller chain: `conv_depthwise2d_cuda_out` (lines 650-679; kernel_size/stride/padding/
+  dilation passed as `[1], [0]` = (W, H)) <- `at::_conv_depthwise2d` <- `aten/src/ATen/native/Convolution.cpp`
+  `ConvBackend::CudaDepthwise2d`, chosen when `is_depthwise` (CUDA, 4-D, groups == in_channels > 1,
+  out_channels % in_channels == 0) and not `use_cudnn_depthwise` (which, for contiguous fp32 input, is false:
+  cuDNN depthwise is only chosen for fp16 or channels-last).
+- Helpers / macros inlined from the same commit:
+  - `CUDA_KERNEL_LOOP_TYPE` from `aten/src/ATen/cuda/detail/KernelUtils.h` (lines 15-18), `CUDA_NUM_THREADS =
+    1024`, `GET_BLOCKS` (host, used for the launch line only).
+  - `C10_LAUNCH_BOUNDS_1` / `C10_MAX_THREADS_PER_BLOCK` / `C10_HOST_DEVICE` from
+    `torch/headeronly/macros/Macros.h` (lines 269, 288-317; `CUDA_MAX_THREADS_PER_BLOCK = 1024`,
+    `CUDA_THREADS_PER_BLOCK_FALLBACK = 256`).
+  - `at::PackedTensorAccessor32` = `torch::headeronly::detail::GenericPackedTensorAccessor` /
+    `GenericPackedTensorAccessorBase` from `aten/src/ATen/core/TensorAccessor.h` (lines 39-56) and
+    `torch/headeronly/core/TensorAccessor.h` (lines 18-21, 166-380).
+  - `at::acc_type<float, true>` = `float` from `torch/headeronly/core/AccumulateType.h` (line 143,
+    `TORCH_HEADERONLY_CUDA_ACC_TYPE(float, float)`).
+- License: BSD-3-Clause (PyTorch).
+
+## Instantiation
+
+`conv_depthwise2d_forward_kernel_generic<float, int>`: fp32 (the native fp32 path; acc_t = float), index_t = int.
+Convolution: depthwise multiplier 1 (in = out = groups = 2 channels), kernel 2 x 3 (kH = 2, kW = 3; non-square and
+not 1/3/5, so the launcher takes the generic `else` branch), stride 1, padding 0, dilation 1, bias present
+(`has_bias = true`).
+
+Padding 0 is chosen because Lemma's spec side cannot express zero padding (see Spec gaps). Consequence: the
+"Top" and "Left" clipping branches (`h_in_min < 0`, `w_in_min < 0`) are never taken at these shapes, the
+"Bottom"/"Right" branches are taken for the last output row/column but give the full range; so every thread's
+window bounds evaluate to [0, kH) x [0, kW). With padding > 0 (the production case, e.g. ConvNeXt 7x7 pad 3)
+the window bounds differ per thread; that is the real difficulty of this kernel and is not exercised here.
+
+## Shapes
+
+input [2, 2, 3, 4] (N = 2, C = 2, H = 3, W = 4), weight [2, 1, 2, 3], bias [2], output [2, 2, 2, 2]
+(OH = 3 - 2 + 1 = 2, OW = 4 - 3 + 1 = 2). totalElements = 16. Launch: `grid 1 block 1024`
+(`GET_BLOCKS(16) = (16 - 1) / 1024 + 1 = 1`, `CUDA_NUM_THREADS = 1024`). N = 2 and C = 2 make the n and c index
+decompositions non-trivial; H != W and kH != kW catch any H/W swap. More than one block would need more than
+1024 outputs (block size is fixed at 1024 by the launcher); the grid-stride loop runs one iteration per active
+thread at these shapes.
+
+## Changes made while flattening (check against upstream)
+
+1. Template instantiated: `scalar_t` -> `float`, `index_t` -> `int`; `template <...>` header dropped;
+   `namespace at::native { namespace { ... } }` dropped (kernel at top level).
+   `using acc_t = at::acc_type<scalar_t, true>;` -> `using acc_t = float;` (kept as a using declaration).
+   `static_cast<scalar_t>(value)` -> `static_cast<float>(value)`; `const index_t offset0`/`offset` -> `const int`.
+2. `#if !defined(USE_ROCM) C10_LAUNCH_BOUNDS_1(at::cuda::detail::CUDA_NUM_THREADS) #endif` resolved for CUDA
+   and the macro expanded with its constants:
+   `__launch_bounds__((((1024) <= 1024) ? (1024) : 256))` (C10_MAX_THREADS_PER_BLOCK(1024) with
+   CUDA_MAX_THREADS_PER_BLOCK = 1024, CUDA_THREADS_PER_BLOCK_FALLBACK = 256).
+3. `CUDA_KERNEL_LOOP_TYPE(linearIndex, totalElements, index_t)` expanded verbatim (index_type -> int):
+   `int64_t _i_n_d_e_x = ((int64_t) blockIdx.x) * blockDim.x + threadIdx.x;`
+   `for (int linearIndex=_i_n_d_e_x; _i_n_d_e_x < (totalElements); _i_n_d_e_x+=blockDim.x * gridDim.x, linearIndex=_i_n_d_e_x) {`
+4. `PackedTensorAccessor32<const float, 4>`, `PackedTensorAccessor32<float, 4>`, `PackedTensorAccessor32<const float, 1>`
+   instantiated as concrete classes: for each, `GenericPackedTensorAccessorBase<..., T, N, DefaultPtrTraits, int>`
+   as `GenericPackedTensorAccessorBase_<T>_<N>_int` with its device-callable members verbatim (`using PtrType`,
+   `stride`, `size`, both `data()` overloads, protected `data_`, `sizes_[N]`, `strides_[N]`;
+   `C10_HOST_DEVICE` -> `__host__ __device__`), and `GenericPackedTensorAccessor<...>` as
+   `PackedTensorAccessor32_<T>_<N>` deriving from it with `using PtrType`. Dropped (rule 5 / unused): the
+   `C10_HOST` constructors (host only, std::copy), `bounds_check_` and `transpose` (host only, unused), and the
+   `C10_DEVICE operator[]` overloads (never called by this kernel; the N-D one returns a `TensorAccessor`,
+   another class hierarchy). `DefaultPtrTraits<T>::PtrType` resolved to `T*`. `IndexBoundsCheck` dropped
+   (only used by the dropped host `bounds_check_`). The kernel still takes the accessors by value and calls
+   `.data()` exactly as upstream.
+5. `#include <cstdint>` kept as the only include (for `int64_t`, which upstream gets through its include chain);
+   all ATen includes dropped.
+6. Parameters renamed: `output` -> `ret` (spec output); `input`, `weight`, `bias` kept. Kernel name kept.
+7. Scalar parameters removed and declared as const locals at the top of the body, with the values the launcher
+   passes at these shapes: `biasEnabled = true` (bool), `totalElements = 16` (index_t = int),
+   `outputChannels = 2`, `depthwiseMultiplier = 1`, `inputWidth = 4, inputHeight = 3`,
+   `outputWidth = 2, outputHeight = 2`, `kernelWidth = 3, kernelHeight = 2`, `strideWidth = 1, strideHeight = 1`,
+   `padWidth = 0, padHeight = 0`, `dilationWidth = 1, dilationHeight = 1` (all `const int`, grouped in pairs as
+   in the upstream parameter list).
+8. `// lemma: shape` lines for input, weight, bias, ret and `// lemma: launch conv_depthwise2d_forward_kernel_generic
+   grid 1 block 1024` added. Host code (launcher, dummy_packed_accessor32, other kernels) dropped.
+No other change: the n/c/h/w decomposition, the `depthwiseMultiplier != 1` branch, the four clipping blocks with
+`/`, `%`, `++`, `--`, the conditional bias, the nested window loops with their computed bounds, the
+accumulation order and the store are verbatim, comments included.
+
+## Spec
+
+`spec.py` writes depthwise conv2d from its definition (torch.nn.Conv2d docs, cross-correlation):
+`out[n, c, oh, ow] = bias[c] + sum_{kh, kw} weight[c, 0, kh, kw] * input[n, c, oh + kh, ow + kw]`.
+Lemma has no conv / unfold / sliding-window primitive and no zero padding, so:
+- the window sum is a Python double loop over (kh, kw) adding `input[:, :, kh:kh+OH, kw:kw+OW] * weight[:, :, kh, kw]`
+  (6 shifted slices; the traced spec is an unrolled sum of 6 terms, not a `sum[...]`);
+- padding is fixed at 0. A padded spec was tried with 0/1 selection matrices built by `lm.tensor(...)` inside the
+  function, but Lemma turns such constants into extra spec inputs (`const0`, `const1`) that the kernel does not
+  take, so that route is not usable.
+
+Numerical check (scratch only): a Python emulation of the flattened kernel (C integer division/modulo, all 1024
+threads, the grid-stride loop, fp32 accumulation in the kernel order) agrees with the traced spec run by Lemma's
+interpreter to 4.8e-7 on random normal inputs (3 trials), and the spec agrees exactly with an independent
+direct-loop definition. The reader did not get past the front end on the real kernel; on the most-simplified
+scratch probe (below) the lifted candidate is
+`ret[v0,v1,v2,v3] = bias[v1] + sum[v4:2](sum[v5:3](weight[v1,0,v4,v5] * input[v0,v1,v2+v4,v3+v5]))`, which is the
+definition.
+
+## Baseline verdict
+
+`python benchmarks/production/run.py torch-depthwise -v --timeout 300`: **refused, 0.2 s, stage front-end**:
+`candidate rejected by the front-end: the only preprocessor directive is an object-like #define NAME value`
+(the `#include <cstdint>`).
+
+## Blockers (whole kernel)
+
+Found by reading the kernel and by scratch-only probes (copies in the scratchpad, never this kernel.cu), each
+probe removing the previous refusal:
+
+1. `#include <cstdint>` (preprocessor; first failure). Front-end.
+2. `__host__ __device__` on the accessor member functions: `the name '__host__' is reserved`. Front-end.
+3. `__launch_bounds__(...)` on the kernel: `the name '__launch_bounds__' is reserved`. Front-end.
+4. `int64_t` (typedef at top level refused: `only function definitions may appear at the top level, found
+   TypedefDecl int64_t`; as `long long`: `unsupported type long long`). Comes from CUDA_KERNEL_LOOP_TYPE. Front-end.
+5. Kernel parameters are `PackedTensorAccessor32` classes passed by value, data reached through `.data()` member
+   calls: `only function definitions may appear at the top level, found UnsupportedCLASS_DECL ...`. The lifter
+   would need to read a by-value struct whose `data_` field is the buffer pointer (and bind the parameter name to
+   the buffer), and inline member functions. Front-end.
+6. `const bool biasEnabled` and the `biasEnabled ? static_cast<acc_t>(bias.data()[c]) : acc_t(0)` conditional:
+   `unsupported type for biasEnabled`. Front-end.
+7. `using acc_t = float;` inside the kernel: `unsupported declaration UnsupportedTYPE_ALIAS_DECL`; also the
+   functional cast `acc_t(0)`. Front-end.
+8. The grid-stride loop of CUDA_KERNEL_LOOP_TYPE: an int64 counter `_i_n_d_e_x` separate from the int loop
+   variable, the condition on `_i_n_d_e_x`, the comma-operator increment `_i_n_d_e_x += blockDim.x * gridDim.x,
+   linearIndex = _i_n_d_e_x`: `unsupported statement BinaryOperator`. The lifter would need to recognise the
+   grid-stride idiom (and that grid*block >= totalElements means one iteration). Front-end.
+9. Signed integer arithmetic that can go negative: `-padHeight + h * strideHeight`, `h_in_min < 0`,
+   `-h_in_min / dilationHeight`, `(-h_in_min) % dilationHeight` (C truncating division/modulo of negatives),
+   `h_in_min + (kernelHeight - 1) * dilationHeight - inputHeight + 1`, `kernelHeight - h_in_max / dilationHeight`,
+   and the `w = linearIndex - indtmp1 * outputWidth` style decomposition: `a subtraction may go below zero`.
+   Lemma's indices are naturals. Front-end.
+10. Window loop bounds computed per thread from h/w through branches and `++`/`--` (`for (kH = kHmin; kH < kHmax;
+    ...)`): data-independent but thread-dependent; the lifter must case-split the thread position (here they
+    fold to [0, 2) x [0, 3); with padding > 0 they would differ by thread and the spec side would need zero
+    padding). `kHmin++` / `kHmax--` and `inputChannel /= depthwiseMultiplier` compound updates in dead or
+    constant branches were removed in the probes, so their support is untested. Front-end / lifter.
+11. Prover: with all of the above removed in a scratch probe (accessors -> raw pointers, `%`-based index
+    decomposition, constant window bounds, one-iteration `if` instead of the grid-stride loop), the reader
+    lifts the candidate above but Bend refuses `eq_ret` (0.9 s): the spec's window sum is six unrolled terms
+    (Lemma cannot write it as a `sum`), the kernel's is a nested `sum[v4:2](sum[v5:3](...))` loop. The prover
+    would need to expand a constant-bound loop sum into its terms (or the spec side would need an unfold /
+    conv primitive so the spec carries a real sum). Prover / spec front-end.
+12. Spec gaps (spec front-end): no zero padding / concatenation / index-conditional select, so padding > 0 (the
+    production depthwise case) cannot be specified; no unfold / conv / sliding-window sum, so the window sum is
+    unrolled. Constants built with `lm.tensor` inside a compiled function become spec inputs, so 0/1 selection
+    matrices cannot stand in for padding.

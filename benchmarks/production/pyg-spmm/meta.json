@@ -1,0 +1,5 @@
+{"kernel": "spmm_sum",
+ "source": "https://github.com/rusty1s/pytorch_sparse/blob/ef897d8a019771c0d93d6de2e4d3dda52e8faf62/csrc/cuda/spmm_cuda.cu#L13-L90",
+ "instantiation": "spmm_kernel<float, SUM, true> as launched by spmm_cuda for torch_sparse spmm with reduce = \"sum\" and edge values given (weighted SparseTensor @ dense fp32 mat); arg_out_data = nullptr (SUM)",
+ "shapes": "rowptr_data [10] (M = 9 rows, int64 upstream, int32 here), col_data [40] (nnz = 40, values < 8), value_data [40], mat_data [8, 24] (B = 1, N = 8, K = 24), ret [9, 24]; row 0 has 34 nonzeros (two passes of the 32-wide c loop), rows 3, 5, 7 empty; grid dim3(2, 1), block 256",
+ "license": "MIT"}

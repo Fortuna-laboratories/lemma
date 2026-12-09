@@ -1,0 +1,5 @@
+{"kernel": "index_add",
+ "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/Indexing.cu#L1540-L1629",
+ "instantiation": "indexFuncSmallIndex<float, int, unsigned int, 2, 2, -2, ReduceAdd> (fp32 self/source, int32 index, 32-bit index math, numIndex <= 16, 2-D collapsed self/source, contiguous index), CUDA build with alpha = 0.5 and dim = 1 (so neither the deterministic index_put_ path nor the CUDA >= 12.8 scatter_add_ fast path for dim == 0 and alpha == 1 is taken); reduce_add -> fastAtomicAdd -> atomicAdd",
+ "shapes": "self [129, 4] (updated in place: ret), index int32 [5] = [2, 0, 2, 3, 0], source [129, 5], dim = 1, alpha = 0.5; sliceSize = 129, grid min(ceil(129/128), 8 * SMs) = 2, block min(129, 128) = 128, no dynamic shared memory",
+ "license": "BSD-3-Clause"}

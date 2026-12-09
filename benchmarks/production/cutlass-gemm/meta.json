@@ -1,0 +1,5 @@
+{"kernel": "gemm",
+ "source": "https://github.com/NVIDIA/cutlass/blob/53cf432ba9159479f80a175964ba06265c1e41a7/include/cutlass/gemm/kernel/gemm_universal.h#L465-L693",
+ "instantiation": "cutlass::gemm::device::GemmUniversal<float, RowMajor, float, RowMajor, float, RowMajor> with all defaults: fp32 accumulate, OpClassSimt, Sm70, threadblock 128x128x8, warp 32x64x8, instruction 1x1x1, 2 stages (MmaPipelined), LinearCombination<float,1,float,float>, GemmIdentityThreadblockSwizzle<1>; mode kGemm, batch_count 1 (no split-K), alpha = 1, beta = 1",
+ "shapes": "A [256, 16], B [16, 128], C [256, 128], D (ret) [256, 128]; grid 2 (tiled shape 2x1x1), block 256 (8 warps), 16640 bytes dynamic shared memory",
+ "license": "BSD-3-Clause"}

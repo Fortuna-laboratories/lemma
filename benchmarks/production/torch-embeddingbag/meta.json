@@ -1,0 +1,5 @@
+{"kernel": "embedding_bag",
+ "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/EmbeddingBag.cu#L54-L178",
+ "instantiation": "EmbeddingBag_updateOutputKernel_sum_mean<scalar_t=float, index_t=int> (accscalar_t = float), mode = SUM (0), per_sample_weights = None (nullptr, stride 0), padding_idx = None (-1), include_last_offset = false, 1-D input with offsets, contiguous weight (stride0 = 40, stride1 = 1); !USE_ROCM",
+ "shapes": "weight [10, 40]; input int32 [7] = [3, 7, 0, 3, 9, 1, 5]; offsets int32 [3] = [0, 2, 5]; ret (output) [3, 40]; offset2bag int32 [7], bag_size int32 [3] (written by the kernel, not specified); grid 1024, block dim3(32, 8) (written as 256)",
+ "license": "BSD-3-Clause"}

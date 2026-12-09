@@ -1,0 +1,5 @@
+{"kernel": "dynamic_scaled_fp8_quant",
+ "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/quantization/w8a8/fp8/common.cu#L57-L259",
+ "instantiation": "dynamic_scaled_fp8_quant (per-tensor dynamic, the default scale=None path of scaled_fp8_quant), flat path: absmax_reduction_flat<float, c10::Float8_e4m3fn> then scaled_fp8_quant_kernel_strided_dynamic<float, c10::Float8_e4m3fn>; fp32 input, fp32 scale, fp8 e4m3fn output; CUDA path (USE_ROCM undefined, ENABLE_FP8), sm_90 (__CUDA_ARCH__ >= 800 so vec_conversion uses __nv_cvt_float_to_fp8 SATFINITE; < 1000 so VLLM_FP8_CVT_X2 == 0); vectorize_with_alignment with VEC_SIZE = 16",
+ "shapes": "input [2, 32] (num_tokens = 2, hidden_size = 32, contiguous), ret0 (fp8 output) [2, 32], ret1 (scale) [1]; launch 1: absmax_reduction_flat grid 1 block 256 (num_vecs = 4); launch 2: scaled_fp8_quant_kernel_strided_dynamic grid 2 block 256",
+ "license": "Apache-2.0"}

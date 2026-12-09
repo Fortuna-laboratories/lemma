@@ -1,0 +1,5 @@
+{"kernel": "attn_softmax_inplace",
+ "source": "https://github.com/aqlaboratory/openfold/blob/be2ec1841f16c966c65ae0e7599ebbadc725757d/openfold/utils/kernel/csrc/softmax_cuda_kernel.cu#L48-L104",
+ "instantiation": "attn_softmax_inplace_<float> (fp32 branch of attn_softmax_inplace_forward_; the other dispatched instantiation is at::BFloat16)",
+ "shapes": "input [6, 33] (rows = 6, cols = 33), updated in place as ret [6, 33]; grid (6 + 3) / 4 = 2, block 128",
+ "license": "Apache-2.0"}

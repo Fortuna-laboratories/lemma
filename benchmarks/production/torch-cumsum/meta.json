@@ -1,0 +1,5 @@
+{"kernel": "cumsum",
+ "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/ScanUtils.cuh#L279-L399",
+ "instantiation": "tensor_kernel_scan_innermost_dim<T=float, BinaryFunction=std::plus<float>> calling tensor_kernel_scan_innermost_dim_impl<float, index_t=uint32_t, std::plus<float>> (fp32 cumsum along the last dim of a multi-row tensor, CUDA not USE_ROCM), as dispatched by launch_cumsum_cuda_kernel -> scan_dim -> scan_innermost_dim with init = 0",
+ "shapes": "x [33, 33] -> ret [33, 33], dim = -1 (num_rows = 33, row_size = 33, log_num_threads_x = 4); grid 2, block dim3(16, 32) upstream (written as block 512: Lemma's launch line is 1-D), dynamic shared memory 4096 bytes",
+ "license": "BSD-3-Clause"}

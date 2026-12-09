@@ -1,0 +1,5 @@
+{"kernel": "rasterize_to_pixels",
+ "source": "https://github.com/nerfstudio-project/gsplat/blob/512d366b67073d77ca099ede742683c165dfc23b/gsplat/cuda/csrc/RasterizeToPixels3DGSSerialBatchFwd.cu#L41-L299",
+ "instantiation": "rasterize_to_pixels_3dgs_fwd_kernel<CDIM=3, TILE_SIZE=4, CTA_SIZE=16> (fp32; tile_size == 4 -> launch_variant<4, 16>, PIXELS_PER_THREAD = 1, the CTA_SIZE <= 32 __syncwarp branch); non-packed, backgrounds given, masks = None, block_offset = 0 (single-device launch_rasterize_to_pixels_3dgs_fwd_kernel)",
+ "shapes": "I = 2 images, N = 4 gaussians per image (means2d [8, 2], conics [8, 3], colors [8, 3], opacities [8]), backgrounds [2, 3], image 5 x 6 (height x width; partial tiles on both axes), tile grid 2 x 2, isect_offsets [2, 2, 2] int64, n_isects = 20 (flatten_ids [20] int32); render_colors [2, 5, 6, 3], render_alphas [2, 5, 6, 1], last_ids [2, 5, 6] int32; grid 8, block 16, 448 bytes dynamic shared memory",
+ "license": "Apache-2.0"}

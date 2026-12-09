@@ -1,0 +1,5 @@
+{"kernel": "gather_scatter",
+ "source": "https://github.com/mit-han-lab/torchsparse/blob/385f5ce8718fcae93540511b7f5832f4e71fd835/torchsparse/backend/convolution/convolution_gather_scatter_cuda.cu#L17-L67",
+ "instantiation": "gather_kernel<float> then scatter_kernel<float> as launched by conv_forward_gather_scatter_cuda_fallback (conv_mode 0) for one kernel offset, cur_offset = 0, transpose = false; the torch::mm_out between them is an input (out_buffer)",
+ "shapes": "in_feat [34, 8]; kmap int32 [33, 2] (n_active_feats = 33, distinct out column); out_buffer [33, 16]; out_feat [34, 16] updated in place; ret0 (in_buffer) [33, 8]; gather grid ceil(33*8/256) = 2, scatter grid ceil(33*16/256) = 3, block 256",
+ "license": "MIT"}

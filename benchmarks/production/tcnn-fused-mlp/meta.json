@@ -1,0 +1,5 @@
+{"kernel": "fully_fused_mlp",
+ "source": "https://github.com/NVlabs/tiny-cuda-nn/blob/3daa6e5b8b8e0fa17971a1a20acfbb3754494b38/src/fully_fused_mlp.cu#L499-L557",
+ "instantiation": "kernel_mlp_fused<WIDTH=32, N_ITERS=8, OUT_T=__half, ACTIVATION=Activation::ReLU, INFERENCE=true> (sm80), as launched by FullyFusedMLP<__half, 32>::inference_mixed_precision_impl via mlp_fused_forward: input_width 32 (== WIDTH), output_width 16, n_hidden_layers 2 (n_hidden_matmuls 1), output activation None, input and output CM (mem_row_major), out_intermediate nullptr",
+ "shapes": "input [256, 32] fp16 (CM 32 x 256), weights [2560] fp16 (W0 32x32, W1 32x32, W2 16x32 row-major), ret [256, 16] fp16 (CM 16 x 256); grid 2 x 1 x 1, block 32 x 2 x 1 (written as block 64), 11520 bytes dynamic shared memory",
+ "license": "BSD-3-Clause"}

@@ -1,0 +1,7 @@
+{
+  "kernel": "awq_gemm",
+  "source": "https://github.com/vllm-project/vllm/blob/8fd55d77fceec38d4d3367dbfca98f33733f88fc/csrc/quantization/awq/gemm_kernels.cu#L21-L349",
+  "instantiation": "gemm_forward_4bit_cuda_m16nXk32<N=128> (awq_gemm dispatch for OC % 128 == 0; split_k_iters = pack_factor = 8 as auto_awq.py calls it), sm_80+ path (__CUDA_ARCH__ >= 800: mma.sync m16n8k16 f32.f16.f16.f32), fp16 activations/scales/output, AWQ-interleaved int4 weights and zeros packed in int32, helper dequantize_s4_to_fp16x2 from dequantize.cuh inlined",
+  "shapes": "A (in_feats) [16, 512] fp16; B (qweight) [512, 16] int32 (IC=512, OC=128); scaling_factors [4, 128] fp16 (G=128, 4 groups); zeros (qzeros) [4, 16] int32; ret (out_feats partials) [8, 16, 128] fp16; grid 8 x block (32, 2)",
+  "license": "Apache-2.0"
+}
