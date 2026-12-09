@@ -45,18 +45,23 @@ def spec(c: Config, rows: int):
     return traced.last.ir
 
 
-def source(c: Config, rows: int, tp: int, dp: int = 1, wrong: str | None = None) -> str:
+def source(c: Config, rows: int, tp: int, dp: int = 1, wrong: str | None = None, *, rank_rows: bool = False) -> str:
     """The MLP half over `rows` rows on tp ranks (and dp ranks that split the rows), one
-    thread per element. `wrong` names a mistake to make."""
+    thread per element. `wrong` names a mistake to make. With `rank_rows`, w_gate is whole on
+    every rank and gate_up reads the rows of its rank, r * HL + j, by the rank parameter r."""
     W, H = c.width, c.hidden
     HL, R = H // tp, rows // dp                          # one rank's hidden features and rows
     B = 256 if R * W % 256 == 0 and R * HL % 256 == 0 else 1
     ranks = f"dp {dp} tp {tp}" if dp > 1 else f"tp {tp}"
     rows_split = "// lemma: split x 0 dp\n// lemma: split ret 0 dp\n" if dp > 1 else ""
-    gate_split = "" if wrong == "neighbour's rows of w_gate" else "// lemma: split w_gate 0 tp\n"
-    gate_row = "((r + 1) % 2 * " + str(HL) + " + j)" if wrong == "neighbour's rows of w_gate" else "j"
-    rank_line = "// lemma: rank r tp\n" if wrong == "neighbour's rows of w_gate" else ""
-    rank_param = ", int r" if wrong == "neighbour's rows of w_gate" else ""
+    rank_rows = rank_rows or wrong == "neighbour's rows of w_gate"
+    gate_split = "" if rank_rows else "// lemma: split w_gate 0 tp\n"
+    if wrong == "neighbour's rows of w_gate":
+        gate_row = f"((r + 1) % 2 * {HL} + j)"
+    else:
+        gate_row = f"(r * {HL} + j)" if rank_rows else "j"
+    rank_line = "// lemma: rank r tp\n" if rank_rows else ""
+    rank_param = ", int r" if rank_rows else ""
     axis = "dp" if wrong == "all-reduce over dp" else "tp"
     count = dp if wrong == "all-reduce over dp" else tp
     k_down = "k + 1" if wrong == "read past the rank's block" else "k"
@@ -124,6 +129,18 @@ def numpy_mlp(c: Config, w: dict, x: np.ndarray) -> np.ndarray:
     return x + (g / (1 + np.exp(-g)) * (z @ w["w_up"].T)) @ w["w_down"].T
 
 
+def numpy_parts(c: Config, w: dict, x: np.ndarray, tp: int) -> list:
+    """Each rank's partial sum of the down projection, on tp ranks."""
+    z = x / np.sqrt((x * x).mean(-1, keepdims=True) + np.float32(c.rms_norm_eps)) * w["ln2"]
+    HL = c.hidden // tp
+    parts = []
+    for v in range(tp):
+        mine = slice(v * HL, (v + 1) * HL)
+        g = z @ w["w_gate"][mine].T
+        parts.append((g / (1 + np.exp(-g)) * (z @ w["w_up"][mine].T)) @ w["w_down"][:, mine].T)
+    return parts
+
+
 def run_ranks(src: str, plan: kernels.Plan, inputs: dict) -> dict:
     """Run the plan on virtual ranks: every rank's memory on the one GPU, each launch on every
     rank before the next one starts, peer pointers to the other ranks' memory. Returns each
@@ -188,11 +205,66 @@ def assembled(held: dict, name: str, plan, shape) -> np.ndarray:
     return np.concatenate(blocks, axis=axis)
 
 
+def block_of(whole: np.ndarray, name: str, plan, r: tuple) -> np.ndarray:
+    """What rank r holds of an output whose value is `whole`: all of it, or its block along
+    the split axis."""
+    if name not in plan.splits:
+        return whole
+    names, counts = [a for a, _ in plan.ranks], [n for _, n in plan.ranks]
+    axis, mesh = plan.splits[name]
+    k = names.index(mesh)
+    b = whole.shape[axis] // counts[k]
+    return np.take(whole, range(r[k] * b, (r[k] + 1) * b), axis=axis)
+
+
+def every_rank(held: dict, name: str, plan, want):
+    """Every rank's copy of an output is what `want` (the whole output, or a function of the
+    rank that gives it) says: all of it where the output is not split, its block along the
+    split axis where it is, so each dp block on every tp rank."""
+    assert sorted(held) == list(np.ndindex(*(n for _, n in plan.ranks)))
+    for r, v in held.items():
+        mine = block_of(want(r) if callable(want) else want, name, plan, r)
+        np.testing.assert_allclose(v.reshape(mine.shape), mine, rtol=1e-4, atol=1e-5, err_msg=f"{name} on rank {r}")
+
+
+def on_devices(got: dict, name: str, plan):
+    """`<name>__on_devices` as a function of the rank: the output as the rank holds it. Its
+    leading indices are the rank's coordinates along the mesh axes the output is not split on."""
+    on = got[name + devices.ON_DEVICES]
+    names = [a for a, _ in plan.ranks]
+    whole = [k for k, a in enumerate(names) if name not in plan.splits or plan.splits[name][1] != a]
+    assert on.ndim == len(whole) + got[name].ndim
+    return lambda r: on[tuple(r[k] for k in whole)]
+
+
 def weights(c: Config, rows: int, seed: int = 3):
     w = llama.random_weights(c, seed)
     w = {k: w[k] for k in ("ln2", "w_gate", "w_up", "w_down")}
     w["x"] = np.random.default_rng(seed + 1).standard_normal((rows, c.width), dtype=np.float32)
     return w
+
+
+def the_reading_is_the_layer(src: str, rows: int = 4):
+    """Read `src` at TOY's size. What the reading computes is the layer (NumPy), every rank's
+    copy too where it has one per rank (`ret__on_devices`), and so is what the CUDA leaves on
+    every rank. Returns the reading's values and, with a GPU, what every rank holds."""
+    cand, plan = kernels.lift(src, spec(TOY, rows))
+    inputs = weights(TOY, rows)
+    want = numpy_mlp(TOY, inputs, inputs["x"])
+    got = core.run(cand, inputs)
+    np.testing.assert_allclose(got["ret"], want, rtol=1e-4, atol=1e-5)
+    copies = "ret" + devices.ON_DEVICES in got
+    if copies:
+        for r in np.ndindex(*(n for _, n in plan.ranks)):
+            np.testing.assert_allclose(on_devices(got, "ret", plan)(r), want, rtol=1e-4, atol=1e-5)
+    from lemma import gpu
+    if not gpu.available():
+        return got, None
+    held = run_ranks(src, plan, inputs)
+    every_rank(held["ret"], "ret", plan, want)
+    if copies:          # every rank's copy, as the claim reads it, is what that rank holds
+        every_rank(held["ret"], "ret", plan, on_devices(got, "ret", plan))
+    return got, held
 
 
 # -- the reading ------------------------------------------------------------------------------
@@ -204,16 +276,157 @@ WRONG = ["no all-reduce", "all-reduce after the residual", "partial times the ra
 
 @pytest.mark.parametrize("tp,dp", RIGHT)
 def test_the_reading_is_what_the_ranks_compute(tp, dp):
-    rows = 4
-    s = spec(TOY, rows)
-    cand, plan = kernels.lift(source(TOY, rows, tp, dp), s)
-    inputs = weights(TOY, rows)
-    want = numpy_mlp(TOY, inputs, inputs["x"])
-    np.testing.assert_allclose(core.run(cand, inputs)["ret"], want, rtol=1e-4, atol=1e-5)
+    the_reading_is_the_layer(source(TOY, 4, tp, dp))
+
+
+@pytest.mark.parametrize("tp,dp", RIGHT)
+def test_rows_picked_by_the_rank(tp, dp):
+    """The control for "neighbour's rows of w_gate": w_gate whole on every rank, and gate_up
+    reads rows r * HL + j of it, r the rank's coordinate along tp: the rank's own block."""
+    src = source(TOY, 4, tp, dp, rank_rows=True)
+    assert "split w_gate" not in src and f"w_gate[(r * {TOY.hidden // tp} + j)" in src
+    _, plan = kernels.lift(src, spec(TOY, 4))
+    assert "w_gate" not in plan.splits and ("rank", "tp") in plan.launches[1].args
+    the_reading_is_the_layer(src)
+
+
+UNROLLED = {"one pointer per rank": "// lemma: peer p0 part tp=0\n// lemma: peer p1 part tp=1",
+            "pointers to the next ranks": "// lemma: peer p0 part tp=tp\n// lemma: peer p1 part tp=(tp+1)%2"}
+
+
+def unrolled(src: str, form: str) -> str:
+    """The all-reduce on 2 ranks with one peer pointer per rank, `x[p] + (p0[p] + p1[p])`, in
+    place of the loop over a table."""
+    out = src.replace("// lemma: peers parts part tp", UNROLLED[form]).replace(
+        "const float* const* parts", "const float* p0, const float* p1").replace(
+        "float s = 0.0f;\n    for (int v = 0; v < 2; v++) s += parts[v][p];\n    ret[p] = x[p] + s;",
+        "ret[p] = x[p] + (p0[p] + p1[p]);")
+    assert "parts" not in out
+    return out
+
+
+@pytest.mark.parametrize("form", list(UNROLLED))
+def test_an_unrolled_all_reduce_is_read_as_what_the_ranks_compute(form):
+    """Pointers to the next ranks name the ranks by tp, so the sum reads as depending on the
+    rank: every rank's copy is one more output, ret__on_devices, and it is what each rank holds."""
+    got, _ = the_reading_is_the_layer(unrolled(source(TOY, 4, 2), form))
+    assert ("ret" + devices.ON_DEVICES in got) == (form == "pointers to the next ranks")
+
+
+def shared_norm(src: str, c: Config, rows: int) -> str:
+    """The norm with a block of `width` lanes for each of the rank's `rows` rows: half the lanes
+    each add two squares into shared memory, a barrier, then every lane adds those sums."""
+    W, half = c.width, c.width // 2
+    start, end = src.index("// lemma: launch rms"), src.index("// lemma: launch gate_up")
+    return src[:start] + f"""// lemma: shape sq {rows} {half}
+// lemma: launch rms grid {rows} block {W}
+__global__ void rms(float* z, const float* x, const float* ln2) {{
+    __shared__ float sq[{half}];
+    int t = blockIdx.x;
+    int i = threadIdx.x;
+    if (i < {half}) {{
+        float s = 0.0f;
+        for (int k = 0; k < 2; k++) s += x[t * {W} + i * 2 + k] * x[t * {W} + i * 2 + k];
+        sq[i] = s;
+    }}
+    __syncthreads();
+    float total = 0.0f;
+    for (int c = 0; c < {half}; c++) total += sq[c];
+    z[t * {W} + i] = x[t * {W} + i] / sqrtf(total * (1.0f / {W}.0f) + 1e-5f) * ln2[i];
+}}
+
+""" + src[end:]
+
+
+@pytest.mark.parametrize("tp,dp", [(2, 1), (2, 2)])
+def test_shared_memory_and_a_barrier_on_ranks(tp, dp):
+    """Shared memory is the rank's own too: on a 2 x 2 mesh, where the rows are the rank's
+    block of x, it has the dp coordinate as its leading axis."""
+    src = shared_norm(source(TOY, 4, tp, dp), TOY, 4 // dp)
+    cand, _ = kernels.lift(src, spec(TOY, 4))
+    assert {d.name: d.shape for d in cand.defs}["sq"] == ((dp,) if dp > 1 else ()) + (4 // dp, TOY.width // 2)
+    the_reading_is_the_layer(src)
+
+
+def copied(src: str, c: Config, rows: int, layout: str) -> str:
+    """The all-reduce on 2 ranks in two launches: `fetch` copies the neighbour's partial into
+    private memory `other`, which has no shape line (as it is, or transposed), and `reduce`
+    adds the rank's own partial and the copy."""
+    W, n = c.width, rows * c.width
+    at = f"(p % {W}) * {rows} + p / {W}" if layout == "transposed" else "p"
+    out = src.replace("// lemma: peers parts part tp", "// lemma: peer nb part tp=(tp+1)%2")
+    out = out[:out.index("// The all-reduce")] + f"""// lemma: launch fetch grid {n} block 1
+__global__ void fetch(float* other, const float* nb) {{
+    int p = blockIdx.x;
+    other[{at}] = nb[p];
+}}
+
+// lemma: launch reduce grid {n} block 1
+__global__ void reduce(float* ret, const float* x, const float* part, const float* other) {{
+    int p = blockIdx.x;
+    ret[p] = x[p] + (part[p] + other[{at}]);
+}}
+"""
+    assert "parts" not in out
+    return out
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+@pytest.mark.parametrize("layout", ["as it is", "transposed"])
+def test_a_peer_read_copied_into_private_memory(layout, dp):
+    """Another rank's memory stored into the rank's own: the reader reads it as what the GPU
+    computes, or refuses it. Anything else (a crash, another reading) is a bug of the reader."""
+    src = copied(source(TOY, 4, 2, dp), TOY, 4 // dp, layout)
+    try:
+        kernels.lift(src, spec(TOY, 4))
+    except clang.Reject:
+        return
+    got, _ = the_reading_is_the_layer(src)
+    assert "ret" + devices.ON_DEVICES in got       # the rank's own partial and its neighbour's
+
+
+# The all-reduce replaced by a launch that adds one rank's partial to each element, through a
+# table entry taken before the reader reads the thread's position as other variables. A wrong
+# program, read as what it computes. (case: launch geometry, body, the rank whose partial
+# element [t, n] adds)
+TABLE_ENTRIES = {
+    "digits of the position": ("grid 32 block 1", """    int p = blockIdx.x;
+    const float* q = parts[p % 2];
+    int t = p % 4;
+    int i = p / 4;
+    ret[t * 8 + i] = x[t * 8 + i] + q[t * 8 + i];""", lambda t, n: t % 2),
+    "lane and block of the store": ("grid 4 block 8", """    int p = blockIdx.x * 8 + threadIdx.x;
+    const float* q = parts[p % 2];
+    int i = threadIdx.x * 4 + blockIdx.x;
+    ret[i] = x[i] + q[i];""", lambda t, n: n // 4),
+    "a return on the lane": ("grid 8 block 8", """    const float* q = parts[threadIdx.x % 2];
+    if (threadIdx.x >= 4) return;
+    int p = blockIdx.x * 4 + threadIdx.x;
+    ret[p] = x[p] + q[p];""", lambda t, n: n % 2),
+}
+
+
+@pytest.mark.parametrize("case", list(TABLE_ENTRIES))
+def test_a_table_entry_follows_the_thread_into_new_variables(case):
+    """`q = parts[...]` names its rank by the thread's position. The reader then reads the
+    position as other variables (its digits, its lane and block, the lanes a return leaves),
+    and the entry's rank changes with them: the reading is what NumPy and every rank compute."""
+    geometry, body, rank_of = TABLE_ENTRIES[case]
+    base = source(TOY, 4, 2)
+    src = base[:base.index("// The all-reduce")] + f"""// lemma: launch reduce {geometry}
+__global__ void reduce(float* ret, const float* x, const float* part, const float* const* parts) {{
+{body}
+}}
+"""
+    cand, plan = kernels.lift(src, spec(TOY, 4))
+    inputs = weights(TOY, 4)
+    got = core.run(cand, inputs)["ret"]
+    parts = numpy_parts(TOY, inputs, inputs["x"], 2)
+    want = inputs["x"] + np.array([[parts[rank_of(t, n)][t, n] for n in range(8)] for t in range(4)])
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
     from lemma import gpu
     if gpu.available():
-        held = run_ranks(source(TOY, rows, tp, dp), plan, inputs)["ret"]
-        np.testing.assert_allclose(assembled(held, "ret", plan, want.shape), want, rtol=1e-4, atol=1e-5)
+        every_rank(run_ranks(src, plan, inputs)["ret"], "ret", plan, got)
 
 
 def test_the_reading_over_ranks():
@@ -290,8 +503,8 @@ def test_a_plan_for_several_ranks_does_not_run_on_one_gpu():
 
 # -- proofs at Llama-3-8B's size --------------------------------------------------------------
 
-def check(src: str, rows: int):
-    s = spec(LLAMA, rows)
+def check(src: str, rows: int, c: Config = LLAMA):
+    s = spec(c, rows)
     cand, _ = kernels.lift(src, s)
     return prove.check(devices.widen(s, cand), cand)
 
@@ -309,26 +522,35 @@ def test_proved_at_llama_size(strict, tp, dp):
 
 
 @needs_bend
-@pytest.mark.parametrize("wrong", WRONG)
-def test_refused_at_llama_size(strict, wrong):
-    dp = 2 if wrong == "all-reduce over dp" else 1
-    assert not check(source(LLAMA, 4, 2, dp, wrong), 4).ok
+@pytest.mark.parametrize("tp,dp", RIGHT)
+def test_rows_picked_by_the_rank_proved_at_llama_size(strict, tp, dp):
+    result = check(source(LLAMA, 4, tp, dp, rank_rows=True), 4)
+    assert result.ok and result.claim is not None, result.reason
 
 
 @needs_bend
-@pytest.mark.parametrize("form", ["one pointer per rank", "pointers to the next ranks"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a false negative: an all-reduce unrolled over literal ranks is not joined into "
-                                       "one sum by the prover, where a loop over the ranks is")
+@pytest.mark.parametrize("wrong", WRONG)
+def test_refused_at_llama_size(strict, wrong):
+    """Refused by Bend, not by a timeout or by a form the prover does not support."""
+    dp = 2 if wrong == "all-reduce over dp" else 1
+    result = check(source(LLAMA, 4, 2, dp, wrong), 4)
+    assert not result.ok and result.reason.startswith("bend rejected the proof"), result.reason
+
+
+@needs_bend
+@pytest.mark.parametrize("tp,dp", [(2, 1), (2, 2)])
+def test_shared_memory_and_a_barrier_proved_at_toy_size(strict, tp, dp):
+    result = check(shared_norm(source(TOY, 4, tp, dp), TOY, 4 // dp), 4, TOY)
+    assert result.ok and result.claim is not None, result.reason
+
+
+@needs_bend
+@pytest.mark.parametrize("form", list(UNROLLED))
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="a false negative: an all-reduce unrolled over literal ranks is not joined into one sum by "
+                          "the prover, where a loop over the ranks is")
 def test_unrolled_all_reduce_at_llama_size(strict, form):
-    src = source(LLAMA, 4, 2)
-    if form == "one pointer per rank":
-        peers = "// lemma: peer p0 part tp=0\n// lemma: peer p1 part tp=1"
-    else:
-        peers = "// lemma: peer p0 part tp=tp\n// lemma: peer p1 part tp=(tp+1)%2"
-    src = src.replace("// lemma: peers parts part tp", peers).replace(
-        "const float* const* parts", "const float* p0, const float* p1").replace(
-        "float s = 0.0f;\n    for (int v = 0; v < 2; v++) s += parts[v][p];\n    ret[p] = x[p] + s;",
-        "ret[p] = x[p] + (p0[p] + p1[p]);")
+    src = unrolled(source(LLAMA, 4, 2), form)
     s = spec(LLAMA, 4)
     cand, _ = kernels.lift(src, s)                  # read: the refusal is the proof's
     assert "part[" in cand.text()

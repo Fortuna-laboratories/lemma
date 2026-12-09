@@ -119,14 +119,17 @@ The CUDA reader gives exactly this form. [test_multi_gpu.py](../tests/test_multi
 the MLP half of the layer (RMSNorm, gate and up, down, the all-reduce through a table of peer
 pointers, the residual) as one thread per element, and at Llama-3-8B's size (4 rows) Bend
 derives the claim on 1, 2 and 4 ranks and on a 2 x 2 mesh (dp splitting the rows), in about
-0.5 s each. The five wrong programs of step 2 below are refused by Bend (0.4 s each), and the
+0.5 s each. So does the same program with w_gate whole on every rank and each rank picking its
+rows by its `rank` parameter, and, at a toy size, an RMSNorm through `__shared__` memory and a
+barrier. The five wrong programs of step 2 below are refused by Bend (0.4 s each), and the
 reader refuses the rest. The same test checks, at a toy size, that the reading is what the
 CUDA computes: every rank's launches run on one GPU with memory of their own, and the
 program read gives the same numbers.
 
 An all-reduce written with one pointer per rank, `x[p] + (p0[p] + p1[p])`, or with pointers
 to the next ranks, is read as what it computes, but the prover does not join the ranks' sums
-into one (not even at a toy size), where it does join one sum over the ranks. That is a false
+into one (not even at a toy size), where it does join one sum over the ranks; nor does it when
+the neighbour's partial is first copied into the rank's own memory. That is a false
 negative, kept as an expected failure; the loop over a table is the form that proves.
 
 A layer is proved in pieces. Memory named after a tensor of the spec is a cut, a tensor both

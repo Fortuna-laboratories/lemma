@@ -1583,7 +1583,9 @@ class _Kernel:
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
             if isinstance(v, _Pointer):
-                return _Pointer(v.buffer, poly(v.offset), v.const, v.rank)
+                # a table entry may name its rank by the thread's variables: they change too
+                rank = None if v.rank is None else tuple(core.subst_i(c, m) for c in v.rank)
+                return _Pointer(v.buffer, poly(v.offset), v.const, rank)
             if isinstance(v, _Array):
                 if id(v) not in copies:     # one copy, whichever names reach the array
                     copies[id(v)] = _Array((None if x is None else one(x) for x in v), v.uid, v.home, v.at,
