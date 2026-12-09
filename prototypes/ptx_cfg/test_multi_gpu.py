@@ -142,6 +142,14 @@ class Refused(unittest.TestCase):
         spec.defs[-1] = type(spec.defs[-1])("y", ("i", "n"), spec.defs[-1].shape[1:], spec.defs[-1].body)
         self.refused(source, spec, mc.row_parallel_reference(), "written twice")
 
+    def test_load_past_the_end_of_a_peer_block(self):
+        # peer is rank 0's block of part; peer[j + 16384] is past the end of rank 0's
+        # allocation, not rank 1's part[j]. Read as one array, the sum would be right on
+        # every rank: each access must stay in its pointer's block
+        source = mc.row_parallel_source(peer_rank="0").replace("part[j] + peer[j]", "peer[j] + peer[j + 16384]")
+        self.refused(source, mc.row_parallel_spec(), mc.row_parallel_reference(),
+                     r"part through allreduce_add_param_2 \(rank 0's block, in bytes\): element 65536 \+ ")
+
     def test_a_sharded_buffer_splits_into_the_ranks(self):
         # 3 ranks cannot each hold a block of hT's 8192 rows
         self.refused(mc.row_parallel_source().replace("ranks 2", "ranks 3"), mc.row_parallel_spec(),

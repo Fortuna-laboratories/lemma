@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from lemma import core
 from lemma.core import Add, Const, Fn, Max, Mul, Neg, Read, Select
 from lemma.core import exact_reciprocal as core_exact_reciprocal
 from . import ints
@@ -654,6 +655,19 @@ def buffer_contract(buf, ty, is_index, bound=None):
 ACCESS_BYTES = {**{t: w // 8 for t, w in sem.WIDTH.items() if t != "pred"}, "b8": 1}
 
 
+def _bases(p: Poly) -> set:
+    """The buffer and shared bases (`@name`, `&name`) a polynomial mentions."""
+    out = set()
+    for m, _ in p.terms:
+        for a in m:
+            if a.kind == "var":
+                if a.name[0] in "@&":
+                    out.add(a.name)
+            else:
+                out |= _bases(a.arg)
+    return out
+
+
 def in_bounds(R, buf, e, size):
     lo, hi = R.of(e)
     if lo < 0 or hi >= size:
@@ -704,6 +718,8 @@ class _Mem:
     flags = frozenset()
     guarded = {}
     no_sync = False
+    # Multi-GPU: the pointer parameters to one rank's block of a buffer (`vc.device_axis`)
+    blocks = {}
 
     def fork(self):
         m = _Mem(self.k, self.ids, self.params, self.shapes, self.R, self.dom)
@@ -713,6 +729,7 @@ class _Mem:
         m.reads, m.derive = list(self.reads), self.derive
         m.scratch, m.scratch_out, m.gathers = self.scratch, self.scratch_out, list(self.gathers)
         m.global_raw = self.global_raw
+        m.blocks = self.blocks
         m.flags, m.guarded, m.no_sync, m.sync = self.flags, self.guarded, self.no_sync, list(self.sync)
         return m
 
@@ -753,7 +770,19 @@ class _Mem:
         for m, c in addr.terms:
             if len(m) == 1 and m[0].kind == "var" and m[0].name[0] in "@&" and c == 1:
                 base = m[0].name
-                return base[1:], ("shared" if base[0] == "&" else "global"), addr - ints.var(base)
+                off = addr - ints.var(base)
+                if _bases(off):
+                    raise Unknown(f"address {addr} is not one buffer plus an offset (it mixes buffer bases)")
+                block = self.blocks.get(base[1:])
+                if block is not None:
+                    # a pointer to one rank's block (`vc.device_axis`): the offset stays in
+                    # that block, checked per path; the element is rank * block + offset
+                    buf, rank, size, p = block
+                    n = self.element(buf).nbytes
+                    self.bounds.append((f"{buf} through {p} (rank {core.pi(ints.to_iexpr(rank))}'s block, "
+                                        f"in bytes)", off, size * n))
+                    return buf, "global", off + rank * ints.const(size * n)
+                return base[1:], ("shared" if base[0] == "&" else "global"), off
         raise Unknown(f"address {addr} is not a buffer plus an offset")
 
     def _split(self, addr: Poly, ins=None):
@@ -954,6 +983,7 @@ class _Mem:
         self._flag_access(f"a flag store ({ins})")
         if not isinstance(base, I):
             raise Unknown(f"{ins}: address that is not an exact integer")
+        marks = (len(self.stores), len(self.bounds))       # the accesses before this store's own
         buf, sp, e = self._split(base.p + const(offset), ins)
         if buf not in self.flags:
             raise Unknown(f"{ins}: a {semantics} store to {buf}, which is not a flag buffer (`// lemma: flag`)")
@@ -967,7 +997,7 @@ class _Mem:
         if semantics == "release":
             before = tuple(self.stores)
         elif semantics == "relaxed" and last is not None and last.kind == "fence" and \
-                last.marks == (len(self.stores), len(self.bounds)):
+                last.marks == marks:
             before = last.stores
         else:
             raise Unknown(f"a store to flag buffer {buf} that is no release pattern ({RELEASE_PATTERNS})")

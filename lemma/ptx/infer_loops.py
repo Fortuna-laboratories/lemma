@@ -186,8 +186,9 @@ class _Launch:
                 if buf.flag not in flags:
                     raise NoProposal(f"epoch of {buf.flag}, which is no flag buffer")
                 name = f"epoch_{buf.flag}"
-                ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1)
-                params[p] = I(var(name), 32)
+                top = max(buf.offset, getattr(devices.held.get(buf.flag), "top", 0))
+                ranges[name] = (flags[buf.flag][1] + 1, (1 << 32) - 1 - top)
+                params[p] = I(var(name) + ints.const(buf.offset), 32)
                 continue
             ranges["@" + buf] = (1 << 32, 1 << 44)
             params[p] = I(var("@" + buf), 64)
@@ -204,7 +205,7 @@ class _Launch:
             shapes[s] = (nbytes // 4,)
         # the proposal reads 4-byte elements (as `symbolic._Mem` does without `elements`);
         # vc.verify checks it with each buffer's own element size
-        vc.device_axis(devices, kernel, names, shapes, lambda b: 4, ranges, tvars, params)
+        self.dev_blocks = vc.device_axis(devices, kernel, names, shapes, lambda b: 4, ranges, tvars, params)
         self.ranges = ranges
         self.ids, self.params, self.shapes, self.index = ids, params, shapes, index
         self.tvars = tvars
@@ -259,6 +260,7 @@ class _Launch:
         m = symbolic._Mem(self.kernel, self.ids, self.full_params, self.shapes, self.R, self.dom)
         m.written = self.outputs
         m.index_bounds = self.index
+        m.blocks = self.dev_blocks
         m.scratch, m.scratch_out = self.scratch_in, frozenset(self.scratch_out)
         m.phase = self.phase
         if shared_inv is None and self.held:

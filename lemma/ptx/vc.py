@@ -109,10 +109,17 @@ class Held:
 
 
 def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, params):
-    """Add the device coordinate u0 to a launch's threads and move each sharded pointer
-    parameter to the slice of the rank it points at."""
+    """Add the device coordinate u0 to a launch's threads and bind each pointer parameter
+    to one rank's block of a sharded or flag buffer: the block's own base, a variable
+    `@buf~p`, since each rank's block is its own allocation on its own GPU. The blocks, for
+    `symbolic._Mem.blocks`: `buf~p` -> (buf, the rank, a Poly over u0, the block's
+    elements, p). An access through p is then the buffer's element rank * block + offset,
+    with the offset checked to stay inside the block (per path, every thread and rank):
+    an access past a block's end is past another GPU's allocation, not in the next rank's
+    block."""
+    blocks = {}
     if devices is None:
-        return
+        return blocks
     if devices.n < 2:
         raise Unknown(f"a launch on {devices.n} ranks")
     if DEVICE_VAR in ranges:
@@ -133,11 +140,16 @@ def device_axis(devices, kernel, names, shapes, nbytes, ranges, thread_vars, par
         lo, hi = R.of(r)
         if lo < 0 or hi >= devices.n:
             raise Unknown(f"the rank of {p}, {ints.to_iexpr(r) if lo >= 0 else r}, may leave 0 .. {devices.n - 1}")
-        stride = math.prod(shape) // devices.n * nbytes(buf)
-        params[p] = I(var("@" + buf) + r * const(stride), 64)
+        block = f"{buf}~{p}"
+        if "@" + block in ranges:
+            raise Unknown(f"@{block} is already a variable of the launch")
+        ranges["@" + block] = (1 << 32, 1 << 44)
+        params[p] = I(var("@" + block), 64)
+        blocks[block] = (buf, r, math.prod(shape) // devices.n, p)
     for p in pointers:
         if names[p] in devices.flags and p not in devices.ranks:
             raise Unknown(f"{p} points at flag buffer {names[p]} on no rank")
+    return blocks
 
 
 def flag_shape(devices, buf):
@@ -2586,7 +2598,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
     for s, nbytes in kernel.shared.items():
         ranges["&" + s] = (0, 1 << 16)
         shapes[s] = (nbytes // 4,)
-    device_axis(devices, kernel, names, shapes, lambda b: elements[b].nbytes, ranges, thread_vars, params)
+    blocks = device_axis(devices, kernel, names, shapes, lambda b: elements[b].nbytes, ranges, thread_vars, params)
     flag_bufs = frozenset(b for b in names.values() if isinstance(b, str) and b in flags)
     for b, (_, _, ep) in flags.items():
         if b in flag_bufs and ep is not None and b not in epochs:
@@ -2646,6 +2658,7 @@ def verify(kernel, spec: Program, *, grid, block, names: dict, loops: list[Loop]
         m = symbolic._Mem(kernel, ids, params, shapes, R, dom)
         m.written = tuple(names[p] for p, _ in kernel.params if names[p] in outputs)
         m.index_bounds, m.elements = index, elements
+        m.blocks = blocks
         m.scratch, m.scratch_out = scratch_in, frozenset(scratch_out)
         m.global_raw = one_cta
         m.phase = phase
