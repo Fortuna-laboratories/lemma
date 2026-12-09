@@ -2452,7 +2452,8 @@ def _check_sync(taken, flag_bufs, flags, epochs, held, devices, thread_vars, R, 
         rho = ints.from_iexpr(rank, R)
         if all(rho != r for _, r in rhos):
             rhos.append((core.pi(rank), rho))
-    releases = [(ev, conds, path) for path, conds, _ in taken for ev in path.sync if ev.kind == "release"]
+    releases = [(ev, conds, path, j) for path, conds, _ in taken for j, ev in enumerate(path.sync)
+                if ev.kind == "release"]
     matches = {}
     for path, conds, _ in taken:
         for k, ev in enumerate(path.sync):
@@ -2462,7 +2463,7 @@ def _check_sync(taken, flag_bufs, flags, epochs, held, devices, thread_vars, R, 
             names = _cond_vars(conds)
             plain = names is not None and names <= set(tv) - {DEVICE_VAR}
             for text, rho in rhos:
-                for r, rconds, rpath in releases:
+                for r, rconds, rpath, j in releases:
                     if r.buf != ev.buf or _sub_poly(r.element, {DEVICE_VAR: rho}, R) != ev.element:
                         continue
                     if not plain or rconds != conds:
@@ -2471,6 +2472,11 @@ def _check_sync(taken, flag_bufs, flags, epochs, held, devices, thread_vars, R, 
                     elif r.value != ev.value:
                         near.append(f"the release of thread (u0 := {text}) stores {show(r.value)}, the wait "
                                     f"reads until {show(ev.value)}")
+                    elif rpath is not path or j > k:
+                        # thread (ρ(u0), c) takes this path too: its release must come before
+                        # its own wait, or every thread waits before it releases (deadlock)
+                        near.append(f"the release of thread (u0 := {text}) is not before the wait on the path "
+                                    "they both take (each thread would wait before it releases)")
                     else:
                         found.append((text, rho, r))
             matches[id(path), k] = found
