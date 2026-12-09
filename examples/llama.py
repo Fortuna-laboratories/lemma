@@ -77,6 +77,16 @@ def _attend_prompt(c, x, q, k, v, mask, wo):
     return x + F.linear(mixed, wo)
 
 
+def mlp(c: Config):
+    """The layer's second half over T rows: x (T, width), the norm's weight and the gated
+    MLP's weights, and the residual."""
+
+    def layer(x, ln2, w_gate, w_up, w_down):
+        return _mlp(c, x, ln2, w_gate, w_up, w_down)
+
+    return layer
+
+
 def prompt(c: Config):
     """The layer over a prompt of T rows: x (T, width), cos and sin (T, head_dim / 2), mask
     (T, T), Hugging Face's weights."""

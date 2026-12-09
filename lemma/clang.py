@@ -20,7 +20,8 @@ The tree:
     values     int, float, var, thread, unary, binary, convert, index, call, select
 
 Every value carries its C type: "int", "uint", "bool", "float", "float*",
-"const float*", "int*", "const int*", or "float[N]". "float" is every floating type
+"const float*", "int*", "const int*", "float[N]", or "const float**" (a table of
+peer pointers, on several GPUs). "float" is every floating type
 (float, double, __half, __nv_bfloat16): each holds a real. What a pointer parameter's
 elements are stored as is kept apart, on the parameter (`element`).
 """
@@ -28,7 +29,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 from . import libclang_tree
@@ -148,6 +149,16 @@ class Unit:
     shapes: dict             # buffer -> declared layout as written, from `// lemma: shape NAME n n ...`
     sizes: dict              # name -> (input, axis), from `// lemma: size NAME INPUT AXIS`
     updates: dict            # output -> the input it is, updated in place, from `// lemma: update OUTPUT INPUT`
+    # Several GPUs (docs/multi-gpu.md). ranks: ((mesh axis, count), ...) from `// lemma: ranks
+    # AXIS N [AXIS N]`, empty on one GPU; splits: buffer -> (tensor axis, mesh axis) from
+    # `// lemma: split NAME AXIS MESHAXIS`; rank_params: kernel parameter -> mesh axis from
+    # `// lemma: rank NAME [MESHAXIS]`; peers: kernel parameter -> (buffer, {mesh axis: rank as
+    # written}) from `// lemma: peer NAME BUFFER AXIS=EXPR ...`, or (buffer, mesh axis) for a
+    # table of peer pointers from `// lemma: peers NAME BUFFER AXIS`.
+    ranks: tuple = ()
+    splits: dict = field(default_factory=dict)
+    rank_params: dict = field(default_factory=dict)
+    peers: dict = field(default_factory=dict)
 
 
 def available() -> bool:
@@ -169,6 +180,13 @@ _LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_
 _SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
 _SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
 _UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+_RANKS = re.compile(r"//[ \t]*lemma:[ \t]*ranks((?:[ \t]+[A-Za-z_]\w*[ \t]+\d+)+)[ \t]*$", re.M)
+_SPLIT = re.compile(r"//[ \t]*lemma:[ \t]*split[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+_RANK = re.compile(r"//[ \t]*lemma:[ \t]*rank[ \t]+([A-Za-z_]\w*)(?:[ \t]+([A-Za-z_]\w*))?[ \t]*$", re.M)
+_PEERS = re.compile(r"//[ \t]*lemma:[ \t]*peers[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$",
+                    re.M)
+_PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)"
+                   r"((?:[ \t]+[A-Za-z_]\w*=[\w+*/%()]+)+)[ \t]*$", re.M)
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
 
 
@@ -379,6 +397,10 @@ def parse(src: str) -> Unit:
 def _ctype(qual: str, who: str) -> str:
     """One of the value types, from clang's spelling of a C type."""
     q = " ".join(qual.split())
+    # On several GPUs, a table of peer pointers (docs/multi-gpu.md): `const float* const* parts`
+    m = re.fullmatch(r"const (\w+(?: \w+)*) \*const \*(?:const)?", q)
+    if m and m[1] in FLOATS:
+        return "const float**"
     m = re.fullmatch(r"(const )?(\w+(?: \w+)*) \*(?:const)?", q)
     if m and (m[2] in INTEGERS or m[2] in FLOATS):
         return ("const " if m[1] else "") + ("int" if m[2] in INTEGERS else "float") + "*"
@@ -395,7 +417,7 @@ def element(qual: str) -> str:
     """The type of the elements a pointer parameter points to, as stored: "float", "half",
     "bfloat16", "double", "int", or an integer type of another width ("int8", "uint16", ...)."""
     q = " ".join(qual.split()).removeprefix("const ")
-    name = q.rsplit(" *", 1)[0].strip()
+    name = q.split(" *", 1)[0].strip()
     return INTEGERS[name][0] if name in INTEGERS else FLOATS[name]
 
 
@@ -463,11 +485,52 @@ class _Reader:
             if m[1] in updates or m[2] in updates.values():
                 self.fail(f"`{m[0].strip()}`: {m[1]} or {m[2]} is already in an update line")
             updates[m[1]] = m[2]
-        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE, _UPDATE) for m in pattern.finditer(self.src)}
+        ranks, splits, rank_params, peers = self.several_gpus()
+        known = {m.start() for pattern in (_LAUNCH, _SHAPE, _SIZE, _UPDATE, _RANKS, _SPLIT, _RANK, _PEER, _PEERS)
+                 for m in pattern.finditer(self.src)}
         for m in _DIRECTIVE.finditer(self.src):
             if m.start() not in known:
-                self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line")
-        return Unit(functions, launches, shapes, sizes, updates)
+                self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line (nor, on several GPUs, "
+                          "a ranks, split, rank, peer or peers line)")
+        return Unit(functions, launches, shapes, sizes, updates, ranks, splits, rank_params, peers)
+
+    def several_gpus(self):
+        """The lines of a text that runs on several GPUs (docs/multi-gpu.md), as written;
+        kernels.py gives them their meaning."""
+        lines = list(_RANKS.finditer(self.src))
+        if len(lines) > 1:
+            self.fail("one `// lemma: ranks` line")
+        ranks = ()
+        if lines:
+            words = lines[0][1].split()
+            ranks = tuple((words[k], int(words[k + 1])) for k in range(0, len(words), 2))
+            if len({a for a, _ in ranks}) != len(ranks) or len(ranks) > 2 or any(n < 1 for _, n in ranks):
+                self.fail(f"`{lines[0][0].strip()}`: one or two mesh axes, each named once, of at least one rank")
+        axes = {a for a, _ in ranks}
+        splits, rank_params, peers = {}, {}, {}
+        for m in _SPLIT.finditer(self.src):
+            if m[1] in splits or m[3] not in axes:
+                self.fail(f"`{m[0].strip()}`: {m[1]} is split once, over an axis of the ranks line")
+            splits[m[1]] = (int(m[2]), m[3])
+        for m in _RANK.finditer(self.src):
+            axis = m[2] or (ranks[0][0] if len(ranks) == 1 else None)
+            if m[1] in rank_params or axis not in axes:
+                self.fail(f"`{m[0].strip()}`: the parameter is named once, with a mesh axis of the ranks line "
+                          "(which may be left out when there is one)")
+            rank_params[m[1]] = axis
+        for m in _PEER.finditer(self.src):
+            coords = dict(w.split("=", 1) for w in m[3].split())
+            if m[1] in peers or m[1] in rank_params or not set(coords) <= axes or len(coords) != len(m[3].split()):
+                self.fail(f"`{m[0].strip()}`: a parameter named once, and each coordinate an axis of the ranks line, "
+                          "given once")
+            peers[m[1]] = (m[2], coords)
+        for m in _PEERS.finditer(self.src):
+            if m[1] in peers or m[1] in rank_params or m[3] not in axes:
+                self.fail(f"`{m[0].strip()}`: a parameter named once, and a mesh axis of the ranks line")
+            peers[m[1]] = (m[2], m[3])       # a table: entry v is the rank whose coordinate along the axis is v
+        if not ranks and (splits or rank_params or peers):
+            self.fail("split, rank and peer lines need a `// lemma: ranks` line")
+        return ranks, splits, rank_params, peers
 
     def name(self, d: dict) -> str:
         name = base = d["name"]
@@ -706,6 +769,9 @@ class _Reader:
             base, index = self.value(kids[0]), self.value(kids[1])
             if not base.type.endswith("*") or index.type not in ("int", "uint"):
                 self.fail("a subscript is pointer[int]")
+            if base.type == "const float**":
+                # a table of peer pointers: its element is a pointer to another rank's memory
+                return Node("index", "const float*", "const", (base, index))
             # the element's type; `value` records that it may not be assigned
             return Node("index", base.type.removeprefix("const ")[:-1],
                         "const" if base.type.startswith("const ") else None, (base, index))

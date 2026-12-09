@@ -1,8 +1,10 @@
 # Several GPUs
 
 This is the design for proving CUDA that runs on several GPUs equal to a one-device Lemma
-spec. The spec is in. The reader, the prover's cuts over ranks and the launcher are the
-steps listed at the end; until they land, nothing on this page runs.
+spec, and how far it has got. The spec and the reader are in (steps 1 and 2 at the end): the
+MLP half of the layer, split over ranks with its all-reduce in CUDA, is read and proved. The
+prover's cuts over ranks, the rest of the layer and the launcher are the later steps; nothing
+runs on several GPUs yet.
 
 The first target is one decoder layer of Llama-3-8B ([llama.py](../examples/llama.py)),
 split over 2, 4 or 8 GPUs in Megatron-LM's tensor-parallel style:
@@ -113,6 +115,20 @@ add a contiguous chunk of the rank's private `h` are refused too, wrongly: with 
 the same lanes prove, so the cuts below are expected to close it. The test keeps it as an
 expected failure.
 
+The CUDA reader gives exactly this form. [test_multi_gpu.py](../tests/test_multi_gpu.py) has
+the MLP half of the layer (RMSNorm, gate and up, down, the all-reduce through a table of peer
+pointers, the residual) as one thread per element, and at Llama-3-8B's size (4 rows) Bend
+derives the claim on 1, 2 and 4 ranks and on a 2 x 2 mesh (dp splitting the rows), in about
+0.5 s each. The five wrong programs of step 2 below are refused by Bend (0.4 s each), and the
+reader refuses the rest. The same test checks, at a toy size, that the reading is what the
+CUDA computes: every rank's launches run on one GPU with memory of their own, and the
+program read gives the same numbers.
+
+An all-reduce written with one pointer per rank, `x[p] + (p0[p] + p1[p])`, or with pointers
+to the next ranks, is read as what it computes, but the prover does not join the ranks' sums
+into one (not even at a toy size), where it does join one sum over the ranks. That is a false
+negative, kept as an expected failure; the loop over a table is the form that proves.
+
 A layer is proved in pieces. Memory named after a tensor of the spec is a cut, a tensor both
 programs have, so that each kernel is proved against the spec's equation for it. On several
 ranks such memory is one of two kinds:
@@ -142,7 +158,8 @@ On top of what [verification-boundaries.md](verification-boundaries.md) lists fo
 - **Peer memory.** After that synchronization, a load through a peer pointer returns what
   the other rank's earlier launches stored (CUDA's peer access, over NVLink or PCIe). The
   kernels hold no flags and no spin-waits; the host does the waiting.
-- **The reader's new lines** in [clang.py](../lemma/clang.py) and [kernels.py](../lemma/kernels.py).
+- **The reader's new lines** in [clang.py](../lemma/clang.py) and [kernels.py](../lemma/kernels.py), about
+  300 of them.
 
 ## What is refused
 
@@ -184,8 +201,8 @@ Megatron gathers and slices the groups instead; that is not covered.
    Face's and Megatron's layouts, checked against a NumPy layer computed Hugging Face's way
    ([test_llama.py](../tests/test_llama.py)).
 2. The reader: ranks, split buffers, the rank parameter, peer pointers and tables, on meshes
-   of one and two axes. Proved: the MLP half at Llama-3-8B's size on 1, 2 and 4 ranks, with
-   its all-reduce in CUDA.
+   of one and two axes. Proved: the MLP half at Llama-3-8B's size on 1, 2 and 4 ranks and a
+   2 x 2 mesh, with its all-reduce in CUDA. Done.
 3. Cuts over ranks in the prover, then the attention half: column-parallel QKV, grouped
    queries, rotary embedding, causal attention and the row-parallel o_proj.
 4. The whole layer over a prompt, on 2 and 4 ranks, with sequence parallelism.

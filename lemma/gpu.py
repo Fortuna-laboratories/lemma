@@ -220,6 +220,9 @@ class GpuProgram:
     immutable_inputs = False
 
     def __init__(self, src: str, prog: Program, *, plan=None):
+        if plan is not None and plan.ranks:
+            raise NotImplementedError("a candidate for several GPUs runs on a launcher for several GPUs, which "
+                                      "this is not (docs/multi-gpu.md)")
         import cupy as cp
         self.cp = cp
         self.prog = prog

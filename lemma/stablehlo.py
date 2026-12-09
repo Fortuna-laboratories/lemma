@@ -59,7 +59,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import core
+from . import core, devices
 from .clang import Reject as _Reject
 from .core import Const, Def, Expr, Fn, IBin, IConst, IExpr, IRead, IVar, Input, Max, Prev, Program, Read, Scan, Select, Sum
 from .core import add, iadd, imul, mul, neg
@@ -1918,50 +1918,15 @@ def _previous(e: Expr, name: str, carried: dict, stacks: set, before: set = froz
     return core.map_reads(e, fr, lambda i: i)
 
 
-ON_DEVICES = "__on_devices"
+ON_DEVICES = devices.ON_DEVICES
 
 
 def widen(spec: Program, cand: Program) -> Program:
-    """The spec with an output for each output over the devices that `lift` added to the
-    candidate: the spec's own output at every device, `out__on_devices[u..., idx] = out[idx]`.
-    The claim then says that the candidate's value on every device is the spec's."""
-    defs, outputs = list(spec.defs), list(spec.outputs)
-    for name in cand.outputs:
-        if name in spec.outputs:
-            continue
-        if not name.endswith(ON_DEVICES) or name[:-len(ON_DEVICES)] not in spec.outputs:
-            raise Reject(f"the candidate has an output {name} the spec has not")
-        d, base = cand.get(name), name[:-len(ON_DEVICES)]
-        k = len(d.shape) - len(spec.shape_of(base))
-        if any(isinstance(x, core.Scan) for x in [spec.get(base).body]) or "Prev(" in repr(spec.get(base).body):
-            # a recurrence's first axis is its step: device axes cannot go in front
-            raise Reject(f"{base} is a recurrence in the spec: its value over devices is not stated")
-        if k < 1 or tuple(d.shape[k:]) != tuple(spec.shape_of(base)):
-            raise Reject(f"{name} does not have the shape of {base} over devices")
-        # the spec's own equation for that output, over device axes it does not depend on (a
-        # read of the output would be an opaque tensor the claim takes as given)
-        own = spec.get(base)
-        devices = tuple(f"d{j}" for j in range(k))
-        if set(devices) & ({x for x in own.vars} | {r for r in _bound_vars(own.body)}):
-            raise Reject(f"the spec's {base} uses the names of device axes")
-        defs.append(Def(name, devices + tuple(own.vars), d.shape, own.body))
-        outputs.append(name)
-    return Program(list(spec.inputs), defs, outputs)
-
-
-def _bound_vars(e) -> set:
-    """The variables reductions in e bind."""
-    found = set()
-
-    def walk(x):
-        if isinstance(x, core.Reduction):
-            found.add(x.var)
-        for child in (getattr(x, "a", None), getattr(x, "b", None), getattr(x, "body", None),
-                      getattr(x, "init", None), getattr(x, "base", None), getattr(x, "step", None)):
-            if isinstance(child, Expr):
-                walk(child)
-    walk(e)
-    return found
+    """`devices.widen`, refusing with this reader's Reject."""
+    try:
+        return devices.widen(spec, cand)
+    except _Reject as e:
+        raise Reject(str(e)) from None
 
 
 def reference(program: Program) -> Program:

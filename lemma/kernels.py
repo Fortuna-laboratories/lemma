@@ -110,6 +110,21 @@ The language:
   `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
   stores. `if (i >= n) return;` at the top of a kernel ends the other
   threads. A condition that is the same for every thread is simply taken.
+* Several GPUs (docs/multi-gpu.md). `// lemma: ranks tp 2` (one or two mesh
+  axes) says every rank runs the launches; the rank's coordinates are the
+  variables u0, u1, and a launch is read once for a rank that stands for all
+  of them. `// lemma: split NAME AXIS MESHAXIS` gives each rank its block of an
+  input or output along an axis; an input not split is whole on every rank.
+  `// lemma: rank r` makes the parameter `int r` the rank's coordinate. Memory
+  a launch writes is the rank's own: its tensor has the rank's coordinates as
+  leading axes. `// lemma: peer p part tp=(tp+1)%2` makes `const float* p` the
+  buffer `part` on another rank, and `// lemma: peers parts part tp` makes
+  `const float* const* parts` a table, `parts[v]` being `part` on rank v
+  along tp. Peer memory is read, never written, and only memory an earlier
+  launch wrote; a launch does not write what it reads on another rank. The
+  launcher runs the launches in order on every rank and synchronizes the
+  ranks around a launch that reads peer memory. Updates in place and loops
+  that carry floats are not read on several ranks yet.
 * Private memory without a shape line gets the layout its value uses: if the
   stored value takes the index apart as `i / 12` and `i % 12`, those are its
   axes.
@@ -163,10 +178,11 @@ What makes the reading sound:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 import numpy as np
 
-from . import clang, core, cuda, ipoly
+from . import clang, core, cuda, devices, ipoly
 from .clang import Node, Reject
 from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
 
@@ -183,6 +199,9 @@ class Region:
     name: str                      # the tensor in the lifted program
     shape: tuple[int, ...]
     launch: int
+    # On several GPUs, a split input: (axis, rank variable, block length). Element i of the
+    # rank's memory is the input at u * block + i along that axis.
+    view: tuple | None = None
 
 
 @dataclass
@@ -216,6 +235,15 @@ class Plan:
     # "bfloat16", "double" or "int". The proof reads them all as reals (or indices); the
     # launcher needs the bytes.
     elements: dict = field(default_factory=dict)
+    # Several GPUs: ((mesh axis, count), ...), and buffer -> (axis, mesh axis) for the split
+    # inputs and outputs. A launch's args then also hold ("rank", mesh axis) for a rank
+    # parameter and ("peer", buffer, parameter) for a peer pointer or table. `peers` gives,
+    # for each such parameter, the rank it points at: the coordinates as index expressions of
+    # the rank variables u0, u1 (`evaluate`), or for a table the position of its mesh axis.
+    # A plan with ranks runs only on a launcher for several GPUs.
+    ranks: tuple = ()
+    splits: dict = field(default_factory=dict)
+    peers: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -223,6 +251,7 @@ class _Pointer:
     buffer: str
     offset: dict                   # an ipoly polynomial
     const: bool
+    rank: tuple | None = None      # on several GPUs, a peer pointer: the coordinates of the rank it reads
 
 
 @dataclass
@@ -231,6 +260,15 @@ class _Store:
     index: dict
     value: Expr
     domain: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class _Table:
+    """A table of peer pointers: entry v points at `buffer` on the rank whose coordinate along
+    mesh axis `axis` (its position among the rank variables) is v, and whose other
+    coordinates are this rank's."""
+    buffer: str
+    axis: int
 
 
 @dataclass
@@ -392,6 +430,7 @@ class _Lift:
         self.defs: list[Def] = []
         self.taken = {i.name for i in spec.inputs} | set(spec.outputs) | set(cuda.RESERVED)
         self.counter = 0
+        self.unit_splits = dict(unit.splits)
         for i in spec.inputs:
             n = core._size(i.shape)
             self.buffers[i.name] = Buffer(i.name, i.kind, n, [Region(0, n, i.name, i.shape, -1)])
@@ -416,6 +455,59 @@ class _Lift:
             if not shapes[source]:
                 raise Reject(f"update {out} {source}: {source} has no rows")
             self.updates[source] = out
+        self.ranks(unit, shapes, kinds)
+
+    def ranks(self, unit: clang.Unit, shapes: dict, kinds: dict):
+        """Several GPUs (docs/multi-gpu.md). Every rank runs the launches; its coordinate along
+        mesh axis k is the variable u<k>, below that axis's count. A buffer exists on every
+        rank: a split input holds the rank's block of the input, every other input the whole
+        of it, and memory a launch writes is the rank's own, a tensor with the rank's
+        coordinates as its leading axes."""
+        self.mesh = tuple(unit.ranks)
+        self.rank_vars = {axis: f"u{k}" for k, (axis, _) in enumerate(self.mesh)}
+        self.rank_ranges = {f"u{k}": n for k, (_, n) in enumerate(self.mesh)}
+        self.rank_params = dict(unit.rank_params)
+        self.held = dict(self.out_shapes)     # an output's shape on one rank
+        self.splits: dict[str, tuple[int, str, int]] = {}    # tensor -> (axis, rank variable, block length)
+        self.peers: dict[str, tuple[str, tuple]] = {}        # kernel parameter -> (buffer, the rank's coordinates)
+        if not self.mesh:
+            return
+        if self.updates:
+            raise Reject("an update in place on several GPUs is not read yet")
+        if any(name in self.taken for name in self.rank_ranges):
+            raise Reject("a tensor of the spec is named like a rank variable (u0, u1)")
+        counts = dict(self.mesh)
+        for name, (axis, mesh_axis) in unit.splits.items():
+            shape = shapes.get(name, self.out_shapes.get(name))
+            if shape is None or kinds.get(name, "real") != "real":
+                raise Reject(f"split {name}: not a real input or an output of the spec")
+            if axis >= len(shape) or shape[axis] % counts[mesh_axis]:
+                raise Reject(f"split {name} {axis} {mesh_axis}: {name} has no axis {axis} of a multiple of "
+                             f"{counts[mesh_axis]} elements")
+            block = shape[axis] // counts[mesh_axis]
+            u = self.rank_vars[mesh_axis]
+            self.splits[name] = (axis, u, block)
+            local = shape[:axis] + (block,) + shape[axis + 1:]
+            if name in self.out_shapes:
+                self.held[name] = local
+            else:
+                n = core._size(local)
+                self.buffers[name] = Buffer(name, "real", n, [Region(0, n, name, local, -1, (axis, u, block))])
+        for param, (buffer, written) in unit.peers.items():
+            if isinstance(written, str):            # a table, along one mesh axis
+                self.peers[param] = (buffer, list(self.rank_vars).index(written))
+                continue
+            coords = tuple(_rank_expr(written[axis], self.rank_vars, f"peer {param}") if axis in written else IVar(u)
+                           for axis, u in self.rank_vars.items())
+            # every rank names a rank that exists: checked rank by rank
+            for at in np.ndindex(*(n for _, n in self.mesh)):
+                values = dict(zip(self.rank_vars.values(), at))
+                for (axis, n), c in zip(self.mesh, coords):
+                    v = evaluate(c, values)
+                    if not 0 <= v < n:
+                        raise Reject(f"peer {param}: the rank at {dict(zip(counts, at))} names {axis} = {v}, "
+                                     f"outside 0 .. {n - 1}")
+            self.peers[param] = (buffer, coords)
 
     def fresh(self) -> str:
         self.counter += 1
@@ -460,7 +552,7 @@ class _Lift:
         updated = {out: source for source, out in self.updates.items()}
         for name in self.spec.outputs:
             buf = self.buffers.get(updated.get(name, name))
-            size = core._size(self.out_shapes[name])
+            size = core._size(self.held[name])
             if buf is None or [(r.lo, r.hi) for r in buf.regions] != [(0, size)] or buf.regions[0].name != name:
                 raise Reject(f"no launch computes all of {name}")
         inputs = {i.name for i in self.spec.inputs}
@@ -469,8 +561,60 @@ class _Lift:
         for d in self.defs:
             if _MARKED(d.body):         # cannot happen: a mark is replaced where its loop ends
                 raise Reject(f"{d.name} reads a value carried through a loop outside that loop")
-        prog = Program(list(self.spec.inputs), self.defs, list(self.spec.outputs))
-        return core.normalize(prog), Plan(tuple(launches), written, updated, dict(self.elements))
+        defs, extra = self.over_ranks(self.defs) if self.mesh else (self.defs, [])
+        prog = Program(list(self.spec.inputs), defs, list(self.spec.outputs) + extra)
+        plan = Plan(tuple(launches), written, updated, dict(self.elements), self.mesh,
+                    dict(self.unit_splits) if self.mesh else {}, dict(self.peers))
+        return core.normalize(prog), plan
+
+    def over_ranks(self, defs: list[Def]) -> tuple[list[Def], list[str]]:
+        """Every definition a launch made has the rank's coordinates as its leading axes.
+        Keep those it depends on; then make the spec's outputs of the ranks' memory.
+
+        A split output is put together from the ranks' blocks, the block along the split axis
+        named by the position along it. An output that is not split, every rank holds whole:
+        it is read on rank 0, and where it depends on the rank, every rank's copy is one more
+        output, `<output>__on_devices[coordinates, index]`, which the claim says is the spec's
+        output (devices.widen). A split output is held so along the other mesh axis."""
+        names = list(self.rank_vars.values())
+        k = len(names)
+        kept: dict[str, list[str]] = {}       # tensor -> the rank variables it keeps, in order
+        # what a rank holds of an output is a tensor of its own; the output is made of those
+        mine = {o: self.private(f"{o}_on_rank") for o in self.spec.outputs}
+
+        def drop(r: Read):
+            if r.tensor not in kept:
+                return r
+            return Read(mine.get(r.tensor, r.tensor),
+                        tuple(i for u, i in zip(names, r.idx[:k]) if u in kept[r.tensor]) + r.idx[k:])
+
+        out = []
+        for d in defs:
+            body = core.map_reads(d.body, drop, lambda r: r)
+            us = [u for u in names if core.subst(body, {u: IConst(0)}) != body]
+            kept[d.name] = us
+            out.append(Def(mine.get(d.name, d.name), tuple(us) + d.vars[k:],
+                           tuple(n for u, n in zip(names, d.shape[:k]) if u in us) + d.shape[k:], body))
+        extra = []
+        for o in self.spec.outputs:
+            us = kept[o]
+            idx = tuple(IVar(self.fresh()) for _ in self.out_shapes[o])
+            coords = {u: IVar(u) for u in us}
+            local = list(idx)
+            if o in self.splits:
+                axis, u, block = self.splits[o]
+                local[axis] = IBin("%", idx[axis], IConst(block))
+                if u in coords:
+                    coords[u] = IBin("//", idx[axis], IConst(block))
+            value = Read(mine[o], tuple(coords[u] for u in us) + tuple(local))
+            rest = [u for u in us if coords[u] == IVar(u)]           # held whole along these mesh axes
+            vars_ = tuple(i.name for i in idx)
+            if rest:
+                extra.append(o + devices.ON_DEVICES)
+                out.append(Def(o + devices.ON_DEVICES, tuple(rest) + vars_,
+                               tuple(self.rank_ranges[u] for u in rest) + self.out_shapes[o], value))
+            out.append(Def(o, vars_, self.out_shapes[o], core.subst(value, {u: IConst(0) for u in rest})))
+        return out, extra
 
 
 class _Kernel:
@@ -498,6 +642,7 @@ class _Kernel:
         self.carrying: str | None = None    # the counter of the loop that carries floats being read
         self.places: list = []              # ... for each store made in it: its number, and the thread's place then
         self.arrays: list[_Array] = []      # every array the thread has declared, and every copy of one
+        self.peer_reads: set[str] = set()   # buffers this launch reads on another rank
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -530,6 +675,8 @@ class _Kernel:
 
     def run(self):
         *params, body = self.fn.kids
+        # On several GPUs, the rank's coordinates: variables that tell ranks apart, not threads.
+        self.ranges.update(self.L.rank_ranges)
         # The thread's position g, and from it the lane and the block. They live with the
         # thread's variables, so whatever narrows or renames g rewrites them too.
         g = self.variable(self.grid * self.block)
@@ -545,6 +692,34 @@ class _Kernel:
         args = []
         for prm in params:
             name = prm.value
+            if name in self.L.rank_params:
+                # The rank's coordinate along a mesh axis, which the launcher passes.
+                if prm.type != "int":
+                    self.fail(f"parameter {name}: a rank is an int")
+                axis = self.L.rank_params[name]
+                args.append(("rank", axis))
+                self.env[name] = {(IVar(self.L.rank_vars[axis]),): 1}
+                self.frames[0].local.add(name)
+                continue
+            if name in self.L.peers:
+                # Another rank's memory, which an earlier launch wrote there. The launcher waits
+                # for every rank to finish the launches before this one, and for every rank to
+                # finish this one before the next, so it reads what they left.
+                buffer, coords = self.L.peers[name]
+                table = isinstance(coords, int)
+                buf = self.L.buffers.get(buffer)
+                if (prm.type != ("const float**" if table else "const float*") or buf is None or buf.written is None
+                        or buf.shared or buf.kind != "real"):
+                    self.fail(f"parameter {name}: a peer pointer is a const float* (a table of them a const float* "
+                              "const*) to memory an earlier launch wrote")
+                held = self.L.elements.setdefault(buffer, prm.kids[0])
+                if held != prm.kids[0]:
+                    self.fail(f"parameter {name}: buffer {buffer} holds {held} elements, and this kernel takes it "
+                              f"as {prm.kids[0]}")
+                args.append(("peer", buffer, name))
+                self.env[name] = _Table(buffer, coords) if table else _Pointer(buffer, {}, True, coords)
+                self.frames[0].local.add(name)
+                continue
             if prm.type == "int":
                 # A size the text declared: the number it is in this call, which the launcher passes.
                 if name not in self.L.sizes:
@@ -575,7 +750,7 @@ class _Kernel:
                               f"`// lemma: update OUTPUT {name}` line says it is updated in place")
                 buf = self.L.buffers.get(target)
                 if buf is None:
-                    size = core._size(self.L.out_shapes[target]) if target in self.L.out_shapes else None
+                    size = core._size(self.L.held[target]) if target in self.L.out_shapes else None
                     buf = self.L.buffers[target] = Buffer(target, "real", size)
             else:
                 self.fail(f"parameter {name} has type {prm.type}; parameters are float* or int* buffers, or "
@@ -1024,6 +1199,8 @@ class _Kernel:
         pending = []
         for s in self.stores:
             buf = self.L.buffers[s.buffer]
+            if buf.name in self.peer_reads:
+                self.fail(f"{buf.name} is read on another rank and written by the same launch")
             if buf.name in self.L.updates:
                 self.update(s, buf)
                 continue
@@ -1063,7 +1240,7 @@ class _Kernel:
             name = self.L.name(buf)
             d = Def(name, tuple(v for v, _ in order) or (self.L.fresh(),), shape, s.value)
             # An output takes the spec's shape, even a 0-d one: () is a shape, not a missing one.
-            want = (self.L.out_shapes[buf.name] if buf.name in self.L.out_shapes
+            want = (self.L.held[buf.name] if buf.name in self.L.out_shapes
                     else self.L.shapes.get(buf.name.split("@")[0]))
             if want is None and len(d.vars) == 1:
                 want = _digits(d)       # private memory without a declared shape: the layout its value uses
@@ -1071,8 +1248,12 @@ class _Kernel:
                 if core._size(want) != core._size(shape) or any(n < 1 for n in want):
                     self.fail(f"{buf.name}: shape {list(want)} does not have the {core._size(shape)} elements stored")
                 d = self.reshape(d, want)
+            held = d.shape
+            if self.L.mesh:
+                us = tuple(self.L.rank_vars.values())
+                d = Def(d.name, us + d.vars, tuple(self.L.rank_ranges[u] for u in us) + d.shape, d.body)
             self.L.defs.append(d)
-            buf.regions = kept + [Region(lo, hi, name, d.shape, self.launch)]
+            buf.regions = kept + [Region(lo, hi, name, held, self.launch)]
             buf.written = self.launch
         self.earlier.extend(load for load in self.loads if not self.L.buffers[load[0]].shared)
         self.stores, self.loads = [], []
@@ -1155,7 +1336,8 @@ class _Kernel:
         flat = core.flat_index(tuple(IVar(v) for v in vars), shape)
         old = core.unflat_index(flat, d.shape)
         body = core.subst(d.body, dict(zip(d.vars, old, strict=True)))
-        return Def(d.name, vars, shape, _tidy(body, dict(zip(vars, shape)), self.L.bounds, self.who))
+        ranges = {**self.L.rank_ranges, **dict(zip(vars, shape))}      # a peer's rank may be read here
+        return Def(d.name, vars, shape, _tidy(body, ranges, self.L.bounds, self.who))
 
     # -- loops ---------------------------------------------------------------
 
@@ -1401,7 +1583,7 @@ class _Kernel:
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
             if isinstance(v, _Pointer):
-                return _Pointer(v.buffer, poly(v.offset), v.const)
+                return _Pointer(v.buffer, poly(v.offset), v.const, v.rank)
             if isinstance(v, _Array):
                 if id(v) not in copies:     # one copy, whichever names reach the array
                     copies[id(v)] = _Array((None if x is None else one(x) for x in v), v.uid, v.home, v.at,
@@ -1502,6 +1684,8 @@ class _Kernel:
             raise _Unroll(f"{self.who}: a loop of one iteration")      # executed as it stands
         if self.carrying is not None or self.phased is not None or self.summing:
             self.fail("a loop that carries a value is not inside another such loop, a sum or a loop over tiles")
+        if self.L.mesh:
+            self.fail("a loop that carries a value from one iteration to the next is not read on several GPUs yet")
         frame = self.frames[-1]
         floats = [t for t in sorted(self._targets(body)) if isinstance(self.env.get(t), Expr)]
         for t in floats:
@@ -2046,7 +2230,8 @@ class _Kernel:
             pointer, offset = (x, y) if isinstance(x, _Pointer) else (y, x)
             if op != "+" or not isinstance(pointer, _Pointer) or not isinstance(offset, dict):
                 self.fail("pointer arithmetic is pointer + offset")
-            return _Pointer(pointer.buffer, self.checked(ipoly.add(pointer.offset, offset)), pointer.const)
+            return _Pointer(pointer.buffer, self.checked(ipoly.add(pointer.offset, offset)), pointer.const,
+                            pointer.rank)
         if not isinstance(x, dict) or not isinstance(y, dict):
             self.fail(f"unsupported operands of {op}")
         if op == "+":
@@ -2068,6 +2253,15 @@ class _Kernel:
 
     def load(self, e: Node):
         base, index = self.value(e.kids[0]), self.value(e.kids[1])
+        if isinstance(base, _Table):
+            # entry v of a table of peer pointers: the buffer on the rank v along its axis
+            n = self.L.mesh[base.axis][1]
+            if not isinstance(index, dict) or self.upper(index) >= n:
+                self.fail(f"a table of peer pointers is read at a position that may reach {self.upper(index)}, "
+                          f"past its {n} ranks")
+            coords = tuple(ipoly.expr(index) if k == base.axis else IVar(u)
+                           for k, u in enumerate(self.L.rank_vars.values()))
+            return _Pointer(base.buffer, {}, True, coords)
         if isinstance(base, _Array):
             self.touch(base, writing=False)
             if self.upper(index) >= len(base):
@@ -2090,6 +2284,10 @@ class _Kernel:
             self.fail(f"{where} is read in the launch that writes it, and blocks do not wait for each other")
         if buf.written == self.launch and buf.name in self.L.updates:
             self.fail(f"the launch that stores a row of {where} reads nothing from it")
+        if base.rank is not None:
+            if buf.written == self.launch:
+                self.fail(f"{where} is read on another rank by the launch that writes it")
+            self.peer_reads.add(buf.name)
         region = next((r for r in buf.regions if r.lo <= lo and hi < r.hi), None)
         if region is None:
             limit = buf.size if buf.size is not None else max((r.hi for r in buf.regions), default=0)
@@ -2102,6 +2300,13 @@ class _Kernel:
             axes = cuda._split(ipoly.expr(rel), region.shape, self.hi)
         except Reject as r:
             raise Reject(f"{self.who}: reading {where}: {r}") from None
+        if region.view is not None:
+            # a split input: the rank's block of it
+            a, u, b = region.view
+            axes = axes[:a] + (IBin("+", IBin("*", IVar(u), IConst(b)), axes[a]),) + axes[a + 1:]
+        elif region.launch >= 0 and self.L.mesh:
+            # memory a launch wrote: this rank's, or through a peer pointer another rank's
+            axes = (base.rank if base.rank is not None else tuple(IVar(u) for u in self.L.rank_vars.values())) + axes
         if buf.kind == "index":
             return {(IRead(region.name, axes),): 1}
         return Read(region.name, axes)
@@ -2207,6 +2412,72 @@ class _Kernel:
         if isinstance(verdict, bool):
             return self.value(a if verdict else b)
         self.fail("a conditional expression on indices tests equality")
+
+
+def _rank_expr(text: str, names: dict, who: str):
+    """A rank's coordinate as a peer line writes it: digits, mesh axis names (this rank's
+    coordinates), `+ * / %` and parentheses, with no spaces."""
+    tokens = re.findall(r"\d+|[A-Za-z_]\w*|[+*/%()]", text)
+    if "".join(tokens) != text:
+        raise Reject(f"{who}: `{text}` is not a rank")
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom():
+        t = take() if peek() is not None else None
+        if t == "(":
+            v = total()
+            if peek() != ")":
+                raise Reject(f"{who}: `{text}` has an unclosed parenthesis")
+            take()
+            return v
+        if t is not None and t.isdigit():
+            return IConst(int(t))
+        if t in names:
+            return IVar(names[t])
+        raise Reject(f"{who}: `{t}` in `{text}` is not a number or a mesh axis of the ranks line")
+
+    def product():
+        v = atom()
+        while peek() in ("*", "/", "%"):
+            op, w = take(), atom()
+            if op != "*" and not (isinstance(w, IConst) and w.value > 0):
+                raise Reject(f"{who}: `{text}` divides by what is not a positive number")
+            v = IBin({"*": "*", "/": "//", "%": "%"}[op], v, w)
+        return v
+
+    def total():
+        v = product()
+        while peek() == "+":
+            take()
+            v = IBin("+", v, product())
+        return v
+
+    value = total()
+    if pos != len(tokens):
+        raise Reject(f"{who}: `{text}` is not a rank")
+    return value
+
+
+def evaluate(e, values: dict) -> int:
+    """The number an index expression of constants and rank variables is."""
+    if isinstance(e, IConst):
+        return e.value
+    if isinstance(e, IVar):
+        return values[e.name]
+    a, b = evaluate(e.a, values), evaluate(e.b, values)
+    if e.op == "+":
+        return a + b
+    if e.op == "*":
+        return a * b
+    return a // b if e.op == "//" else a % b
 
 
 def lift(src: str, spec: Program) -> tuple[Program, Plan]:
