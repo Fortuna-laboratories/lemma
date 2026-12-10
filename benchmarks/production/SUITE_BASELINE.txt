@@ -1,40 +1,11 @@
 # Test failures that predate the production-benchmark work
 
-Measured on commit 3390276 (no change under lemma/ or tests/ since main at 2fbbc46), in the
-cloud container this work runs in. 41 tests fail there for one reason: they call
-`bend --verdict`, which needs Lean v4.34.0, and the container cannot download Lean (the host
-release.lean-lang.org is not allowed by its network settings). Their error reads
-"BendTT infrastructure: the kernel did not build (lean: Executable not found in $PATH)".
-They pass on a machine with Lean installed. Any failure that is not in this list, or that
-fails with another error, is a regression.
+None. On commit 3390276 (no change under lemma/ or tests/ since main at 2fbbc46) the full suite
+passes: 1971 passed, 87 skipped, 8 xfailed, in about 23 minutes.
 
-Summary line of the baseline run: 41 failed, 1930 passed, 87 skipped, 8 xfailed (about 23 minutes).
+41 of those tests call `bend --verdict`, which needs Lean v4.34.0 on the PATH (installed here
+with elan; `lean --version` must work). Without Lean they fail with "BendTT infrastructure: the
+kernel did not build". If you see that message, the machine lost its Lean install: reinstall it
+(elan, toolchain leanprover/lean4:v4.34.0) rather than treating the failures as regressions.
 
-The list below is being completed by a clean re-run; until then, treat any failure whose
-error is the Lean message above as baseline.
-
-FAILED tests/test_relational.py::test_same_invariant_language_proves_an_independent_row_map
-FAILED tests/test_relational_proof.py::test_bend_rejects_a_false_relational_obligation[base]
-FAILED tests/test_relational_proof.py::test_bend_rejects_a_false_relational_obligation[step]
-FAILED tests/test_relational_proof.py::test_bend_rejects_a_false_relational_obligation[exit]
-FAILED tests/test_relational_proof.py::test_product_induction_checks_each_cutpoint_obligation
-FAILED tests/test_row_sum_proof.py::test_prefix_sum_algebra_checks_actual_input_and_coefficients
-FAILED tests/test_sequence_certificate.py::test_finite_sequence_laws_and_stale_extension
-FAILED tests/test_sequence_certificate.py::test_nested_capture_fails_universally_quantified_scope_check
-FAILED tests/test_sequence_certificate.py::test_order_uses_original_expressions_and_each_hypothesis
-FAILED tests/test_sequence_certificate.py::test_admission_rejects_an_invalid_bound_which_discards_an_unused_read
-FAILED tests/test_sequence_certificate.py::test_prefix_and_index_proofs_check_actual_normalized_result
-FAILED tests/test_sequence_certificate.py::test_installed_normalization_certificates_replay
-FAILED tests/test_sequence_certificate.py::test_concat_certificate_rejects_reordering_and_dropping_rows
-FAILED tests/test_sequence_certificate.py::test_feature_axis_is_checked_against_the_actual_batched_operation
-FAILED tests/test_sequence_certificate.py::test_admission_rejects_a_forged_sequence_length
-FAILED tests/test_symbolic_block.py::test_later_read_uses_the_appended_value_and_all_rebindings
-FAILED tests/test_symbolic_block.py::test_unpacked_rhs_is_evaluated_before_any_target_is_rebound
-FAILED tests/test_symbolic_block.py::test_partial_dead_read_is_still_checked_and_history_aliases_are_rejected
-FAILED tests/test_symbolic_block.py::test_product_admission_rechecks_the_intermediate_block_proof
-FAILED tests/test_symbolic_loop.py::test_executable_loops_are_compared_at_arbitrary_lengths
-FAILED tests/test_symbolic_loop.py::test_replaying_a_legacy_certificate_also_checks_current_obligations
-FAILED tests/test_symbolic_loop.py::test_wrong_program_fails_even_if_the_normalized_obligations_claim_success
-FAILED tests/test_symbolic_loop.py::test_a_different_public_return_changes_the_theorem
-FAILED tests/test_transformer.py::test_transformer_partial_unroll_has_one_certificate_across_lengths
-FAILED tests/test_control.py::test_scan_induction_and_partial_unroll_across_lengths
+Any other failure is a regression.
