@@ -13,7 +13,7 @@
 // Helpers inlined from the same commit: sampling.cuh (SamplingTempStorage, ValueCount, BoolDiffOp,
 // DeterministicInclusiveSum, DeviceSamplingFromProb, MaxReduceOp), utils.cuh (ceil_div),
 // vec_dtypes.cuh (FLASHINFER_INLINE, vec_t<float, 4>, cast_load_impl). CUB, cuda:: functional objects and
-// curand stay as library calls (minimal declarations below). See NOTES.md for every change.
+// curand stay as library calls (the real library headers, included below). See NOTES.md for every change.
 //
 // Upstream launch: nblks = batch_size = 2, nthrs = BLOCK_THREADS = 1024,
 // dynamic shared memory smem_size = sizeof(SamplingTempStorage<1024, BLOCK_SCAN_WARP_SCANS,
@@ -29,91 +29,19 @@
 // lemma: launch ChainSpeculativeSampling grid 2 block 1024
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit,
-// CUB / libcu++ or curand headers. Each one is a blocker: a library call or a CUDA built-in that the Lemma
-// prelude does not declare.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs. CUB, libcu++
+// (cuda::maximum) and curand are the real library headers, as upstream includes them; __host__, __align__,
+// size_t, the __shfl_*_sync, atomicMin, make_float4 and max are NVRTC builtins and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-#define __host__ __attribute__((host))
-#define __align__(n) __attribute__((aligned(n)))
-// <cstdint> / <cstddef> (the CUDA toolkit headers provide these)
-typedef unsigned long size_t;
 typedef unsigned char uint8_t;
 typedef int int32_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
-__device__ float __shfl_sync(unsigned int mask, float var, int srcLane, int width = 32);
-__device__ float __shfl_up_sync(unsigned int mask, float var, unsigned int delta, int width = 32);
-__device__ float __shfl_xor_sync(unsigned int mask, float var, int laneMask, int width = 32);
-__device__ int atomicMin(int* address, int val);
-__device__ float4 make_float4(float x, float y, float z, float w);
-__device__ float max(float a, float b);  // crt/math_functions.hpp overload of max for float
-
-// curand_kernel.h / curand_philox4x32_x.h
-struct curandStatePhilox4_32_10_t {
-  unsigned int ctr[4], output[4], key[2];
-  unsigned int STATE;
-  int boxmuller_flag, boxmuller_flag_double;
-  float boxmuller_extra;
-  double boxmuller_extra_double;
-};
-__device__ void curand_init(unsigned long long seed, unsigned long long subsequence,
-                            unsigned long long offset, curandStatePhilox4_32_10_t* state);
-__device__ float curand_uniform(curandStatePhilox4_32_10_t* state);
-
-// libcu++ <cuda/functional>
-namespace cuda {
-template <class T = void>
-struct maximum;
-template <>
-struct maximum<void> {
-  template <class A, class B>
-  __device__ auto operator()(A a, B b) const -> decltype(a < b ? b : a);
-};
-}  // namespace cuda
-
-// CUB
-namespace cub {
-enum BlockScanAlgorithm { BLOCK_SCAN_RAKING, BLOCK_SCAN_RAKING_MEMOIZE, BLOCK_SCAN_WARP_SCANS };
-enum BlockReduceAlgorithm {
-  BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY,
-  BLOCK_REDUCE_RAKING,
-  BLOCK_REDUCE_WARP_REDUCTIONS
-};
-template <typename T, int BLOCK_DIM_X, BlockReduceAlgorithm ALGORITHM = BLOCK_REDUCE_WARP_REDUCTIONS>
-class BlockReduce {
- public:
-  struct TempStorage {
-    unsigned char storage[1];
-  };
-  __device__ BlockReduce(TempStorage& temp_storage);
-  __device__ T Sum(T input);
-  template <int ITEMS_PER_THREAD>
-  __device__ T Sum(T (&inputs)[ITEMS_PER_THREAD]);
-  template <typename ReductionOp>
-  __device__ T Reduce(T input, ReductionOp reduction_op);
-};
-template <typename T, int BLOCK_DIM_X, BlockScanAlgorithm ALGORITHM = BLOCK_SCAN_RAKING>
-class BlockScan {
- public:
-  struct TempStorage {
-    unsigned char storage[1];
-  };
-  __device__ BlockScan(TempStorage& temp_storage);
-  template <int ITEMS_PER_THREAD>
-  __device__ void InclusiveSum(T (&input)[ITEMS_PER_THREAD], T (&output)[ITEMS_PER_THREAD]);
-};
-template <typename T, int BLOCK_DIM_X>
-class BlockAdjacentDifference {
- public:
-  struct TempStorage {
-    unsigned char storage[1];
-  };
-  __device__ BlockAdjacentDifference(TempStorage& temp_storage);
-  template <int ITEMS_PER_THREAD, typename OutputType, typename DifferenceOpT>
-  __device__ void SubtractLeft(T (&input)[ITEMS_PER_THREAD], OutputType (&output)[ITEMS_PER_THREAD],
-                               DifferenceOpT difference_op);
-};
-}  // namespace cub
+#include <cub/block/block_adjacent_difference.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cuda/functional>
+#include <curand_kernel.h>
 // ---------------------------------------------------------------------------------------------------
 
 // --- include/flashinfer/sampling.cuh lines 42, 49

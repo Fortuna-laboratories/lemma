@@ -29,21 +29,14 @@
 // lemma: launch mul_mat_vec_q grid 2 block 128
 
 #include <cuda_fp16.h>
-#include <cstdint>
-
-// --- minimal declarations for CUDA builtins / vector types clang needs (not upstream code; blockers) ---
-#define __host__ __attribute__((host))
-#define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
-struct __half2 { half x, y; };
-typedef __half2 half2;
-struct float2 { float x, y; };
-__device__ uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z);
-__device__ unsigned int __umulhi(unsigned int x, unsigned int y);
-__device__ int __dp4a(int srcA, int srcB, int c);
-__device__ float __shfl_xor_sync(unsigned long long mask, float var, int laneMask, int width);
-__device__ float __low2float(const half2 a);
-__device__ float2 __half22float2(const half2 a);
-// --- end of declarations ---
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs. half, half2, float2,
+// __low2float and __half22float2 are the real <cuda_fp16.h> and CUDA types and functions; make_uint3, __umulhi,
+// __dp4a and __shfl_xor_sync are NVRTC builtins and are not declared here.
+typedef signed char int8_t;
+typedef int int32_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
 
 // ggml.h
 enum ggml_glu_op {
@@ -68,7 +61,7 @@ typedef half2 ggml_half2;
 
 #define GGML_COMMON_AGGR_U
 #define GGML_COMMON_AGGR_S data
-#define GGML_EXTENSION __extension__
+#define GGML_EXTENSION   // ggml-common.h: the _MSC_VER branch; NVRTC has no __extension__ keyword
 
 #define QK_K 256
 #define K_SCALE_SIZE 12

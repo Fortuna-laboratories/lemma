@@ -158,3 +158,12 @@ aliases and structs).
    rank used as an index into flag memory; docs/multi-gpu.md refuses a branch on the rank (none here, but
    the rank picks which peer counter is written).
 10. `__syncthreads()` inside an inlined helper, before/after divergent spin-loops (ordering only).
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`cuda.h(56): cannot open source file "stdlib.h"`); it is now
+accepted (c++14, sm_90). No statement was edited.
+
+- `#include <cuda.h>` (driver API header, includes host `stdlib.h`), `<cuda_runtime.h>` and `<cstdint>` removed;
+  NVRTC supplies the runtime types itself. `typedef unsigned int uint32_t;` is the only fixed-width integer
+  the file names (`FlagType` and the two `flag` locals).

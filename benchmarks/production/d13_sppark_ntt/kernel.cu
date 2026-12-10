@@ -39,8 +39,12 @@
 // lemma: update ret x
 // lemma: launch _CT_NTT grid 1 block 64
 
-#include <cstddef>
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; uint32_t is a typedef (size_t is built in). NVRTC
+// spells the inline assembly keywords asm and volatile; ff/mont32_t.cuh's `# define asm __asm__ __volatile__`
+// (below, upstream) needs the GCC spellings, so the two macros rename them.
+typedef unsigned int uint32_t;
+#define __asm__ asm
+#define __volatile__ volatile
 
 // --- ntt/ntt.cuh lines 15-16 (__NVCC__ branch)
 # define noop()

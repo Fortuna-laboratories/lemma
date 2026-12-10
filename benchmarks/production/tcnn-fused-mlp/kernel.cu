@@ -24,42 +24,15 @@
 // The lemma launch line has one-dimensional blocks and no dynamic shared memory field: block 64 = 32 x 2.
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA
-// toolkit or tiny-cuda-nn headers. Each library item is a blocker. Bodies are omitted.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. uint32_t is a typedef; <mma.h> is the real WMMA header
+// (it includes <cuda_fp16.h>); std::enable_if_t and friends come from libcu++. NVRTC already declares int4,
+// max, sinf and tanhf.
 // ---------------------------------------------------------------------------------------------------
-#define __host__ __attribute__((host))
-
-#include <cstdint>
-#include <type_traits>
-
-// CUDA vector type (vector_types.h) and math built-ins outside Lemma's prelude
-struct __attribute__((aligned(16))) int4 { int x, y, z, w; };
-__device__ float max(float, float);
-__device__ float sinf(float);
-__device__ float tanhf(float);
-
-// CUDA toolkit mma.h (nvcuda::wmma): only the fragment types and functions this kernel uses
-namespace nvcuda {
-namespace wmma {
-struct row_major;
-struct col_major;
-struct matrix_a;
-struct matrix_b;
-struct accumulator;
-enum layout_t { mem_row_major, mem_col_major };
-template <typename T, int size> struct __frag_base { T x[size]; enum { num_elements = size }; };
-template <typename Use, int m, int n, int k, typename T, typename Layout = void> class fragment;
-template <> class fragment<matrix_a, 16, 16, 16, __half, row_major> : public __frag_base<__half, 16> {};
-template <> class fragment<matrix_b, 16, 16, 16, __half, col_major> : public __frag_base<__half, 16> {};
-template <> class fragment<accumulator, 16, 16, 16, __half> : public __frag_base<__half, 8> {};
-__device__ void fill_fragment(fragment<accumulator, 16, 16, 16, __half>& a, const __half& v);
-__device__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm);
-__device__ void load_matrix_sync(fragment<matrix_b, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm);
-__device__ void store_matrix_sync(__half* p, const fragment<accumulator, 16, 16, 16, __half>& a, unsigned ldm, layout_t layout);
-__device__ void mma_sync(fragment<accumulator, 16, 16, 16, __half>& d, const fragment<matrix_a, 16, 16, 16, __half, row_major>& a,
-                         const fragment<matrix_b, 16, 16, 16, __half, col_major>& b, const fragment<accumulator, 16, 16, 16, __half>& c);
-} // namespace wmma
-} // namespace nvcuda
+typedef unsigned int uint32_t;
+#include <cuda_fp16.h>
+#include <mma.h>
+#include <cuda/std/type_traits>
+namespace std { using namespace ::cuda::std; }
 
 // ---------------------------------------------------------------------------------------------------
 // Upstream code (tiny-cuda-nn namespace `tcnn` flattened away)

@@ -164,3 +164,24 @@ confirms the launch, shapes and instantiation; the spec matches `np.cumsum` exac
 10. Spec front-end: no public cumsum / scan op (see Spec above).
 11. Dead branch for this size: the `index_t = size_t` impl (rows * row_size > UINT_MAX) is removed; reading it
     would need 64-bit indices.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/torch-cumsum/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(19): catastrophic error: cannot open source file "stdint.h"` (the port's own includes). Behind that, the
+port's `namespace std { template <class _Tp> struct plus { __device__ _Tp operator()(...) const; }; }` was a
+declaration of a standard-library class with no body, so a kernel calling `binary_op(a, b)` would have called
+nothing. Scaffolding changes, nothing else:
+
+- `#include <stdint.h>`, `<stddef.h>`, `<limits.h>` removed (host headers). Added `typedef unsigned int
+  uint32_t;` (`size_t` is NVRTC's own) and `#include <cuda/std/climits>` for `UINT_MAX` (used in the kernel's
+  `num_rows * (size_t) row_size <= UINT_MAX`).
+- The stub `namespace std { template <class _Tp> struct plus ... }` deleted and replaced by
+  `#include <cuda/std/functional>` with `namespace std { using namespace ::cuda::std; }`, so `std::plus<float>`
+  is the real libcudacxx functor, as upstream's `std::plus<scalar_t>()` is the real one from `<functional>`.
+  In the PTX the call of `binary_op` is a plain `add.f32` (no call instruction).
+
+The kernel functions are untouched: `tensor_kernel_scan_innermost_dim_impl` and the kernel differ from upstream
+only by the instantiation recorded above. `alignas(sizeof(double)) extern __shared__ char sbuf[]` is accepted as
+written.

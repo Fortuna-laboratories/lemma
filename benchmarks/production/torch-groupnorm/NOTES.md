@@ -182,3 +182,21 @@ refusal patched in turn: no apostrophe -> `#include` -> `__shfl_down_sync` reser
     into a struct by function return (not `s += e`), with an unrolled inner `#pragma unroll` loop.
 13. Out of scope of this file: Y is produced by `ComputeFusedParamsCUDAKernel` plus a TensorIterator
     `gpu_kernel` (code generation / not a plain file); the full forward is not represented.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`, `"std": "c++17"` in
+`meta.json`). Before this change NVRTC rejected the text with `kernel.cu(27): catastrophic error: cannot open
+source file "cmath"`. Scaffolding changes, nothing else:
+
+- `#include <cmath>`, `<cstdint>`, `<type_traits>`, `<utility>` removed (host headers). Added
+  `typedef long long int64_t;` and `#include <cuda/std/cmath>` (`std::sqrt` in `device_sqrt`) and
+  `#include <cuda/std/utility>` (`std::pair`), with `namespace std { using namespace ::cuda::std; }`.
+  `<type_traits>` was not used by any line of the file and is not replaced.
+- `meta.json`: `"std": "c++17"`. Upstream needs C++17 in two places the port keeps verbatim: the nested
+  namespace definitions `namespace c10::cuda::compat {` and `namespace at::native {`, and the structured binding
+  `auto [m2, m1] = welford_op.project(val);` in the kernel body (line 240; under c++14 NVRTC says `expected an
+  identifier`). The body statement is not edited, so the dialect is c++17. (libcu++ also warns that it wants at
+  least C++17.)
+- Not changed: `__shfl_down_sync` (NVRTC's own overloads for float and long long), `rsqrtf`, `warpSize`,
+  `__forceinline__`, `__host__ __device__`, all accepted as written.

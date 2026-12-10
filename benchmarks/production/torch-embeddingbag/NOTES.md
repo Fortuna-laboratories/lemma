@@ -187,3 +187,16 @@ the refusal it produced.
     (Found by review.)
 18. `static_cast<float>(...)` / `static_cast<accscalar_t>(...)` casts float->float and
     `static_cast<float>(0)` int->float literal (not yet reached in probing; likely fine or minor).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/torch-embeddingbag/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(27): catastrophic error: cannot open source file "cstdint"` (the port's own `#include`, not an
+upstream line of this file).
+
+Scaffolding change, nothing else: `#include <cstdint>` removed and replaced by `typedef long long int64_t;` at
+the same place, with a two-line comment saying so. `int64_t` is used by the inlined `ceil_div` and the kernel's
+index locals, which are left as upstream wrote them (upstream gets `int64_t` from the ATen headers). No statement
+of a function body was touched; `enum class`, `using accscalar_t = float;` and `nullptr` are accepted by NVRTC
+as written.

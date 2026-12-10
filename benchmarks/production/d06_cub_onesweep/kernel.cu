@@ -46,66 +46,47 @@
 // lemma: launch DeviceRadixSortOnesweepKernel grid 2 block 512
 
 // ---------------------------------------------------------------------------------------------------------------
-// Minimal declarations for calls that stay calls (not inlined; blockers in NOTES.md)
+// Port scaffolding (NOTES.md, NVRTC): the library calls are the real headers, not declarations.
+// libcu++ and CUB come from the toolkit's CCCL; CUB's BlockScan lives in namespace cub, the kernel names it
+// at global scope (::BlockScan), so it is brought in by using-declarations.
 // ---------------------------------------------------------------------------------------------------------------
+#include <cuda/std/bit>
+#include <cuda/std/functional>
+#include <cuda/std/memory>
+#include <cuda/std/__algorithm/min.h>
+#include <cuda/std/__algorithm/max.h>
+#include <cuda/cmath>
+#include <cuda/ptx>
+#include <cub/block/block_scan.cuh>
+using cub::BlockScan;
+using cub::BlockScanAlgorithm;
+using cub::BLOCK_SCAN_RAKING;
+using cub::BLOCK_SCAN_RAKING_MEMOIZE;
+using cub::BLOCK_SCAN_WARP_SCANS;
 
-// CUDA device runtime (cuda_device_runtime_api.h): what _CCCL_PDL_GRID_DEPENDENCY_SYNC() and
-// _CCCL_PDL_TRIGGER_NEXT_LAUNCH() expand to on SM90 (libcudacxx cuda/std/__cccl/cuda_capabilities.h)
-extern "C" __device__ void cudaGridDependencySynchronize(void);
-extern "C" __device__ void cudaTriggerProgrammaticLaunchCompletion(void);
-
-// placement new (<new>), used by LoadDirectWarpStriped
-__device__ void* operator new(unsigned long, void* __p) noexcept;
-
-// libcu++ (cuda::std, cuda::ptx): declarations only
+// cuda::ptx::exit (libcu++ cuda/__ptx/instructions/generated/exit.h @ 9d7c10c84e66, PTX ISA 10 only: the CCCL
+// of the NVRTC gate predates it, so it is defined here exactly as upstream defines it)
 namespace cuda {
-namespace std {
-__device__ int countl_zero(unsigned int __t) noexcept;
-__device__ int popcount(unsigned int __t) noexcept;
-__device__ int* to_address(int* __p) noexcept;
-template <class _Tp>
-__host__ __device__ constexpr const _Tp& min(const _Tp& __a, const _Tp& __b);
-template <class _Tp>
-__host__ __device__ constexpr const _Tp& max(const _Tp& __a, const _Tp& __b);
-template <class _Tp = void>
-struct plus;
-template <>
-struct plus<void>
-{
-  template <class _T1, class _T2>
-  __device__ auto operator()(_T1&& __t1, _T2&& __t2) const -> decltype(__t1 + __t2);
-};
-} // namespace std
-template <class _Tp>
-__host__ __device__ constexpr _Tp ceil_div(const _Tp __a, const _Tp __b) noexcept;
 namespace ptx {
-__device__ unsigned int get_sreg_laneid();
-__device__ unsigned int get_sreg_lanemask_le();
-__device__ void exit();
+template <typename = void>
+__device__ inline void exit()
+{
+  asm volatile("exit;" : : :);
+}
 } // namespace ptx
 } // namespace cuda
 
-// cub/block/block_scan.cuh: the algorithm enum (verbatim values) and a declaration of cub::BlockScan
-// (BlockScanRaking / BlockScanWarpScans are not inlined)
-enum BlockScanAlgorithm // NOLINT(cppcoreguidelines-use-enum-class)
+// _CCCL_PDL_GRID_DEPENDENCY_SYNC() / _CCCL_PDL_TRIGGER_NEXT_LAUNCH() expand to these two nvcc built-ins on SM90
+// (libcudacxx cuda/std/__cccl/cuda_capabilities.h). NVRTC does not declare them; their documented PTX
+// equivalents are griddepcontrol.wait and griddepcontrol.launch_dependents.
+__device__ inline void cudaGridDependencySynchronize(void)
 {
-  BLOCK_SCAN_RAKING,
-  BLOCK_SCAN_RAKING_MEMOIZE,
-  BLOCK_SCAN_WARP_SCANS,
-};
-
-template <typename T, int BlockDimX, BlockScanAlgorithm Algorithm = BLOCK_SCAN_RAKING>
-class BlockScan
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ inline void cudaTriggerProgrammaticLaunchCompletion(void)
 {
-public:
-  struct TempStorage
-  {
-    T storage[BlockDimX]; // placeholder layout: the real BlockScanRaking storage is not inlined
-  };
-  __device__ BlockScan(TempStorage& temp_storage);
-  template <int ItemsPerThread>
-  __device__ void ExclusiveSum(T (&input)[ItemsPerThread], T (&output)[ItemsPerThread]);
-};
+  asm volatile("griddepcontrol.launch_dependents;" :::);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // cub/util_arch.cuh lines 99-100 (CUB_PTX_WARP_THREADS = 32, CUB_PTX_LOG_WARP_THREADS = 5)

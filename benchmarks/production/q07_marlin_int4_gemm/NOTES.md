@@ -231,3 +231,17 @@ lambda, which is a rewrite.
   spin-wait, and the zero-on-exit postcondition of `locks`, were added to blocker 5.
 - Not changed (reviewer's judgment call, not a must-fix): N=128 with sms=2 would be smaller, but
   marlin `Layer` requires outfeatures % 256 == 0, so N=256 with sms=4 is kept.
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`cuda.h(56): cannot open source file "stdlib.h"`); it is now
+accepted (c++14, sm_90). No statement of the kernel or of the helpers was edited.
+
+- `#include <cuda.h>` (the driver API header, which includes host `stdlib.h`) and `#include <cuda_runtime.h>`
+  removed; NVRTC supplies the runtime types itself, and `<cuda_fp16.h>` is kept.
+- `typedef unsigned int uint32_t;` (the next error: `identifier "uint32_t" is undefined`; the "asm operand must
+  have scalar type" errors that followed were consequences of it).
+- `__device__` added to the declaration `constexpr int ceildiv(int a, int b)` (error: "A function without
+  execution space annotations ... is considered a host function"); the body is unchanged. Upstream relies on
+  nvcc `--expt-relaxed-constexpr` for this. Flag for review: an execution-space annotation on a helper
+  declaration, not a statement change.

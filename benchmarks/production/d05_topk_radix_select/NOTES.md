@@ -208,3 +208,16 @@ may appear at the top level, found TypedefDecl` (then structs, constexpr globals
 The README's blocker list (warp shuffles / block reductions, data-dependent bounds/addresses,
 atomics, bitwise / narrow ints) all apply; there is no CUB / cooperative_groups call in this CUDA
 path (the "block reduction" is hand-written with ballots and shared memory).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/d05_topk_radix_select/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(26): catastrophic error: cannot open source file "cstdint"` (the port's own `#include`, not an upstream
+line of this file).
+
+Scaffolding change, nothing else: `#include <cstdint>` removed and replaced by `typedef long long int64_t;` and
+`typedef unsigned int uint32_t;` at the same place, with a comment saying so (`uint32_t` is the index and radix type
+throughout, `int64_t` the type of the `indices` output). No statement of a function body was touched; `__ballot_sync`,
+`__popc`, `__ldg`, `__forceinline__`, `__attribute__((__always_inline__))`, `__host__ __device__` and the rest are
+NVRTC's own and accepted as written.

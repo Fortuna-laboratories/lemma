@@ -161,3 +161,17 @@ data-dependent scatter itself is outside the `// lemma: update` form.
 13. Claim side: two in-place outputs (`ret0` over key_cache, `ret1` over value_cache) in one launch; the
     spec's slot-indexed intermediates t0/t1 (`[s // 2, ..., s % 2, ...]` and `b * 2 + o`) must be matched
     to the kernel's per-lane chunk stores (x = 4 elements per lane, value elements strided by block_size).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/vllm-reshape-and-cache/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(22): catastrophic error: cannot open source file "cstdint"` (the port's own `#include`, not an
+upstream line of this file).
+
+Scaffolding change, nothing else: `#include <cstdint>` removed and replaced by `typedef long long int64_t;` and
+`typedef unsigned long long uintptr_t;` at the same place, with a comment saying so. `int64_t` is used by the
+kernel's index locals and the `slot_mapping` parameter; `uintptr_t` by the alignment check in `vectorize_with_alignment`
+(`reinterpret_cast<uintptr_t>(in)`); both are left as upstream wrote them (upstream gets them from the vLLM / torch
+headers). No statement of a function body was touched; `__align__`, `__restrict__` and `enum class` are
+accepted as written.

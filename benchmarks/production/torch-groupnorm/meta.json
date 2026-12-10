@@ -2,4 +2,5 @@
  "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/group_norm_kernel.cu#L45-L98",
  "instantiation": "RowwiseMomentsContiguousCUDAKernel<VecSize=4, T=float, T_ACC=float> (fp32, contiguous NCHW input, D*HxW % 4 == 0 and 16-byte aligned X so kVecSize = 16 / sizeof(float) = 4; D*HxW < 512 so num_threads = warp_size = 32 and the WarpReduce branch runs; eps = 1e-5; !USE_ROCM)",
  "shapes": "X [2, 4, 4, 4] (N=2, C=4, H=W=4, group=2: D=2, HxW=16, D*HxW=32, N_vec=8); ret0 = mean [2, 2], ret1 = rstd [2, 2]; grid N*G = 4, block 32",
- "license": "BSD-3-Clause"}
+ "license": "BSD-3-Clause",
+ "std": "c++17"}

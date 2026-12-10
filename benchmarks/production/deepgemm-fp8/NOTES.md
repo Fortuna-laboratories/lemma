@@ -203,3 +203,21 @@ both supplied (scratch only) the file parses cleanly, so the declarations are su
 13. Proof side (after reading): the k-sum is split into 2 k-blocks x 4 WGMMA k-steps of 32 with an
     fp32 promotion `final_accum += (sfa * sfb) * accum` per k-block, i.e. a blocked sum with a scale factored
     out of each block - a rewrite the prover would need (`sum_kb s(kb) * sum_c x*y`).
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the CUTLASS / CuTe headers.
+
+As written: `catastrophic error: cannot open source file "cstdint"`. With the host includes replaced by typedefs
+in a scratch copy, the next errors are mechanical (redefinitions of `float2`, `__nv_bfloat162`, `nv_bfloat162`
+(already in `<cuda_bf16.h>`), `__shfl_sync` / `__syncwarp` "redefinition of default argument"; unannotated
+`constexpr` helpers such as `get_inner_block_atom_size__128_128_1__nv_fp8_e4m3()` "host functions are not allowed
+in JIT mode", which `-default-device` would accept). Behind them the mock `namespace cutlass`, `cute` (kernel.cu
+lines 69-161: TMA, UMMA, SM90 GMMA) are declarations without bodies; that is the part only the real CuTe /
+CUTLASS headers can replace. The ptxas stage was not reached in the scratch run.
+
+No change was made to kernel.cu or meta.json: the mechanical fixes (typedefs for the fixed-width integers,
+libcu++ headers instead of the host ones, deleting redeclarations of NVRTC built-ins) would not make the text
+accepted, and the real CUTLASS / CuTe headers are not on the gate's include path
+(`nvrtc_check.py --where` lists the CUDA toolkit runtime headers and CCCL only; CUTLASS and CuTe are separate
+header-only packages, neither is installed here).

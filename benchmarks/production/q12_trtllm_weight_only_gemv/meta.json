@@ -3,5 +3,6 @@
   "source": "https://github.com/NVIDIA/TensorRT-LLM/blob/748dc201e891f71017d3a6ba942eb47631d55f9b/cpp/tensorrt_llm/kernels/weightOnlyBatchedGemv/kernel.h#L29-L133",
   "instantiation": "weight_only::kernel<KernelDetails<FP16DetailsA, Int8DetailsW, ColumnMajor, UseInterleavedConverter=false, TileSizeK=64>, CtaM=2, CtaN=8, Threads=128, GroupSize=0, EnableActScale=false, EnableZero=false, EnableBias=false, ApplyAlphaInAdvance=false> (KernelType::FP16Int8PerChannel, SM100-family dispatch in kernel_launcher; act_scale = zeros = bias = nullptr, alpha = 1)",
   "shapes": "act [2, 2048] fp16; weight int8 [k=2048, n=16] column-major = [16, 2048] bytes; scales [1, 16] fp16; ret [2, 16] fp16; m=2, n=16, k=2048 -> grid (1, 2), block 128",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "std": "c++17"
 }

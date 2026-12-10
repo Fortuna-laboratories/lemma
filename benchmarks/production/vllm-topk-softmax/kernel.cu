@@ -21,8 +21,11 @@
 // lemma: shape ret2 65 2
 // lemma: launch topkGating grid 2 block 128
 
-#include <cfloat>
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs; FLT_MAX is the
+// <float.h> value (NVRTC defines no FLT_MAX, and <cuda/std/cfloat> defines nothing under NVRTC).
+typedef long long int64_t;
+typedef unsigned int uint32_t;
+#define FLT_MAX 3.40282346638528859811704183484516925e+38F
 
 // --- csrc/moe/topk_softmax_kernels.cu lines 47-57: AlignedArray<float, 4> (Alignment = sizeof(float) * 4)
 struct alignas(sizeof(float) * 4) AlignedArray_float_4 {

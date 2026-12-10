@@ -308,3 +308,20 @@ Blockers added after the adversarial review (real, checked against the pinned he
   Status. The entry is marked as not flattenable under the rules.
 - must_fix 2 (Params): accepted. Change 5 is now labelled a rule deviation. The body sees
   `Params const &params`.
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the CUTLASS headers.
+
+As written: `catastrophic error: cannot open source file "cstdint"`. With the host include replaced by typedefs
+in a scratch copy the only remaining error is `ptxas fatal : Unresolved extern function '..cutlass..gemm..
+threadblock..MmaPipelined_f32_simt_128x128x8_32x64x8..IteratorA..Params..'`: the mock CUTLASS classes of
+"Minimal declarations of CUTLASS library types" (kernel.cu lines 33 onward, `namespace cutlass`) have no
+bodies, and the kernel calls them (the main loop, the tile iterators and `LinearCombination` stay calls).
+Real bodies mean the real CUTLASS headers.
+
+No change was made to kernel.cu or meta.json: the mechanical fixes (typedefs for the fixed-width integers,
+libcu++ headers instead of the host ones, deleting redeclarations of NVRTC built-ins) would not make the text
+accepted, and the real CUTLASS / CuTe headers are not on the gate's include path
+(`nvrtc_check.py --where` lists the CUDA toolkit runtime headers and CCCL only; CUTLASS and CuTe are separate
+header-only packages, neither is installed here).

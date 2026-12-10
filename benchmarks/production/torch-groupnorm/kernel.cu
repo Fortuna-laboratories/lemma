@@ -24,10 +24,12 @@
 // lemma: shape rstd_acc 2 2
 // lemma: launch RowwiseMomentsContiguousCUDAKernel grid 4 block 32
 
-#include <cmath>
-#include <cstdint>
-#include <type_traits>
-#include <utility>
+// Port scaffolding (NOTES.md, NVRTC): no host headers. int64_t is a typedef; std::sqrt and
+// std::pair come from libcudacxx.
+typedef long long int64_t;
+#include <cuda/std/cmath>
+#include <cuda/std/utility>
+namespace std { using namespace ::cuda::std; }
 
 // --- torch/headeronly/macros/Macros.h (!USE_ROCM, __CUDACC__)
 #define C10_HOST_DEVICE __host__ __device__

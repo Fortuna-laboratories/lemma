@@ -143,3 +143,20 @@ macros by hand: `the name '__half2' is reserved`; after renaming reserved names:
 11. 3-D grid indices: `blockIdx.y`, `blockIdx.z` (the launch grammar is 1-D; 0 here), `int64_t` index arithmetic,
     reference locals `const int64_t & i00 = i0`.
 12. Integer division/modulo for the block decomposition: `ib = i_cont / QK8_1`, `iqs = i_cont % QK8_1`.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q10_llamacpp_dequant_quantize_q8_1/kernel.cu`: **ok**
+with `--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(23): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header). Added `typedef signed char int8_t;`, `typedef unsigned int uint32_t;`,
+  `typedef long long int64_t;`. `#include <cuda_fp16.h>` stays (the real header).
+- The "minimal declarations for CUDA builtins / vector types" block deleted: the port had redefined `__host__` and
+  `__launch_bounds__` as macros, defined its own `struct __half2 { half x, y; }` (cuda_fp16.h's real `__half2` is
+  what `half2` is) and declared `make_uint3`, `__umulhi`, `__shfl_xor_sync(unsigned, float, int, int)`,
+  `__reduce_add_sync` and `make_half2`, all of which NVRTC provides.
+- `#define GGML_EXTENSION __extension__` changed to `#define GGML_EXTENSION` (empty), which is the `_MSC_VER` branch of
+  ggml-common.h (lines 173-178): NVRTC does not know the GCC keyword `__extension__` (`this declaration has no
+  storage class or type specifier` at the anonymous `GGML_EXTENSION union`). `__extension__` only silences
+  pedantic warnings; it has no semantics.

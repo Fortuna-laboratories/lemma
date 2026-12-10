@@ -30,16 +30,13 @@
 // lemma: launch paged_attention_v1_kernel grid 4 block 128
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit
-// and libc headers. Each is a CUDA built-in or a libc constant the Lemma prelude does not declare.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs and FLT_MAX is the
+// <float.h> value (NVRTC defines no FLT_MAX). __shfl_sync, __shfl_xor_sync, __expf and __fdividef are NVRTC
+// builtins and are not declared here.
 // ---------------------------------------------------------------------------------------------------
 typedef unsigned int uint32_t;   // <stdint.h>
 typedef long long int64_t;       // <stdint.h>
-#define FLT_MAX __FLT_MAX__      // <float.h>
-__device__ float __shfl_xor_sync(unsigned int mask, float var, int laneMask);
-__device__ float __shfl_sync(unsigned int mask, float var, int srcLane);
-__device__ float __expf(float x);
-__device__ float __fdividef(float x, float y);
+#define FLT_MAX 3.40282346638528859811704183484516925e+38F   // <float.h>
 
 // ---------------------------------------------------------------------------------------------------
 // csrc/cuda_compat.h (non-ROCm branches)

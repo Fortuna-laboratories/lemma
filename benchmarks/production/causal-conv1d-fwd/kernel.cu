@@ -6,7 +6,7 @@
 //   (kNElts = 4, vec_t = BytesToType<16>::Type = uint4, kSmemIOSize = 0, kSmemSize = 2048)
 // The ConvParamsBase struct argument (csrc/causal_conv1d.h) is flattened: its pointer fields are
 // kernel parameters, its scalar fields const locals with the values the host sets at these shapes.
-// CUB BlockLoad / BlockStore stay calls (minimal declarations below). See NOTES.md.
+// CUB BlockLoad / BlockStore stay calls (the real CUB headers, included below). See NOTES.md.
 //
 // Upstream launch: grid dim3(batch = 2, dim = 2), block 128, dynamic shared memory 2048 bytes.
 // The launch grammar has a 1-D grid and no dynamic shared memory size, so the line below states
@@ -18,33 +18,11 @@
 // lemma: shape ret 2 2 516
 // lemma: launch causal_conv1d_fwd_kernel grid 2 block 128
 
-#include <cstdint>
-
-// --- minimal declarations for the external CUB library (not upstream code; blocker) ---
-namespace cub {
-enum BlockLoadAlgorithm { BLOCK_LOAD_DIRECT, BLOCK_LOAD_WARP_TRANSPOSE };
-enum BlockStoreAlgorithm { BLOCK_STORE_DIRECT, BLOCK_STORE_WARP_TRANSPOSE };
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockLoadAlgorithm ALGORITHM>
-class BlockLoad {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockLoad(TempStorage& temp_storage);
-  template <typename InputIteratorT>
-  __device__ void Load(InputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD], int valid_items);
-};
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockStoreAlgorithm ALGORITHM>
-class BlockStore {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockStore(TempStorage& temp_storage);
-  template <typename OutputIteratorT>
-  __device__ void Store(OutputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD], int valid_items);
-};
-}  // namespace cub
+// Port scaffolding (NOTES.md, NVRTC): no host headers; uint32_t is a typedef. BlockLoad and BlockStore
+// are the real CUB classes (upstream: <cub/block/block_load.cuh>, <cub/block/block_store.cuh>).
+typedef unsigned int uint32_t;
+#include <cub/block/block_load.cuh>
+#include <cub/block/block_store.cuh>
 
 // --- csrc/causal_conv1d_fwd.cu lines 46-137: causal_conv1d_fwd_kernel<Ktraits>
 __global__ __launch_bounds__(128)

@@ -38,7 +38,8 @@
 // lemma: launch layer_norm_grad_input_kernel_vectorized grid 9 block 64
 // lemma: launch GammaBetaBackwardCUDAKernelTemplate grid 5 block 32
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; int64_t is a typedef.
+typedef long long int64_t;
 
 // --- torch/headeronly/macros/Macros.h (!USE_ROCM)
 #define C10_WARP_SIZE 32

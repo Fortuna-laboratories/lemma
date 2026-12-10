@@ -19,7 +19,9 @@
 // lemma: update ret1 value_cache
 // lemma: launch reshape_and_cache grid 2 block 4
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; int64_t and uintptr_t are typedefs.
+typedef long long int64_t;
+typedef unsigned long long uintptr_t;
 
 // --- csrc/core/vec_dtypes/dtype_fp8.cuh lines 16-20
 enum class Fp8KVCacheDataType {

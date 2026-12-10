@@ -38,49 +38,22 @@
 // + sizeof(float) * CDIM) = 64 * 40 = 2560 bytes (the lemma launch line has no field for it).
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit,
-// GLM or cooperative_groups. Each is a blocker: a library type/call or a CUDA built-in outside the Lemma
-// prelude. No bodies: library calls stay calls.
+// Port scaffolding (NOTES.md, NVRTC): no host headers; fixed-width integers are typedefs. cooperative_groups
+// is the real header (upstream includes <cooperative_groups.h> and <cooperative_groups/reduce.h>); __restrict__,
+// __expf, min, abs and atomicAdd_system are NVRTC builtins and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-#include <cstdint>
-#define __restrict__ __restrict
-// CUDA built-ins (device_functions, sm_60 system-scope atomics) outside the Lemma prelude
-__device__ float __expf(float);
-__device__ float min(float, float);
-__device__ unsigned int min(unsigned int, unsigned int);
-__device__ float abs(float);
-__device__ float atomicAdd_system(float *address, float val);
-// GLM (glm/detail/type_vec2.hpp, type_vec3.hpp): data members only
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+// GLM (glm/detail/type_vec2.hpp, type_vec3.hpp): data members only (GLM is not in the CUDA toolkit; the
+// kernel reads only the .x .y .z members of vec2 and vec3)
 namespace glm {
 template <int L, typename T> struct vec;
 template <> struct vec<2, float> { float x, y; };
 template <> struct vec<3, float> { float x, y, z; };
 }  // namespace glm
-// cooperative_groups (cooperative_groups.h, cooperative_groups/reduce.h): the members this kernel uses
-namespace cooperative_groups {
-class thread_block {
-  public:
-    __device__ dim3 group_index() const;
-    __device__ dim3 thread_index() const;
-    __device__ unsigned int size() const;
-    __device__ unsigned int thread_rank() const;
-    __device__ void sync() const;
-};
-__device__ thread_block this_thread_block();
-template <unsigned int Size, typename ParentT = void> class thread_block_tile {
-  public:
-    __device__ unsigned int thread_rank() const;
-    __device__ int any(int predicate) const;
-};
-template <unsigned int Size, typename ParentT>
-__device__ thread_block_tile<Size> tiled_partition(const ParentT &g);
-template <typename T> struct plus { __device__ T operator()(const T &a, const T &b) const; };
-template <typename T> struct greater { __device__ T operator()(const T &a, const T &b) const; };
-template <typename TyGroup, typename TyVal, typename TyFn>
-__device__ TyVal reduce(const TyGroup &group, TyVal &&val, TyFn &&op);
-template <typename TyGroup, typename TyVal, typename TyFn>
-__device__ TyVal reduce(const TyGroup &group, const TyVal &val, TyFn &&op);
-}  // namespace cooperative_groups
 
 // --- gsplat/cuda/csrc/RasterizeToPixels3DGSSerialBatchBwd.cu line 39
 namespace cg = cooperative_groups;

@@ -21,13 +21,10 @@
 // lemma: shape ret 9 24
 // lemma: launch spmm_kernel grid 2 block 256
 
-// ---- minimal declarations (not upstream code) ----
+// ---- port scaffolding (NOTES.md, NVRTC): no host headers; int64_t is a typedef. __ldg and __shfl_sync
+// are NVRTC builtins and are not declared here. ----
 typedef long long int64_t;
-__device__ int64_t __ldg(const int64_t *ptr);                      // CUDA builtin
-__device__ float __ldg(const float *ptr);                          // CUDA builtin
-__device__ int __shfl_sync(unsigned mask, int var, int srcLane);   // CUDA builtin
-__device__ float __shfl_sync(unsigned mask, float var, int srcLane); // CUDA builtin
-// ---- end of declarations ----
+// ---- end of scaffolding ----
 
 #define THREADS 256
 #define FULL_MASK 0xffffffff

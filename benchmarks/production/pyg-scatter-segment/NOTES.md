@@ -136,3 +136,25 @@ Found by reading the kernel and by scratch probes (scratch copies only; kernel.c
 
 The README's "warp shuffles / block reductions" blocker does not apply to the pinned kernel
 (no shuffles, no CUB); it belongs to the segment_* kernels of the same library.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/pyg-scatter-segment/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC's front end accepted the text but the PTX step
+failed: `ptxas fatal : Unresolved extern function '_ZN2at4cuda6detail13IndexToOffsetIxiLin1EE3getEiRKNS1_10TensorInfoIxiEE'`.
+The port declared `IndexToOffset<T, IndexType, -1>::get` without a body (a stub of an ATen class), so the kernel
+called nothing. This supersedes change 5 above (the declarations "for clang"):
+
+1. The stub `namespace at { namespace cuda { namespace detail { ... } } }` is replaced by the real
+   `TensorInfo<T, IndexType>`, `IndexToOffset<T, IndexType, Dims>` and its `IndexToOffset<T, IndexType, -1>`
+   specialization of `aten/src/ATen/cuda/detail/TensorInfo.cuh` at the pinned PyTorch commit
+   7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962 (lines 7-36 and 74-114), verbatim, with `__host__ __device__`
+   as upstream has it. Left out: the host-only members of `TensorInfo` (the two constructors, `reduceDim`,
+   `collapseDims`, which need ATen, `TORCH_CHECK` and `std::get`) and `#pragma once` / the ATen include. The
+   namespace is written `namespace at { namespace cuda { namespace detail {` (nested, c++14 form) as before.
+2. `#define MAX_TENSORINFO_DIMS 25` is as upstream; the stub had the literal 25.
+3. `__device__ float atomicAdd(float *address, float val);` deleted: NVRTC declares `atomicAdd(float*, float)`
+   itself. `typedef long long int64_t;` stays (NVRTC has no host headers).
+
+The kernel function is untouched by this change: `at::cuda::detail::IndexToOffset<int64_t, int, -1>::get(
+thread_idx, index_info)` now resolves to the real function.

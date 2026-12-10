@@ -7,7 +7,7 @@
 //   BNB_BF16_AVAILABLE = (__CUDA_ARCH__ >= 800) taken true: sm_80+)
 // Python-side arguments (bitsandbytes/backends/cuda/ops.py _gemv_4bit_impl) for
 // A [1, 64] fp32, shapeB = (8, 64), blocksize 64:  m = 8, n = 1, k = 64, lda = 8, ldb = 32, ldc = 8.
-// CUB is kept as a call (minimal declarations below). See NOTES.md for every change.
+// CUB is kept as a call (the real CUB header, included below). See NOTES.md for every change.
 //
 // lemma: shape A 1 64
 // lemma: shape B 256 1
@@ -16,24 +16,12 @@
 // lemma: shape ret 1 8
 // lemma: launch kgemm_4bit_inference_naive grid 2 block 128
 
-// --- minimal declarations for CUDA builtins and the external CUB library (not upstream code; blockers) ---
-struct alignas(16) int4 { int x, y, z, w; }; // CUDA vector type
-__device__ float __ldg(const float* ptr);                          // CUDA builtin
-__device__ int __clz(int x);                                       // CUDA builtin
-namespace cub {
-template <typename T, int LOGICAL_WARP_THREADS = 32>
-class WarpReduce {
- public:
-  struct TempStorage {
-    T storage[LOGICAL_WARP_THREADS];
-  };
-  __device__ WarpReduce(TempStorage& temp_storage);
-  __device__ T Sum(T input);
-};
-}  // namespace cub
+// --- Port scaffolding (NOTES.md, NVRTC): the real CUB WarpReduce (upstream includes <cub/cub.cuh> through
+// csrc/compat_device.cuh). int4, __ldg and __clz are NVRTC builtins and are not declared here.
+#include <cub/warp/warp_reduce.cuh>
 namespace bnb_cub = cub;                                           // csrc/compat_device.cuh line 28 (CUDA)
 #define BNB_WARP_SIZE 32                                           // csrc/common.cuh (CUDA)
-// --- end of declarations ---
+// --- end of scaffolding ---
 
 #define num_values_4bit 32
 

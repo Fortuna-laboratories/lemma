@@ -337,3 +337,21 @@ What a full inlining of the opaque calls would expose in this instantiation:
 - The spec uses the fp32 `scale_softmax` constant. The kernel's exp2 path uses the separately rounded
   `scale_softmax_log2`, so even a perfect reader would see a ~5e-9 relative discrepancy in real
   arithmetic.
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the CUTLASS / CuTe headers.
+
+As written: `catastrophic error: cannot open source file "cstdint"`. With the host includes replaced by typedefs
+in a scratch copy, the next errors are mechanical (the `__shfl_xor_sync` redeclaration "redefinition of default
+argument"; `std::tuple`, `std::tuple_element_t`, `std::false_type`, `std::disjunction`, `std::enable_if_t` missing
+once `<tuple>` / `<type_traits>` are gone, which `<cuda/std/tuple>` / `<cuda/std/type_traits>` would supply).
+Behind them the mock `namespace at` / `cuda::philox` (lines 53-67), `namespace cutlass` (line 68) and
+`namespace cute` (lines 81-372) are declarations without bodies; that is the part only the real CuTe / CUTLASS
+headers (and `at::PhiloxCudaState`) can replace. The ptxas stage was not reached in the scratch run.
+
+No change was made to kernel.cu or meta.json: the mechanical fixes (typedefs for the fixed-width integers,
+libcu++ headers instead of the host ones, deleting redeclarations of NVRTC built-ins) would not make the text
+accepted, and the real CUTLASS / CuTe headers are not on the gate's include path
+(`nvrtc_check.py --where` lists the CUDA toolkit runtime headers and CCCL only; CUTLASS and CuTe are separate
+header-only packages, neither is installed here).

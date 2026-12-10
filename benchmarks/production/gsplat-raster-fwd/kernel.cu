@@ -28,17 +28,24 @@
 // bytes (the lemma launch line has no field for dynamic shared memory).
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit
-// or GLM. Each is a blocker: a library type or a CUDA built-in outside the Lemma prelude.
+// Port scaffolding (NOTES.md, NVRTC): no host headers; fixed-width integers are typedefs. __launch_bounds__,
+// __expf, min, __syncwarp and __syncthreads_count are NVRTC builtins and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-#include <cstdint>
-#define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
-// CUDA built-ins (device_functions, sm_20/sm_30 intrinsics) outside the Lemma prelude
-__device__ float __expf(float);
-__device__ float min(float, float);
-__device__ void __syncwarp(unsigned int mask = 0xffffffff);
-__device__ int __syncthreads_count(int predicate);
-// GLM (glm/detail/type_vec2.hpp, type_vec3.hpp): data members only
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+// __builtin_ctz is a GCC builtin that NVRTC does not have; the kernel calls it once, on a constant
+// (TILE_SHIFT = __builtin_ctz(4)). Same meaning (count of trailing zero bits, argument not zero).
+__device__ constexpr int __builtin_ctz(unsigned int x) {
+  int n = 0;
+  while ((x & 1u) == 0u) {
+    x >>= 1;
+    ++n;
+  }
+  return n;
+}
+// GLM (glm/detail/type_vec2.hpp, type_vec3.hpp): data members only (GLM is not in the CUDA toolkit; the
+// kernel reads only the .x .y .z members of vec2 and vec3)
 namespace glm {
 template <int L, typename T> struct vec;
 template <> struct vec<2, float> { float x, y; };

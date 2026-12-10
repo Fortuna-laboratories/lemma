@@ -227,3 +227,23 @@ value before `.to(float8_e4m3fn)`), which Lemma cannot express today. So spec.py
 unchanged. The two blockers it found that were implied but not named are added above as 16 and 17.
 Soundness note for later verifier work: treating `c10::Float8_e4m3fn` / `__nv_cvt_float_to_fp8` as the
 identity would wrongly prove ret0 equal to this spec. The claim needs a round-to-e4m3 (SATFINITE) model.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q02_vllm_fp8_quant/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(20): catastrophic error: cannot open source file "cstdint"`. This supersedes change 13 above (the
+external declarations). Scaffolding changes, nothing else:
+
+- `#include <cstdint>`, `<type_traits>`, `<utility>` removed (host headers; no `std::` name is used by any line).
+  Added `typedef unsigned char uint8_t;`, `typedef unsigned int uint32_t;`, `typedef long long int64_t;`,
+  `typedef unsigned long long uintptr_t;`.
+- The redeclarations of `<cuda_fp8.h>` deleted (`__nv_fp8_storage_t`, `__nv_saturation_t`,
+  `__nv_fp8_interpretation_t`, and the bodiless `__nv_cvt_float_to_fp8`, a call of nothing) and replaced by the real
+  `#include <cuda_fp8.h>`, which is in the CUDA toolkit headers the gate uses.
+- The stub `c10::Float8_e4m3fn` (its `from_bits()` and `(uint8_t, from_bits_t)` constructor declared with no bodies)
+  replaced by the struct of PyTorch `torch/headeronly/util/Float8_e4m3fn.h` at 7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962
+  (the commit the other torch ports pin), lines 38-54, verbatim with `C10_HOST_DEVICE` written as `__host__ __device__`
+  and the four members the kernel never uses (`Float8_e4m3fn(float)`, `operator float`, `isnan`, `isinf`) left out. The
+  vLLM commit does not pin a PyTorch version; the struct has been stable for years and the kernel uses only
+  `from_bits()`, the bits constructor and the (trivial) copy.

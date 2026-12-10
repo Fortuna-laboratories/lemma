@@ -203,3 +203,20 @@ definitions may appear at the top level, found TypedefDecl int8_t`).
     stores.
 15. Rounding: none in this kernel for these types beyond fp32 accumulation (exact fp16 -> fp32, exact int32 sums);
     the preceding q8_1 quantization (roundf) is the rounding step and is outside this entry.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q09_llamacpp_mmvq/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(32): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header). Added `typedef signed char int8_t;`, `typedef int int32_t;`,
+  `typedef unsigned char uint8_t;`, `typedef unsigned short uint16_t;`, `typedef unsigned int uint32_t;`.
+  `#include <cuda_fp16.h>` stays (the real header).
+- The "minimal declarations for CUDA builtins / vector types" block deleted: the port had redefined `__host__` and
+  `__launch_bounds__` as macros, defined its own `struct __half2`, `typedef __half2 half2;` and `struct float2`, and
+  declared `make_uint3`, `__umulhi`, `__dp4a`, `__shfl_xor_sync(unsigned long long, float, int, int)`, `__low2float`
+  and `__half22float2`; NVRTC and `<cuda_fp16.h>` provide all of them (`half2` and `float2` are the real types).
+- `#define GGML_EXTENSION __extension__` changed to `#define GGML_EXTENSION` (empty), which is the `_MSC_VER` branch of
+  ggml-common.h: NVRTC does not know the GCC keyword `__extension__` (it has no semantics, only silences pedantic
+  warnings on the anonymous unions of the `block_q*` structs).

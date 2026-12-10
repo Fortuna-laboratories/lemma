@@ -40,12 +40,14 @@
 // line has no field for the 98304 bytes of dynamic shared memory (`extern __shared__ int4 sh[]`).
 // One launch: tot_m_blocks = ceildiv(16, 16) = 1, so the host loop over m runs once with par = 1.
 
-#include <cuda.h>
+// Port scaffolding (NOTES.md, NVRTC): <cuda.h> and <cuda_runtime.h> dropped (host headers, NVRTC supplies the
+// runtime itself); uint32_t is a typedef; `__device__` on the constexpr helper ceildiv (upstream relies on
+// nvcc --expt-relaxed-constexpr; NVRTC rejects an unannotated function), body unchanged.
+typedef unsigned int uint32_t;
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 
-constexpr int ceildiv(int a, int b) {
+__device__ constexpr int ceildiv(int a, int b) {
   return (a + b - 1) / b;
 }
 

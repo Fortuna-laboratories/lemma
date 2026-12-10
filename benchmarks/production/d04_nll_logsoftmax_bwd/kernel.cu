@@ -28,9 +28,14 @@
 // lemma: launch vectorized_elementwise_kernel grid 1 block 128
 // lemma: launch nll_loss_backward_reduce_cuda_kernel_2d grid 1 block 32
 
-#include <array>
-#include <cstdint>
-#include <tuple>
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs; std::array,
+// std::tuple and std::apply come from libcudacxx.
+typedef long long int64_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+#include <cuda/std/array>
+#include <cuda/std/tuple>
+namespace std { using namespace ::cuda::std; }
 
 // ---------------------------------------------------------------- launch 1: grad_input.zero_()
 
@@ -38,23 +43,25 @@
 constexpr uint32_t CUDA_MAX_THREADS_PER_BLOCK = 1024;
 constexpr uint32_t CUDA_THREADS_PER_BLOCK_FALLBACK = 256;
 
+// Port scaffolding (NOTES.md, NVRTC): the four constexpr helpers below are __device__ here. Upstream
+// leaves them unannotated and relies on nvcc --expt-relaxed-constexpr; NVRTC refuses an unannotated function.
 // thread_constants.h, CUDA branch; C10_WARP_SIZE = 32 (!USE_ROCM)
-constexpr uint32_t num_threads() {
+__device__ constexpr uint32_t num_threads() {
   return 32 * 4;
 }
 
 // CUDALoops.cuh 75-83: sum_of_sizes<std::tuple<>> (sizeof...(Is) == 0: the if constexpr is resolved)
-constexpr auto sum_of_sizes(std::tuple<> args) {
+__device__ constexpr auto sum_of_sizes(std::tuple<> args) {
       return 0;
 }
 
 // CUDALoops.cuh 103-111: elems_per_thread<4>() (io_sizes == 1 is false: else branch)
-constexpr auto elems_per_thread(){
+__device__ constexpr auto elems_per_thread(){
     return 8;
 }
 
 // CUDALoops.cuh 170-183: calc_io_size<FillFunctor<float>>() (!USE_ROCM branch)
-constexpr auto calc_io_size(){
+__device__ constexpr auto calc_io_size(){
   // using traits = function_traits<FillFunctor<float>>; using args_t = std::tuple<>;
   constexpr auto input_size = sum_of_sizes(std::tuple<>{});
   constexpr auto output_size = sizeof(float);

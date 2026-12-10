@@ -29,28 +29,15 @@
 #include <cuda_fp16.h>
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit,
-// libcu++ or libstdc++ headers. Each one is a blocker: a CUDA built-in or library facility that the Lemma
-// prelude does not declare.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs; NVRTC already
+// declares size_t, float2, uint4, half2 and the intrinsics and min/max the kernel calls; std::is_same comes
+// from libcu++.
 // ---------------------------------------------------------------------------------------------------
-typedef __SIZE_TYPE__ size_t;
 typedef signed char int8_t;
 typedef int int32_t;
 typedef unsigned int uint32_t;
-struct __attribute__((aligned(8))) float2 { float x, y; };
-struct __attribute__((aligned(16))) uint4 { unsigned int x, y, z, w; };
-struct __attribute__((aligned(4))) half2 { half x, y; };
-__device__ half2 __float22half2_rn(const float2 a);
-__device__ float __int2float_rz(int x);
-__device__ float __shfl_xor_sync(unsigned mask, float var, int laneMask);
-__device__ void __syncwarp();
-__device__ size_t __cvta_generic_to_shared(const void* ptr);
-__device__ float max(float a, float b);
-__device__ unsigned int min(unsigned int a, unsigned int b);
-namespace std {
-template <class A, class B> struct is_same { static constexpr bool value = false; };
-template <class A> struct is_same<A, A> { static constexpr bool value = true; };
-}
+#include <cuda/std/type_traits>
+namespace std { using namespace ::cuda::std; }
 
 // ---------------------------------------------------------------------------------------------------
 // Upstream helpers, same commit, instantiated for the configuration above.

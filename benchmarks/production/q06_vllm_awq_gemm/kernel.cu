@@ -23,6 +23,12 @@
 // 1-D block only: `block 64` states the thread count, not the (32, 2) shape the kernel reads
 // through threadIdx.x / threadIdx.y (see NOTES.md, blocker).
 
+// Port scaffolding (NOTES.md, NVRTC): no host headers; uint32_t is a typedef.
+typedef unsigned int uint32_t;
+// NVRTC spells the inline assembly keywords asm and volatile; the kernel (TVM generated, as in vLLM) uses the GCC
+// spellings __asm__ and __volatile__, which NVRTC does not know. The two macros only rename the keywords.
+#define __asm__ asm
+#define __volatile__ volatile
 #include <cuda_fp16.h>
 
 // --- dequantize.cuh (lines 17-99)

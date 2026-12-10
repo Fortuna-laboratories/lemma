@@ -10,55 +10,15 @@
 // lemma: shape ret1 2
 // lemma: launch quantize_4bit_nf4 grid 2 block 64
 
-#include <cstdint>
-#include <float.h>
-
-// --- minimal declarations for the external CUB / libcu++ library (not upstream code; blocker) ---
-namespace cuda {
-template <class T = void>
-struct maximum;
-template <>
-struct maximum<void> {
-  template <class A, class B>
-  __device__ auto operator()(A a, B b) const -> decltype(a < b ? b : a);
-};
-}  // namespace cuda
-namespace cub {
-enum BlockLoadAlgorithm { BLOCK_LOAD_DIRECT, BLOCK_LOAD_STRIPED, BLOCK_LOAD_VECTORIZE, BLOCK_LOAD_TRANSPOSE,
-                          BLOCK_LOAD_WARP_TRANSPOSE, BLOCK_LOAD_WARP_TRANSPOSE_TIMESLICED };
-enum BlockStoreAlgorithm { BLOCK_STORE_DIRECT, BLOCK_STORE_STRIPED, BLOCK_STORE_VECTORIZE, BLOCK_STORE_TRANSPOSE,
-                           BLOCK_STORE_WARP_TRANSPOSE, BLOCK_STORE_WARP_TRANSPOSE_TIMESLICED };
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockLoadAlgorithm ALGORITHM>
-class BlockLoad {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockLoad(TempStorage& temp_storage);
-  template <typename InputIteratorT, typename DefaultT>
-  __device__ void Load(InputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD], int valid_items, DefaultT oob_default);
-};
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockStoreAlgorithm ALGORITHM>
-class BlockStore {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockStore(TempStorage& temp_storage);
-  template <typename OutputIteratorT>
-  __device__ void Store(OutputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD], int valid_items);
-};
-template <typename T, int BLOCK_DIM_X>
-class BlockReduce {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X];
-  };
-  __device__ BlockReduce(TempStorage& temp_storage);
-  template <typename ReductionOp>
-  __device__ T Reduce(T input, ReductionOp reduction_op, int num_valid);
-};
-}  // namespace cub
+// Port scaffolding (NOTES.md, NVRTC): no host headers. int64_t is a typedef; FLT_MAX is the <float.h> value
+// (NVRTC defines no FLT_MAX); BlockLoad, BlockStore, BlockReduce and cuda::maximum are the real CUB and libcu++
+// classes (upstream: <cub/cub.cuh> through csrc/compat_device.cuh).
+typedef long long int64_t;
+#define FLT_MAX 3.40282346638528859811704183484516925e+38F
+#include <cub/block/block_load.cuh>
+#include <cub/block/block_store.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cuda/functional>
 
 // --- csrc/kernels.cu lines 111-155, verbatim
 __device__ unsigned char dQuantizeNF4(float x) {

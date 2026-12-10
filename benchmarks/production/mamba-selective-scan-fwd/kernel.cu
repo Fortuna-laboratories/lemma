@@ -9,8 +9,8 @@
 //   (selective_scan_fn(u, delta, A, B, C, D, z, delta_bias, delta_softplus=True) with B, C of shape
 //   [batch, 1, dstate, seqlen], the Mamba-1 call).
 // Helpers from csrc/selective_scan/selective_scan_common.h and the params struct from
-// csrc/selective_scan/selective_scan.h at the same commit. CUB is kept as calls (minimal declarations
-// below). See NOTES.md for every change.
+// csrc/selective_scan/selective_scan.h at the same commit. CUB is kept as calls (the real CUB headers,
+// included below). See NOTES.md for every change.
 //
 // Buffers (spec names): u_ptr, delta_ptr, z_ptr [batch 2, dim 2, seqlen 128]; A_ptr [dim 2, dstate 2];
 // B_ptr, C_ptr [batch 2, n_groups 1, dstate 2, seqlen 128]; D_ptr, delta_bias_ptr [dim 2];
@@ -31,65 +31,23 @@
 //
 // Upstream launch: grid dim3(params.batch, params.dim / kNRows) = dim3(2, 2), block kNThreads = 32,
 // dynamic shared memory kSmemSize = Ktraits::kSmemSize + kNRows * MAX_DSTATE * sizeof(float2)
-// = (kSmemIOSize + sizeof(BlockScanT::TempStorage)) + 2048 bytes (3096 with the CUB sizes declared
-// below; see NOTES.md). The launch line is 1-D: grid 4 stands for dim3(2, 2).
+// = (kSmemIOSize + sizeof(BlockScanT::TempStorage)) + 2048 = 1056 + 2048 = 3104 bytes with the sizes of the
+// real CUB classes (NOTES.md, NVRTC). The launch line is 1-D: grid 4 stands for dim3(2, 2).
 // lemma: launch selective_scan_fwd_kernel grid 4 block 32
 
-#include <cstdint>
-#include <cstddef>
-#include <algorithm>
-#include <initializer_list>
-
-// --- minimal declarations of what the CUDA toolkit headers provide (not upstream code; nvcc includes
-// --- cuda_runtime.h implicitly, math.h gives M_LOG2E). Blocker: not in Lemma prelude.
-struct alignas(8) float2 { float x, y; };
-struct alignas(16) uint4 { unsigned int x, y, z, w; };
-__device__ float2 make_float2(float x, float y);
-__device__ float exp2f(float);
-__device__ float log1pf(float);
+// Port scaffolding (NOTES.md, NVRTC): no host headers. uint64_t is a typedef (size_t is NVRTC's own);
+// std::max, std::min and std::initializer_list come from libcudacxx; M_LOG2E is the <math.h> value;
+// BlockLoad, BlockStore and BlockScan are the real CUB classes (upstream: <cub/block/block_load.cuh>,
+// <cub/block/block_store.cuh>, <cub/block/block_scan.cuh>).
+typedef unsigned long long uint64_t;
+#include <cuda/std/__algorithm/max.h>
+#include <cuda/std/__algorithm/min.h>
+#include <cuda/std/initializer_list>
+namespace std { using namespace ::cuda::std; }
+#include <cub/block/block_load.cuh>
+#include <cub/block/block_store.cuh>
+#include <cub/block/block_scan.cuh>
 #define M_LOG2E 1.44269504088896340736
-
-// --- minimal declarations for the external CUB library (not upstream code; blocker) ---
-namespace cub {
-enum BlockLoadAlgorithm { BLOCK_LOAD_DIRECT, BLOCK_LOAD_STRIPED, BLOCK_LOAD_VECTORIZE, BLOCK_LOAD_TRANSPOSE,
-                          BLOCK_LOAD_WARP_TRANSPOSE, BLOCK_LOAD_WARP_TRANSPOSE_TIMESLICED };
-enum BlockStoreAlgorithm { BLOCK_STORE_DIRECT, BLOCK_STORE_STRIPED, BLOCK_STORE_VECTORIZE, BLOCK_STORE_TRANSPOSE,
-                           BLOCK_STORE_WARP_TRANSPOSE, BLOCK_STORE_WARP_TRANSPOSE_TIMESLICED };
-enum BlockScanAlgorithm { BLOCK_SCAN_RAKING, BLOCK_SCAN_RAKING_MEMOIZE, BLOCK_SCAN_WARP_SCANS };
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockLoadAlgorithm ALGORITHM>
-class BlockLoad {
- public:
-  struct TempStorage {
-    unsigned char storage[ALGORITHM == BLOCK_LOAD_DIRECT ? 1 : sizeof(T) * BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockLoad(TempStorage& temp_storage);
-  template <typename InputIteratorT>
-  __device__ void Load(InputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD]);
-};
-template <typename T, int BLOCK_DIM_X, int ITEMS_PER_THREAD, BlockStoreAlgorithm ALGORITHM>
-class BlockStore {
- public:
-  struct TempStorage {
-    unsigned char storage[ALGORITHM == BLOCK_STORE_DIRECT ? 1 : sizeof(T) * BLOCK_DIM_X * ITEMS_PER_THREAD];
-  };
-  __device__ BlockStore(TempStorage& temp_storage);
-  template <typename OutputIteratorT>
-  __device__ void Store(OutputIteratorT block_itr, T (&items)[ITEMS_PER_THREAD]);
-};
-template <typename T, int BLOCK_DIM_X, BlockScanAlgorithm ALGORITHM>
-class BlockScan {
- public:
-  struct TempStorage {
-    T warp_aggregates[BLOCK_DIM_X / 32];
-    unsigned char warp_scan[BLOCK_DIM_X / 32];
-    T block_prefix;
-  };
-  __device__ BlockScan(TempStorage& temp_storage);
-  template <int ITEMS_PER_THREAD, typename ScanOp, typename BlockPrefixCallbackOp>
-  __device__ void InclusiveScan(T (&input)[ITEMS_PER_THREAD], T (&output)[ITEMS_PER_THREAD], ScanOp scan_op,
-                                BlockPrefixCallbackOp& block_prefix_callback_op);
-};
-}  // namespace cub
 
 // --- csrc/selective_scan/selective_scan.h lines 7-50 (SSMParamsBase)
 struct SSMParamsBase {
@@ -138,12 +96,14 @@ struct SSMParamsBase {
 };
 
 // --- csrc/selective_scan/selective_scan_common.h lines 18-26 (CUDA branch, not USE_ROCM)
-    constexpr size_t custom_max(std::initializer_list<size_t> ilist) 
+// Port scaffolding (NOTES.md, NVRTC): the two constexpr helpers are __device__ here. Upstream leaves them
+// unannotated and builds with nvcc --expt-relaxed-constexpr; NVRTC refuses an unannotated function.
+    __device__ constexpr size_t custom_max(std::initializer_list<size_t> ilist) 
     {
         return std::max(ilist);
     }
 
-    constexpr int constexpr_min(int a, int b) {
+    __device__ constexpr int constexpr_min(int a, int b) {
         return std::min(a, b);
     }
 

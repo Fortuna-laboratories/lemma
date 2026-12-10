@@ -234,3 +234,24 @@ Adversarial review must-fix items, each checked against the pinned upstream and 
 Also found while re-checking: the two port-added comments `outside Lemma's prelude` contained an apostrophe that
 the screen refuses as a character literal; reworded to `outside the Lemma prelude` (comment-only, not upstream
 text). Missed blocker from the review recorded: the pointer-typed local `masks` (Blockers item 10).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/gsplat-raster-fwd/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(34): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header). Added `typedef int int32_t;`, `typedef unsigned int uint32_t;`,
+  `typedef long long int64_t;`.
+- The port's declarations of CUDA builtins deleted: the `__launch_bounds__` macro and `__expf(float)`,
+  `min(float, float)`, `__syncwarp(unsigned int = 0xffffffff)`, `__syncthreads_count(int)` are NVRTC's own.
+- Added `__device__ constexpr int __builtin_ctz(unsigned int x)` (a loop counting trailing zero bits), because the
+  kernel line `constexpr uint32_t TILE_SHIFT = __builtin_ctz(4);` calls the GCC builtin `__builtin_ctz`, which NVRTC does
+  not define (`identifier "__builtin_ctz" is undefined`). The statement is not edited: it is upstream's
+  `__builtin_ctz(TILE_SIZE)` with `TILE_SIZE = 4` (instantiated for TILE_SIZE = 4 in the changes above). The helper is a declaration the
+  code needs; its value on the one argument used is 2, as the builtin's. To review: a reader that treats
+  `__builtin_ctz` as a known builtin sees a user function of the same name.
+- Kept: the `namespace glm { template <> struct vec<2, float> { float x, y; }; template <> struct vec<3, float> {
+  float x, y, z; }; }` data-only declarations. GLM is not in the CUDA toolkit or CCCL, and the kernel reads only the
+  `.x`, `.y`, `.z` members of `vec2` / `vec3` (no GLM function is called), so this declares layout, not a call of
+  nothing. A real GLM header would be the faithful replacement if the gate ever carries it.

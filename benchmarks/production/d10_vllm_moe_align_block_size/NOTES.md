@@ -181,3 +181,19 @@ and the reader refuses namespaces anyway; the change is documented so it can be 
     are refused by the reader (`UnsupportedNAMESPACE`).
 18. Spec side: see Spec gaps (nondeterministic order within segments is a correctness-claim gap,
     not just a reader gap).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`, `"std": "c++17"` in
+`meta.json`). Before this change NVRTC rejected the text with
+`kernel.cu(31): catastrophic error: cannot open source file "cstdint"`. This supersedes changes 3 and 4 above and
+the stub noted in blocker 16. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` and `<cstddef>` removed (host headers). Added `typedef int int32_t;` (`size_t` is NVRTC's own).
+- The stub `namespace cub { template <typename T, int BLOCK_DIM_X> class BlockScan { ... }; }`, whose constructor
+  and `ExclusiveSum` had no bodies and whose `TempStorage` layout was invented, deleted and replaced by the real
+  `#include <cub/block/block_scan.cuh>`, the header upstream includes. `cub::BlockScan<int32_t, 1024>` and its
+  `TempStorage` are CUB's own.
+- `meta.json`: `"std": "c++17"`. Upstream uses a C++17 if-with-initializer in `_moe_align_block_size`:
+  `if (int expert_id = get_local_expert_id(...); expert_id != -1) {` (under c++14 NVRTC says `expected a ")"`).
+  Not edited.

@@ -24,7 +24,9 @@
 // The `// lemma: launch` grammar has a 1-D grid only: the line above states the x extent (1), not the
 // z extent (2) the kernel reads from blockIdx.z (see NOTES.md, blocker).
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; uint16_t and uint32_t are typedefs.
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
 #include <cuda_fp16.h>
 
 #define BLOCK_KN_SIZE 128

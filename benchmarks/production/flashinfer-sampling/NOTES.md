@@ -209,3 +209,31 @@ int/bool samples, the spec states the sampling distribution `ret`). This is the 
 11 and under "Spec gaps"; no closer faithful spec is expressible today, so spec.py is unchanged and the entry is
 gap-blocked, not only reader-blocked. The review's two missed blockers were checked against the pinned upstream
 source and added as blockers 15 and 16. kernel.cu, spec.py and meta.json are unchanged.
+
+## NVRTC
+
+**blocked: the gate has no curand header.** `python benchmarks/production/nvrtc_check.py benchmarks/production/flashinfer-sampling/kernel.cu`
+now stops at `kernel.cu(41): catastrophic error: cannot open source file "curand_kernel.h"`: the gate compiles with the
+CUDA toolkit runtime headers and CCCL only (`nvidia/cuda_runtime/include`, `nvidia/cuda_cccl/include`), and the
+Philox generator (`curand_init`, `curand_uniform`, `curandStatePhilox4_32_10_t`) lives in the separate curand header
+directory (pip `nvidia-curand-cu12`, `nvidia/curand/include`). With that one directory added (`-I`, checked with
+`nvidia-curand-cu12` 10.3.10.19 unpacked in a scratch directory) the text compiles: **ok** with `--std=c++14`, no
+`"std"` key needed. To accept it in the gate, `include_dirs()` of `nvrtc_check.py` would add
+`("nvidia", "curand", "include")`; that is a decision for the gate's owner, not made here. Before this change the
+text did not compile either: the port's own `#include <cstdint>` is a host header, and the bodiless `curand_init` /
+`curand_uniform` / CUB declarations would be calls of nothing. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header). Added `typedef int int32_t;`, `typedef unsigned char uint8_t;`,
+  `typedef unsigned int uint32_t;`, `typedef unsigned long long uint64_t;` (`int8_t` is not used by any line).
+- The whole "Minimal declarations (NOT upstream code)" block deleted. NVRTC provides `__host__`, `__align__`,
+  `size_t`, `__shfl_sync`, `__shfl_up_sync`, `__shfl_xor_sync`, `atomicMin(int*, int)` and `make_float4` itself; the
+  port had redefined `__host__` and `__align__` as macros and `size_t` as `__SIZE_TYPE__` (which NVRTC does not define,
+  see the `identifier "__SIZE_TYPE__" is undefined` error of flashinfer-decode).
+- The stubs of library classes deleted and replaced by the real headers upstream includes:
+  `#include <cub/block/block_adjacent_difference.cuh>`, `<cub/block/block_reduce.cuh>`, `<cub/block/block_scan.cuh>`
+  (`cub::BlockScan`, `BlockReduce`, `BlockAdjacentDifference`, the algorithm enums), `<cuda/functional>`
+  (`cuda::maximum<>`) and `<curand_kernel.h>` (`curandStatePhilox4_32_10_t`, `curand_init`, `curand_uniform`).
+  `using MaxReduceOp = cuda::maximum<>;` and `using namespace cub;` are as upstream.
+
+The kernel and its helpers are untouched (the `asm("mul.rn.f32 ...")` of `ieee_mul` / `ieee_add` is NVRTC-valid; Lemma
+refuses inline asm by rule 2, which is the reader's concern, not NVRTC's).

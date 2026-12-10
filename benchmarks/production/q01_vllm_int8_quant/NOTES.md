@@ -170,3 +170,30 @@ reserved`. Probing stopped there (the same front-end sequence as vllm-rmsnorm).
 14. Prover/claim: the row max is a per-lane max of 16 consecutive |x| combined across lanes by CUB
     (max split, `lane * 16 + k`), to be matched with the spec's `max[v2:32]`; `127.f / absmax` vs spec
     `recip(absmax / 127)`.
+
+## NVRTC
+
+**needs-statement-change.** `python benchmarks/production/nvrtc_check.py benchmarks/production/q01_vllm_int8_quant/kernel.cu`
+(c++14, no `"std"` key needed) is rejected with exactly two errors, both on upstream statements in the kernel body,
+which this port does not edit:
+
+- `row_in, hidden_size, tid, stride, [&] __device__(const float& src) {` (line 252, the absmax pass), and
+- `[=] __device__(int8_t& dst, const float& src) {` (line 270, the quantize pass),
+
+each `error: __host__ or __device__ annotation on lambda requires --extended-lambda nvcc flag`. vLLM builds with
+nvcc `--extended-lambda`; NVRTC 12.9 has no such option here (`--extended-lambda` and `--expt-extended-lambda` are
+both `unrecognized option`, checked), and Lemma's launcher does not pass one. Only dropping the `__device__`
+annotation of the two lambdas (a lambda defined in a `__global__` function is then implicitly `__device__`, which
+NVRTC accepts: a scratch copy with both annotations dropped compiles ok) would make NVRTC accept the text; that is a statement change, left as
+upstream.
+
+Scaffolding changes made (the only other errors NVRTC gave, all gone):
+
+- `#include <cstdint>`, `<type_traits>`, `<utility>` removed (host headers). Added `typedef signed char int8_t;`,
+  `typedef unsigned int uint32_t;`, `typedef long long int64_t;`, `typedef unsigned long long uintptr_t;`, and
+  `#include <cuda/std/type_traits>`, `#include <cuda/std/utility>` with `namespace std { using namespace ::cuda::std; }`
+  for `std::decay_t` and `std::forward`.
+- The stubs `namespace cuda { template <class T = void> struct maximum; ... }` and `namespace cub { class BlockReduce ...
+  }` (declarations with no bodies, a call of nothing) deleted and replaced by the real `#include <cuda/functional>`
+  (`cuda::maximum<>`) and `#include <cub/block/block_reduce.cuh>`, the headers upstream reaches through
+  `csrc/cub_helpers.h`.

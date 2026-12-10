@@ -129,3 +129,22 @@ the CUB calls replaced, i.e. a rewrite.
    `kNElts + i - (kWidth - w - 1)`; `auto&` reference locals; functional casts `float(...)`.
 10. Partial last chunk: correctness of positions beyond seqlen relies on CUB not writing items for
     t >= valid_items and on `x_vals_load` being zero there (only matters for the masked-out stores).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/causal-conv1d-fwd/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(21): catastrophic error: cannot open source file "cstdint"`. This supersedes change 4 above (the
+bodiless CUB declarations). Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header); `typedef unsigned int uint32_t;` added (the kernel's stride
+  locals are `const uint32_t`).
+- The stub `namespace cub { enum BlockLoadAlgorithm ...; class BlockLoad ...; class BlockStore ...; }`, which
+  declared `Load`/`Store` without bodies (a call of nothing), deleted and replaced by the real
+  `#include <cub/block/block_load.cuh>` and `#include <cub/block/block_store.cuh>`, the headers upstream
+  includes. `cub::BlockLoad<float, 128, 4, cub::BLOCK_LOAD_WARP_TRANSPOSE>`,
+  `cub::BlockLoad<uint4, 128, 1, cub::BLOCK_LOAD_DIRECT>` and the two `BlockStore`s now resolve to CUB's own
+  classes; in the PTX they are inlined (no `call`).
+
+The kernel is untouched by this change (`uint4`, `__launch_bounds__`, `extern __shared__ char smem_[]` and the
+`reinterpret_cast`s to `TempStorage&` are accepted as written).

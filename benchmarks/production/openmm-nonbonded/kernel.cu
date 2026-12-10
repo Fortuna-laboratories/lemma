@@ -30,19 +30,10 @@
 // no dynamic shared memory. Energy buffer length max(numThreadBlocks*64, 4*256) = 1024.
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit.
-// Each is a CUDA built-in outside the Lemma prelude (a blocker).
+// Port scaffolding (NOTES.md, NVRTC): float2, float3, int2, make_float2, make_float3, make_float4, rsqrtf, floor,
+// __shfl_sync and atomicAdd(unsigned long long*, unsigned long long) are NVRTC builtins (OpenMM gets them from
+// cuda_runtime.h) and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-struct float2 { float x, y; };
-struct float3 { float x, y, z; };
-struct int2 { int x, y; };
-__device__ float2 make_float2(float, float);
-__device__ float3 make_float3(float, float, float);
-__device__ float4 make_float4(float, float, float, float);
-__device__ float rsqrtf(float);
-__device__ float floor(float);
-__device__ float __shfl_sync(unsigned int mask, float var, int srcLane);
-__device__ unsigned long long atomicAdd(unsigned long long* address, unsigned long long val);
 
 // ---------------------------------------------------------------------------------------------------
 // The defines CudaContext::createModule writes before the source (only those the kernel reads), with the values
