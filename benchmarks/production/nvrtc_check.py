@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import glob
+import json
 import os
 import site
 import sys
@@ -50,7 +51,7 @@ def include_dirs() -> list[str]:
     return out
 
 
-def compile_cuda(src: str, name: str = "kernel.cu", std: str = "c++17", arch: str = "sm_90",
+def compile_cuda(src: str, name: str = "kernel.cu", std: str = "c++14", arch: str = "sm_90",
                  extra: tuple[str, ...] = ()) -> tuple[bool, str, str]:
     """(accepted, log, ptx) for one translation unit."""
     path = library()
@@ -84,7 +85,7 @@ def main() -> int:
     ap.add_argument("files", nargs="*")
     ap.add_argument("--all", action="store_true", help="every benchmarks/production/*/kernel.cu")
     ap.add_argument("--ptx", action="store_true", help="print the PTX of each accepted file")
-    ap.add_argument("--std", default="c++17")
+    ap.add_argument("--std", default="c++14", help="the dialect; Lemma's launcher compiles with c++14")
     ap.add_argument("--arch", default="sm_90")
     ap.add_argument("--where", action="store_true", help="print the library and header directories")
     ap.add_argument("-v", action="store_true", help="print the full log of each rejected file")
@@ -100,8 +101,13 @@ def main() -> int:
         ap.error("name a file, or pass --all")
     bad = 0
     for path in files:
+        std = args.std
+        meta = os.path.join(os.path.dirname(os.path.abspath(path)), "meta.json")
+        if args.all and os.path.isfile(meta):
+            with open(meta) as f:
+                std = json.load(f).get("std", std)      # a port that needs another dialect says so
         with open(path) as f:
-            ok, log, ptx = compile_cuda(f.read(), os.path.basename(path), args.std, args.arch)
+            ok, log, ptx = compile_cuda(f.read(), os.path.basename(path), std, args.arch)
         label = os.path.basename(os.path.dirname(os.path.abspath(path))) if args.all else path
         first = next((line for line in log.splitlines() if "error" in line), "")
         print(f"{'ok      ' if ok else 'REJECTED'}  {label}" + ("" if ok else f"  {first.strip()[:160]}"))

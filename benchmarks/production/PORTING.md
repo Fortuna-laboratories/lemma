@@ -11,9 +11,10 @@ counts only for a text NVRTC accepts: the text that is proved is the text that r
     python benchmarks/production/nvrtc_check.py --all
 
 NVRTC runs on a machine with no GPU (`pip install nvidia-cuda-nvrtc-cu12
-nvidia-cuda-runtime-cu12 nvidia-cuda-cccl-cu12`). The gate compiles with `--std=c++17`
-(or the `"std"` in `meta.json`) and exactly two include directories: the CUDA toolkit headers
-and CCCL (CUB, libcudacxx). **There is no host compiler and no host standard library**: this is
+nvidia-cuda-runtime-cu12 nvidia-cuda-cccl-cu12`). The gate compiles as Lemma's launcher does,
+with `--std=c++14`, and with exactly two include directories: the CUDA toolkit headers and CCCL
+(CUB, libcudacxx). A port whose code needs C++17 says `"std": "c++17"` in `meta.json`; it is
+compiled that way here, and it waits for the reader and the launcher to take a dialect. **There is no host compiler and no host standard library**: this is
 the environment a runtime launcher has on any machine with a GPU driver.
 
 So a port:

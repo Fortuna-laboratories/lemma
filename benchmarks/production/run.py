@@ -78,7 +78,7 @@ def nvrtc(d: Path, meta: dict) -> str:
     or "unavailable" where NVRTC is not installed. `"std"` in meta.json picks the dialect."""
     if nvrtc_check.library() is None:
         return "unavailable"
-    ok, log, _ = nvrtc_check.compile_cuda((d / "kernel.cu").read_text(), "kernel.cu", meta.get("std", "c++17"))
+    ok, log, _ = nvrtc_check.compile_cuda((d / "kernel.cu").read_text(), "kernel.cu", meta.get("std", "c++14"))
     if ok:
         return "ok"
     first = next((line.strip() for line in log.splitlines() if "error" in line), "no error line")
