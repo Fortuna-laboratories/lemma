@@ -72,8 +72,9 @@ thread at these shapes.
    another class hierarchy). `DefaultPtrTraits<T>::PtrType` resolved to `T*`. `IndexBoundsCheck` dropped
    (only used by the dropped host `bounds_check_`). The kernel still takes the accessors by value and calls
    `.data()` exactly as upstream.
-5. `#include <cstdint>` kept as the only include (for `int64_t`, which upstream gets through its include chain);
-   all ATen includes dropped.
+5. All ATen includes dropped. `int64_t` (used by the expanded `CUDA_KERNEL_LOOP_TYPE`), which upstream gets
+   through its include chain, is named by `typedef long long int64_t;` at the top of the file. (The port first
+   kept `#include <cstdint>` for it; NVRTC has no host headers, see NVRTC below.)
 6. Parameters renamed: `output` -> `ret` (spec output); `input`, `weight`, `bias` kept. Kernel name kept.
 7. Scalar parameters removed and declared as const locals at the top of the body, with the values the launcher
    passes at these shapes: `biasEnabled = true` (bool), `totalElements = 16` (index_t = int),
@@ -86,6 +87,43 @@ thread at these shapes.
 No other change: the n/c/h/w decomposition, the `depthwiseMultiplier != 1` branch, the four clipping blocks with
 `/`, `%`, `++`, `--`, the conditional bias, the nested window loops with their computed bounds, the
 accumulation order and the store are verbatim, comments included.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/torch-depthwise/kernel.cu`:
+**ok** with `--std=c++14` (no `"std"` key needed in `meta.json`). Before this change NVRTC rejected
+the text with one error: `kernel.cu(17): catastrophic error: cannot open source file "cstdint"`
+(the port's own `#include <cstdint>`, not an upstream line of this file).
+
+Scaffolding changes, nothing else:
+
+1. `#include <cstdint>` removed and replaced by `typedef long long int64_t;` at the same place (after
+   the `// lemma:` lines), with a two-line comment saying so. The only use of `int64_t` is the
+   expanded `CUDA_KERNEL_LOOP_TYPE` (`int64_t _i_n_d_e_x = ((int64_t) blockIdx.x) * blockDim.x +
+   threadIdx.x;`), which is left as upstream wrote it. Upstream gets `int64_t` from `<cstdint>`
+   through the ATen headers (`torch/headeronly/core/TensorAccessor.h` includes it), which NVRTC
+   does not have. `long long` is 64 bits on every NVRTC target. Including `<cuda/std/cstdint>`
+   with `using ::cuda::std::int64_t;` instead gives the same PTX (checked in a scratch copy); the
+   typedef is used because it needs no header.
+
+Nothing else needed changing. The port declares nothing NVRTC already has and stubs no library
+class: the three accessor classes are upstream's `GenericPackedTensorAccessorBase` /
+`GenericPackedTensorAccessor` instantiated (change 4 above), and `__host__ __device__` and
+`__launch_bounds__` are NVRTC's own. No statement of a function body was touched: the body still
+differs from upstream lines 55-138 only by the instantiation recorded above (`index_t` -> `int`
+twice, `scalar_t` -> `float`, `output` -> `ret`), checked by diff against the file at the pinned
+commit.
+
+The PTX NVRTC makes of the text has the expected shape: `.maxntid 1024, 1, 1` (the launch bounds),
+four by-value struct parameters (40, 40, 40 and 16 bytes) whose first 8 bytes are loaded as the
+data pointers, a 64-bit `mul.wide.u32` for `((int64_t) blockIdx.x) * blockDim.x`, one
+`ld.global.f32` of the bias, the window products as `fma.rn.f32` (NVRTC contracts
+`value += w * x` into a fused multiply-add, as it does by default), one `st.global.f32`.
+
+`python benchmarks/production/run.py torch-depthwise`: `refused, front-end, nvrtc:ok`. The stage
+is the baseline's; the message is now that of blocker 2 below (`the name '__host__' is reserved`),
+because blocker 1 (the `#include`) is gone from the text. For the reader this changes one thing in
+blocker 4: `int64_t` now reaches the text as a top-level `typedef`.
 
 ## Spec
 
@@ -117,7 +155,8 @@ definition.
 Found by reading the kernel and by scratch-only probes (copies in the scratchpad, never this kernel.cu), each
 probe removing the previous refusal:
 
-1. `#include <cstdint>` (preprocessor; first failure). Front-end.
+1. `#include <cstdint>` (preprocessor; first failure). Front-end. No longer in the text: replaced by a
+   `typedef` (see NVRTC above), so the first failure is now blocker 2.
 2. `__host__ __device__` on the accessor member functions: `the name '__host__' is reserved`. Front-end.
 3. `__launch_bounds__(...)` on the kernel: `the name '__launch_bounds__' is reserved`. Front-end.
 4. `int64_t` (typedef at top level refused: `only function definitions may appear at the top level, found

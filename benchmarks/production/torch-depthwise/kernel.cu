@@ -14,7 +14,9 @@
 // lemma: shape ret 2 2 2 2
 // lemma: launch conv_depthwise2d_forward_kernel_generic grid 1 block 1024
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): upstream takes int64_t from host headers (<cstdint> through
+// the ATen include chain), which NVRTC does not have.
+typedef long long int64_t;
 
 // --- torch/headeronly/core/TensorAccessor.h: GenericPackedTensorAccessorBase<IndexBoundsCheck<4, int>,
 // const float, 4, DefaultPtrTraits, int> (device members) and GenericPackedTensorAccessor<..., 4, ...>
