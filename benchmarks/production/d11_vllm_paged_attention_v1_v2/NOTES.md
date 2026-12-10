@@ -233,3 +233,19 @@ Reader (lifter):
     split by `thread_idx` stride 128, the p.V sum split over warps (block_idx mod 4), lanes (token halves of a
     block) and the 4 tokens of a float4, combined by a tree. Each is a regrouping of a sum or max with a
     data-dependent length (`seq_lens[s]`).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/d11_vllm_paged_attention_v1_v2/kernel.cu`: **ok**
+with `--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(129): error: more than one instance of overloaded function "__shfl_xor_sync" matches the argument list`
+(and the same at the other shuffle calls), then `identifier "__FLT_MAX__" is undefined`. Scaffolding changes,
+nothing else:
+
+- The port's "Minimal declarations" for CUDA builtins deleted: `__shfl_xor_sync(unsigned int, float, int)` and
+  `__shfl_sync(unsigned int, float, int)` (without NVRTC's `width` parameter, so every call matched both the port's
+  declaration and NVRTC's own), `__expf` and `__fdividef` are NVRTC's own. The kernel's `VLLM_SHFL_XOR_SYNC` and
+  `VLLM_SHFL_SYNC` macros now call NVRTC's `__shfl_xor_sync(unsigned, float, int, int width = warpSize)`.
+- `#define FLT_MAX __FLT_MAX__` changed to the `<float.h>` literal
+  `#define FLT_MAX 3.40282346638528859811704183484516925e+38F`: NVRTC does not predefine `__FLT_MAX__`.
+- The `typedef unsigned int uint32_t;` and `typedef long long int64_t;` stay (NVRTC has no host headers).
