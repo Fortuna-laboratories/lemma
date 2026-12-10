@@ -285,6 +285,7 @@ class _Walk:
         elif name in ("TYPEDEF_DECL", "TYPE_ALIAS_DECL"):
             # the type it names, as the JSON gives it; the type's own nodes are not read
             out["type"] = {"qualType": cur.underlying_typedef_type.spelling}
+            out["canonical"] = cur.underlying_typedef_type.get_canonical().spelling
             return out
         elif name == "FIELD_DECL":
             # An array bound is in the type, as in the JSON. An initializer of its own and
@@ -316,6 +317,7 @@ class _Walk:
             if cur.type.kind == self.ci.TypeKind.FUNCTIONPROTO and cur.type.is_function_variadic():
                 out["variadic"] = True
         elif name == "VAR_DECL":
+            out["canonical"] = cur.type.get_canonical().spelling
             tokens = self._spelled(cur)
             if tokens is None:
                 out["kind"] = "UnsupportedVAR_DECL"
@@ -428,7 +430,8 @@ class _Walk:
                 out["kind"] = "CXXConstructExpr"            # its children are its arguments
             elif callee == "CXX_METHOD":
                 ref = cur.referenced
-                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling, "kind": "CXXMethodDecl"}
+                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling, "kind": "CXXMethodDecl",
+                                         "parent": ref.semantic_parent.type.get_canonical().spelling}
                 # `a = b`: the library lists the object, the operator, the argument; the JSON
                 # the operator first.
                 named = [k for k in kids[1:2] if self._names_assignment(k)]

@@ -136,7 +136,7 @@ import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from . import libclang_tree
+from . import library_macros, libclang_tree
 
 
 class Reject(Exception):
@@ -214,6 +214,21 @@ __device__ float __ldg(const float*);
 __device__ int __ldg(const int*);
 __device__ float2 __ldg(const float2*);
 __device__ int4 __ldg(const int4*);
+namespace cuda { namespace std {
+template <class T = void> struct plus {};
+template <> struct plus<void> {};
+} }
+namespace cub {
+enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY, BLOCK_REDUCE_RAKING, BLOCK_REDUCE_WARP_REDUCTIONS };
+template <typename T, int BLOCK_DIM_X, BlockReduceAlgorithm ALGORITHM = BLOCK_REDUCE_WARP_REDUCTIONS,
+          int BLOCK_DIM_Y = 1, int BLOCK_DIM_Z = 1, int LEGACY_PTX_ARCH = 0>
+class BlockReduce {
+ public:
+  struct TempStorage {};
+  __device__ BlockReduce(TempStorage& temp_storage);
+  template <typename ReductionOp> __device__ T Reduce(T input, ReductionOp reduction_op, int num_valid);
+};
+}
 struct lemma_prelude_ends_here;
 """
 # The floating types, by the names a kernel writes them with. Each holds a real number: the
@@ -240,6 +255,11 @@ HALF_MATH = {"__hadd": "+", "__hsub": "-", "__hmul": "*", "__hdiv": "/", "__hneg
 # The headers that declare them. NVRTC includes them; the reader blanks the line out, since
 # the prelude declares what it reads of them (`without_compiler_hints`).
 HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
+# The two library headers a block reduction is written with. The prelude declares the one class and the one
+# function object that the reader models of them (`_Reader.block_reduce`), and the reader blanks the lines like the
+# others; NVRTC reads the libraries. Where either is included, no name of the text is a macro of theirs
+# (`library_macros`).
+LIBRARY_HEADERS = ("cuda/std/functional", "cub/block/block_reduce.cuh")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "rsqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
@@ -423,8 +443,9 @@ def macros(src: str) -> set[str]:
     return {m[1] for m in found if m}
 
 
-def screen(src: str) -> None:
-    """Refuse text that clang and NVRTC could read differently."""
+def screen(src: str, library: bool = False) -> None:
+    """Refuse text that clang and NVRTC could read differently. `library`: it includes one of `LIBRARY_HEADERS`,
+    whose macros NVRTC expands and clang does not see, so no name of the text may be one of them."""
     if not src.isascii():
         raise Reject("non-ASCII character")
     for bad, why in (("\\", "no backslashes (line continuations)"), ("??", "no trigraphs"),
@@ -446,6 +467,8 @@ def screen(src: str) -> None:
     for word in re.findall(r"[A-Za-z_]\w*", code):
         if (word.startswith("__") and word not in _CUDA_WORDS) or word in ("asm", "defined", SENTINEL, AGREE):
             raise Reject(f"the name {word!r} is reserved")
+        if library and (re.match(r"_[A-Z]", word) or word in library_macros.NAMES):
+            raise Reject(f"the name {word!r} is a macro of the library headers the text includes")
 
 
 def strip_comments(src: str) -> str:
@@ -480,7 +503,9 @@ def _tree(src: str) -> dict:
 
 
 _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]{0,3})?[ \t]*\Z")
-_INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in HEADERS) + r")>[ \t]*\Z")
+_INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in (*HEADERS, *LIBRARY_HEADERS))
+                      + r")>[ \t]*\Z")
+_LIBRARY = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(" + "|".join(re.escape(h) for h in LIBRARY_HEADERS) + r")>[ \t]*\Z")
 _KERNEL_HEAD = re.compile(r"__global__\s+void\s+[A-Za-z_]\w*\s*\(([^()]*)\)")
 # The head of a `__device__` function with a plain return type, as `inline __device__ void f(`
 # or `__device__ float f(`; the parameters hold no parenthesis.
@@ -696,12 +721,20 @@ def launch_bounds(src: str) -> tuple[str, dict[str, int]]:
     return out, bounds
 
 
+def libraries(src: str) -> frozenset:
+    """The library headers that the text includes, on a line of their own (comments aside)."""
+    crossed = _crossed_lines(src)
+    found = (_LIBRARY.match(line) for k, line in enumerate(_blank_comments(src).split("\n")) if k not in crossed)
+    return frozenset(m[1] for m in found if m)
+
+
 def parse(src: str) -> Unit:
     restricts = device_restricts(src)
+    included = libraries(src)
     src = without_compiler_hints(src)
     src, bounds = launch_bounds(src)
-    screen(src)
-    unit = _Reader(src, restricts).unit()
+    screen(src, bool(included))
+    unit = _Reader(src, restricts, included).unit()
     # The bounds were read from the text as written, before clang saw it. Each must sit on a
     # kernel clang read under that very name: a name the preprocessor rewrites (`#define NAME k`)
     # would leave the bound of `k` unchecked.
@@ -760,8 +793,9 @@ def top(element_type: str) -> int | None:
 
 
 class _Reader:
-    def __init__(self, src: str, restricts: dict | None = None):
+    def __init__(self, src: str, restricts: dict | None = None, libraries: frozenset = frozenset()):
         self.src = src
+        self.libraries = libraries            # the library headers the text includes (`LIBRARY_HEADERS`)
         self.restricts = restricts or {}      # `__device__` function -> its parameters written with `__restrict__`
         self.who = "candidate"
         self.vars: dict[str, str] = {}       # clang declaration id -> our variable name
@@ -780,6 +814,8 @@ class _Reader:
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
         self.templated: set[str] = set()     # ... and the ones that are instances of a function template
         self.converted: set[str] = set()     # the functions called with an argument converted between integer types
+        self.class_aliases: dict[str, str] = {}   # a `using` name -> the library class it names (`class_alias`)
+        self.storages: dict[str, tuple] = {}      # declaration id of a block reduction's TempStorage -> (our name, N)
         self.cells: set[str] = set()          # declaration ids of the float locals that a lambda captures by reference
         self.lambdas: dict[str, tuple] = {}   # "L:C" of a lambda expression -> (its function's name, ((capture, type), ...))
         self.closures: dict[str, tuple] = {}  # declaration id of a closure variable or parameter -> (function, capture arguments)
@@ -907,6 +943,8 @@ class _Reader:
         type), and it is the name of nothing else, not of a type of CUDA's (`dim3`), of a
         function or of a macro. `resolve` replaces the word by the type on that ground."""
         name = d.get("name", "")
+        if self.class_alias(d):
+            return
         target = " ".join(self.resolve(d["type"]["qualType"]).split())
         if target not in self.records and (target not in _SCALARS or target == "void"):
             self.fail(f"`{name}` names the type `{d['type']['qualType']}`; a typedef or `using` names a scalar "
@@ -916,6 +954,70 @@ class _Reader:
                 or name in self.macros):
             self.fail(f"the type name {name} is declared twice or takes a name that is in use")
         self.types[name] = target
+
+    def class_alias(self, d: dict) -> bool:
+        """`using BlockReduce = cub::BlockReduce<float, 1024>;` and `using CubAddOp = cuda::std::plus<>;`: a name
+        for the one class of a library header that the reader models (`block_reduce`), with the header included.
+        The class is the prelude's, by the spelling clang gives its type; the name is of nothing else."""
+        canonical = d.get("canonical", "")
+        if canonical == "cuda::std::plus<void>":
+            header = "cuda/std/functional"
+        elif re.fullmatch(r"cub::BlockReduce<float, \d+>", canonical):
+            header = "cub/block/block_reduce.cuh"
+        else:
+            return False
+        name = d.get("name", "")
+        if (header not in self.libraries or self.class_aliases.get(name, canonical) != canonical or name in self.records
+                or name in _SCALARS or name in self.types or name in THREAD or name in BUILTINS or name in self.functions
+                or name in self.reserved or name in self.macros or name in self.templates):
+            self.fail(f"`{name}` names {canonical}: the text includes <{header}>, and the name is declared once and is "
+                      "of nothing else")
+        self.class_aliases[name] = canonical
+        return True
+
+    def temp_storage(self, d: dict, attrs: list, inits: list, n: int) -> Node:
+        """`__shared__ typename BlockReduce::TempStorage storage;`: the storage of the one block reduction that uses it."""
+        if ("cub/block/block_reduce.cuh" not in self.libraries or [k["kind"] for k in attrs] != ["CUDASharedAttr"]
+                or d.get("constexpr") or [k.get("kind") for k in inits] != ["CXXConstructExpr"] or inits[0].get("inner")):
+            self.fail(f"{d['name']}: the storage of a block reduction is `__shared__ typename BlockReduce::TempStorage "
+                      "name;`, with <cub/block/block_reduce.cuh> included")
+        name = self.fresh(d["name"])
+        self.storages[d["id"]] = (name, n)
+        return Node("decl", "tempstorage", (name, True, n), ())
+
+    def block_reduce(self, e: dict) -> Node:
+        """`BlockReduce(storage).Reduce(v, CubAddOp{}, n)`: the sum of v over the lanes of the block, in thread 0
+        (`kernels._Kernel.reduce` says what the library does and what is assumed of it). It is recognised by the
+        method the prelude declares of the class, by clang's own spelling of the class and of the operator's type,
+        and not by the names the text gives them. No other method, operator or form of the call is read."""
+        ref, kids = e.get("referencedDecl", {}), e.get("inner", [])
+        m = re.fullmatch(r"cub::BlockReduce<float, (\d+)>", ref.get("parent", ""))
+        why = ("a block reduction is `BlockReduce(storage).Reduce(v, CubAddOp{}, n)` for the `__shared__` storage of "
+               "cub::BlockReduce<float, N>, with <cub/block/block_reduce.cuh> and <cuda/std/functional> included, v a "
+               "float, CubAddOp cuda::std::plus<> and n an int")
+        if (ref.get("name") != "Reduce" or "/prelude.h:" not in ref.get("id", "") or not m or len(kids) != 4
+                or self.libraries != frozenset(LIBRARY_HEADERS) or kids[0].get("kind") != "MemberExpr"
+                or kids[0].get("isArrow") or len(kids[0].get("inner", [])) != 1):
+            self.fail(why)
+        obj = kids[0]["inner"][0]
+        while obj.get("kind") in ("ImplicitCastExpr", "CXXFunctionalCastExpr", "CXXConstructExpr", "ParenExpr") and len(
+                obj.get("inner", [])) == 1:
+            obj = obj["inner"][0]
+        stored = self.storages.get(obj.get("referencedDecl", {}).get("id")) if obj.get("kind") == "DeclRefExpr" else None
+        if stored is None or stored[1] != int(m[1]):
+            self.fail(why)
+        op = kids[2]
+        while op.get("kind") in ("ImplicitCastExpr", "CXXFunctionalCastExpr", "CXXConstructExpr", "ParenExpr") and len(
+                op.get("inner", [])) == 1:
+            op = op["inner"][0]
+        shapes = (op.get("kind") == "InitListExpr" and not op.get("inner"))
+        spelled = " ".join(op.get("type", {}).get("qualType", "").split())
+        if not shapes or self.class_aliases.get(spelled, spelled) != "cuda::std::plus<void>":
+            self.fail(why)
+        value, count = self.value(kids[1]), self.value(kids[3])
+        if value.type != "float" or count.type not in _INTS:
+            self.fail(why)
+        return Node("reduce", "float", (int(m[1]),), (Node("var", "tempstorage", stored[0]), value, count))
 
     def record(self, d: dict):
         """A struct of floats and ints: `struct alignas(16) Vec { static constexpr int N = 2;
@@ -1503,6 +1605,9 @@ class _Reader:
         shared = any(k["kind"] == "CUDASharedAttr" for k in attrs)
         if self.closure_key(d["type"]["qualType"]) is not None:
             return self.lambda_decl(d, attrs, inits)
+        stored = re.fullmatch(r"cub::BlockReduce<float, (\d+)>::TempStorage", d.get("canonical", ""))
+        if stored:
+            return self.temp_storage(d, attrs, inits, int(stored[1]))
         if d["id"] in self.cells:
             return self.cell_decl(d, attrs, inits)
         # clang gives a __shared__ array static storage; nothing else may be static
@@ -1670,7 +1775,7 @@ class _Reader:
                                                   "CXXReinterpretCastExpr"):
             return self.cast(e, place)
         if kind == "CXXMemberCallExpr":
-            return self.getter(e)
+            return self.block_reduce(e) if e.get("referencedDecl", {}).get("name") == "Reduce" else self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
             if ctype not in _INTS:

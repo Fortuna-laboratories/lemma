@@ -13,6 +13,18 @@ _DIRECT = 1 << 22                    # an input of this many elements is not mir
 _ABSENT = object()
 _NUMBER = object()                   # in a launch's argument list: an `int` passed by value, not a buffer
 _UPDATED = object()                  # ... an input that the launches update in place: its storage is set per call
+# The address of every buffer that a launch is passed is a multiple of this many bytes: the packs and the allocations
+# of a call start where CuPy puts an allocation (a multiple of 512), and every buffer in them at a multiple of
+# four elements of four bytes (`_aligned`). A reading that used it (`kernels.Plan.alignment`) is held to it here.
+ALIGNMENT = 16
+
+
+def _guaranteed(address: int, what: str) -> int:
+    """`address`, which every pointer that a launch is passed goes through: a multiple of `ALIGNMENT`, or an error."""
+    if address % ALIGNMENT:
+        raise RuntimeError(f"{what} is at address {address}, which is not a multiple of {ALIGNMENT} bytes: a kernel that "
+                           "was proved for aligned buffers (`Plan.alignment`) is not run on it")
+    return address
 
 
 class Consumed(RuntimeError):
@@ -179,6 +191,9 @@ class _Packed:
         self.nbytes = total * self.dtype.itemsize
         # A kernel never sees a null pointer, even for an empty program interface.
         self.device = cp.empty(max(total, 1), dtype=self.dtype)
+        _guaranteed(self.device.data.ptr, "a pack of buffers")
+        for name, off in self.offset.items():
+            _guaranteed(self.device.data.ptr + off * self.dtype.itemsize, f"buffer {name}")
         self.pinned = cp.cuda.alloc_pinned_memory(max(self.mirrored, 1) * self.dtype.itemsize)
         self.host = np.frombuffer(self.pinned, dtype=self.dtype, count=max(self.mirrored, 1))
         self.views = {name: self.device[off:off + sizes[name]] for name, off in self.offset.items()}
@@ -238,6 +253,9 @@ class GpuProgram:
             raise NotImplementedError("a candidate for several GPUs runs on a launcher for several GPUs, which "
                                       "this is not (docs/multi-gpu.md)")
         import cupy as cp
+        if plan is not None and plan.alignment > ALIGNMENT:
+            raise NotImplementedError(f"this CUDA was proved for buffers aligned to {plan.alignment} bytes; the launcher "
+                                      f"aligns them to {ALIGNMENT}")
         self.cp = cp
         self.prog = prog
         self.expected = {i.name: (i.name, i.kind, core._size(i.shape), i.bound) for i in prog.inputs}
@@ -374,6 +392,8 @@ class GpuProgram:
         if self.updated:
             # The inputs this program updates in place: a copy of each in memory of this call.
             own = self.cp.empty(max(self.fresh_total, 1), dtype=np.float32)
+            for name in self.updated:
+                _guaranteed(own.data.ptr + self.fresh[name] * 4, f"the input {name}, updated in place")
             for name, n in self.updated.items():
                 self._bring(inputs[name], own.data.ptr + self.fresh[name] * 4, n, name)
         for kernel, grid, block, views, names in self.calls:
@@ -407,7 +427,7 @@ class GpuProgram:
             if isinstance(g, Resident):
                 if n in self.expected:
                     _admit(self.expected[n], g)
-                found[n] = g.ptr
+                found[n] = _guaranteed(g.ptr, f"the input {n}, left on the device by an earlier call")
         try:
             self._upload({n: g for n, g in inputs.items() if n not in found and n not in self.updated})
         except BaseException:
@@ -424,8 +444,12 @@ class GpuProgram:
         brought = [n for n in self.updated if n not in alone]
         extra = self.fresh_total if brought else 0
         out = cp.empty(max(self.results.total + extra, 1), dtype=np.float32)
-        base = out.data.ptr
+        base = _guaranteed(out.data.ptr, "the results of a call")
         after = base + self.results.total * 4
+        for name in self.results.offset:
+            _guaranteed(base + self.results.offset[name] * 4, f"the result {name}")
+        for name in self.updated:
+            _guaranteed(after + self.fresh[name] * 4, f"the input {name}, updated in place")
         for name in brought:
             given = inputs[name]
             if isinstance(given, Resident):

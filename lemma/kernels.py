@@ -324,7 +324,7 @@ import re
 
 import numpy as np
 
-from . import clang, core, cuda, devices, ipoly, warp
+from . import clang, core, cuda, devices, ipoly, library_macros, warp
 from .clang import Node, Reject
 from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
 
@@ -512,6 +512,13 @@ class _Unroll(Reject):
 class _Split(Reject):
     """A condition tests the thread's lane or its block on its own. It can be
     decided once the position is read as two variables, block and lane."""
+
+
+class _Storage:
+    """A `__shared__ BlockReduce<float, n>::TempStorage` of the thread's block: one reduction uses it."""
+
+    def __init__(self, n: int):
+        self.n, self.used = n, False
 
 
 class _Null:
@@ -703,6 +710,7 @@ class _Lift:
         self.counter = 0
         self.folds: dict = {}                   # the expressions folds have been turned into (`warp.realize`)
         self.layouts: set[str] = set()          # the structs whose size or alignment a launch used
+        self.reduced = False                    # whether a launch reduces over a block with CUB (`_Kernel.reduce`)
         self.alignment = 1                      # the largest alignment of a buffer's address that a launch used (`masked`)
         self.accessors: dict[str, int] = {}     # the tensor accessor classes a kernel takes -> the ints after their pointer
         self.unit_splits = dict(unit.splits)
@@ -861,6 +869,9 @@ class _Lift:
         # (taking its address is ill-formed for a name of several, and for a template: not read this way).
         extra += [f'static_assert(sizeof(&{f}) > 0, "lemma: {f} is one function");'
                   for f in sorted(self.unit.converted - self.unit.templated)]
+        if self.reduced:
+            # the reading of `BlockReduce` is of this version of CUB, which NVRTC is made to confirm
+            extra.append(f'static_assert(CUB_VERSION == {library_macros.VERSION}, "lemma: the CUB that the block reduction was read from");')
         if self.alignment > 1:
             # an address was read as the number of a 64-bit pointer: `unsigned long long` holds all of it
             extra.append('static_assert(sizeof(void*) == 8 && sizeof(unsigned long long) == 8, '
@@ -1245,6 +1256,10 @@ class _Kernel:
     def stmt(self, st: Node, declared: list, top: bool = False):
         self.spend()
         op = st.op
+        if op in ("decl", "assign", "eval") and self._reduces(st) and self.whole() is not None and not self.calls:
+            # the reduction is over the lanes of the block, which are variables of their own: the position is
+            # read as block and lane first, before the statement takes hold of the arrays that it changes
+            self.split()
         if op == "block":
             if st.value == "declarations":
                 for k in st.kids:
@@ -1285,7 +1300,7 @@ class _Kernel:
             self.fail(f"unsupported statement {op}")
 
     def declare(self, st: Node, declared: list):
-        name, shared = st.value
+        name, shared = st.value[:2]
         if st.type.startswith("float["):
             n = int(st.type[6:-1])
             if n < 1:
@@ -1311,6 +1326,10 @@ class _Kernel:
             if st.kids:
                 held = list(self.record(st.kids[0], st.type))
             self.env[name] = self.own(held, st.type)
+        elif st.type == "tempstorage":
+            if self.nested or self.calls or self.lane is not None or not self.uniform:
+                self.fail("the storage of a block reduction is declared at the top of the kernel")
+            self.env[name] = _Storage(st.value[2])
         elif st.type == "bool" and st.kids:
             # `bool b = x < 4 && ...;`: a condition that has the same value for every thread, kept as 0 or 1
             verdict = self.decide(self.condition(st.kids[0]))
@@ -1411,7 +1430,8 @@ class _Kernel:
             return self.put(self.place(target), target.type, op, source)
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
         if isinstance(base, _Array):
-            return self.write(base, index, op, self.value(source))
+            # a block reduction's result is held in the array as it is: only the first thread of the block has it
+            return self.write(base, index, op, self.reduce(source) if source.op == "reduce" else self.value(source))
         if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
             return self.put(self.shifted(base, index), target.type, op, source)
         if op != "=":
@@ -1909,6 +1929,17 @@ class _Kernel:
             self.substitute({v: ipoly.expr(position)})
             changed = True
         return changed
+
+    @staticmethod
+    def _reduces(e: Node) -> bool:
+        stack = [e]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "reduce":
+                    return True
+                stack.extend(n.kids)
+        return False
 
     @staticmethod
     def _calls_in(e: Node) -> bool:
@@ -2686,6 +2717,8 @@ class _Kernel:
                 return _Signed(poly(v.pos), poly(v.neg))
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
+            if isinstance(v, warp.Reduced):
+                return warp.Reduced(self.tidy(core.subst(v.expr, m)))
             if isinstance(v, warp.Fold):
                 return warp.Fold(v.op, tuple(one(x) for x in v.leaves))
             if isinstance(v, warp.Shfl):
@@ -3556,7 +3589,9 @@ class _Kernel:
         if op == "binary":
             return self.binary(e)
         if op == "index":
-            return self.load(e)
+            return self.realize(self.load(e)) if e.type == "float" else self.load(e)
+        if op == "reduce":
+            return self.realize(self.reduce(e))
         if op == "call":
             return self.realize(self.call(e))
         if op == "select":
@@ -3572,6 +3607,8 @@ class _Kernel:
     # (`realize`, which refuses what it cannot: -infinity, and a value another lane held).
 
     def realize(self, x):
+        if isinstance(x, warp.Reduced):
+            return self.unreduce(x)
         if not warp.folded(x):
             return x
         return warp.realize(x, self.L.fresh, self.L.folds, self.fail)
@@ -3579,6 +3616,8 @@ class _Kernel:
     def lanes(self, e: Node):
         """The value of a float expression, which may be a fold, as `value` reads it otherwise."""
         op = e.op
+        if op == "reduce":
+            return self.reduce(e)
         if e.type != "float":
             return self.value(e)
         if op == "var":
@@ -3879,6 +3918,57 @@ class _Kernel:
         if name == "fmaf":
             return Add(Mul(xs[0], xs[1]), xs[2])
         self.fail(f"unsupported call {name}(...)")
+
+    def reduce(self, e: Node):
+        """`BlockReduce<float, N>(storage).Reduce(v, plus, n)` of CUB (CCCL 3.x), as a launch of `block` threads with
+        n = block calls it: the sum of v over the block's lanes, in thread 0 (`warp.Reduced`).
+
+        What it is, from the library's source and the PTX NVRTC makes of it (docs in NOTES.md of vllm-rmsnorm):
+        for n below N it is `Reduce<false>`: each warp's lanes up to its last valid one are folded by
+        `shfl.sync.down` with the clamp at the last valid lane, so that lane 0 of a warp holds the sum of its valid
+        lanes and no lane is read beyond them; the lane 0s write their warp's sum to the storage, the block waits
+        (`__syncthreads`) and thread 0 adds the sums of the warps that hold a valid thread. The result is the sum
+        of v over the n lanes, which the reals add in any order, and is defined in thread 0 only.
+
+        Assumed of the library: those algorithms and no other (the default WARP_REDUCTIONS, one dimension, no
+        legacy arch: the reader refuses other class arguments, `Plan.assumes` the CUB_VERSION that was read); N a
+        multiple of 32 in [32, 1024] and the block no larger than N; n equal to the block, so that every thread
+        that exists is valid and none that does not is read; every thread of the block reaches it, outside any loop
+        or branch (it holds a barrier); the storage is used by this one call; and the lanes of the last warp that
+        a block smaller than 32 threads does not have take no part in the `shfl.sync` of the full mask, as for
+        threads that have exited (what CUB relies on for every block that is not a multiple of 32)."""
+        storage, value, count = e.kids
+        held = self.env.get(storage.value)
+        n = e.value[0]
+        if not isinstance(held, _Storage) or held.n != n or held.used:
+            self.fail("a block reduction uses the storage declared for it, once")
+        if self.nested or self.calls or self.lane is not None or not self.uniform or self.whole() is not None:
+            self.fail("a block reduction is reached by every thread of the block, outside loops, branches and calls: "
+                      "it holds a barrier")
+        if n % 32 or not 32 <= n <= 1024 or self.block > n:
+            self.fail(f"a block reduction of {n} threads is a multiple of 32 up to 1024, and the block no larger")
+        valid = _constant(self.value(count)) if isinstance(self.value(count), dict) else None
+        if valid != self.block:
+            self.fail(f"a block reduction of {self.block} threads is given {self.block} valid threads: every thread that "
+                      "exists takes part, and none that does not")
+        held.used = True
+        self.L.reduced = True
+        x = self.value(value)
+        lane = self.env["%lane"]
+        if not lane:                                       # one thread: the sum of one
+            return warp.Reduced(x)
+        (atom, c), = lane.items() if len(lane) == 1 else ((None, None),)
+        if c != 1 or atom is None or len(atom) != 1 or not isinstance(atom[0], IVar) or self.ranges.get(atom[0].name) != self.block:
+            self.fail("a block reduction is read where the thread's lane is a variable of its own")
+        t = self.L.fresh()
+        return warp.Reduced(core.Sum(t, self.block, self.tidy(core.subst(x, {atom[0].name: IVar(t)}))))
+
+    def unreduce(self, x: warp.Reduced):
+        """A block reduction's result where the thread is the first of its block: the sum itself."""
+        if self.env["%lane"] != {} and _constant(self.env["%lane"]) != 0:
+            self.fail("the result of a block reduction is read by the first thread of the block only (the library "
+                      "leaves it undefined in the others)")
+        return x.expr
 
     def integer_extremum(self, largest: bool, x, y):
         """`max(x, y)` or `min(x, y)` of two ints: the one that is the extremum whatever the thread, or
