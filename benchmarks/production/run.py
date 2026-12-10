@@ -13,6 +13,11 @@ Usage:
     python benchmarks/production/run.py --timeout 60 --json results.json
 
 Exit code is 0 whatever the verdicts; the report is the result. Nothing runs on a GPU.
+
+A proof is about the text of kernel.cu, so that text has to be one NVIDIA's compiler accepts.
+Where NVRTC is installed (`nvrtc_check.py`), every kernel is also compiled with it, and a
+kernel counts as proved only if NVRTC accepts the very text that was proved. PORTING.md has
+the rules a port follows.
 """
 from __future__ import annotations
 
@@ -27,6 +32,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import nvrtc_check  # noqa: E402  (a sibling file, not part of the lemma package)
 
 
 def kernels(names: list[str]) -> list[Path]:
@@ -63,7 +70,19 @@ def verify(d: Path, timeout: float, prover: str | None) -> dict:
     verdict = {0: "proved", 1: "refused", 2: "undecided", None: "timeout"}.get(code, f"exit {code}")
     stage = re.search(r"^\s*stage\s+(\S+)", out, re.M)
     return {"kernel": d.name, "verdict": verdict, "seconds": seconds,
-            "stage": stage.group(1) if stage else None, "output": out[-4000:]}
+            "stage": stage.group(1) if stage else None, "nvrtc": nvrtc(d, meta), "output": out[-4000:]}
+
+
+def nvrtc(d: Path, meta: dict) -> str:
+    """Whether NVIDIA's compiler accepts kernel.cu as it stands: "ok", "rejected: <first error>",
+    or "unavailable" where NVRTC is not installed. `"std"` in meta.json picks the dialect."""
+    if nvrtc_check.library() is None:
+        return "unavailable"
+    ok, log, _ = nvrtc_check.compile_cuda((d / "kernel.cu").read_text(), "kernel.cu", meta.get("std", "c++17"))
+    if ok:
+        return "ok"
+    first = next((line.strip() for line in log.splitlines() if "error" in line), "no error line")
+    return f"rejected: {first[:200]}"
 
 
 def main() -> None:
@@ -78,11 +97,20 @@ def main() -> None:
     for d in kernels(a.names):
         r = verify(d, a.timeout, a.prover)
         results.append(r)
-        print(f"{r['verdict']:9} {r['seconds']:7.1f}s  {r['stage'] or '':10} {r['kernel']}", flush=True)
+        print(f"{r['verdict']:9} {r['seconds']:7.1f}s  {r['stage'] or '':10} nvrtc:{r['nvrtc'].split(':')[0]:11} "
+              f"{r['kernel']}", flush=True)
         if a.verbose and r["verdict"] != "proved":
             print("    " + r["output"].strip().replace("\n", "\n    "))
-    proved = [r for r in results if r["verdict"] == "proved"]
+    checked = any(r["nvrtc"] != "unavailable" for r in results)
+    accepted = [r for r in results if r["nvrtc"] == "ok"]
+    # With NVRTC at hand, a proof counts only for a text NVIDIA's compiler accepts.
+    proved = [r for r in results if r["verdict"] == "proved" and (r["nvrtc"] == "ok" or not checked)]
+    unusable = [r["kernel"] for r in results if r["verdict"] == "proved" and checked and r["nvrtc"] != "ok"]
     print(f"\n{len(proved)}/{len(results)} proved", end="")
+    if checked:
+        print(f" (and accepted by NVRTC); {len(accepted)}/{len(results)} texts accepted by NVRTC", end="")
+    if unusable:
+        print(f"; PROVED BUT REJECTED BY NVRTC, not counted: {', '.join(unusable)}", end="")
     if proved:
         times = sorted(r["seconds"] for r in proved)
         print(f"; proved in median {times[len(times) // 2]:.1f}s, max {times[-1]:.1f}s", end="")
