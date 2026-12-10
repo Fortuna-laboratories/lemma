@@ -112,3 +112,23 @@ Found by reading the kernel and by probing a scratch copy (outside the repo) wit
     that a 32-value chunk never straddles a quantization block, true since blocksize >= 32 and k % 32 == 0).
 11. Rounding: accumulation in float, products of reals; no rounding gap for T = float, but present for the
     fp16/bf16 instantiations (`local_B` rounded to T).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q04_bnb_gemv_4bit/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(20): error: class "int4" has already been defined`. This supersedes change 5 above (the minimal
+declarations). Scaffolding changes, nothing else:
+
+- `struct alignas(16) int4 { int x, y, z, w; };` deleted: `int4` is NVRTC's own vector type (the kernel's
+  `reinterpret_cast<int4*>(B)` reads now use it).
+- `__device__ float __ldg(const float* ptr);` and `__device__ int __clz(int x);` deleted: both are NVRTC builtins.
+- The stub `namespace cub { template <typename T, int LOGICAL_WARP_THREADS = 32> class WarpReduce { ... }; }`,
+  whose constructor and `Sum` had no bodies (the warp reduction was a call of nothing), deleted and replaced by
+  the real `#include <cub/warp/warp_reduce.cuh>` (upstream gets CUB through `<cub/cub.cuh>` in
+  `csrc/compat_device.cuh`; the whole of `<cub/cub.cuh>` needs the host library). `namespace bnb_cub = cub;`
+  (csrc/compat_device.cuh line 28) and `#define BNB_WARP_SIZE 32` stay.
+
+The kernel is untouched: `typedef bnb_cub::WarpReduce<float> WarpReduce;`,
+`__shared__ typename WarpReduce::TempStorage temp_storage[...]` and `WarpReduce(temp_storage[warp_idx]).Sum(local_C)`
+now resolve to CUB's class.
