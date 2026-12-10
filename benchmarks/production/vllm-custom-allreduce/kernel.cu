@@ -16,9 +16,8 @@
 // lemma: rank rank tp
 // lemma: launch cross_device_reduce_1stage grid 2 block 512
 
-#include <cuda.h>
-#include <cuda_runtime.h>
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers (cuda.h pulls in stdlib.h); uint32_t is a typedef.
+typedef unsigned int uint32_t;
 
 // --- custom_collective_common.cuh line 22
 constexpr int kMaxCustomCollectiveRanks = 16;

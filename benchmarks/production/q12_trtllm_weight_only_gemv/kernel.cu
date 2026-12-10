@@ -30,23 +30,22 @@
 // lemma: shape ret 2 16
 // lemma: launch kernel grid 1 block 128
 //
-// The CUTLASS NumericArrayConverter and the fp16 vector intrinsics stay calls, with minimal declarations
-// below (not upstream code; blockers). See NOTES.md for every change.
+// The CUTLASS NumericArrayConverter stays a call, with minimal declarations below (not upstream code; blocker);
+// the fp16 vector intrinsics are the real <cuda_fp16.h> ones. See NOTES.md for every change.
 
-#include <cstdint>
-#include <type_traits>
+// Port scaffolding (NOTES.md, NVRTC): no host headers. int8_t / uint8_t are typedefs; the half2 type and the
+// intrinsics __half2half2, __hfma2, __hmul2 and __shfl_xor_sync come from <cuda_fp16.h> / NVRTC itself;
+// std::is_same_v and std::conditional_t come from libcu++.
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda/std/type_traits>
+namespace std { using namespace ::cuda::std; }
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (not upstream code; blockers): cuda_fp16.h half2 intrinsics, CUTLASS library types
+// Minimal declarations (not upstream code; blocker): CUTLASS library types
 // ---------------------------------------------------------------------------------------------------
-struct __half2 { half x, y; };                                     // cuda_fp16.h vector type
-typedef __half2 half2;
-__device__ half2 __half2half2(const half a);                       // cuda_fp16.h intrinsic
-__device__ half2 __hfma2(const half2 a, const half2 b, const half2 c);  // cuda_fp16.h intrinsic
-__device__ half2 __hmul2(const half2 a, const half2 b);            // cuda_fp16.h intrinsic
-__device__ float __shfl_xor_sync(unsigned mask, float var, int laneMask, int width = 32);  // CUDA intrinsic
-
 namespace cutlass {
 // cutlass::half_t (half.h) is a struct holding one __half; cutlass::bfloat16_t (bfloat16.h) one __nv_bfloat16.
 using half_t = __half;

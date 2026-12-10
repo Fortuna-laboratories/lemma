@@ -273,3 +273,22 @@ Micro-probes, each a separate tiny kernel:
 - `out_intermediate` was a kernel pointer parameter (nullptr for this launch). It is now a local initialised
   to nullptr, which is slightly beyond rule 3's "scalar" wording.
 - The `tcnn` namespace was flattened away.
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the gate's include directories, not on the kernel text.
+Scaffolding applied (no statement or declaration of upstream code was edited):
+
+- Removed the port's `#define __host__ __attribute__((host))`, `#include <cstdint>` / `<type_traits>`, the
+  `int4` struct and the `max` / `sinf` / `tanhf` declarations (NVRTC has them). `typedef unsigned int uint32_t;`
+  is the only fixed-width integer named.
+- The bodiless `nvcuda::wmma` declarations of "Minimal declarations" above are replaced by the real
+  `#include <mma.h>` (WMMA fragments are compiler builtins, a stub has no body and would fail in ptxas).
+  `std::enable_if_t` comes from `<cuda/std/type_traits>` with `namespace std { using namespace ::cuda::std; }`.
+
+Remaining error with the gate as it is: `mma.h(55): catastrophic error: cannot open source file "crt/mma.h"`.
+The pip package `nvidia-cuda-runtime-cu12` ships `mma.h` but not the `crt/` directory it includes; that comes
+with `nvidia-cuda-nvcc-cu12` (`nvidia/cuda_nvcc/include/crt/mma.hpp` and 23 more files). With
+`-I <site-packages>/nvidia/cuda_nvcc/include` added, this text is accepted (c++14, sm_90; probed by
+`nvrtc_check` with an extra include dir). Proposed gate change (not done here, the gate is not in this lane):
+add `("nvidia", "cuda_nvcc", "include")` to `include_dirs()` in `benchmarks/production/nvrtc_check.py`.

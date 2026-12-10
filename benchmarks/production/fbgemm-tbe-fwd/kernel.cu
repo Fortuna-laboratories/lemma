@@ -20,7 +20,7 @@
 //   include/fbgemm_gpu/utils/vec4.cuh                    (Vec4BaseT<float>, Vec4T<float>)
 //   include/fbgemm_gpu/utils/weight_row.cuh              (dequantize_load, WeightRowAccessor)
 // at::PackedTensorAccessor32/64 (PyTorch ATen, `namespace pta = at` without
-// FBGEMM_GPU_MEMCHECK) are declared minimally below so clang can parse; they are external.
+// FBGEMM_GPU_MEMCHECK) are the classes of PyTorch @ 7c9dacc9, written out below (host-only members left out).
 // See NOTES.md for every change.
 //
 // Host launch (embedding_forward_split_template.cu lines 805-850):
@@ -43,29 +43,246 @@
 // lemma: shape ret 2 12
 // lemma: launch split_embedding_codegen_forward_unweighted_kernel grid 1 block 512
 
-#include <cstdint>
-#include <cstdlib>
-#include <type_traits>
+typedef signed char int8_t;
+typedef int int32_t;
+typedef long long int64_t;
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+#define UINT32_C(c) c##U
+#define UINT64_C(c) c##ULL
+#include <cuda/std/type_traits>
+#include <cuda/std/cstdlib>
+namespace std { using namespace ::cuda::std; }
 
-// --- minimal declarations of PyTorch ATen's packed tensor accessors (external library) -------
-namespace at {
+// --- PyTorch headeronly/ATen packed tensor accessors
+#define C10_HOST_DEVICE __host__ __device__
+#define C10_DEVICE __device__
+#define C10_LIFETIMEBOUND
+namespace c10 { class IntArrayRef; }
+namespace torch { namespace headeronly {
 template <typename T>
-struct RestrictPtrTraits {};
-template <typename T, size_t N, template <typename U> class PtrTraits, typename index_t>
-class TensorAccessor {
- public:
-  __device__ T& operator[](index_t i) const;
+struct DefaultPtrTraits {
+  using PtrType = T*;
 };
-template <typename T, size_t N, template <typename U> class PtrTraits, typename index_t>
-class GenericPackedTensorAccessor {
- public:
-  __host__ __device__ index_t size(index_t i) const;
-  __device__ std::conditional_t<N == 1, T&, TensorAccessor<T, N - 1, PtrTraits, index_t>>
-  operator[](index_t i) const;
+template <typename T>
+struct RestrictPtrTraits {
+  using PtrType = T* __restrict__;
 };
-template <typename T, size_t N, template <typename U> class PtrTraits>
+namespace detail {
+template <
+    class ArrayRefCls,
+    typename T,
+    size_t N,
+    template <typename U> class PtrTraits = DefaultPtrTraits,
+    typename index_t = int64_t>
+class TensorAccessorBase {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_HOST_DEVICE TensorAccessorBase(
+      PtrType data_,
+      const index_t* sizes_ C10_LIFETIMEBOUND,
+      const index_t* strides_ C10_LIFETIMEBOUND)
+      : data_(data_), sizes_(sizes_), strides_(strides_) {}
+  C10_HOST_DEVICE index_t stride(index_t i) const {
+    return strides_[i];
+  }
+  C10_HOST_DEVICE index_t size(index_t i) const {
+    return sizes_[i];
+  }
+  C10_HOST_DEVICE PtrType data() {
+    return data_;
+  }
+  C10_HOST_DEVICE const PtrType data() const {
+    return data_;
+  }
+
+ protected:
+  PtrType data_;
+  const index_t* sizes_;
+  const index_t* strides_;
+};
+
+template <
+    class ArrayRefCls,
+    typename T,
+    size_t N,
+    template <typename U> class PtrTraits = DefaultPtrTraits,
+    typename index_t = int64_t>
+class TensorAccessor
+    : public TensorAccessorBase<ArrayRefCls, T, N, PtrTraits, index_t> {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_HOST_DEVICE TensorAccessor(
+      PtrType data_,
+      const index_t* sizes_ C10_LIFETIMEBOUND,
+      const index_t* strides_ C10_LIFETIMEBOUND)
+      : TensorAccessorBase<ArrayRefCls, T, N, PtrTraits, index_t>(
+            data_,
+            sizes_,
+            strides_) {}
+
+  C10_HOST_DEVICE TensorAccessor<ArrayRefCls, T, N - 1, PtrTraits, index_t>
+  operator[](index_t i) {
+    return TensorAccessor<ArrayRefCls, T, N - 1, PtrTraits, index_t>(
+        this->data_ + this->strides_[0] * i,
+        this->sizes_ + 1,
+        this->strides_ + 1);
+  }
+
+  C10_HOST_DEVICE const TensorAccessor<
+      ArrayRefCls,
+      T,
+      N - 1,
+      PtrTraits,
+      index_t>
+  operator[](index_t i) const {
+    return TensorAccessor<ArrayRefCls, T, N - 1, PtrTraits, index_t>(
+        this->data_ + this->strides_[0] * i,
+        this->sizes_ + 1,
+        this->strides_ + 1);
+  }
+};
+
+template <
+    class ArrayRefCls,
+    typename T,
+    template <typename U> class PtrTraits,
+    typename index_t>
+class TensorAccessor<ArrayRefCls, T, 1, PtrTraits, index_t>
+    : public TensorAccessorBase<ArrayRefCls, T, 1, PtrTraits, index_t> {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_HOST_DEVICE TensorAccessor(
+      PtrType data_,
+      const index_t* sizes_ C10_LIFETIMEBOUND,
+      const index_t* strides_ C10_LIFETIMEBOUND)
+      : TensorAccessorBase<ArrayRefCls, T, 1, PtrTraits, index_t>(
+            data_,
+            sizes_,
+            strides_) {}
+  C10_HOST_DEVICE T& operator[](index_t i) {
+    return this->data_[this->strides_[0] * i];
+  }
+  C10_HOST_DEVICE const T& operator[](index_t i) const {
+    return this->data_[this->strides_[0] * i];
+  }
+};
+
+template <
+    typename IndexBoundsCheck,
+    typename T,
+    size_t N,
+    template <typename U> class PtrTraits = DefaultPtrTraits,
+    typename index_t = int64_t>
+class GenericPackedTensorAccessorBase {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_HOST_DEVICE index_t stride(index_t i) const {
+    return strides_[i];
+  }
+  C10_HOST_DEVICE index_t size(index_t i) const {
+    return sizes_[i];
+  }
+  C10_HOST_DEVICE PtrType data() {
+    return data_;
+  }
+  C10_HOST_DEVICE const PtrType data() const {
+    return data_;
+  }
+
+ protected:
+  PtrType data_;
+  index_t sizes_[N];
+  index_t strides_[N];
+};
+
+template <
+    typename ItemAccessor,
+    typename IndexBoundsCheck,
+    typename T,
+    size_t N,
+    template <typename U> class PtrTraits = DefaultPtrTraits,
+    typename index_t = int64_t>
+class GenericPackedTensorAccessor : public GenericPackedTensorAccessorBase<
+                                        IndexBoundsCheck,
+                                        T,
+                                        N,
+                                        PtrTraits,
+                                        index_t> {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_DEVICE ItemAccessor operator[](index_t i) {
+    index_t* new_sizes = this->sizes_ + 1;
+    index_t* new_strides = this->strides_ + 1;
+    return ItemAccessor(
+        this->data_ + this->strides_[0] * i, new_sizes, new_strides);
+  }
+
+  C10_DEVICE const ItemAccessor operator[](index_t i) const {
+    const index_t* new_sizes = this->sizes_ + 1;
+    const index_t* new_strides = this->strides_ + 1;
+    return ItemAccessor(
+        this->data_ + this->strides_[0] * i, new_sizes, new_strides);
+  }
+};
+
+template <
+    typename ItemAccessor,
+    typename IndexBoundsCheck,
+    typename T,
+    template <typename U> class PtrTraits,
+    typename index_t>
+class GenericPackedTensorAccessor<
+    ItemAccessor,
+    IndexBoundsCheck,
+    T,
+    1,
+    PtrTraits,
+    index_t>
+    : public GenericPackedTensorAccessorBase<
+          IndexBoundsCheck,
+          T,
+          1,
+          PtrTraits,
+          index_t> {
+ public:
+  using PtrType = typename PtrTraits<T>::PtrType;
+
+  C10_DEVICE T& operator[](index_t i) {
+    return this->data_[this->strides_[0] * i];
+  }
+  C10_DEVICE const T& operator[](index_t i) const {
+    return this->data_[this->strides_[0] * i];
+  }
+};
+} // namespace detail
+}} // namespace torch::headeronly
+
+namespace at {
+using torch::headeronly::DefaultPtrTraits;
+using torch::headeronly::RestrictPtrTraits;
+
+template<typename T, size_t N, template <typename U> class PtrTraits = DefaultPtrTraits, typename index_t = int64_t>
+using TensorAccessor = torch::headeronly::detail::TensorAccessor<c10::IntArrayRef, T, N, PtrTraits, index_t>;
+
+namespace detail {
+template <size_t N, typename index_t>
+struct IndexBoundsCheck;
+}  // namespace detail
+
+template<typename T, size_t N, template <typename U> class PtrTraits = DefaultPtrTraits, typename index_t = int64_t>
+using GenericPackedTensorAccessor = torch::headeronly::detail::GenericPackedTensorAccessor<TensorAccessor<T, N-1, PtrTraits, index_t>, detail::IndexBoundsCheck<N, index_t>, T, N, PtrTraits, index_t>;
+
+template <typename T, size_t N, template <typename U> class PtrTraits = DefaultPtrTraits>
 using PackedTensorAccessor32 = GenericPackedTensorAccessor<T, N, PtrTraits, int32_t>;
-template <typename T, size_t N, template <typename U> class PtrTraits>
+
+template <typename T, size_t N, template <typename U> class PtrTraits = DefaultPtrTraits>
 using PackedTensorAccessor64 = GenericPackedTensorAccessor<T, N, PtrTraits, int64_t>;
 } // namespace at
 namespace pta = at;
@@ -114,7 +331,7 @@ DEVICE_INLINE int64_t shfl_sync(
 // --- include/fbgemm_gpu/utils/fixed_divisor.cuh ----------------------------------------------
 class FixedDivisor {
  public:
-  explicit FixedDivisor(const int32_t d) : d_(d) {
+  explicit __host__ __device__ FixedDivisor(const int32_t d) : d_(d) {
     CalcSignedMagic();
   }
 
@@ -143,7 +360,7 @@ class FixedDivisor {
   // Calculates magic multiplicative value and shift amount for calculating `q =
   // n / d` for signed 32-bit integers.
   // Implementation taken from Hacker's Delight section 10.
-  void CalcSignedMagic() {
+  __host__ __device__ void CalcSignedMagic() {
     if (d_ == 1) {
       magic_ = UINT64_C(0x1) << 32;
       shift_ = 32;

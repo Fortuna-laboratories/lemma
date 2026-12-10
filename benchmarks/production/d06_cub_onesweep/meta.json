@@ -2,4 +2,5 @@
  "source": "https://github.com/NVIDIA/cccl/blob/9d7c10c84e664be3d5f1cbc917375ebbbd8d3a43/cub/cub/agent/agent_radix_sort_onesweep.cuh#L159-L765",
  "instantiation": "cub::DeviceRadixSort::SortKeys<unsigned char (uint8_t), int num_items> ascending, keys only (ValueT = NullType), begin_bit 0, end_bit 8 (one 8-bit pass), OffsetT = unsigned int, PortionOffsetT = int; SM90 policy (get_sm90_tuning(1, 0, 4) = {512, 19}): onesweep 512 threads x 19 items, RADIX_RANK_MATCH_EARLY_COUNTS_ANY, BLOCK_SCAN_RAKING_MEMOIZE, RADIX_SORT_STORE_DIRECT, 1 rank part, 8 radix bits; histogram 128 x 16, 1 part; exclusive sum 256 threads; PDL enabled. Kernels: DeviceRadixSortInitKernel<int, unsigned int>, DeviceRadixSortHistogramKernel, DeviceRadixSortExclusiveSumKernel, DeviceRadixSortInitKernel<int, int>, DeviceRadixSortOnesweepKernel",
  "shapes": "keys_in [10432] uint8 -> keys_out [10432]; onesweep grid 2 x 512 (TILE_ITEMS 9728, second tile 704 keys), histogram grid 2112 x 128 (132 SMs x assumed 16 blocks/SM), exclusive sum 1 x 256, init 1 x 256 and 2 x 256; private d_bins [256] uint32, d_ctrs [1], d_lookback [512] int32",
- "license": "BSD-3-Clause (CUB; CCCL LICENSE and the files SPDX headers)"}
+ "license": "BSD-3-Clause (CUB; CCCL LICENSE and the files SPDX headers)",
+ "std": "c++17"}

@@ -461,3 +461,22 @@ What a full inlining of the opaque calls would expose in this instantiation:
   `__global__` kernels, with a `// lemma: shape ret3 1 1 256` line. No kernel code changed.
 - Re-run after the fix: still `refused` at the front end, "candidate rejected by the front-end: no backslashes
   (line continuations)" (0.2 s). The traced spec has `output ret0, ret1, ret2, ret3`.
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the CUTLASS / CuTe headers.
+
+As written: `catastrophic error: cannot open source file "cstdint"`. With the host includes replaced by typedefs
+in a scratch copy, the next errors are mechanical (redeclarations of NVRTC built-ins in the mock block:
+`__shfl_xor_sync` "redefinition of default argument", `float2` "already been defined"; and `std::tuple_element_t`,
+`std::false_type`, `std::disjunction`, `std::enable_if_t` missing once `<tuple>` / `<type_traits>` are gone,
+which `<cuda/std/tuple>` / `<cuda/std/type_traits>` would supply). Behind them the mock `namespace cutlass`
+(line 80) and `namespace cute` (lines 93-485, including `TiledMma` and `TiledCopy`), which the kernel is
+written in, are declarations without bodies; that is the part only the real CuTe / CUTLASS headers can replace.
+The ptxas stage was not reached in the scratch run (the mechanical errors come first).
+
+No change was made to kernel.cu or meta.json: the mechanical fixes (typedefs for the fixed-width integers,
+libcu++ headers instead of the host ones, deleting redeclarations of NVRTC built-ins) would not make the text
+accepted, and the real CUTLASS / CuTe headers are not on the gate's include path
+(`nvrtc_check.py --where` lists the CUDA toolkit runtime headers and CCCL only; CUTLASS and CuTe are separate
+header-only packages, neither is installed here).

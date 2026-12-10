@@ -17,8 +17,8 @@
 // vec_cast<float, half>, vec_cast<half, float>, cast_from_impl, cast_load_impl, cast_store_impl,
 // vec_t<half, 8>, vec_t<float, 8>), attention/state.cuh (state_t<8>), attention/variant_helper.cuh
 // (AttentionVariantBase, REGISTER_* macros expanded), attention/variants.cuh (DefaultAttention).
-// cooperative_groups, libcu++ numeric_limits, std::max and the CUDA vector types / intrinsics that the Lemma prelude
-// does not declare get minimal declarations below. See NOTES.md for every change.
+// cooperative_groups, libcu++ numeric_limits and std::max are the real headers, included below. See NOTES.md for
+// every change.
 //
 // Upstream launch (SingleDecodeWithKVCacheDispatched, seq_len <= 256 branch):
 //   nblks = dim3(1, num_kv_heads) = dim3(1, 2), nthrs = dim3(bdx, bdy, bdz) = dim3(8, 4, 4),
