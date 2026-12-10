@@ -242,3 +242,19 @@ local -> `*` on a `float*` to a local. The probe stopped there.
     with s1, s2 the row sums, against the decomposition's `rstd/N * (N*g - sum g - x_hat*sum(x_hat*g))`;
     dgamma is a column sum split as row tiles of 8 rows (loads into a register array then a second
     loop that adds them), dbeta a plain column sum.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`, `"std": "c++17"` in
+`meta.json`). Before this change NVRTC rejected the text with
+`kernel.cu(41): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header) and replaced by `typedef long long int64_t;` with a comment (used by
+  the kernels' index locals and parameters, which upstream takes from the ATen headers).
+- `meta.json`: `"std": "c++17"`. Upstream needs C++17: nested namespace definitions (`namespace
+  at::native::cuda_utils {`, `namespace at::native {`: under c++14 NVRTC says `qualified name is not allowed`) and
+  the one-argument `static_assert(rows_per_thread_y <= C10_WARP_SIZE_LOWER_BOUND);` in the
+  `GammaBetaBackwardCUDAKernelTemplate` body (`the one-argument version of static_assert is not enabled in this
+  mode`). The statement is not edited, so the dialect is c++17.
+- Not changed: `__shfl_sync` / `__shfl_down_sync` for float, `__syncwarp`, `warpSize`, `__forceinline__`
+  and the rest, all NVRTC's own and accepted as written.

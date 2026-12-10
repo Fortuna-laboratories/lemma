@@ -2,4 +2,5 @@
  "source": "https://github.com/pytorch/pytorch/blob/7ae3cf1096b3714a72aba1faaaadda1f24dd4c90/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L466-L1000",
  "instantiation": "layer_norm_grad_input_kernel_vectorized<T=float, T_ACC=float, rms_norm=false> + GammaBetaBackwardCUDAKernelTemplate<T=float, T_ACC=float, T_OUT=float, block_dim_x=32, block_dim_y=1, rows_per_block_y=8, skip_block_reduction=true, aligned_grid=false, rms_norm=false> (fp32 LayerNorm backward with weight and bias, all three grads; !USE_ROCM, warp 32; N % 4 == 0 and 16-byte aligned buffers -> vectorized dX kernel; M < 64 -> 1-row-per-column gamma/beta tile)",
  "shapes": "dY [9, 132], X [9, 132], mean [9], rstd [9], gamma [132]; ret0 = dX [9, 132], ret1 = dgamma [132], ret2 = dbeta [132]; launches: dX grid 9 x block 64 (16 B dynamic smem), dgamma/dbeta grid dim3(5,1) x block dim3(32,1) (264 B dynamic smem, unused)",
- "license": "BSD-3-Clause"}
+ "license": "BSD-3-Clause",
+ "std": "c++17"}
