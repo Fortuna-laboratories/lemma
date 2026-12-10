@@ -5,8 +5,8 @@
 //   dim = 0, optional_out given (no out.fill_), index of shape [E] broadcast to [E, K].
 // Reducer<float, SUM>::atomic_write (csrc/cuda/reducer.cuh:102-113) and
 // atomAdd(float *, float) (csrc/cuda/atomics.cuh:166-168) are inlined.
-// at::cuda::detail::TensorInfo / IndexToOffset are ATen (PyTorch), an external library:
-// they stay as written, with only the declarations clang needs. See NOTES.md.
+// at::cuda::detail::TensorInfo / IndexToOffset are ATen (PyTorch) helpers of the same kind:
+// inlined below from the pinned PyTorch commit (host-only members left out). See NOTES.md.
 //
 // lemma: shape src_data 40 8
 // lemma: shape index 40
@@ -14,23 +14,74 @@
 // lemma: update ret out_data
 // lemma: launch scatter_kernel grid 2 block 256
 
-// ---- minimal declarations (not upstream code) ----
+// Port scaffolding (NOTES.md, NVRTC): int64_t is a typedef, NVRTC has no host headers.
 typedef long long int64_t;
-__device__ float atomicAdd(float *address, float val);  // CUDA builtin (sm_20_atomic_functions.h)
+
+// --- aten/src/ATen/cuda/detail/TensorInfo.cuh @ 7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962 (PyTorch),
+// lines 7-36 and 74-114, verbatim except that the host-only members (constructors, reduceDim,
+// collapseDims, which need ATen and TORCH_CHECK) are left out.
+#define MAX_TENSORINFO_DIMS 25
+
 namespace at { namespace cuda { namespace detail {
-template <typename T, typename IndexType> struct TensorInfo {
-  T *data;
-  IndexType sizes[25];
-  IndexType strides[25];
+
+// CUDA kernel argument that defines tensor layout
+template <typename T, typename IndexType>
+struct TensorInfo {
+  // Contiguous tensors of more than one dimension are collapsed down
+  // to one tensor
+  __host__ __device__ inline bool isContiguous() const {
+    return (dims == 1 && strides[0] == 1);
+  }
+
+  T* data;
+  IndexType sizes[MAX_TENSORINFO_DIMS];
+  IndexType strides[MAX_TENSORINFO_DIMS];
   int dims;
 };
-template <typename T, typename IndexType, int Dims> struct IndexToOffset;
-template <typename T, typename IndexType> struct IndexToOffset<T, IndexType, -1> {
-  static __device__ IndexType get(IndexType linearId,
-                                const TensorInfo<T, IndexType> &info);
+
+// Translate a linear index for the apply to a T* offset;
+// specialized on `Dims` to reduce nvcc compilation time
+template <typename T, typename IndexType, int Dims>
+struct IndexToOffset {
+  static __host__ __device__ IndexType get(
+    IndexType linearId,
+    const TensorInfo<T, IndexType>& info) {
+
+    IndexType offset = 0;
+
+    // Uses static dims
+    for (int i = Dims - 1; i > 0; --i) {
+      IndexType curDimIndex = linearId % info.sizes[i];
+      IndexType curDimOffset = curDimIndex * info.strides[i];
+      offset += curDimOffset;
+      linearId /= info.sizes[i];
+    }
+
+    return offset + linearId * info.strides[0];
+  }
 };
-} } }
-// ---- end of declarations ----
+
+// Uses dynamic (runtime) instead of static (compile time) dims
+template <typename T, typename IndexType>
+struct IndexToOffset<T, IndexType, -1> {
+  static inline __host__ __device__ IndexType get(
+    IndexType linearId,
+    const TensorInfo<T, IndexType>& info) {
+
+      IndexType offset = 0;
+
+      for (int i = info.dims - 1; i > 0; --i) {
+        IndexType curDimIndex = linearId % info.sizes[i];
+        IndexType curDimOffset = curDimIndex * info.strides[i];
+        offset += curDimOffset;
+        linearId /= info.sizes[i];
+      }
+
+      return offset + linearId * info.strides[0];
+  }
+};
+
+} } } // namespace at::cuda::detail
 
 __global__ void
 scatter_kernel(const float *src_data,
