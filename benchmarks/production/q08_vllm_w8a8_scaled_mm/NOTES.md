@@ -340,3 +340,20 @@ Inside the opaque components (sm80 int8 tensor-op instantiation):
 - The epilogue `SharedStorage` size is not reproduced. The 51200 B union size comes from vLLM's comment and
   the main-loop arithmetic, and was not checked with nvcc.
 - Out dtype fp16 was chosen (bf16 is the other dispatch). fp32 output is not supported upstream.
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked on the CUTLASS / CuTe headers.
+
+As written: `catastrophic error: cannot open source file "cstdint"`. With the host include replaced by typedefs
+in a scratch copy the only remaining error is `ptxas fatal : Unresolved extern function '..cutlass..gemm..
+threadblock..MmaMultistage_s8_tensorop_16x64x128_16x64x64_5stage..IteratorA..Params..'`: the mock CuTe / CUTLASS
+classes of "Minimal declarations of CuTe / CUTLASS library types" (kernel.cu lines 47 onward) have no bodies,
+and the kernel calls them (`MmaMultistage`, the visitor epilogue and `BlockStripedReduce` stay calls). Real
+bodies mean the real CUTLASS / CuTe headers.
+
+No change was made to kernel.cu or meta.json: the mechanical fixes (typedefs for the fixed-width integers,
+libcu++ headers instead of the host ones, deleting redeclarations of NVRTC built-ins) would not make the text
+accepted, and the real CUTLASS / CuTe headers are not on the gate's include path
+(`nvrtc_check.py --where` lists the CUDA toolkit runtime headers and CCCL only; CUTLASS and CuTe are separate
+header-only packages, neither is installed here).
