@@ -26,8 +26,8 @@
 // lemma: shape ret2 2
 // lemma: launch vectorized_layer_norm_kernel grid 2 block 128
 
-#include <cstdint>
-#include <type_traits>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; int64_t is a typedef.
+typedef long long int64_t;
 
 // --- torch/headeronly/macros/Macros.h (!USE_ROCM, __CUDACC__)
 #define C10_HOST_DEVICE __host__ __device__

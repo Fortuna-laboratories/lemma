@@ -179,3 +179,26 @@ variable -> top-level struct.
 14. Outputs `mean[i1]`, `rstd[i1]` written under `if (thrx == 0)` from values every thread holds
     (wd.mean read back from shared memory), with `auto i1 = blockIdx.x` (unsigned) and an `int64_t`
     row offset.
+
+## NVRTC
+
+**needs-statement-change.** `python benchmarks/production/nvrtc_check.py --all` rejects this port (dialect `c++17`,
+`"std": "c++17"` in `meta.json`) with exactly two errors, both on upstream statements in function bodies, which
+this port does not edit:
+
+- `auto fn_rcp_mul = [](auto a, auto b) {return a * (1.0f / b);};` in `cuWelfordOnlineSum` (line 82), and
+- `auto fn_rcp = [](auto a) {return 1.0f / a;};` in `cuWelfordCombine` (line 99).
+
+NVRTC says for each: `error: A function without execution space annotations (__host__/__device__/__global__) is
+considered a host function, and host functions are not allowed in JIT mode. Consider using -default-device flag`.
+A generic lambda (`auto` parameters) inside a `__device__` function does not inherit `__device__` under NVRTC
+(a lambda with `float` parameters does, checked in a scratch file). Annotating it, `[] __device__ (auto a, ...)`,
+needs `--extended-lambda`, which the launcher does not pass, so only rewriting the statement (a non-generic lambda
+or inlining `a * (1.0f / b)`) would make NVRTC accept it. Both are statement changes; left as upstream.
+
+Scaffolding changes made (the only other errors NVRTC gave, all gone):
+
+- `#include <cstdint>` and `<type_traits>` removed (host headers; `<type_traits>` is not used by any line of the
+  file). Added `typedef long long int64_t;` (used by `row_offset` in the kernel).
+- `meta.json`: `"std": "c++17"`. Upstream uses nested namespace definitions (`namespace c10::cuda::compat {`,
+  `namespace at::native {`), which are C++17; under c++14 NVRTC says `qualified name is not allowed`.
