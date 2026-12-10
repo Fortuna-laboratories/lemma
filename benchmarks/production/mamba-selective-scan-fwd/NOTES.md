@@ -290,3 +290,33 @@ non-function declaration.
 18. 2-D grid: `blockIdx.y` (dim_id); launch lines are 1-D. [lifter / launch syntax]
 19. Mixed int / uint64 index arithmetic (`batch_id * params.u_batch_stride`), `int(kIsVariableB)` casts, and
     `size_t` in `custom_max`. [lifter]
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`, `"std": "c++17"` in
+`meta.json`). Before this change NVRTC rejected the text with
+`kernel.cu(38): catastrophic error: cannot open source file "cstdint"`. This supersedes changes 6 and 7 above (the
+host includes and the minimal declarations). Scaffolding changes, nothing else:
+
+- `#include <cstdint>`, `<cstddef>`, `<algorithm>`, `<initializer_list>` removed (host headers). Added
+  `typedef unsigned long long uint64_t;` (`size_t` is NVRTC's own), `#include <cuda/std/__algorithm/max.h>`,
+  `<cuda/std/__algorithm/min.h>`, `<cuda/std/initializer_list>` and `namespace std { using namespace ::cuda::std; }`,
+  so `std::max(ilist)`, `std::min(a, b)` and `std::initializer_list` are libcudacxx's. (CCCL 12.9 has no public
+  `<cuda/std/algorithm>`; the two `__algorithm` headers are the ones that define `cuda::std::min` / `max`.)
+- The "minimal declarations" deleted: `struct alignas(8) float2`, `struct alignas(16) uint4`, `make_float2`, `exp2f`,
+  `log1pf` are NVRTC's own (`float2` and `uint4` are NVRTC vector types). `#define M_LOG2E 1.44269504088896340736`
+  stays (math.h's value; NVRTC defines no `M_LOG2E`).
+- The stub `namespace cub { ... BlockLoad ... BlockStore ... BlockScan ... }`, whose constructors, `Load`, `Store` and
+  `InclusiveScan` had no bodies and whose `TempStorage` sizes were guesses, deleted and replaced by the real
+  `#include <cub/block/block_load.cuh>`, `<cub/block/block_store.cuh>`, `<cub/block/block_scan.cuh>`, the headers
+  upstream includes. `Ktraits::kSmemIOSize` and `kSmemSize` are now computed from the real `TempStorage` sizes: 1024
+  and 1056 bytes (read off a scratch compile), so the upstream dynamic shared memory is 1056 + 2048 = 3104 bytes, not
+  the 3096 of the stub; the header comment of kernel.cu says so.
+- `meta.json`: `"std": "c++17"`. Upstream needs C++17: the one-argument `static_assert(4 % 4 == 0);`,
+  `static_assert(kNBytes == 2 || kNBytes == 4);`, `static_assert(kNItems % kNElts == 0);` in `Ktraits` (under c++14
+  NVRTC says `the one-argument version of static_assert is not enabled in this mode`). Not edited.
+- `__device__` added to the declarations of the two unannotated `constexpr` helpers `custom_max(std::initializer_list<size_t>)`
+  and `constexpr_min(int, int)` (bodies unchanged), with a comment. Upstream leaves them unannotated and mamba builds
+  with nvcc `--expt-relaxed-constexpr`; NVRTC refuses an unannotated function (`A function without execution space
+  annotations ... is considered a host function, and host functions are not allowed in JIT mode`). They are used only in
+  constant expressions in `Ktraits` (`kNElts`, `kSmemIOSize`), which NVRTC accepts with `__device__ constexpr`.
