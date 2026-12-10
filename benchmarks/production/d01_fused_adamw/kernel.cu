@@ -36,9 +36,15 @@
 // lemma: update ret5 exp_avg_sq1
 // lemma: launch multi_tensor_apply_kernel grid 2 block 512
 
-#include <cstdint>
-#include <cmath>
-#include <utility>
+typedef unsigned char uint8_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+
+#include <cuda/std/utility>
+#include <cuda/std/cmath>
+namespace std { using namespace ::cuda::std; using ::fma; }
 
 // --- torch/headeronly/macros/Macros.h lines 287-292 (CUDA)
 // CUDA_MAX_THREADS_PER_BLOCK is same for all architectures currently

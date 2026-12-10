@@ -227,3 +227,18 @@ Scratch probes (copies in `/tmp/claude-0/s/887521186631/scratchpad/probe-d01/`, 
     `fma(-b, g, g) = (1 - b) g` vs `m + (1 - b)(g - m)` (lerp), `sqrt(v) / sqrt(bc2)` kept as is, and the
     candidate's inlined moments matched against the spec's named outputs ret2/ret4; Bend refused `eq_ret0`
     with the stock prover. (prover)
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`). Scaffolding
+changes only; no statement of upstream code was touched:
+
+- `#include <cstdint>`, `<cmath>`, `<utility>` removed (host headers). Added `typedef`s for `uint8_t`,
+  `int32_t`, `uint32_t`, `int64_t`, `uint64_t` at the top.
+- Added `#include <cuda/std/utility>` (`std::pair`) and `<cuda/std/cmath>`, with
+  `namespace std { using namespace ::cuda::std; using ::fma; }`. libcudacxx does not expose `std::fma`
+  under NVRTC, so the CUDA global `::fma` overloads are brought into `std`; `std::sqrt` comes from libcudacxx.
+- `meta.json`: `"std": "c++17"`. The functor's `const auto [bias_correction1, bias_correction2_sqrt] = ...`
+  is a C++17 structured binding upstream; NVRTC rejects it under c++14 (`expected an identifier`).
+- Not changed: every declaration NVRTC accepts as written (constexpr tables, structs, `pow_` with
+  `__host__ __device__`, `__launch_bounds__`).

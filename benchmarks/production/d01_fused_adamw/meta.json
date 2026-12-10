@@ -2,4 +2,5 @@
  "source": "https://github.com/pytorch/pytorch/blob/7ae3cf1096b3714a72aba1faaaadda1f24dd4c90/aten/src/ATen/native/cuda/fused_adam_utils.cuh#L91-L278",
  "instantiation": "multi_tensor_apply_kernel<FusedOptimizerTensorListMetadata<4>, FusedAdamMathFunctor<float, 4, ADAM_MODE::ADAMW, amsgrad=false>, ...> from _fused_adamw_cuda_impl_ (double lr overload, lr_ptr = nullptr): fp32 params/grads/states (not the mixed-precision MP functor), maximize = false, no GradScaler (grad_scale_ptr = found_inf_ptr = nullptr, grads not stored), CUDA 12.x build (CUDART_VERSION < 13000: block_index_t = unsigned char, 36 tensors / 320 blocks per launch)",
  "shapes": "torch.optim.AdamW(nn.Linear(64, 64).parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-2, fused=True): tensor list of 2 (param [64, 64] = 4096 elements and [64]), grads/exp_avgs/exp_avg_sqs alike, state_steps fp32 [1] each = 3.0; no piece splitting (max numel 4096 <= 2 passes of 2048), one chunk per tensor: grid 2, block 512 (kBlockSize), no dynamic shared memory; aligned float4 path taken (n % 4 == 0)",
- "license": "BSD-3-Clause"}
+ "license": "BSD-3-Clause",
+ "std": "c++17"}
