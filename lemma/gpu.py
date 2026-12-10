@@ -42,6 +42,14 @@ def agreed(src: str, plan) -> str:
     return src + "\n\nnamespace lemma_agree {\n" + "".join(line + "\n" for line in lines) + "}\n"
 
 
+def _dims(d, n: int = 0) -> tuple:
+    """A launch's grid or block as the tuple CuPy takes: a number is one dimension, a tuple is the
+    dimensions the launch line wrote. With `n`, padded with 1s to n dimensions, as the driver wants
+    them (`launchKernel` takes all three)."""
+    dims = tuple(d) if isinstance(d, (tuple, list)) else (d,)
+    return dims + (1,) * (n - len(dims))
+
+
 def _aligned(n: int) -> int:
     """n elements, rounded up to a multiple of four: 16 bytes of float32 or int32."""
     return -(-n // 4) * 4
@@ -275,8 +283,9 @@ class GpuProgram:
                     # CuPy's launch takes buffers and numbers; a struct passed by value is not built here yet
                     raise NotImplementedError("the launcher does not pass a tensor accessor (a struct by value) "
                                               f"to {launch.kernel} yet")
+                # the dimensions the launch line wrote: `dim3(32, 4)` is a block of 32 x 4, not of 128
                 self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),
-                                      launch.grid, launch.block))
+                                      launch.grid_dims or launch.grid, launch.block_dims or launch.block))
         else:
             # One kernel per tensor, named after it: thread i computes element i. The text is
             # compiled as it stands here too, and NVRTC is asked for each kernel's linked name.
@@ -303,7 +312,7 @@ class GpuProgram:
         self.pending = None          # an event after the last uploads `resident` queued from the host mirror
         buffers = {**self.reals.views, **self.indices.views, **self.scratch.views, **self.results.views}
         # An updated input has no view here: `__call__` fills in the one of the call (None until then).
-        self.calls = [(kernel, (grid,), (block,),
+        self.calls = [(kernel, _dims(grid), _dims(block),
                        tuple(np.int32(a) if not isinstance(a, str) else None if a in self.updated else buffers[a]
                              for a in args), args)
                       for _, args, kernel, grid, block in self.launches]
@@ -322,7 +331,7 @@ class GpuProgram:
                 where[name] = (pack, off)
         for name, off in self.results.offset.items():
             where[name] = (None, off)
-        self.arguments = [(kernel, (grid,), (block,),
+        self.arguments = [(kernel, _dims(grid, 3), _dims(block, 3),
                            tuple((None, _NUMBER, a) if not isinstance(a, str) else
                                  (a, _UPDATED, self.fresh[a]) if a in self.updated else (a, *where[a]) for a in args))
                           for _, args, kernel, grid, block in self.launches]
@@ -341,7 +350,7 @@ class GpuProgram:
             return None
         inputs = {i.name for i in self.inputs}
         blocks = []
-        for kernel, (grid,), (block,), args in self.arguments:
+        for kernel, grid, block, args in self.arguments:
             function = getattr(getattr(kernel, "kernel", kernel), "ptr", None)   # a RawKernel wraps its Function
             if not isinstance(function, int):
                 return None
@@ -446,7 +455,7 @@ class GpuProgram:
                 for slot, name, where in moving:
                     values[slot] = (base + where if name is None else
                                     updated_at(name) if where is _UPDATED else found.get(name, where))
-                launch(function, grid, 1, 1, block, 1, 1, 0, queue, params, 0)
+                launch(function, *grid, *block, 0, queue, params, 0)
         else:
             for kernel, grid, block, args in self.arguments:
                 kernel(grid, block, tuple(np.int32(off) if pack is _NUMBER else

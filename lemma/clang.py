@@ -154,6 +154,7 @@ is refused. `__inline__` is `inline`.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -353,8 +354,13 @@ _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c
 # A number in a launch or shape line is written without spaces: digits, the name of a size,
 # and + - * / with parentheses (`size_value`).
 _NUMBER = r"[\w+\-*/()]+"
-_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_NUMBER})[ \t]+block[ \t]+({_NUMBER})[ \t]*$",
+# A launch's grid or block: a number (a one-dimensional launch: only x is stated), or
+# `dim3(x)`, `dim3(x, y)`, `dim3(x, y, z)` (the dimensions it writes are stated; `launch_dims`).
+_DIM3 = rf"dim3\([ \t]*{_NUMBER}(?:[ \t]*,[ \t]*{_NUMBER}){{0,2}}[ \t]*\)"
+_DIM = rf"(?:{_DIM3}|{_NUMBER})"
+_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_DIM})[ \t]+block[ \t]+({_DIM})[ \t]*$",
                      re.M)
+_LAUNCH_ANY = re.compile(r"//[ \t]*lemma:[ \t]*launch\b")
 _SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
 _SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
 _UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
@@ -366,6 +372,20 @@ _PEERS = re.compile(r"//[ \t]*lemma:[ \t]*peers[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-
 _PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)"
                    r"((?:[ \t]+[A-Za-z_]\w*=[\w+*/%()]+)+)[ \t]*$", re.M)
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
+
+
+def launch_dims(text: str, sizes: dict[str, int], who: str) -> tuple[int, ...]:
+    """The dimensions a launch line states for its grid or its block: `(n,)` for a number,
+    `(x, y)` or `(x, y, z)` for `dim3(x, y[, z])` (each a number as `size_value` reads it, at
+    least 1). A dimension the line does not write is not stated, and the kernel may not use it
+    (`kernels._Lift.run`): `block 128` is a block of 128 threads in x, and a kernel that reads
+    `threadIdx.y` of it is not the program the author launched with `dim3(32, 4)`."""
+    m = re.fullmatch(r"dim3\((.*)\)", text)
+    parts = [p.strip() for p in m[1].split(",")] if m else [text]
+    dims = tuple(size_value(p, sizes, who) for p in parts)
+    if not 1 <= len(dims) <= 3 or any(d < 1 for d in dims):
+        raise Reject(f"{who}: `{text}` is not a launch dimension: one to three numbers, each at least 1")
+    return dims
 
 
 def size_value(text: str, sizes: dict[str, int], who: str) -> int:
@@ -761,7 +781,7 @@ def parse(src: str) -> Unit:
     for kernel, _, block in unit.launches:
         if kernel in bounds:
             try:
-                width = size_value(block, {}, f"launch of {kernel}")
+                width = math.prod(launch_dims(block, {}, f"launch of {kernel}"))
             except Reject:
                 width = None
             if width is None or width > bounds[kernel]:
