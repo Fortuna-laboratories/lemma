@@ -171,3 +171,23 @@ successive pieces renamed / stubbed:
     (value-initialized half2, an InitListExpr) and `__shared__ float shmem[...]` declared inside a device
     function. [front-end]
 13. Rounding (fp16 accumulation, see spec gaps). [claim/semantics]
+
+## NVRTC
+
+Still rejected by `nvrtc_check.py`, status: blocked (a CUTLASS library class, not the kernel text). As written the
+file failed with `cannot open source file "cstdint"`. Scaffolding applied (no statement or declaration of upstream
+code was edited):
+
+- Host includes `<cstdint>` / `<type_traits>` removed; `typedef`s for `int8_t` and `uint8_t`; the port's own
+  `struct __half2`, `typedef half2`, `__half2half2`, `__hfma2`, `__hmul2` and `__shfl_xor_sync` declarations
+  deleted (the real ones are in `<cuda_fp16.h>` and NVRTC); `#include <cuda_bf16.h>` for `__nv_bfloat16`
+  (named in `I2FConverter`); `std::is_same_v` / `std::conditional_t` from `<cuda/std/type_traits>` with
+  `namespace std { using namespace ::cuda::std; }`.
+- `meta.json`: `"std": "c++17"`. Upstream uses `std::is_same_v`, `if constexpr` and `[[maybe_unused]]`.
+
+What remains: `ptxas fatal : Unresolved extern function '..cutlass..NumericArrayConverter<__half, signed char,
+4>..convert..'`. `I2FConverter::convert` calls `cutlass::NumericArrayConverter<half_t, int8_t, 4>::convert`, which
+this port declares without a body (`namespace cutlass` block above: `half_t`, `Array`, `FloatRoundStyle`,
+`NumericArrayConverter`). The real class needs CUTLASS headers (`cutlass/numeric_conversion.h`, `array.h`,
+`half.h`): they are not on the gate's include path, and TensorRT-LLM @ 748dc201 takes them from its
+`3rdparty/cutlass` submodule, whose commit this session could not read.
