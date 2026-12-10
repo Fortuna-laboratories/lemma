@@ -11,30 +11,18 @@
 // lemma: shape ret1 2 1
 // lemma: launch dynamic_scaled_int8_quant grid 2 block 32
 
-#include <cstdint>
-#include <type_traits>
-#include <utility>
-
-// --- minimal declarations for the external CUB / libcu++ library (not upstream code; blocker) ---
-namespace cuda {
-template <class T = void>
-struct maximum;
-template <>
-struct maximum<void> {
-  template <class A, class B>
-  __device__ auto operator()(A a, B b) const -> decltype(a < b ? b : a);
-};
-}  // namespace cuda
-namespace cub {
-template <typename T, int BLOCK_DIM_X>
-class BlockReduce {
- public:
-  struct TempStorage {};
-  __device__ BlockReduce(TempStorage& temp_storage);
-  template <typename ReductionOp>
-  __device__ T Reduce(T input, ReductionOp reduction_op, int num_valid);
-};
-}  // namespace cub
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs; std::decay_t and
+// std::forward come from libcudacxx; BlockReduce and cuda::maximum are the real CUB and libcu++ classes
+// (upstream: <cub/cub.cuh> through csrc/cub_helpers.h).
+typedef signed char int8_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uintptr_t;
+#include <cuda/std/type_traits>
+#include <cuda/std/utility>
+namespace std { using namespace ::cuda::std; }
+#include <cub/block/block_reduce.cuh>
+#include <cuda/functional>
 
 // --- csrc/cub_helpers.h (CUB_VERSION >= 200800 branch)
 using CubMaxOp = cuda::maximum<>;
