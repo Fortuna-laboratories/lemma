@@ -252,8 +252,10 @@ What makes the reading sound:
   `__restrict__` and one is not `const`, since only a parameter that is not const can write.
   Where that fails C++ leaves the call undefined, and NVRTC may move a load past a store
   (tests/test_vllm_rotary_reader.py holds the PTX).
-* A pointer is compared with `nullptr` only, and only a buffer of the kernel, which is
-  never null, so the condition is decided. `int a;` followed by `a = e;` is read as
+* A pointer is compared with `nullptr` only, so the condition is decided: the literal
+  `nullptr` is null, and a place the reader holds (a buffer of the kernel, a thread's own
+  array, such a place and an offset) never is. Two places are not compared, and a null
+  pointer is not read through or moved. `int a;` followed by `a = e;` is read as
   `int a = e;`; an int that is read before it is assigned is refused.
 * A value of a type aligned to more than four bytes (float2: 8, int4 and
   `alignas(16)` structs: 16) is used only at an address the alignment

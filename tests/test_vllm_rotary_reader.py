@@ -151,10 +151,27 @@ def in_place(body, block=2, before=""):
     return kernel(body, before, block, params="float* q", head="// lemma: update ret q\n")
 
 
+# a struct of two floats loaded at a + r: its second cell is the neighbour's element
+SPILL = """struct P { float a; float b; };
+__device__ void h(float* a, int r) {
+    P v = *reinterpret_cast<const P*>(a + r);
+    a[r] = v.a * 2.0f;
+    a[r + 2] = v.b * 2.0f;
+}
+"""
+SPILL_CALL = ("    for (int k = threadIdx.x; k < 4; k += blockDim.x) {\n"
+              "        h(q + blockIdx.x * 8 + (k / 2) * 4, k % 2);\n    }\n")
+NULL_HELPER = ("__device__ void chk(const float* p, float* o, const float* x, int i) {\n"
+               "    if (p != nullptr) {\n        o[i] = x[i] * 2.0f;\n    } else {\n        o[i] = 0.0f;\n    }\n}\n")
+
 FAITHFUL = {
     "restrict: two buffers": (kernel(PAIR_CALL % "x", PAIR_R, 4), fives_and_sums()),
     "restrict: a read-only buffer reached twice": (kernel("    sum2(o, x, x, i);\n", SUM2), summed(4)),
     "nullptr: a pointer that is not null": (kernel(NOT_NULL), doubled(4)),
+    "nullptr: a local that is null takes the other branch": (
+        kernel("    const float* p = nullptr;\n    if (p == nullptr) {\n        o[i] = x[i] * 2.0f;\n    }\n"), doubled(4)),
+    "nullptr: a thread's own array is not null": (
+        kernel("    float w[2];\n    w[0] = x[i];\n    if (w != nullptr) {\n        o[i] = w[0] * 2.0f;\n    }\n"), doubled(4)),
     "int64 indices": (kernel(GATHER, params=IDX_PARAMS.format("long long*")), gathered(4)),
     "int64_t indices": (kernel(GATHER, "typedef long long int64_t;\n", params=IDX_PARAMS.format("int64_t*")), gathered(4)),
     "a declaration, then its value": (kernel(ASSIGNED), doubled(4)),
@@ -165,6 +182,8 @@ FAITHFUL = {
 
 # what reads as another program: left unproved
 WRONG = {
+    "nullptr: passed to a helper, which takes the other branch": (
+        kernel("    chk(nullptr, o, x, i);\n", NULL_HELPER), doubled(4)),
     "the two stores of a call: another constant": (
         kernel(HALVES_CALL, HALVES.replace("b[r + 2] * 2.0f", "b[r + 2] * 3.0f"), 4), halves_spec()),
     "a call with a lane loop: another constant": (kernel(ROWS_CALL, ROWS.replace("* 2.0f", "* 3.0f")), doubled(8)),
@@ -186,6 +205,13 @@ REFUSED = {
     "restrict: a pointer into the thread's own array": (
         kernel("    float w[8];\n    w[0] = x[i];\n    pair(w, x, 0);\n    o[i] = w[0];\n", PAIR_R), doubled(4),
         "pair has __restrict__ pointer parameters, which are checked only for pointers into the kernel's buffers"),
+    # a pointer reaches a helper only as a parameter of pointer type: a struct holds none, so no
+    # accessor can carry a second way to a buffer past the `__restrict__` check
+    "restrict: a pointer inside a struct passed by value": (
+        kernel("    T t;\n    t.p = o;\n    h(o, t, i);\n",
+               "struct T { float* p; };\n__device__ void h(float* __restrict__ a, T b, int r) {\n"
+               "    a[r] = 5.0f;\n    a[r + 2] = b.p[r];\n}\n", 2),
+        doubled(4), "struct T: field p has type `float \\*`"),
     "restrict: on a local pointer": (
         kernel("    float* __restrict__ p = o;\n    p[i] = x[i] * 2.0f;\n"), doubled(4), "'__restrict__' is reserved"),
     # nullptr is compared to a pointer, nothing else
@@ -235,6 +261,13 @@ REFUSED = {
         "the launch that stores a row of q reads nothing from it"),
     "in place: read after the store": (in_place("    q[i] = q[i] * 2.0f;\n    q[i] = q[i] * 1.0f;\n"), updated(4),
                                        "two stores write the same elements of q|the launch that stores a row of q"),
+    "in place: a struct load that reaches the neighbour's element": (
+        in_place(SPILL_CALL, 4, SPILL), updated(16),
+        "the launch that stores a row of q reads nothing from it"),
+    "in place: the neighbour's element, read after a barrier": (
+        kernel("    q[i] = q[i] * 2.0f;\n    __syncthreads();\n    o[i] = q[(i + 1) % 4];\n", "", 2,
+               params="float* q, float* o", head="// lemma: update ret q\n"), updated(4),
+        "q is read in the launch that writes it, and blocks do not wait for each other"),
     "in place: __ldg of the buffer written": (
         in_place("    q[i] = __ldg(q + i) * 2.0f;\n"), updated(4),
         "q is read with __ldg and written by the same launch"),
@@ -289,13 +322,12 @@ def test_every_text_compiles_under_nvrtc():
 
 
 def test_nvrtc_loads_once_where_a_restrict_pointer_promises_nothing_else_writes():
-    """`pair(o, o + s, r)`: with `__restrict__` NVRTC reads `b[r]` once, where it was stored to `a[r]`
-    in between and, without the word, it is read again. The text reads the same for the reader
-    either way; where the buffer is reached twice and written, the two are different programs on
-    the GPU, which is why a call of that kind is refused (`restrict: one buffer written`)."""
+    """In the refused text `pair(o + .., o + .., r)` (`restrict: one buffer written, reached by two`),
+    `a[r]` is stored between two reads of `b[r]`: with `__restrict__` NVRTC reads `b[r]` once and,
+    without the word, twice. The two are different programs on the GPU while the reader sees one
+    text, which is why a call that reaches the written buffer twice is refused."""
     nvrtc = _nvrtc()
-    src = ("// lemma: launch k grid 2 block 2\n" + PAIR_R + "__global__ void k(float* o, const float* x, int s) {\n"
-           "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    pair(o, o + s, i);\n}\n")
+    src = REFUSED["restrict: one buffer written, reached by two"][0]
     with_restrict = nvrtc.compile_cuda(src)[2]
     without = nvrtc.compile_cuda(src.replace("__restrict__ ", ""))[2]
     loads = lambda ptx: len(re.findall(r"ld\.global", ptx))      # noqa: E731

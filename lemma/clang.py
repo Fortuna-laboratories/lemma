@@ -35,8 +35,8 @@ A pointer to `long long` (`const int64_t*` after `typedef long long int64_t;`) i
 buffer like one of int: its elements are "int64" on the parameter, so the launcher knows they
 are eight bytes, and a load is read as an int, so the index it gives is checked against the
 buffer it picks from. `nullptr` is read as the null pointer: `p == nullptr` and `p != nullptr`
-on a kernel's buffers are decided (a buffer the launcher passes is not null); a pointer is
-compared with nothing else, and a null pointer is not read through.
+are decided (a kernel's buffer or a thread's own memory is never null, and the literal
+`nullptr` is); a pointer is compared with nothing else, and a null pointer is not read through.
 
 `__restrict__` is read on the pointer parameters of a `__device__` function, written
 `float* __restrict__ p` or `const float* __restrict__ p` (see `without_compiler_hints`): the word
