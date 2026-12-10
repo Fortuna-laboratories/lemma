@@ -11,6 +11,7 @@ Usage:
     python benchmarks/production/run.py                 # every kernel
     python benchmarks/production/run.py vllm-rmsnorm    # some kernels
     python benchmarks/production/run.py --timeout 60 --json results.json
+    python benchmarks/production/run.py --compare baseline.json   # what each change moved, kernel by kernel
 
 Exit code is 0 whatever the verdicts; the report is the result. Nothing runs on a GPU.
 
@@ -85,12 +86,49 @@ def nvrtc(d: Path, meta: dict) -> str:
     return f"rejected: {first[:200]}"
 
 
+def first_failure(output: str) -> str:
+    """The line of a refusal that says why: `candidate rejected by the front-end: ...`, or the
+    stage's own message. Empty for a proved kernel."""
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith(("candidate rejected", "candidate not proven", "could not", "the spec")):
+            return line
+    return ""
+
+
+def compare(old_path: str, results: list[dict]) -> None:
+    """Print, for every kernel run, whether its verdict, stage or first failure differs from the
+    one in `old_path` (a file written by --json). A change to the reader is meant to cover a
+    class of constructs, so it should move the first failure of kernels other than the one
+    it was written for: a kernel whose first failure stayed put after a change that was meant
+    for its construct is a sign the change served only the kernel it was made for."""
+    before = {r["kernel"]: r for r in json.loads(Path(old_path).read_text())}
+    moved = same = 0
+    print(f"\nagainst {old_path}:")
+    for r in results:
+        old = before.get(r["kernel"])
+        if old is None:
+            print(f"  new       {r['kernel']}")
+            continue
+        was, now = (old["verdict"], old["stage"], first_failure(old["output"])), (r["verdict"], r["stage"], first_failure(r["output"]))
+        if was == now:
+            same += 1
+            continue
+        moved += 1
+        if now[0] == "proved":
+            print(f"  PROVED    {r['kernel']}  (was {was[0]} at {was[1]}: {was[2][:100]})")
+        else:
+            print(f"  moved     {r['kernel']}: [{was[1]}] {was[2][:90]}\n             -> [{now[1]}] {now[2][:90]}")
+    print(f"  {moved} moved, {same} the same")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*")
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--prover", help="a prover overlay directory, as for `lemma verify --prover`")
     ap.add_argument("--json", help="write every result, with the verifier's output, here")
+    ap.add_argument("--compare", metavar="OLD.json", help="report how each kernel differs from an earlier --json run")
     ap.add_argument("-v", "--verbose", action="store_true", help="print the verifier's output of each refusal")
     a = ap.parse_args()
     results = []
@@ -115,6 +153,8 @@ def main() -> None:
         times = sorted(r["seconds"] for r in proved)
         print(f"; proved in median {times[len(times) // 2]:.1f}s, max {times[-1]:.1f}s", end="")
     print()
+    if a.compare:
+        compare(a.compare, results)
     if a.json:
         Path(a.json).write_text(json.dumps(results, indent=2))
 
