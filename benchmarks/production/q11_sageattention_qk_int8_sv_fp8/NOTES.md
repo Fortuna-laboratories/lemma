@@ -254,3 +254,17 @@ continuations and `"\n"` in the inline-PTX strings).
     rescaled sums equal softmax over the reals (see Spec).
 13. Spec side: P's fp8 quantization and the narrow-type semantics are not expressible (spec gap); the
     quantization kernels that produce the inputs (per_warp_int8, per_channel_fp8) are outside this entry.
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`identifier "__SIZE_TYPE__" is undefined`); it is now accepted
+(c++14, sm_90). No statement of the kernel or of the inlined helpers was edited. The stub block of item 1
+above ("Minimal declarations") is replaced by:
+
+- kept, as typedefs: `int8_t` (`signed char`), `int32_t`, `uint32_t`;
+- deleted, because NVRTC already declares them (the file compiles without them):
+  `typedef __SIZE_TYPE__ size_t`, the structs `float2`, `uint4`, `half2` (the real ones come with
+  `<cuda_fp16.h>` / vector_types), `__float22half2_rn`, `__int2float_rz`, `__shfl_xor_sync`, `__syncwarp`,
+  `__cvta_generic_to_shared`, `max(float, float)`, `min(unsigned, unsigned)`;
+- the two-line `std::is_same` replaced by the real `#include <cuda/std/type_traits>` plus
+  `namespace std { using namespace ::cuda::std; }` (`std::is_same<T, half>::value` in the pack-size constants).
