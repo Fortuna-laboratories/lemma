@@ -170,3 +170,16 @@ mont32_t).
     writes and the spec does not name.
 11. `volatile auto prefetch = inner_twiddles[threadIdx.x]; (void)prefetch;` - a read with no
     effect on the result.
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`cannot open source file "cstddef"`); it is now accepted (c++14,
+sm_90). Scaffolding only; no statement of `_CT_NTT` or of the inlined `mont32_t` / `bb31_t` members was edited.
+
+- `#include <cstddef>` / `<cstdint>` removed (NVRTC has no host headers): `typedef unsigned int uint32_t;`
+  (the only fixed-width integer the file names; `size_t` is built in).
+- Next error: `identifier "__asm__" is undefined` at the `asm(...)` statements of `mont32_t`. The upstream
+  `# define asm __asm__ __volatile__` (ff/mont32_t.cuh lines 12-17, the `__GNUC__` branch, kept as is) expands
+  to the GCC keyword spellings, which NVRTC does not know. Fix: `#define __asm__ asm` and
+  `#define __volatile__ volatile` ahead of it; every asm statement stays byte-identical to upstream.
+  Flag for review: a keyword alias, not a statement change.
