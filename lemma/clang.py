@@ -522,10 +522,12 @@ _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]
 _INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in HEADERS) + r")>[ \t]*\Z")
 # The head of a `__global__` kernel or of a `__device__` function, whatever its return type, its other
 # specifiers (`inline`, `static`, `__forceinline__`, `__host__`, `__launch_bounds__(N)`) and the
-# order they come in: the word, then anything that is no `;`, brace or parenthesis, then the name
-# and its parameters, which hold no parenthesis. The text stage only finds where a parameter
-# list is; what a parameter is, is clang's to say (`_Reader.function`).
-_HEAD = r"{}(?:[^;{{}}()]|__launch_bounds__\s*\([^()]*\))*?\b(?!__launch_bounds__\b)([A-Za-z_]\w*)\s*\(([^()]*)\)"
+# order they come in: the word, then anything that is no `;`, brace or parenthesis (at most 300
+# characters of it, so that a text of nothing but `__device__` words is read in linear time; a
+# longer head is left alone, and its `__restrict__` is refused), then the name and its
+# parameters, which hold no parenthesis. The text stage only finds where a parameter list is;
+# what a parameter is, is clang's to say (`_Reader.function`).
+_HEAD = r"{}(?:[^;{{}}()]|__launch_bounds__\s*\([^()]*\)){{0,300}}?\b(?!__launch_bounds__\b)([A-Za-z_]\w*)\s*\(([^()]*)\)"
 _KERNEL_HEAD = re.compile(_HEAD.format("__global__"))
 _DEVICE_HEAD = re.compile(_HEAD.format("__device__"))
 # One parameter written `T * __restrict__ name`: a single `*` right before the word (`const` may

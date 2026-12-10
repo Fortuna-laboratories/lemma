@@ -395,6 +395,20 @@ def test_the_word_anywhere_but_the_pointer_of_a_parameter_is_left_for_the_screen
     assert "__restrict__" in clang.without_compiler_hints(src)
 
 
+def test_a_text_of_nothing_but_device_words_is_read_in_linear_time():
+    import time
+    start = time.time()
+    assert clang.device_restricts("__device__ " * 20000 + "x") == {}
+    assert time.time() - start < 10
+
+
+def test_a_head_that_is_too_long_for_the_text_stage_keeps_its_word_and_is_refused():
+    src = "__device__ void " + " " * 400 + "f(float* __restrict__ a) {\n}\n"
+    assert clang.device_restricts(src) == {}
+    with pytest.raises(clang.Reject, match="'__restrict__' is reserved"):
+        clang.parse(src + "__global__ void k(float* o) {\n}\n")
+
+
 def test_a_restrict_parameter_of_a_name_that_is_no_such_function_as_written_is_refused():
     with pytest.raises(clang.Reject, match="not the name of a `__device__` function as written"):
         clang.parse("#define f g\n__device__ void f(float* __restrict__ a) {\n}\n"
