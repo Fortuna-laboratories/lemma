@@ -281,3 +281,30 @@ Semantics the reader / prover would need:
   load_and_accumulate 65-139 (checked `{%- macro ... %}` / `{%- endmacro %}` lines at the
   pinned commit), matching the provenance table.
 - Missed blockers 18-22 added; all checked against the kernel text.
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`cannot open source file "cstdint"`); it is now accepted (c++14,
+sm_90). No statement of the kernel, `WeightRowAccessor`, `Vec4T` or `FixedDivisor` was edited.
+
+- Host includes removed: `typedef`s for `int8_t`, `int32_t`, `int64_t`, `uint8_t`, `uint32_t`, `uint64_t`;
+  `UINT32_C` / `UINT64_C` (stdint.h macros used in `CalcSignedMagic`) defined as `c##U` / `c##ULL`;
+  `<type_traits>` and `<cstdlib>` replaced by `<cuda/std/type_traits>`, `<cuda/std/cstdlib>` and
+  `namespace std { using namespace ::cuda::std; }` (`std::abs` in `CalcSignedMagic`).
+- Change 13's bodiless "minimal declarations" of the ATen accessors (they fail in ptxas) are replaced by the real
+  classes from PyTorch @ 7c9dacc9: `torch/headeronly/core/TensorAccessor.h` (`DefaultPtrTraits`,
+  `RestrictPtrTraits`, `detail::TensorAccessorBase`, `detail::TensorAccessor` with the N == 1 specialization,
+  `detail::GenericPackedTensorAccessorBase`, `detail::GenericPackedTensorAccessor` with the N == 1
+  specialization) and the `at::` aliases of `ATen/core/TensorAccessor.h` (`TensorAccessor`,
+  `GenericPackedTensorAccessor`, `PackedTensorAccessor32` / `64`). The kernel reads them only through
+  `size()` and `operator[]`, so the members that exist for the host are left out, since NVRTC rejects any
+  function marked `__host__` ("A function explicitly marked as a __host__ function is not allowed in JIT mode"):
+  `TensorAccessorBase::sizes()` / `strides()` (return `c10::IntArrayRef`, forward-declared here only to name the
+  template argument), the `C10_HOST` constructors, `bounds_check_` and `transpose` of the packed accessors.
+  `at::detail::IndexBoundsCheck` is declared, not defined (only `bounds_check_` uses it). `HIDDEN_NAMESPACE_BEGIN`
+  is written as plain nested namespaces, `C10_HOST_DEVICE` / `C10_DEVICE` as `__host__ __device__` / `__device__`,
+  `C10_LIFETIMEBOUND` as nothing. The accessors are passed to the kernel by value, as before.
+- `FixedDivisor`'s constructor and `CalcSignedMagic()` are unannotated host functions in upstream fixed_divisor.cuh
+  (only `Div` / `Mod` / `DivMod` / `D` run in the kernel); NVRTC rejects those. They are now
+  `__host__ __device__`, bodies unchanged. Flag for review: an execution-space annotation on two host-only
+  members, not a statement change.
