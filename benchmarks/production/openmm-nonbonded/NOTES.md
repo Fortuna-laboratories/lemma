@@ -291,3 +291,15 @@ the benchmark:
   (blocker 16).
 - Re-run after the fix: **refused** in 0.2 s at stage **front-end**, `candidate rejected by the front-end: no string
   literals` (unchanged).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/openmm-nonbonded/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(36): error: class "float2" has already been defined`. Scaffolding change, nothing else: the port's
+"Minimal declarations (NOT upstream code)" block deleted. It redefined `struct float2`, `struct float3`, `struct int2`
+(NVRTC's vector types; OpenMM gets them from `cuda_runtime.h`) and declared `make_float2`, `make_float3`,
+`make_float4`, `rsqrtf`, `floor`, `__shfl_sync(unsigned int, float, int)` and `atomicAdd(unsigned long long*,
+unsigned long long)`, all of which NVRTC provides. No statement of the kernel or of the vectorOps.cu helpers was
+touched: the helpers' `make_float2(float a)`, `make_float3(float a)` and `operator*=(float3&, float)` overload NVRTC's
+own two- and three-argument `make_float*`.
