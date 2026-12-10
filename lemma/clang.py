@@ -26,8 +26,11 @@ Every value carries its C type: "int", "uint", "long", "bool", "float", "float*"
 peer pointers, on several GPUs). "float" is every floating type
 (float, double, __half, __nv_bfloat16): each holds a real. What a pointer parameter's
 elements are stored as is kept apart, on the parameter (`element`). "long" is `long` and
-`long long`: a signed integer at least as wide as int. The lifter keeps every integer
-inside 0 .. INT_MAX, where all three widths agree.
+`long long`, read as one signed integer of 64 bits. `long long` is that everywhere. `long` is
+that with NVRTC on Linux and 32 bits on Windows, where `long < unsigned` is compared as
+unsigned; so a text that has a value of type `long` is launched only where NVRTC confirms
+`sizeof(long) == 8` (`Unit.plain_long`, `kernels.Plan.assumes`). The lifter keeps every
+integer at or below INT_MAX in size, positive or negative, where int and the wider type agree.
 
 Structs. A struct is read as its cells (`Record`): its fields in the order they are
 declared, each a float, an int, an unsigned, a struct, or an array of those, every cell
@@ -86,15 +89,18 @@ pointer at byte 0 and the ints after it, `size` bytes aligned to 8, which is che
 clang's own layout and again by NVRTC (`kernels.Plan.assumes`). The parameter is read as that
 pointer, the buffer it is bound to. The one member a kernel may use is a method whose body is
 `return data_;`, the pointer field: `p.data()` is the parameter's buffer. Any other method,
-a field, or a copy of the accessor is refused. The launcher builds the struct (the address,
-then the sizes and strides of the tensor); the kernel never reads those, so what they hold
-cannot change what it computes. `__host__` is CUDA's own word and means nothing on the device.
+a field, or a copy of the accessor is refused. The kernel never reads the sizes and strides,
+so what they hold cannot change what it computes. The launcher does not build the struct yet
+and refuses to run a launch that takes one (`gpu.py`). `__host__` is CUDA's own word and means
+nothing on the device.
 
 `__launch_bounds__(N)` on a kernel (`__global__ void __launch_bounds__(N) name(`, N an
-expression of int literals and `+ - *`, comparisons and `?:`) makes the GPU stop a launch of
-more than N threads a block. It changes what the compiler may assume and not what a launch
-that runs computes, so it is read as nothing, and a launch line with a bigger block is refused
-(`launch_bounds`).
+expression of decimal int literals and `+ - *`, comparisons and `?:`) makes the GPU stop a
+launch of more than N threads a block. It changes what the compiler may assume and not what a
+launch that runs computes, so it is read as nothing, and a launch line with a bigger block is
+refused (`launch_bounds`). The bound is read from the text as written, so `name` must be the
+kernel's own name, the one clang reads it by and no macro; and a literal with a leading zero
+is refused, since C++ reads `010` as 8.
 
 `__ldg(p)` is `*p` for the four overloads in `PRELUDE` (CUDA declares more). The lifter
 adds what the instruction asks: that no thread of the launch writes that memory.
@@ -207,8 +213,8 @@ BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf",
 VECTORS = ("float2", "int4")
 _CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinline__", "__syncthreads", "__half",
                "__nv_bfloat16", "__ldg", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
-# "long" is `long` and `long long`: a signed integer at least as wide as int. The lifter keeps
-# every integer at or below INT_MAX whatever its type, so nothing depends on how much wider.
+# "long" is `long` and `long long`, read as 64 bits wide (the module docstring says on what
+# ground for `long`). The lifter keeps every integer at or below INT_MAX in size whatever its type.
 _SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
             "long": "long", "long long": "long", **{f: "float" for f in FLOATS}}
 # What a struct is made of, by clang's spelling: cells of four bytes each.
@@ -261,6 +267,9 @@ class Unit:
     rank_params: dict = field(default_factory=dict)
     peers: dict = field(default_factory=dict)
     records: dict = field(default_factory=dict)      # struct name -> Record, CUDA's float2 and int4 among them
+    # Whether a value of the text has the C type `long` (not `long long`). It is read as 64 bits
+    # wide, which NVRTC is made to confirm (`kernels.Plan.assumes`): on Windows it is 32.
+    plain_long: bool = False
 
 
 def available() -> bool:
@@ -512,8 +521,9 @@ _BOUNDS = re.compile(r"__launch_bounds__\s*\(")
 
 def _bound_value(text: str) -> int:
     """The number a `__launch_bounds__` argument writes: int literals, + - *, comparisons
-    and `a ? b : c`, with parentheses. Anything else is refused."""
-    tokens = re.findall(r"\d+|<=|>=|<|>|==|!=|[-+*()?:]|\S", text)
+    and `a ? b : c`, with parentheses. Anything else is refused, and so is a literal with a
+    leading zero: C++ reads `010` as octal 8."""
+    tokens = re.findall(r"[0-9]+|<=|>=|<|>|==|!=|[-+*()?:]|\S", text)
     if "".join(tokens) != re.sub(r"\s+", "", text):
         raise Reject("__launch_bounds__ takes a constant of int literals")
     pos = 0
@@ -534,9 +544,9 @@ def _bound_value(text: str) -> int:
                 raise Reject("__launch_bounds__: unbalanced parenthesis")
             take()
             return v
-        if t and t.isdigit():
+        if t and re.fullmatch(r"0|[1-9][0-9]*", t):
             return int(t)
-        raise Reject("__launch_bounds__ takes a constant of int literals")
+        raise Reject("__launch_bounds__ takes a constant of decimal int literals")
 
     def term():
         v = atom()
@@ -612,6 +622,14 @@ def parse(src: str) -> Unit:
     src, bounds = launch_bounds(src)
     screen(src)
     unit = _Reader(src).unit()
+    # The bounds were read from the text as written, before clang saw it. Each must sit on a
+    # kernel clang read under that very name: a name the preprocessor rewrites (`#define NAME k`)
+    # would leave the bound of `k` unchecked.
+    defined = macros(src)
+    for name in bounds:
+        function = unit.functions.get(name)
+        if function is None or function.value[0] != "global" or name in defined:
+            raise Reject(f"__launch_bounds__ before `{name}`, which is not the name of a `__global__` kernel as written")
     # A launch of more threads than the bound is stopped by the GPU with an error and computes
     # nothing; the reader refuses it too, so a text is proved only for launches that run.
     for kernel, _, block in unit.launches:
@@ -670,6 +688,7 @@ class _Reader:
         self.inputs: set[str] = set()        # the current kernel's `const float*` parameters, by our name
         self.records: dict[str, Record] = {} # struct name -> its cells
         self.types: dict[str, str] = {}      # a typedef or `using` name -> the type it names, as clang spells it
+        self.plain_long = False              # whether a value has the C type `long` (`Unit.plain_long`)
         self.constants: dict[str, int] = {}  # declaration id of a struct's static constexpr int -> its value
         self.functions: dict[str, Node] = {} # the functions read so far
         self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
@@ -750,7 +769,7 @@ class _Reader:
                 self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line (nor, on several GPUs, "
                           "a ranks, split, rank, peer or peers line)")
         return Unit(functions, launches, shapes, sizes, updates, ranks, splits, rank_params, peers,
-                    dict(self.records))
+                    dict(self.records), self.plain_long)
 
     # -- types ---------------------------------------------------------------
 
@@ -765,6 +784,8 @@ class _Reader:
         "const struct S*"; a reference to one, on a parameter, "struct S&" or "const struct
         S&"; an array of them inside a struct "struct S[n]"."""
         q = " ".join(self.resolve(qual).split())
+        if re.search(r"\blong\b", q.replace("long long", "")):
+            self.plain_long = True      # C's `long`: 64 bits wide with NVRTC on Linux, 32 on Windows
         m = re.fullmatch(r"(const )?(\w+)( \*(?:const)?| &|\[\d+\])?", q)
         if m and m[2] in self.records:
             const, tail = m[1] or "", m[3] or ""
@@ -878,8 +899,9 @@ class _Reader:
         `size` bytes (checked against clang's own layout). The only member the kernel may use
         is a method whose body is `return <the pointer field>;`: `input.data()` is then the
         parameter's buffer. `size()`, `stride()` and the fields are not read (a kernel that
-        uses them is refused where it does). The launcher passes the struct: the buffer's
-        address, then the sizes and the strides of the tensor in elements."""
+        uses them is refused where it does). The struct to pass is the buffer's address, then
+        the sizes and the strides of the tensor in elements; the launcher does not build it
+        yet and refuses such a launch."""
         name = d.get("name", "")
         why = f"class {name}"
         if (not d.get("completeDefinition") or not name or name in self.records or name in self.types

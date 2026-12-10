@@ -229,3 +229,23 @@ probe removing the previous refusal:
     production depthwise case) cannot be specified; no unfold / conv / sliding-window sum, so the window sum is
     unrolled. Constants built with `lm.tensor` inside a compiled function become spec inputs, so 0/1 selection
     matrices cannot stand in for padding.
+
+## Review of the reader work behind this kernel
+
+The review found three false positives and one soundness risk, all fixed, each with a regression in
+`tests/test_clipped_windows.py`:
+
+- a branch run for every thread (`enumerated`) took floats for integers (`(float)(t + 1) / (float)(t + 2) > 0`);
+- `__launch_bounds__(010)` was read as 10 (it is octal 8);
+- a `__launch_bounds__` before a macro for the kernel's name was never checked against the launch;
+- `long` compared with `unsigned` is right only where `long` is 64 bits: NVRTC now confirms it by `static_assert`.
+
+Still open from that review (test gaps, no wrong reading known):
+
+- no pair of a faithful kernel and mutants for: the comma statement outside a `for` increment, initialised
+  `bool` locals, unary minus on an int, `-=` and `*=` on an int that may be negative, and a negative int passed
+  to or returned from a `__device__` function;
+- no test of `gpu.py` refusing to launch a kernel that takes a tensor accessor;
+- reading a short loop iteration by iteration (`lift(unroll=True)`) is a second trusted reading. PLAN.md
+  item P1 wanted that in the prover, where Bend would check it. It is recorded in
+  `docs/verification-boundaries.md`.

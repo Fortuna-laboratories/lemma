@@ -62,7 +62,7 @@ The language:
   only its block's. `p + offset` is a pointer.
 * Values. `int`, `unsigned` and `float` locals; float literals with an `f`
   suffix; `+ - * /`, `expf logf sqrtf fabsf fmaxf fminf fmaf`; integer
-  `+ * / % << >>` and a `-` that cannot go below zero; a thread's own
+  `+ * / % << >>` and `-` (one that may go below zero is read as said below); a thread's own
   `float a[n]`, used at constant positions or at the counters of loops (below);
   `__device__` functions, which are read in place of their calls and return in
   their last statement. A function that writes a struct or an array of its
@@ -81,7 +81,9 @@ The language:
   `int` locals, under a condition on the thread (`if (h_in_max >= 0) { kHmax = k - h_in_max / d; }`),
   is run for every thread with C's own signed arithmetic (`enumerated`: at most 16384 values of
   the variables its integers depend on, every result inside int); a local it assigns holds the
-  same value in every thread afterwards, or the branch is refused. `const bool` locals are
+  same value in every thread afterwards, or the branch is refused. Every value in such a
+  branch is an int, a long, an unsigned int or a bool, in the condition and in the arms: one
+  float anywhere (`(float) a / b > c`) and the branch is not read this way. `const bool` locals are
   constants. The grid-stride loop of CUDA's macro, `for (int i = t; t < n; t += s, i = t)`,
   where the counter `t` is another local than the variable the body sees, is read as
   `if (t < n) { int i = t; body }` when n and s are constants with s >= n (the second value of
@@ -97,7 +99,8 @@ The language:
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
   `long` and `long long` integers are read as int: every integer stays inside
-  0 .. INT_MAX. `typedef` and `using` name a scalar type or a struct.
+  -INT_MAX - 1 .. INT_MAX. `long` is taken to be 64 bits wide, as `long long` is; a text
+  with a value of type `long` is launched only where NVRTC confirms it (`Plan.assumes`). `typedef` and `using` name a scalar type or a struct.
 * Structs (`clang`: fields of four bytes, no padding). A struct of the
   thread's own, `S v;` or `S v = e;`, is its cells, each holding a float or
   nothing yet. `v.f`, `p->f`, `v.a[k]`, `*p`, `&v`, `p + k` and `p[k]` name
@@ -212,8 +215,8 @@ What makes the reading sound:
   read in the same phase, as everywhere.
 * Every load is shown in bounds by interval arithmetic, for every thread,
   whether or not its value is used, and no index arithmetic overflows.
-* Integers are natural numbers throughout, which is also why unsigned
-  wrap-around cannot occur.
+* Integers are natural numbers, but for the ints that may be negative (above),
+  which are never made unsigned: that is why unsigned wrap-around cannot occur.
 * Every cell of the memory a struct is read from or written to holds a float:
   an element of a float32 buffer, or a cell of a struct or float array of the
   thread's own. A struct's value is therefore the floats in its cells in
@@ -479,6 +482,10 @@ def _sub(p: dict, q: dict, who: str) -> dict:
     return out
 
 
+# The types of the values `_Kernel.enumerated` runs with integer arithmetic.
+_ENUMERABLE = ("int", "long", "uint", "bool")
+
+
 class _Signed:
     """An integer that may be negative: `pos - neg`, each a polynomial of natural numbers, with no
     monomial in both. It is the value of a subtraction that may go below zero (`h + 1 - 3`),
@@ -742,7 +749,8 @@ class _Lift:
 
     def assumptions(self) -> tuple:
         """`Plan.assumes`: every struct a launch used, and the structs inside them, has the
-        size its cells add up to and the alignment the reader took."""
+        size its cells add up to and the alignment the reader took; and `long` is 64 bits
+        wide, if the text has a value of that type (`clang.Unit.plain_long`)."""
         records, names, todo = self.unit.records, [], sorted(self.layouts)
         while todo:
             name = todo.pop()
@@ -751,6 +759,10 @@ class _Lift:
                 todo += [m[1] for m in (re.match(r"struct (\w+)", t) for _, t, _ in records[name].fields) if m]
         extra = [f'static_assert(sizeof({c}) == {(8 + 4 * n + 7) // 8 * 8} && alignof({c}) == 8, '
                  f'"lemma: the layout of {c}");' for c, n in sorted(self.accessors.items())]
+        if self.unit.plain_long:
+            # `long` was read as `long long`. Where it is 32 bits, a negative one compared with an
+            # unsigned int wraps around, and one that holds more than an int does not exist.
+            extra.append('static_assert(sizeof(long) == 8, "lemma: long is 64 bits");')
         if not names:
             return tuple(extra)
         lines = ['static_assert(sizeof(float) == 4 && sizeof(int) == 4 && sizeof(unsigned int) == 4, '
@@ -967,7 +979,7 @@ class _Kernel:
             if len(prm.kids) > 1 and prm.kids[1] == "accessor":
                 # A tensor accessor, passed by value: a struct of the buffer's address and the
                 # sizes and strides of its tensor, which the kernel reads only the address of
-                # (`clang._Reader.accessor`). The launcher builds it.
+                # (`clang._Reader.accessor`). The launcher does not build it yet: it refuses the launch.
                 self.L.accessors[prm.kids[2]] = prm.kids[3]
                 args.append(("accessor", target, prm.kids[2], prm.kids[3]))
             else:
@@ -2589,12 +2601,15 @@ class _Kernel:
 
     @staticmethod
     def _pure(e: Node) -> bool:
-        """An integer expression of constants, variables and operators."""
+        """An integer expression of constants, variables and operators: every value in it, at
+        every depth, is an int, a long, an unsigned int or a bool. A float anywhere (the
+        result of `(float)a / b`, an operand of a comparison) makes it another kind of
+        expression, which `enumerated` does not read."""
+        if e.type not in _ENUMERABLE:
+            return False
         if e.op in ("int", "var"):
             return True
-        if e.op == "convert" or e.op == "unary":
-            return all(_Kernel._pure(k) for k in e.kids)
-        if e.op in ("binary", "select"):
+        if e.op in ("convert", "unary", "binary", "select"):
             return all(_Kernel._pure(k) for k in e.kids)
         return False
 
@@ -2675,17 +2690,21 @@ class _Kernel:
             return v
 
         def evaluate_node(e, c):
+            if e.type not in _ENUMERABLE:
+                raise why               # a float, or a type the reader gave no meaning here
             if e.op == "int":
                 return e.value
             if e.op == "var":
                 return c[e.value]
             if e.op == "convert":
                 x = evaluate_node(e.kids[0], c)
+                if e.type == "bool":
+                    return int(x != 0)  # every number but zero is true
                 if e.type == "uint" and x < 0:
                     raise why           # wraps around: not read
                 return inside(x)
             if e.op == "unary":
-                if e.type == "uint":
+                if e.type == "uint" or e.value not in ("-", "!"):
                     raise why
                 x = evaluate_node(e.kids[0], c)
                 return inside(-x) if e.value == "-" else int(not x)

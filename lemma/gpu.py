@@ -31,7 +31,8 @@ def _alone(updated, spans: dict) -> set:
 def agreed(src: str, plan) -> str:
     """The text NVRTC is given for a candidate that states its launches: the candidate's own,
     as it stands, and after its last character what its reading took the compiler's types
-    to be (`kernels.Plan.assumes`: the size and alignment of the structs it used), as
+    to be (`kernels.Plan.assumes`: the size and alignment of the structs it used, the width of
+    `long`), as
     `static_assert` lines in a namespace that declares nothing. Nothing before them is read
     differently for it, and NVRTC does not build a kernel whose types the reader misjudged.
     The blank line keeps a `\\` that ends the text from joining them to its last line."""
