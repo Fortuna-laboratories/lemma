@@ -210,3 +210,20 @@ Not present in this instantiation (README first-pass list): random numbers (only
 integer grid (NF4 is a threshold tree), atomics (the `atomicMax` CAS helper at lines 46-57 of the range is
 not used by this kernel). `kQuantizeBlockwiseSmall` (blocksize 64/32 default path) would add
 `cub::WarpReduce<float, 32>` over logical warps instead of BlockReduce.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q03_bnb_blockwise_nf4_fp4/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(13): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` and `<float.h>` removed (host headers). Added `typedef long long int64_t;` and
+  `#define FLT_MAX 3.40282346638528859811704183484516925e+38F`, the `<float.h>` value (NVRTC defines no `FLT_MAX`;
+  `<cuda/std/cfloat>` defines nothing under NVRTC).
+- The stubs `namespace cuda { ... struct maximum ... }` and `namespace cub { BlockLoad, BlockStore, BlockReduce,
+  the algorithm enums }`, all declarations with no bodies (calls of nothing) and with invented `TempStorage`
+  layouts, deleted and replaced by the real `#include <cub/block/block_load.cuh>`, `<cub/block/block_store.cuh>`,
+  `<cub/block/block_reduce.cuh>` and `<cuda/functional>` (`cuda::maximum<>`), the headers upstream reaches through
+  `csrc/compat_device.cuh`. The kernel's `cub::BlockLoad<float, THREADS, 2, LOAD_ALGO>`, `cub::BlockStore<...>`,
+  `cub::BlockReduce<float, THREADS>` and `BlockReduce(reduce).Reduce(local_abs_max, cuda::maximum<> {}, valid_items)`
+  now resolve to the real classes.
