@@ -144,7 +144,43 @@ scratch probe (below) the lifted candidate is
 `ret[v0,v1,v2,v3] = bias[v1] + sum[v4:2](sum[v5:3](weight[v1,0,v4,v5] * input[v0,v1,v2+v4,v3+v5]))`, which is the
 definition.
 
-## Baseline verdict
+## Verdict now
+
+`python benchmarks/production/run.py torch-depthwise`: **proved**, about 2 s, `nvrtc:ok`. No statement of
+`kernel.cu`, no line of `spec.py` and no scaffolding was changed for it: the reader learned what the
+text uses (tests/test_clipped_windows.py, tests/test_production_torch_depthwise.py):
+
+- `__host__`, `__launch_bounds__(N)` (read as nothing; a launch of more than N threads is refused),
+- the three accessor classes by value (the buffer pointer is the parameter, `.data()` is that pointer;
+  `size()`, `stride()`, fields and copies are refused; NVRTC is also given a `static_assert` of each
+  class's size and alignment), `typedef long long int64_t`, `using acc_t = float`, `const bool`,
+- CUDA's grid-stride loop (`t += s, i = t`) as `if (t < n)` since `s >= n` (one iteration at most),
+- signed integers that are only added, compared and used by branches, `x - (x / w) * w` as `x % w`,
+  and the clipping branches (`if (h_in_max >= 0) { kHmax = ... }`), run for every thread with C's signed
+  arithmetic: at this launch every `kHmin`, `kHmax`, `kWmin`, `kWmax` is the same constant in all 16 threads,
+- the sum over the window is read as the six products added one after another (`lift(unroll=True)`, tried
+  by `verify.prove_text` when the prover cannot follow the nested sum): the spec is six unrolled terms.
+
+Not done: the launcher (`gpu.py`) does not pass a tensor accessor (a struct by value) yet, so on a GPU
+this kernel is proved but not run by Lemma's launcher (it reports "could not build"); the struct would be
+the buffer address, then sizes and strides as int32. Padding is 0 (spec gap above), so the window clipping
+branches are exercised only as no-ops.
+
+Mutants (`python benchmarks/production/mutate.py torch-depthwise`): 97 of 138 refused, 24 not run (same
+PTX as the kernel), 41 proved. Every one of the 41 computes the same function at this launch, so none is a
+false positive: (a) the grid is 1, so `blockIdx.x` and `blockIdx.y` are 0, `blockIdx.x / blockDim.x` and
+`blockIdx.x * gridDim.x` are 0 (lines 133); (b) the stride `blockDim.x * gridDim.x` of the grid-stride
+loop is 1024, and `blockDim.x / gridDim.x`, `blockDim.x * blockDim.x` and `blockDim.x * gridDim.y` are
+1024 or more, all at least the 16 elements (line 134); (c) padding 0 and dilation 1 make `h_in_min` and
+`w_in_min` the output row and column, never negative, so the "Top" and "Left" blocks (lines 170-172,
+188-190) never run, and `<= 0` or `< 1` only adds the case 0, where `-0 / 1` and `-0 % 1` are 0 and
+`kHmin` stays 0; (d) `h_in_max` is `h - 1` and `w_in_max` is `w - 1`, so the "Bottom" and "Right" blocks run
+only at 0, where `0 / 1` and `0 % 1` are 0 and `kHmax = 2 - 0`, `2 + 0`, `2 - 0 % 1` or no assignment at
+all are all 2 (kWmax likewise 3); a changed offset in `h_in_max` or `w_in_max` (`- 1`, `- 2` for `- 1`,
+`+ 0`, `-` for `+`) makes it negative for every thread, so the block never runs and the bounds stay 2
+and 3, again the same.
+
+## Baseline verdict (before this work)
 
 `python benchmarks/production/run.py torch-depthwise -v --timeout 300`: **refused, 0.2 s, stage front-end**:
 `candidate rejected by the front-end: the only preprocessor directive is an object-like #define NAME value`

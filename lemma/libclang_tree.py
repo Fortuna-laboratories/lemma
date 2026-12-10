@@ -110,6 +110,8 @@ _KINDS = {
     "CONTINUE_STMT": "ContinueStmt", "GOTO_STMT": "GotoStmt", "CXX_METHOD": "CXXMethodDecl",
     "CONSTRUCTOR": "CXXConstructorDecl", "DESTRUCTOR": "CXXDestructorDecl",
     "INIT_LIST_EXPR": "InitListExpr", "CXX_UNARY_EXPR": "UnaryExprOrTypeTraitExpr",
+    "CLASS_DECL": "CXXRecordDecl", "CUDAHOST_ATTR": "CUDAHostAttr", "CXX_BASE_SPECIFIER": "CXXBaseSpecifier",
+    "CXX_ACCESS_SPEC_DECL": "AccessSpecDecl",
 }
 _CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR",
           "CXX_REINTERPRET_CAST_EXPR"}
@@ -232,8 +234,12 @@ class _Walk:
             storage = cur.storage_class.name if cur.storage_class else "NONE"
             if storage not in ("NONE", "INVALID"):
                 out["storageClass"] = storage.lower()
-        if name == "STRUCT_DECL":
-            out["tagUsed"] = "struct"
+        if name in ("STRUCT_DECL", "CLASS_DECL"):
+            out["tagUsed"] = "struct" if name == "STRUCT_DECL" else "class"
+            bases = [k for k in kids if k.kind.name == "CXX_BASE_SPECIFIER"]
+            if bases:
+                out["bases"] = [{"type": {"qualType": b.type.spelling}, "access": b.access_specifier.name.lower(),
+                                 "id": self._id(b.type.get_declaration())} for b in bases]
             if cur.is_definition():
                 out["completeDefinition"] = True
                 out["size"], out["align"] = cur.type.get_size(), cur.type.get_align()
@@ -243,6 +249,20 @@ class _Walk:
                 out["definitionData"] = {"isPOD": bool(cur.type.is_pod())}
                 if any(k.kind.name == "FIELD_DECL" and k.is_mutable_field() for k in kids):
                     out["definitionData"]["hasMutableFields"] = True
+        elif name == "CXX_BASE_SPECIFIER":
+            out["access"] = cur.access_specifier.name.lower()
+            out["baseId"] = self._id(cur.type.get_declaration())
+            return out
+        elif name == "CXX_ACCESS_SPEC_DECL":
+            out["access"] = cur.access_specifier.name.lower()
+            return out
+        elif name == "CXX_METHOD":
+            # what the reader asks of a method: its access, its result type as the canonical
+            # type, and whether it is const, static or virtual
+            out["access"] = cur.access_specifier.name.lower()
+            out["result"] = cur.result_type.get_canonical().spelling
+            out["isConst"], out["isStatic"] = cur.is_const_method(), cur.is_static_method()
+            out["isVirtual"] = cur.is_virtual_method()
         elif name in ("TYPEDEF_DECL", "TYPE_ALIAS_DECL"):
             # the type it names, as the JSON gives it; the type's own nodes are not read
             out["type"] = {"qualType": cur.underlying_typedef_type.spelling}
@@ -254,6 +274,8 @@ class _Walk:
             # `#define INIT = 5.0f`): the field's children are one expression for each bound
             # of an array type, and after them its initializer if it has one. The tokens are
             # looked at as well, so that either sign is enough.
+            out["access"] = cur.access_specifier.name.lower()
+            out["canonical"] = cur.type.get_canonical().spelling
             if cur.is_bitfield():
                 out["isBitfield"] = True
             bounds, t = 0, cur.type
@@ -341,6 +363,8 @@ class _Walk:
             if callee == "CONSTRUCTOR":
                 out["kind"] = "CXXConstructExpr"            # its children are its arguments
             elif callee == "CXX_METHOD":
+                ref = cur.referenced
+                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling, "kind": "CXXMethodDecl"}
                 # `a = b`: the library lists the object, the operator, the argument; the JSON
                 # the operator first.
                 named = [k for k in kids[1:2] if self._names_assignment(k)]

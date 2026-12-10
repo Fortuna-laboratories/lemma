@@ -78,6 +78,24 @@ elsewhere, and a call where C++ may not evaluate it exactly once (an arm of `?:`
 side of `&&` or `||`, the condition or increment of a loop) writes nothing of its caller's
 and stores nothing.
 
+Tensor accessors. A kernel parameter may be a class that frameworks pass by value to name a
+buffer (PyTorch's PackedTensorAccessor32): a root class that holds a pointer to float or int
+first and then arrays of int, and public classes derived from it that add nothing but names
+for types. It is a POD (no constructor, virtual method or initializer) laid out as the
+pointer at byte 0 and the ints after it, `size` bytes aligned to 8, which is checked against
+clang's own layout and again by NVRTC (`kernels.Plan.assumes`). The parameter is read as that
+pointer, the buffer it is bound to. The one member a kernel may use is a method whose body is
+`return data_;`, the pointer field: `p.data()` is the parameter's buffer. Any other method,
+a field, or a copy of the accessor is refused. The launcher builds the struct (the address,
+then the sizes and strides of the tensor); the kernel never reads those, so what they hold
+cannot change what it computes. `__host__` is CUDA's own word and means nothing on the device.
+
+`__launch_bounds__(N)` on a kernel (`__global__ void __launch_bounds__(N) name(`, N an
+expression of int literals and `+ - *`, comparisons and `?:`) makes the GPU stop a launch of
+more than N threads a block. It changes what the compiler may assume and not what a launch
+that runs computes, so it is read as nothing, and a launch line with a bigger block is refused
+(`launch_bounds`).
+
 `__ldg(p)` is `*p` for the four overloads in `PRELUDE` (CUDA declares more). The lifter
 adds what the instruction asks: that no thread of the launch writes that memory.
 """
@@ -100,6 +118,7 @@ class Reject(Exception):
 PRELUDE = """\
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
+#define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __forceinline__ inline
 struct uint3 { unsigned int x, y, z; };
@@ -186,7 +205,7 @@ BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf",
 # float2 is two floats aligned to 8 bytes, int4 four ints aligned to 16. (float4 is read by the
 # older rule of `_Reader.vector`.)
 VECTORS = ("float2", "int4")
-_CUDA_WORDS = {"__global__", "__device__", "__shared__", "__forceinline__", "__syncthreads", "__half",
+_CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinline__", "__syncthreads", "__half",
                "__nv_bfloat16", "__ldg", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
 # "long" is `long` and `long long`: a signed integer at least as wide as int. The lifter keeps
 # every integer at or below INT_MAX whatever its type, so nothing depends on how much wider.
@@ -488,10 +507,122 @@ def without_compiler_hints(src: str) -> str:
     return "\n".join(lines)
 
 
+_BOUNDS = re.compile(r"__launch_bounds__\s*\(")
+
+
+def _bound_value(text: str) -> int:
+    """The number a `__launch_bounds__` argument writes: int literals, + - *, comparisons
+    and `a ? b : c`, with parentheses. Anything else is refused."""
+    tokens = re.findall(r"\d+|<=|>=|<|>|==|!=|[-+*()?:]|\S", text)
+    if "".join(tokens) != re.sub(r"\s+", "", text):
+        raise Reject("__launch_bounds__ takes a constant of int literals")
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom():
+        t = take() if peek() else None
+        if t == "(":
+            v = ternary()
+            if peek() != ")":
+                raise Reject("__launch_bounds__: unbalanced parenthesis")
+            take()
+            return v
+        if t and t.isdigit():
+            return int(t)
+        raise Reject("__launch_bounds__ takes a constant of int literals")
+
+    def term():
+        v = atom()
+        while peek() == "*":
+            take()
+            v *= atom()
+        return v
+
+    def total():
+        v = term()
+        while peek() in ("+", "-"):
+            v = v + term() if take() == "+" else v - term()
+        return v
+
+    def compare():
+        v = total()
+        if peek() in ("<=", ">=", "<", ">", "==", "!="):
+            op, w = take(), total()
+            v = int({"<=": v <= w, ">=": v >= w, "<": v < w, ">": v > w, "==": v == w, "!=": v != w}[op])
+        return v
+
+    def ternary():
+        c = compare()
+        if peek() != "?":
+            return c
+        take()
+        a = ternary()
+        if peek() != ":":
+            raise Reject("__launch_bounds__: a `?` without its `:`")
+        take()
+        b = ternary()
+        return a if c else b
+
+    v = ternary()
+    if pos != len(tokens):
+        raise Reject("__launch_bounds__ takes a constant of int literals")
+    return v
+
+
+def launch_bounds(src: str) -> tuple[str, dict[str, int]]:
+    """`src` with every `__launch_bounds__(N)` of a `__global__` function blanked out, and
+    the bound N each such kernel names. `__launch_bounds__(N)` promises that the kernel is
+    launched with at most N threads a block and makes the launch fail otherwise: it changes
+    what the compiler may assume, never what a launch that runs computes. The reader keeps
+    the number and refuses a launch of more threads (`parse`). Written
+    `__global__ void __launch_bounds__(N) name(` or `__global__ __launch_bounds__(N) void name(`;
+    one argument only (the second one asks for a minimum of blocks and is refused)."""
+    code = _blank_comments(src)
+    out, bounds = src, {}
+    for m in _BOUNDS.finditer(code):
+        depth, end = 1, m.end()
+        while end < len(code) and depth:
+            depth += {"(": 1, ")": -1}.get(code[end], 0)
+            end += 1
+        if depth:
+            raise Reject("__launch_bounds__: unbalanced parenthesis")
+        arg = code[m.end():end - 1]
+        before = code[:m.start()].rstrip()
+        after = re.match(r"\s*(?:void\s+)?([A-Za-z_]\w*)\s*\(", code[end:])
+        if not (before.endswith("__global__ void") or before.endswith("__global__")
+                or re.search(r"__global__\s+void$", before) or re.search(r"__global__$", before)) or not after:
+            raise Reject("__launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`")
+        value = _bound_value(arg)
+        if value < 1 or value > 1024 or after[1] in bounds:
+            raise Reject("__launch_bounds__: a bound from 1 to 1024, once for a kernel")
+        bounds[after[1]] = value
+        out = out[:m.start()] + "".join(c if c == "\n" else " " for c in out[m.start():end]) + out[end:]
+    return out, bounds
+
+
 def parse(src: str) -> Unit:
     src = without_compiler_hints(src)
+    src, bounds = launch_bounds(src)
     screen(src)
-    return _Reader(src).unit()
+    unit = _Reader(src).unit()
+    # A launch of more threads than the bound is stopped by the GPU with an error and computes
+    # nothing; the reader refuses it too, so a text is proved only for launches that run.
+    for kernel, _, block in unit.launches:
+        if kernel in bounds:
+            try:
+                width = size_value(block, {}, f"launch of {kernel}")
+            except Reject:
+                width = None
+            if width is None or width > bounds[kernel]:
+                raise Reject(f"launch of {kernel}: block {block} is more threads than its __launch_bounds__({bounds[kernel]})")
+    return unit
 
 
 def _ctype(qual: str, who: str) -> str:
@@ -545,6 +676,10 @@ class _Reader:
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
         self.reserved: set[str] = set()      # every name the prelude declares
         self.macros = macros(src)            # every name the text defines with `#define`
+        self.accessors: dict[str, tuple] = {}    # class name -> (its base's name or None, the pointer field's type, ints)
+        self.accessor_ids: dict[str, str] = {}   # clang declaration id of such a class -> its name
+        self.getters: dict[str, str] = {}        # clang declaration id of a `T* data()` method -> the pointer type it returns
+        self.holders: dict[str, str] = {}        # declaration id of a kernel parameter of such a class -> our name for it
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -578,7 +713,10 @@ class _Reader:
                 self.alias(d)
                 continue
             if d.get("kind") == "CXXRecordDecl":
-                self.record(d)
+                if d.get("tagUsed") == "class" or d.get("bases"):
+                    self.accessor(d)
+                else:
+                    self.record(d)
                 continue
             if d.get("kind") != "FunctionDecl" or not any(k.get("kind") == "CompoundStmt" for k in d.get("inner", [])):
                 self.fail("only function definitions, struct definitions and names for types may appear at the "
@@ -724,6 +862,112 @@ class _Reader:
                       f"not in {4 * len(cells)} aligned to {align}")
         self.records[name] = Record(name, tuple(fields), tuple(cells), align)
 
+    def accessor(self, d: dict):
+        """A tensor accessor, the class a framework passes a kernel by value to name a buffer:
+
+            class Base { public: using PtrType = const float*;
+                __host__ __device__ PtrType data() const { return data_; }
+                __host__ __device__ int size(int i) const { return sizes_[i]; }
+              protected: PtrType data_; int sizes_[4]; int strides_[4]; };
+            class Acc : public Base { public: using PtrType = const float*; };
+
+        It is the class of a kernel parameter, nothing else is read of it. The class holds one
+        pointer to float or int first, then arrays of int, and nothing else: the root base has
+        those fields, a derived class adds none and derives publicly, with no virtual method
+        and no constructor, so its layout is the pointer at byte 0 and the ints after it,
+        `size` bytes (checked against clang's own layout). The only member the kernel may use
+        is a method whose body is `return <the pointer field>;`: `input.data()` is then the
+        parameter's buffer. `size()`, `stride()` and the fields are not read (a kernel that
+        uses them is refused where it does). The launcher passes the struct: the buffer's
+        address, then the sizes and the strides of the tensor in elements."""
+        name = d.get("name", "")
+        why = f"class {name}"
+        if (not d.get("completeDefinition") or not name or name in self.records or name in self.types
+                or name in self.accessors or name in self.functions or name in self.macros or name in self.reserved
+                or name in _SCALARS or name in THREAD):
+            self.fail(f"{why}: a class is defined whole, with a name nothing else has")
+        data = d.get("definitionData", {})
+        if not data.get("isPOD") or data.get("hasMutableFields"):
+            self.fail(f"{why}: a tensor accessor is a plain class (no virtual method, no constructor or "
+                      "initializer of its own)")
+        bases = d.get("bases", [])
+        base = None
+        if bases:
+            if len(bases) != 1 or bases[0].get("access") != "public" or bases[0].get("id") not in self.accessor_ids:
+                self.fail(f"{why}: it derives publicly from one tensor accessor class defined before it")
+            base = self.accessor_ids[bases[0]["id"]]
+        fields, methods = [], []
+        for k in d.get("inner", []):
+            kind = k.get("kind")
+            if kind in ("AccessSpecDecl", "CXXBaseSpecifier", "TypeAliasDecl", "TypedefDecl"):
+                continue
+            if kind == "FieldDecl" and not (k.get("isBitfield") or k.get("hasInClassInitializer") or k.get("inner")
+                                            or k.get("mutable")):
+                fields.append((k.get("name"), " ".join(k.get("canonical", "").split())))
+            elif kind == "CXXMethodDecl" and not k.get("isStatic") and not k.get("isVirtual"):
+                methods.append(k)
+            else:
+                self.fail(f"{why}: only fields, methods and names for types, found {kind} {k.get('name', '')}".rstrip())
+        if base is not None:
+            if fields:
+                self.fail(f"{why}: a derived accessor class has no fields of its own")
+            ptr, ints = self.accessors[base][1], self.accessors[base][2]
+            fields = None
+        else:
+            if not fields or not re.fullmatch(r"(?:const )?(?:float|int) \*", fields[0][1]):
+                self.fail(f"{why}: its first field is a pointer to float or to int")
+            ptr, ints = fields[0][1], 0
+            for fname, ftype in fields[1:]:
+                m = re.fullmatch(r"(?:const )?int\[(\d+)\]", ftype)
+                if not m or int(m[1]) < 1:
+                    self.fail(f"{why}: after the pointer, fields are arrays of int, not {fname}: `{ftype}`")
+                ints += int(m[1])
+            if len({f for f, _ in fields}) != len(fields):
+                self.fail(f"{why}: two fields of one name")
+        size = (8 + 4 * ints + 7) // 8 * 8
+        if d.get("size") != size or d.get("align") != 8:
+            self.fail(f"{why}: clang lays it out in {d.get('size')} bytes aligned to {d.get('align')}, not {size} "
+                      "aligned to 8 (a pointer, then its ints)")
+        for m in methods:
+            # `return data_;` is a read of the pointer: the one thing a kernel may call
+            body = [c for c in m.get("inner", []) if c.get("kind") == "CompoundStmt"]
+            if body and len(body[0].get("inner", [])) == 1 and body[0]["inner"][0].get("kind") == "ReturnStmt":
+                e = body[0]["inner"][0].get("inner", [{}])[0] if body[0]["inner"][0].get("inner") else {}
+                while e.get("kind") in ("ImplicitCastExpr", "ParenExpr") and len(e.get("inner", [])) == 1:
+                    e = e["inner"][0]
+                result = re.sub(r"\s*\bconst$|\*const$", lambda x: "*" if x[0].endswith("*const") else "",
+                                " ".join(m.get("result", "").split()))
+                if (e.get("kind") == "MemberExpr" and not e.get("inner") and not e.get("isArrow")
+                        and e.get("name") == (self.fields_of(base)[0][0] if base else fields[0][0])
+                        and not any(c.get("kind") == "ParmVarDecl" for c in m["inner"])
+                        and result == ptr and m.get("access") == "public"):
+                    self.getters[m["id"]] = ptr
+        self.accessors[name] = (base, ptr, ints, fields)
+        self.accessor_ids[d["id"]] = name
+
+    def fields_of(self, cls: str):
+        """The fields of the root class of an accessor class."""
+        while self.accessors[cls][0] is not None:
+            cls = self.accessors[cls][0]
+        return self.accessors[cls][3]
+
+    def getter(self, e: dict) -> Node:
+        """`input.data()` for a kernel parameter `input` of a tensor accessor class: the
+        parameter's buffer pointer, as a pointer value."""
+        ref = e.get("referencedDecl", {})
+        kids = e.get("inner", [])
+        member = kids[0] if kids else {}
+        obj = member.get("inner", [{}])[0] if member.get("inner") else {}
+        while obj.get("kind") in ("ImplicitCastExpr", "ParenExpr") and len(obj.get("inner", [])) == 1:
+            obj = obj["inner"][0]
+        oref = obj.get("referencedDecl", {})
+        if (len(kids) != 1 or ref.get("id") not in self.getters or member.get("kind") != "MemberExpr"
+                or member.get("isArrow") or obj.get("kind") != "DeclRefExpr" or oref.get("id") not in self.holders):
+            self.fail("the only call of a method is `p.data()` for a tensor accessor p that is a parameter of the "
+                      "kernel, on a method whose body is `return data_;`")
+        ptr = self.getters[ref["id"]]
+        return Node("var", self.ctype(ptr), self.holders[oref["id"]])
+
     def constant(self, owner: str, d: dict):
         """`static constexpr int N = 2;` in a struct: a name for a number. Its initializer is
         made of int literals, constants declared before it, and + - * / %."""
@@ -819,6 +1063,18 @@ class _Reader:
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
+                held_by = " ".join(self.resolve(k["type"]["qualType"]).split()).removeprefix("const ")
+                if held_by in self.accessors:
+                    # a tensor accessor, by value: the buffer pointer it holds is the parameter
+                    if kind != "global":
+                        self.fail(f"parameter {k['name']}: a tensor accessor is a parameter of a kernel")
+                    ptr = self.accessors[held_by][1]
+                    params.append(Node("param", ptr.replace(" *", "*"), self.name(k),
+                                       (element(ptr), "accessor", held_by, self.accessors[held_by][2])))
+                    self.holders[k["id"]] = params[-1].value
+                    if params[-1].type == "const float*" and params[-1].kids[0] == "float":
+                        self.inputs.add(params[-1].value)
+                    continue
                 ctype = self.ctype(k["type"]["qualType"])
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
@@ -832,7 +1088,7 @@ class _Reader:
             elif k.get("kind") == "CompoundStmt":
                 self.signatures[d["name"]] = tuple(params)
                 body = self.stmt(k)
-            elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "AlwaysInlineAttr"):
+            elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "CUDAHostAttr", "AlwaysInlineAttr"):
                 self.fail(f"unsupported {k.get('kind')}")
         return Node("function", result, (kind, d["name"]), (*params, body))
 
@@ -869,6 +1125,9 @@ class _Reader:
             finally:
                 self.unsure -= 1
             return Node("for", kids=(first, test, advance, self.stmt(body)))
+        if kind == "BinaryOperator" and s.get("opcode") == ",":
+            # `a += 1, b = a`: the left statement, then the right, in order (C++ sequences a comma)
+            return Node("block", value="comma", kids=(self.stmt(kids[0]), self.stmt(kids[1])))
         if kind in ("BinaryOperator", "CompoundAssignOperator") and s.get("opcode", "").endswith("="):
             op = s["opcode"]
             if op in ("==", "!=", "<=", ">="):
@@ -922,7 +1181,7 @@ class _Reader:
         ctype = self.ctype(d["type"]["qualType"])
         if shared and not ctype.startswith("float["):
             self.fail("__shared__ declares a float array")
-        if ctype in ("void", "bool", "narrow") or ctype.endswith("&") or ctype.startswith("struct ") and "[" in ctype:
+        if ctype in ("void", "narrow") or (ctype == "bool" and (shared or len(inits) != 1)) or ctype.endswith("&") or ctype.startswith("struct ") and "[" in ctype:
             self.fail(f"unsupported type for {d['name']}")
         if ctype.startswith("struct ") and not ctype.endswith("*"):
             # A struct of the thread's own: `S v;` holds nothing yet, `S v = e;` is a copy of e.
@@ -1044,6 +1303,8 @@ class _Reader:
         if kind == "ImplicitCastExpr" or kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr",
                                                   "CXXReinterpretCastExpr"):
             return self.cast(e, place)
+        if kind == "CXXMemberCallExpr":
+            return self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
             if ctype not in _INTS:

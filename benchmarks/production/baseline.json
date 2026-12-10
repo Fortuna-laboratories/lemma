@@ -2,7 +2,7 @@
   {
     "kernel": "causal-conv1d-fwd",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(21): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  causal_conv1d_fwd-5709f1457384\n  spec   .lemma/causal_conv1d_fwd-5709f1457384/spec.lm  (sha256 5709f1457384, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no character literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -10,7 +10,7 @@
   {
     "kernel": "cutlass-gemm",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(30): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  gemm-4650c4d49558\n  spec   .lemma/gemm-4650c4d49558/spec.lm  (sha256 4650c4d49558, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -21,12 +21,12 @@
     "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "ok",
-    "output": "REFUSED  kernel.cu  against  fused_adamw-49bc7a6db4a2\n  spec   .lemma/fused_adamw-49bc7a6db4a2/spec.lm  (sha256 49bc7a6db4a2, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  fused_adamw-49bc7a6db4a2\n  spec   .lemma/fused_adamw-49bc7a6db4a2/spec.lm  (sha256 49bc7a6db4a2, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ takes a constant of int literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "d02_flash_attn2_bwd",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.26,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(63): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  flash_attn_bwd-fb91b073d052\n  spec   .lemma/flash_attn_bwd-fb91b073d052/spec.lm  (sha256 fb91b073d052, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -34,7 +34,7 @@
   {
     "kernel": "d03_layernorm_bwd",
     "verdict": "refused",
-    "seconds": 0.14,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(41): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  layer_norm_backward-69f97ebced27\n  spec   .lemma/layer_norm_backward-69f97ebced27/spec.lm  (sha256 69f97ebced27, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -42,23 +42,23 @@
   {
     "kernel": "d04_nll_logsoftmax_bwd",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(31): catastrophic error: cannot open source file \"array\"",
-    "output": "REFUSED  kernel.cu  against  nll_loss_backward-e3a2b976a462\n  spec   .lemma/nll_loss_backward-e3a2b976a462/spec.lm  (sha256 e3a2b976a462, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  nll_loss_backward-e3a2b976a462\n  spec   .lemma/nll_loss_backward-e3a2b976a462/spec.lm  (sha256 e3a2b976a462, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ takes a constant of int literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "d05_topk_radix_select",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(26): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  topk-263ae2fe8ef6\n  spec   .lemma/topk-263ae2fe8ef6/spec.lm  (sha256 263ae2fe8ef6, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: non-ASCII character\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  topk-263ae2fe8ef6\n  spec   .lemma/topk-263ae2fe8ef6/spec.lm  (sha256 263ae2fe8ef6, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "d06_cub_onesweep",
     "verdict": "refused",
-    "seconds": 0.43,
+    "seconds": 0.46,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(58): error: exception specification is incompatible with that of previous function \"operator new(size_t, void *)\" (declared at line 5296 of __nv_nvrtc_builtin_header.h)",
     "output": "REFUSED  kernel.cu  against  sort_keys-f297ba2bc724\n  spec   .lemma/sort_keys-f297ba2bc724/spec.lm  (sha256 f297ba2bc724, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -66,15 +66,15 @@
   {
     "kernel": "d07_torchvision_nms",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.18,
     "stage": "front-end",
     "nvrtc": "ok",
-    "output": "REFUSED  kernel.cu  against  nms-37ee5c403d91\n  spec   .lemma/nms-37ee5c403d91/spec.lm  (sha256 37ee5c403d91, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__host__' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  nms-37ee5c403d91\n  spec   .lemma/nms-37ee5c403d91/spec.lm  (sha256 37ee5c403d91, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: clang: 35:16: error: use of undeclared identifier 'max'\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "d08_torchvision_roi_align_fwd",
     "verdict": "refused",
-    "seconds": 0.14,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  roi_align-9f202312d8a5\n  spec   .lemma/roi_align-9f202312d8a5/spec.lm  (sha256 9f202312d8a5, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -82,7 +82,7 @@
   {
     "kernel": "d09_torchvision_deform_conv2d",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  deform_conv2d_columns-1d0519af4a25\n  spec   .lemma/deform_conv2d_columns-1d0519af4a25/spec.lm  (sha256 1d0519af4a25, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -90,7 +90,7 @@
   {
     "kernel": "d10_vllm_moe_align_block_size",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.2,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(31): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  moe_align_block_size-13939f81e666\n  spec   .lemma/moe_align_block_size-13939f81e666/spec.lm  (sha256 13939f81e666, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -98,7 +98,7 @@
   {
     "kernel": "d11_vllm_paged_attention_v1_v2",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(129): error: more than one instance of overloaded function \"__shfl_xor_sync\" matches the argument list:",
     "output": "REFUSED  kernel.cu  against  paged_attention_v1-8bbc737d217d\n  spec   .lemma/paged_attention_v1-8bbc737d217d/spec.lm  (sha256 8bbc737d217d, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -106,7 +106,7 @@
   {
     "kernel": "d12_flashinfer_chain_speculative_sampling",
     "verdict": "refused",
-    "seconds": 0.17,
+    "seconds": 0.25,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(44): error: redefinition of default argument",
     "output": "REFUSED  kernel.cu  against  chain_speculative_sampling-ee44365ac5fc\n  spec   .lemma/chain_speculative_sampling-ee44365ac5fc/spec.lm  (sha256 ee44365ac5fc, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: `#define __host__` redefines a reserved name\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -114,26 +114,26 @@
   {
     "kernel": "d13_sppark_ntt",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.18,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(42): catastrophic error: cannot open source file \"cstddef\"",
-    "output": "REFUSED  kernel.cu  against  ntt-4c412d36ca8e\n  spec   .lemma/ntt-4c412d36ca8e/spec.lm  (sha256 4c412d36ca8e, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  ntt-4c412d36ca8e\n  spec   .lemma/ntt-4c412d36ca8e/spec.lm  (sha256 4c412d36ca8e, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "d14_sppark_msm",
     "verdict": "refused",
-    "seconds": 1.76,
+    "seconds": 1.89,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(48): catastrophic error: cannot open source file \"cstddef\"",
-    "output": "REFUSED  kernel.cu  against  accumulate-2e929c0e3871\n  spec   .lemma/accumulate-2e929c0e3871/spec.lm  (sha256 2e929c0e3871, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: overflow encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n/home/user/lemma/lemma/core.py:675: RuntimeWarning: invalid value encountered in add\n  return g(x.a, depth) + g(x.b, depth)\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: invalid value encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n"
+    "output": "REFUSED  kernel.cu  against  accumulate-2e929c0e3871\n  spec   .lemma/accumulate-2e929c0e3871/spec.lm  (sha256 2e929c0e3871, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: overflow encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n/home/user/lemma/lemma/core.py:675: RuntimeWarning: invalid value encountered in add\n  return g(x.a, depth) + g(x.b, depth)\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: invalid value encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n"
   },
   {
     "kernel": "deepgemm-fp8",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(38): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  fp8_gemm_nt-bd64928047b4\n  spec   .lemma/fp8_gemm_nt-bd64928047b4/spec.lm  (sha256 bd64928047b4, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  fp8_gemm_nt-bd64928047b4\n  spec   .lemma/fp8_gemm_nt-bd64928047b4/spec.lm  (sha256 bd64928047b4, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "fa2-fwd",
@@ -146,15 +146,15 @@
   {
     "kernel": "fbgemm-tbe-fwd",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(46): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  tbe_forward-76e8a698f016\n  spec   .lemma/tbe_forward-76e8a698f016/spec.lm  (sha256 76e8a698f016, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  tbe_forward-76e8a698f016\n  spec   .lemma/tbe_forward-76e8a698f016/spec.lm  (sha256 76e8a698f016, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "flashinfer-decode",
     "verdict": "refused",
-    "seconds": 0.2,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(43): error: identifier \"__SIZE_TYPE__\" is undefined",
     "output": "REFUSED  kernel.cu  against  single_decode-afbdcd182824\n  spec   .lemma/single_decode-afbdcd182824/spec.lm  (sha256 afbdcd182824, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no preprocessor (but for #include <cuda_fp16.h> or <cuda_bf16.h>)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -162,7 +162,7 @@
   {
     "kernel": "flashinfer-sampling",
     "verdict": "refused",
-    "seconds": 0.45,
+    "seconds": 0.5,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(28): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  top_p_sampling-801c4a65e6a2\n  spec   .lemma/top_p_sampling-801c4a65e6a2/spec.lm  (sha256 801c4a65e6a2, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -170,7 +170,7 @@
   {
     "kernel": "gsplat-raster-bwd",
     "verdict": "refused",
-    "seconds": 0.22,
+    "seconds": 0.21,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(45): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  rasterize_to_pixels_bwd-83239491c616\n  spec   .lemma/rasterize_to_pixels_bwd-83239491c616/spec.lm  (sha256 83239491c616, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no character literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -178,23 +178,23 @@
   {
     "kernel": "gsplat-raster-fwd",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(34): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  rasterize_to_pixels-26911d30acec\n  spec   .lemma/rasterize_to_pixels-26911d30acec/spec.lm  (sha256 26911d30acec, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: non-ASCII character\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  rasterize_to_pixels-26911d30acec\n  spec   .lemma/rasterize_to_pixels-26911d30acec/spec.lm  (sha256 26911d30acec, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "mamba-selective-scan-fwd",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(38): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  selective_scan_fwd-dfcf58752440\n  spec   .lemma/selective_scan_fwd-dfcf58752440/spec.lm  (sha256 dfcf58752440, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no character literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: overflow encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n"
+    "output": "REFUSED  kernel.cu  against  selective_scan_fwd-dfcf58752440\n  spec   .lemma/selective_scan_fwd-dfcf58752440/spec.lm  (sha256 dfcf58752440, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ takes a constant of int literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n/home/user/lemma/lemma/core.py:677: RuntimeWarning: overflow encountered in multiply\n  return g(x.a, depth) * g(x.b, depth)\n"
   },
   {
     "kernel": "openfold-softmax",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.13,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  attn_softmax_inplace-48c63f62807d\n  spec   .lemma/attn_softmax_inplace-48c63f62807d/spec.lm  (sha256 48c63f62807d, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__int_as_float' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -202,7 +202,7 @@
   {
     "kernel": "openmm-nonbonded",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(36): error: class \"float2\" has already been defined",
     "output": "REFUSED  kernel.cu  against  nonbonded-aa60720c4142\n  spec   .lemma/nonbonded-aa60720c4142/spec.lm  (sha256 aa60720c4142, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n/home/user/lemma/lemma/core.py:675: RuntimeWarning: invalid value encountered in add\n  return g(x.a, depth) + g(x.b, depth)\n"
@@ -218,7 +218,7 @@
   {
     "kernel": "pyg-spmm",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(91): error: more than one instance of overloaded function \"__shfl_sync\" matches the argument list:",
     "output": "REFUSED  kernel.cu  against  spmm_sum-06228e80cf13\n  spec   .lemma/spmm_sum-06228e80cf13/spec.lm  (sha256 06228e80cf13, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__shfl_sync' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -226,7 +226,7 @@
   {
     "kernel": "q01_vllm_int8_quant",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.19,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(14): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  dynamic_scaled_int8_quant-6a4a50a376b7\n  spec   .lemma/dynamic_scaled_int8_quant-6a4a50a376b7/spec.lm  (sha256 6a4a50a376b7, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: non-ASCII character\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -234,15 +234,15 @@
   {
     "kernel": "q02_vllm_fp8_quant",
     "verdict": "refused",
-    "seconds": 0.23,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(20): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  dynamic_scaled_fp8_quant-348f12c8cfbc\n  spec   .lemma/dynamic_scaled_fp8_quant-348f12c8cfbc/spec.lm  (sha256 348f12c8cfbc, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: non-ASCII character\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  dynamic_scaled_fp8_quant-348f12c8cfbc\n  spec   .lemma/dynamic_scaled_fp8_quant-348f12c8cfbc/spec.lm  (sha256 348f12c8cfbc, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ takes a constant of int literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "q03_bnb_blockwise_nf4_fp4",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(13): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  quantize_4bit_nf4-87363cf25ad7\n  spec   .lemma/quantize_4bit_nf4-87363cf25ad7/spec.lm  (sha256 87363cf25ad7, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -250,7 +250,7 @@
   {
     "kernel": "q04_bnb_gemv_4bit",
     "verdict": "refused",
-    "seconds": 0.22,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(20): error: class \"int4\" has already been defined",
     "output": "REFUSED  kernel.cu  against  gemv_4bit_fp32-94c58794adf6\n  spec   .lemma/gemv_4bit_fp32-94c58794adf6/spec.lm  (sha256 94c58794adf6, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__clz' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -258,7 +258,7 @@
   {
     "kernel": "q05_vllm_gptq_gemm",
     "verdict": "refused",
-    "seconds": 0.64,
+    "seconds": 0.54,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(27): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  gptq_gemm-9a8400b6f392\n  spec   .lemma/gptq_gemm-9a8400b6f392/spec.lm  (sha256 9a8400b6f392, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -266,7 +266,7 @@
   {
     "kernel": "q06_vllm_awq_gemm",
     "verdict": "refused",
-    "seconds": 0.39,
+    "seconds": 0.36,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(29): error: identifier \"uint32_t\" is undefined",
     "output": "REFUSED  kernel.cu  against  awq_gemm-87b324bb9888\n  spec   .lemma/awq_gemm-87b324bb9888/spec.lm  (sha256 87b324bb9888, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -274,7 +274,7 @@
   {
     "kernel": "q07_marlin_int4_gemm",
     "verdict": "refused",
-    "seconds": 0.33,
+    "seconds": 0.34,
     "stage": "front-end",
     "nvrtc": "rejected: /usr/local/lib/python3.13/site-packages/nvidia/cuda_runtime/include/cuda.h(56): catastrophic error: cannot open source file \"stdlib.h\"",
     "output": "REFUSED  kernel.cu  against  marlin_gemm-55bbc8b113ea\n  spec   .lemma/marlin_gemm-55bbc8b113ea/spec.lm  (sha256 55bbc8b113ea, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -282,7 +282,7 @@
   {
     "kernel": "q08_vllm_w8a8_scaled_mm",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.18,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(43): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  scaled_mm-ebe8b9751d0b\n  spec   .lemma/scaled_mm-ebe8b9751d0b/spec.lm  (sha256 ebe8b9751d0b, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -290,23 +290,23 @@
   {
     "kernel": "q09_llamacpp_mmvq",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.19,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(32): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  mmvq_q4_K-3fb17ff930a2\n  spec   .lemma/mmvq_q4_K-3fb17ff930a2/spec.lm  (sha256 3fb17ff930a2, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  mmvq_q4_K-3fb17ff930a2\n  spec   .lemma/mmvq_q4_K-3fb17ff930a2/spec.lm  (sha256 3fb17ff930a2, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "q10_llamacpp_dequant_quantize_q8_1",
     "verdict": "refused",
-    "seconds": 0.19,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(23): catastrophic error: cannot open source file \"cstdint\"",
-    "output": "REFUSED  kernel.cu  against  quantize_q8_1-273aeecd70d6\n  spec   .lemma/quantize_q8_1-273aeecd70d6/spec.lm  (sha256 273aeecd70d6, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  quantize_q8_1-273aeecd70d6\n  spec   .lemma/quantize_q8_1-273aeecd70d6/spec.lm  (sha256 273aeecd70d6, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "q11_sageattention_qk_int8_sv_fp8",
     "verdict": "refused",
-    "seconds": 0.2,
+    "seconds": 0.19,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(36): error: identifier \"__SIZE_TYPE__\" is undefined",
     "output": "REFUSED  kernel.cu  against  sageattn_qk_int8_pv_fp8-ac62ad44f2ac\n  spec   .lemma/sageattn_qk_int8_pv_fp8-ac62ad44f2ac/spec.lm  (sha256 ac62ad44f2ac, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no backslashes (line continuations)\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -314,7 +314,7 @@
   {
     "kernel": "q12_trtllm_weight_only_gemv",
     "verdict": "refused",
-    "seconds": 0.19,
+    "seconds": 0.2,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(36): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  weight_only_gemv-f44f239d8322\n  spec   .lemma/weight_only_gemv-f44f239d8322/spec.lm  (sha256 f44f239d8322, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -322,7 +322,7 @@
   {
     "kernel": "tcnn-fused-mlp",
     "verdict": "refused",
-    "seconds": 0.14,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(32): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  fully_fused_mlp-10da078ecefd\n  spec   .lemma/fully_fused_mlp-10da078ecefd/spec.lm  (sha256 10da078ecefd, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -330,7 +330,7 @@
   {
     "kernel": "tcnn-hashgrid-fwd",
     "verdict": "refused",
-    "seconds": 0.56,
+    "seconds": 0.48,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(32): catastrophic error: cannot open source file \"cstddef\"",
     "output": "REFUSED  kernel.cu  against  hashgrid_encode-b37ad0f0c86c\n  spec   .lemma/hashgrid_encode-b37ad0f0c86c/spec.lm  (sha256 b37ad0f0c86c, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -338,18 +338,18 @@
   {
     "kernel": "torch-cumsum",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.13,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(19): catastrophic error: cannot open source file \"stdint.h\"",
     "output": "REFUSED  kernel.cu  against  cumsum-11a7473591c3\n  spec   .lemma/cumsum-11a7473591c3/spec.lm  (sha256 11a7473591c3, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "torch-depthwise",
-    "verdict": "refused",
-    "seconds": 0.18,
-    "stage": "front-end",
+    "verdict": "proved",
+    "seconds": 1.37,
+    "stage": null,
     "nvrtc": "ok",
-    "output": "REFUSED  kernel.cu  against  conv_depthwise2d-449e7ee6eaba\n  spec   .lemma/conv_depthwise2d-449e7ee6eaba/spec.lm  (sha256 449e7ee6eaba, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__host__' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "PROVED  kernel.cu  against  conv_depthwise2d-449e7ee6eaba\n  spec   .lemma/conv_depthwise2d-449e7ee6eaba/spec.lm  (sha256 449e7ee6eaba, traced just now)\n  prover stock Tier 1 prover\n  bend: ALL PROOFS CHECK\n  claim  .lemma/conv_depthwise2d-449e7ee6eaba/CLAIM.bend  (1 tensors in 1 launches)\n"
   },
   {
     "kernel": "torch-embeddingbag",
@@ -362,7 +362,7 @@
   {
     "kernel": "torch-groupnorm",
     "verdict": "refused",
-    "seconds": 0.22,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(27): catastrophic error: cannot open source file \"cmath\"",
     "output": "REFUSED  kernel.cu  against  group_norm_moments-31d1f781d463\n  spec   .lemma/group_norm_moments-31d1f781d463/spec.lm  (sha256 31d1f781d463, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no character literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -370,7 +370,7 @@
   {
     "kernel": "torch-index-add-scatter-add",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.14,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(21): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  index_add-f3ecba5b913f\n  spec   .lemma/index_add-f3ecba5b913f/spec.lm  (sha256 f3ecba5b913f, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -378,7 +378,7 @@
   {
     "kernel": "torch-layernorm",
     "verdict": "refused",
-    "seconds": 0.15,
+    "seconds": 0.14,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(29): catastrophic error: cannot open source file \"cstdint\"",
     "output": "REFUSED  kernel.cu  against  layer_norm-82a35b4bd2da\n  spec   .lemma/layer_norm-82a35b4bd2da/spec.lm  (sha256 82a35b4bd2da, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no character literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -386,7 +386,7 @@
   {
     "kernel": "torch-softmax",
     "verdict": "refused",
-    "seconds": 0.18,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  softmax-682913bcd687\n  spec   .lemma/softmax-682913bcd687/spec.lm  (sha256 682913bcd687, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -394,15 +394,15 @@
   {
     "kernel": "torchaudio-rnnt",
     "verdict": "refused",
-    "seconds": 0.26,
+    "seconds": 0.17,
     "stage": "front-end",
     "nvrtc": "ok",
-    "output": "REFUSED  kernel.cu  against  rnnt_alphas_betas_costs-127855c898a4\n  spec   .lemma/rnnt_alphas_betas_costs-127855c898a4/spec.lm  (sha256 127855c898a4, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__host__' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  rnnt_alphas_betas_costs-127855c898a4\n  spec   .lemma/rnnt_alphas_betas_costs-127855c898a4/spec.lm  (sha256 127855c898a4, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__shfl_up_sync' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "torchsparse-gather-scatter",
     "verdict": "refused",
-    "seconds": 0.16,
+    "seconds": 0.15,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  gather_scatter-5f567ffcc824\n  spec   .lemma/gather_scatter-5f567ffcc824/spec.lm  (sha256 5f567ffcc824, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__hadd2' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -413,7 +413,7 @@
     "seconds": 0.14,
     "stage": "front-end",
     "nvrtc": "rejected: /usr/local/lib/python3.13/site-packages/nvidia/cuda_runtime/include/cuda.h(56): catastrophic error: cannot open source file \"stdlib.h\"",
-    "output": "REFUSED  kernel.cu  against  custom_all_reduce-f71aa9dbebac\n  spec   .lemma/custom_all_reduce-f71aa9dbebac/spec.lm  (sha256 f71aa9dbebac, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  custom_all_reduce-f71aa9dbebac\n  spec   .lemma/custom_all_reduce-f71aa9dbebac/spec.lm  (sha256 f71aa9dbebac, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ takes a constant of int literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   },
   {
     "kernel": "vllm-reshape-and-cache",
@@ -426,7 +426,7 @@
   {
     "kernel": "vllm-rmsnorm",
     "verdict": "refused",
-    "seconds": 0.19,
+    "seconds": 0.14,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  rms_norm-840e2721d046\n  spec   .lemma/rms_norm-840e2721d046/spec.lm  (sha256 840e2721d046, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the only preprocessor directive is an object-like `#define NAME value`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -434,7 +434,7 @@
   {
     "kernel": "vllm-rotary",
     "verdict": "refused",
-    "seconds": 0.22,
+    "seconds": 0.2,
     "stage": "front-end",
     "nvrtc": "ok",
     "output": "REFUSED  kernel.cu  against  rotary_embedding-ad94a8769891\n  spec   .lemma/rotary_embedding-ad94a8769891/spec.lm  (sha256 ad94a8769891, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__restrict__' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
@@ -442,7 +442,7 @@
   {
     "kernel": "vllm-silu-and-mul",
     "verdict": "proved",
-    "seconds": 0.65,
+    "seconds": 0.58,
     "stage": null,
     "nvrtc": "ok",
     "output": "PROVED  kernel.cu  against  silu_and_mul-92fcea33761c\n  spec   .lemma/silu_and_mul-92fcea33761c/spec.lm  (sha256 92fcea33761c, traced just now)\n  prover stock Tier 1 prover\n  bend: ALL PROOFS CHECK\n  claim  .lemma/silu_and_mul-92fcea33761c/CLAIM.bend  (1 tensors in 1 launches)\n"
@@ -450,9 +450,9 @@
   {
     "kernel": "vllm-topk-softmax",
     "verdict": "refused",
-    "seconds": 0.2,
+    "seconds": 0.16,
     "stage": "front-end",
     "nvrtc": "rejected: kernel.cu(24): catastrophic error: cannot open source file \"cfloat\"",
-    "output": "REFUSED  kernel.cu  against  topk_softmax-2e80e1ff0a3f\n  spec   .lemma/topk_softmax-2e80e1ff0a3f/spec.lm  (sha256 2e80e1ff0a3f, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: no string literals\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "REFUSED  kernel.cu  against  topk_softmax-2e80e1ff0a3f\n  spec   .lemma/topk_softmax-2e80e1ff0a3f/spec.lm  (sha256 2e80e1ff0a3f, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: __launch_bounds__ is read only in `__global__ void __launch_bounds__(N) name(`\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
   }
 ]

@@ -395,6 +395,19 @@ def prove_text(spec, d, src, lines) -> Verdict:
         r = prove.check(spec, cand)
         if r.ok:
             _PROVED[pair] = r
+    if not r.ok and plan is not None and not plan.ranks:
+        # The prover may follow the terms of a short sum added one by one where it cannot follow
+        # the sum over a counter. The loops are then read as they run: the same CUDA, spelled out.
+        try:
+            cand2, plan2 = kernels.lift(src, spec, unroll=True)
+        except cuda.Reject:
+            cand2 = None
+        if cand2 is not None and cand2.text() != cand.text():
+            r2 = prove.check(spec, cand2)
+            if r2.ok:
+                cand, plan, r = cand2, plan2, r2
+                v.cand, v.plan, l = cand, plan, None
+                lines.append("  the prover follows the short loops read iteration by iteration")
     l = r.obligations or l
     if l is None:
         try:

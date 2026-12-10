@@ -270,6 +270,10 @@ class GpuProgram:
                 self.module = cp.RawModule(code=agreed(src, plan), options=("--std=c++14",), name_expressions=names)
             produced = dict(plan.buffers)
             for launch in plan.launches:
+                if any(isinstance(a, tuple) and a[0] == "accessor" for a in launch.args):
+                    # CuPy's launch takes buffers and numbers; a struct passed by value is not built here yet
+                    raise NotImplementedError("the launcher does not pass a tensor accessor (a struct by value) "
+                                              f"to {launch.kernel} yet")
                 self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),
                                       launch.grid, launch.block))
         else:

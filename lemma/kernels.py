@@ -72,6 +72,27 @@ The language:
   p[i + 3] as `v.x` to `v.w` (`clang._Reader.vector`); the GPU stops a launch that
   reads them from an address that is not a multiple of 16 bytes, and every buffer
   starts at one.
+  An `int` may be negative where it is used as a number and not as an index: a subtraction that
+  may go below zero (`h + 1 - 3`) is a `_Signed`, `pos - neg` of two natural polynomials. It is
+  added, subtracted and multiplied exactly, compared with another integer (`a - b < c` is
+  `a < c + b`), negated, and made the operand of a branch (below); it is never an index, a
+  bound, a divisor or the operand of `/` or `%`, it is not made unsigned, and a comparison with
+  an unsigned integer is refused. `x - (x / w) * w` is `x % w`. A branch whose arms only assign
+  `int` locals, under a condition on the thread (`if (h_in_max >= 0) { kHmax = k - h_in_max / d; }`),
+  is run for every thread with C's own signed arithmetic (`enumerated`: at most 16384 values of
+  the variables its integers depend on, every result inside int); a local it assigns holds the
+  same value in every thread afterwards, or the branch is refused. `const bool` locals are
+  constants. The grid-stride loop of CUDA's macro, `for (int i = t; t < n; t += s, i = t)`,
+  where the counter `t` is another local than the variable the body sees, is read as
+  `if (t < n) { int i = t; body }` when n and s are constants with s >= n (the second value of
+  `t` is then not below n, so the loop runs at most once), the body does not assign `t`, and `t`
+  is not read after the loop. A tensor accessor parameter (`clang.py`) is its buffer, and the
+  plan passes it as `("accessor", buffer, class, ints)`: the launcher does not build it yet and
+  refuses to run such a launch.
+  A loop of at most SHORT iterations that only accumulates is read as a sum over its counter
+  first; `lift(unroll=True)` reads it iteration by iteration instead, the same program spelled
+  as the terms added one after another, which `verify.prove_text` tries when the prover cannot
+  follow the sum.
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
@@ -255,6 +276,7 @@ from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg
 
 INT_MAX = 2 ** 31 - 1
 UNROLL = 64                 # the longest loop executed iteration by iteration
+SHORT = 16                 # the longest loop that `lift(unroll=True)` reads iteration by iteration
 STEPS = 200_000             # statements executed per launch, unrolled loops included
 
 
@@ -457,7 +479,46 @@ def _sub(p: dict, q: dict, who: str) -> dict:
     return out
 
 
+class _Signed:
+    """An integer that may be negative: `pos - neg`, each a polynomial of natural numbers, with no
+    monomial in both. It is the value of a subtraction that may go below zero (`h + 1 - 3`),
+    and it lives only in local variables, in sums, differences and products, and in comparisons
+    (`a - b < c - d` is `a + d < c + b`, which is natural on both sides) and in the branches
+    `enumerated` reads. Every other use meets a refusal: it is no dict, and any attempt to
+    take it for one raises `Reject`."""
+    __slots__ = ("pos", "neg")
+
+    def __init__(self, pos: dict, neg: dict):
+        self.pos, self.neg = pos, neg
+
+    def _no(self, *a, **k):
+        raise Reject("a subtraction may go below zero, and an integer that does is used only in sums, "
+                     "differences, products and comparisons with other integers, and in branches on it")
+
+    __iter__ = __len__ = __getitem__ = __contains__ = __bool__ = get = items = keys = values = copy = _no
+
+
+def _signed(pos: dict, neg: dict):
+    """pos - neg, as a natural polynomial if it cannot be negative, else a `_Signed` with no
+    monomial on both sides."""
+    pos, neg = dict(pos), dict(neg)
+    for m in [m for m in pos if m in neg]:
+        d = pos[m] - neg[m]
+        del pos[m], neg[m]
+        if d > 0:
+            pos[m] = d
+        elif d < 0:
+            neg[m] = -d
+    return pos if not neg else _Signed(pos, neg)
+
+
+def _parts(x) -> tuple[dict, dict]:
+    return (x.pos, x.neg) if isinstance(x, _Signed) else (x, {})
+
+
 def _constant(p: dict) -> int | None:
+    if isinstance(p, _Signed):
+        return None             # a constant that is not a natural number is no constant of any caller's
     if not p:
         return 0
     return p[()] if set(p) == {()} else None
@@ -530,8 +591,9 @@ def _digits(d: Def) -> tuple[int, ...] | None:
 
 
 class _Lift:
-    def __init__(self, unit: clang.Unit, spec: Program):
+    def __init__(self, unit: clang.Unit, spec: Program, unroll: bool = False):
         self.unit, self.spec = unit, spec
+        self.unroll = unroll        # read a short loop that only accumulates iteration by iteration (`SHORT`)
         self.buffers: dict[str, Buffer] = {}
         self.elements: dict[str, str] = {}      # buffer -> its element type, as every launch declares it
         self.bounds = {i.name: i.bound for i in spec.inputs}
@@ -540,6 +602,7 @@ class _Lift:
         self.taken = {i.name for i in spec.inputs} | set(spec.outputs) | set(cuda.RESERVED)
         self.counter = 0
         self.layouts: set[str] = set()          # the structs whose size or alignment a launch used
+        self.accessors: dict[str, int] = {}     # the tensor accessor classes a kernel takes -> the ints after their pointer
         self.unit_splits = dict(unit.splits)
         for i in spec.inputs:
             n = core._size(i.shape)
@@ -686,15 +749,17 @@ class _Lift:
             if name not in names:
                 names.append(name)
                 todo += [m[1] for m in (re.match(r"struct (\w+)", t) for _, t, _ in records[name].fields) if m]
+        extra = [f'static_assert(sizeof({c}) == {(8 + 4 * n + 7) // 8 * 8} && alignof({c}) == 8, '
+                 f'"lemma: the layout of {c}");' for c, n in sorted(self.accessors.items())]
         if not names:
-            return ()
+            return tuple(extra)
         lines = ['static_assert(sizeof(float) == 4 && sizeof(int) == 4 && sizeof(unsigned int) == 4, '
                  '"lemma: a cell is four bytes");']
         for name in sorted(names):
             r = records[name]
             lines.append(f'static_assert(sizeof({name}) == {4 * len(r.cells)} && alignof({name}) == {r.align}, '
                          f'"lemma: the layout of {name}");')
-        return tuple(lines)
+        return tuple(lines + extra)
 
     def over_ranks(self, defs: list[Def]) -> tuple[list[Def], list[str]]:
         """Every definition a launch made has the rank's coordinates as its leading axes.
@@ -789,6 +854,9 @@ class _Kernel:
         return ipoly.upper(p, self.hi)
 
     def checked(self, p: dict) -> dict:
+        if isinstance(p, _Signed):
+            self.checked(p.pos), self.checked(p.neg)
+            return p
         if self.upper(p) > INT_MAX:
             self.fail("integer arithmetic may overflow int")
         return p
@@ -888,7 +956,7 @@ class _Kernel:
             else:
                 self.fail(f"parameter {name} has type {prm.type}; parameters are float* or int* buffers, or "
                           "an int size")
-            if target in args:
+            if target in [a[1] if isinstance(a, tuple) and a[0] == "accessor" else a for a in args]:
                 self.fail(f"buffer {target} is passed twice")
             # One buffer holds one element type: a parameter of another type would read its
             # bytes as other numbers.
@@ -896,7 +964,14 @@ class _Kernel:
             if held != prm.kids[0]:
                 self.fail(f"parameter {name}: buffer {target} holds {held} elements, and this "
                           f"kernel takes it as {prm.kids[0]}")
-            args.append(target)
+            if len(prm.kids) > 1 and prm.kids[1] == "accessor":
+                # A tensor accessor, passed by value: a struct of the buffer's address and the
+                # sizes and strides of its tensor, which the kernel reads only the address of
+                # (`clang._Reader.accessor`). The launcher builds it.
+                self.L.accessors[prm.kids[2]] = prm.kids[3]
+                args.append(("accessor", target, prm.kids[2], prm.kids[3]))
+            else:
+                args.append(target)
             self.env[name] = _Pointer(target, {}, prm.type.startswith("const"))
             self.frames[0].local.add(name)
         self.args = tuple(args)
@@ -1020,12 +1095,13 @@ class _Kernel:
             old = self.read(name)
             if op == "=":
                 new = value
-            elif op == "+=":
-                new = ipoly.add(old, value)
-            elif op == "-=":
-                new = _sub(old, value, self.who)
-            elif op == "*=":
-                new = ipoly.mul(old, value)
+            elif op in ("+=", "-=", "*="):
+                if isinstance(old, _Signed) or isinstance(value, _Signed):
+                    new = self.signed(op[0], old, value)
+                elif op == "-=":
+                    new = self.difference(old, value, target.type)
+                else:
+                    new = ipoly.add(old, value) if op == "+=" else ipoly.mul(old, value)
             else:
                 self.fail(f"unsupported integer assignment {op}")
             self.env[name] = self.checked(new)
@@ -1753,6 +1829,8 @@ class _Kernel:
 
     def loop(self, st: Node, top: bool = False):
         init, cond, step, body = st.kids
+        if step.op == "block" and step.value == "comma":
+            return self.strided_once(st)
         if init.op != "decl" or init.type not in ("int", "uint", "long") or not init.kids:
             self.fail("a loop declares its counter: for (int k = start; ...")
         name = init.value[0]
@@ -1770,6 +1848,8 @@ class _Kernel:
         if stride is None or stride < 1:
             self.fail("a loop advances its counter by a positive constant")
         stop = self.value(cond.kids[1])
+        if isinstance(start, _Signed) or isinstance(stop, _Signed):
+            self.fail("a subtraction may go below zero, and a loop bound is a natural number")
         if cond.value == "<=":
             stop = ipoly.add(stop, ipoly.const(1))
         self.checked(ipoly.add(stop, ipoly.const(stride)))
@@ -1794,6 +1874,8 @@ class _Kernel:
             return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
         try:
+            if self.L.unroll and not stores and trip is not None and trip <= SHORT:
+                raise _Unroll("read iteration by iteration, as it runs")
             if stores and any(isinstance(self.env.get(t), Expr) for t in self._targets(body)):
                 self.carried_loop(name, a, stride, trip, body)      # refused until this rule: see `assign`
             elif stores:
@@ -1825,6 +1907,43 @@ class _Kernel:
                 self.nested -= 1
             self.env.pop(name, None)
             self.frames[-1].local.discard(name)
+
+    def strided_once(self, st: Node):
+        """The grid-stride loop of CUDA's own macro, `for (int i = t; t < n; t += s, i = t) body`,
+        where the counter `t` is another variable than the one the body sees, when it runs at most
+        once: s is at least n, so for a thread that starts below n (t >= 0) the next value t + s
+        is not. It is then `if (t < n) { int i = t; body }`. Read that way it needs `t` and `s`
+        to mean what they say: t is an integer local, the body does not assign t, and s and n are
+        constants. `t` has no value after the loop (it holds t + s or t, depending on the thread),
+        and reading it there is refused."""
+        init, cond, step, body = st.kids
+        why = "a loop with a comma in its increment is `for (int i = t; t < n; t += s, i = t)`, run at most once (s >= n)"
+
+        def bare(n: Node) -> Node:
+            while n.op == "convert" and n.type in ("int", "uint", "long"):
+                n = n.kids[0]
+            return n
+
+        first, second = step.kids
+        if (init.op != "decl" or init.type not in ("int", "long") or len(init.kids) != 1 or bare(init.kids[0]).op != "var"
+                or cond.op != "binary" or cond.value != "<" or bare(cond.kids[0]).op != "var"
+                or first.op != "assign" or first.value != "+=" or first.kids[0].op != "var"
+                or second.op != "assign" or second.value != "=" or second.kids[0].op != "var"
+                or bare(second.kids[1]).op != "var"):
+            self.fail(why)
+        t, i = bare(cond.kids[0]).value, init.value[0]
+        if (bare(init.kids[0]).value != t or first.kids[0].value != t or second.kids[0].value != i
+                or bare(second.kids[1]).value != t or t == i or self.env.get(t) is None
+                or not isinstance(self.env[t], dict) or t not in self.frames[-1].local
+                or self._assigns(body, t) or bare(cond.kids[0]).type not in ("int", "long")):
+            self.fail(why)
+        n, s = _constant(self.value(cond.kids[1])), _constant(self.value(first.kids[1]))
+        if n is None or s is None or s < n or n < 0:
+            self.fail(why + ": s and n are constants")
+        self.checked(ipoly.add(self.env[t], ipoly.const(s)))
+        then = Node("block", kids=(Node("decl", init.type, init.value, init.kids), body))
+        self.branch(Node("if", kids=(cond, then)), False)
+        self.env[t] = _UNSET
 
     def phased_loop(self, name, start, stride, trip, body: Node, top: bool):
         """A loop with barriers inside: `for (tile ...) { load a tile; __syncthreads();
@@ -2001,6 +2120,8 @@ class _Kernel:
         def one(v):
             if isinstance(v, dict):
                 return poly(v)
+            if isinstance(v, _Signed):
+                return _Signed(poly(v.pos), poly(v.neg))
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
             if isinstance(v, _Pointer):
@@ -2396,10 +2517,21 @@ class _Kernel:
             self.split()
             with self.full():
                 verdict = self.decide(self.condition(cond))
+        except Reject as undecided:
+            if (type(undecided) is not Reject or not self._pure(cond) or not self._plain(then)
+                    or (other is not None and not self._plain(other))):
+                raise
+            return self.enumerated(cond, then, other, undecided)
         if verdict is True:
             return self.guarded(then, top)
         if verdict is False:
             return self.guarded(other, top) if other is not None else None
+        if self._pure(cond) and self._plain(then) and (other is None or self._plain(other)) and (
+                self._targets(then) or (other is not None and self._targets(other))):
+            # Arms that only assign integer locals, under a condition that splits the threads:
+            # every thread's integers are evaluated (`enumerated`), whichever arm it takes.
+            return self.enumerated(cond, then, other, Reject(f"{self.who}: the integer is changed inside a loop "
+                                                              "around stores or under a condition on the thread"))
         kind, v, c = verdict            # the domain variable v is below c, or not
         n = self.ranges[v]
         low, high = (then, other) if kind == "below" else (other, then)
@@ -2435,6 +2567,190 @@ class _Kernel:
                 self.frames.pop()
             self.env, self.ranges, self.domain = dict(saved[0]), dict(saved[1]), list(saved[2])
             self.untouched(terms)
+
+    @staticmethod
+    def _plain(body: Node) -> bool:
+        """Whether a branch only assigns integer locals: assignments, nested branches and blocks of them."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.op == "block" and n.value in (None, "comma"):
+                stack.extend(n.kids)
+            elif n.op == "if":
+                if not _Kernel._pure(n.kids[0]):
+                    return False
+                stack.extend(k for k in n.kids[1:])
+            elif n.op == "assign" and n.kids[0].op == "var" and n.kids[0].type in ("int", "long") \
+                    and n.value in ("=", "+=", "-=", "*=") and _Kernel._pure(n.kids[1]):
+                continue
+            else:
+                return False
+        return True
+
+    @staticmethod
+    def _pure(e: Node) -> bool:
+        """An integer expression of constants, variables and operators."""
+        if e.op in ("int", "var"):
+            return True
+        if e.op == "convert" or e.op == "unary":
+            return all(_Kernel._pure(k) for k in e.kids)
+        if e.op in ("binary", "select"):
+            return all(_Kernel._pure(k) for k in e.kids)
+        return False
+
+    ENUMERATE = 1 << 14
+
+    def enumerated(self, cond: Node, then: Node, other: Node | None, why: Reject):
+        """A branch on a condition that is not a comparison of one index with a constant, whose
+        arms only assign integer locals (`if (h_in_max >= 0) { kHmax = kernelHeight - h_in_max / d; }`).
+        It is run for every thread: the condition and the arms are evaluated with C's own
+        integer arithmetic (signed, `/` and `%` truncating) at every value of the variables the
+        integers depend on, which are few (at most ENUMERATE combinations). A local that the arms
+        assign has the same value at the end for every thread, or the branch is refused; it
+        then holds that value, as if the branch had been taken or not by every thread alike.
+        A value is never read as another type: every integer here is an int, and every result
+        is checked to stay inside int."""
+        targets = sorted(self._targets(then) | (self._targets(other) if other is not None else set()))
+        names = set(targets) | self._names(cond) | self._names(then) | (self._names(other) if other is not None else set())
+        reads = {}
+        for name in names:
+            value = self.env.get(name)
+            if value is _UNSET and name in targets:
+                continue
+            if not isinstance(value, (dict, _Signed)) or (name in targets and name not in self.frames[-1].local):
+                raise why
+            reads[name] = value
+        atoms = set()
+
+        def collect(e):
+            if isinstance(e, IVar):
+                atoms.add(e.name)
+            elif isinstance(e, IBin):
+                collect(e.a), collect(e.b)
+            elif isinstance(e, IRead):
+                raise why
+        for value in reads.values():
+            for part in _parts(value):
+                for m in part:
+                    for a in m:
+                        collect(a)
+        variables = sorted(atoms)
+        sizes = []
+        for v in variables:
+            if v not in self.ranges:
+                raise why
+            sizes.append(self.ranges[v])
+        total = 1
+        for n in sizes:
+            total *= n
+        if total > self.ENUMERATE:
+            raise why
+
+        def poly_value(p, at):
+            return sum(c * _mul(m, at) for m, c in p.items())
+
+        def _mul(m, at):
+            out = 1
+            for a in m:
+                out *= atom_value(a, at)
+            return out
+
+        def atom_value(a, at):
+            if isinstance(a, IVar):
+                return at[a.name]
+            if isinstance(a, IConst):
+                return a.value
+            x, y = atom_value(a.a, at), atom_value(a.b, at)
+            if a.op == "+":
+                return x + y
+            if a.op == "*":
+                return x * y
+            if y < 1:
+                raise why
+            return x // y if a.op == "//" else x % y
+
+        def inside(v):
+            if not -INT_MAX - 1 <= v <= INT_MAX:
+                raise Reject(f"{self.who}: integer arithmetic may overflow int")
+            return v
+
+        def evaluate_node(e, c):
+            if e.op == "int":
+                return e.value
+            if e.op == "var":
+                return c[e.value]
+            if e.op == "convert":
+                x = evaluate_node(e.kids[0], c)
+                if e.type == "uint" and x < 0:
+                    raise why           # wraps around: not read
+                return inside(x)
+            if e.op == "unary":
+                if e.type == "uint":
+                    raise why
+                x = evaluate_node(e.kids[0], c)
+                return inside(-x) if e.value == "-" else int(not x)
+            if e.op == "select":
+                return evaluate_node(e.kids[1], c) if evaluate_node(e.kids[0], c) else evaluate_node(e.kids[2], c)
+            a, b = e.kids
+            if e.value == "&&":
+                return int(bool(evaluate_node(a, c)) and bool(evaluate_node(b, c)))
+            if e.value == "||":
+                return int(bool(evaluate_node(a, c)) or bool(evaluate_node(b, c)))
+            x, y = evaluate_node(a, c), evaluate_node(b, c)
+            if e.value in ("<", "<=", ">", ">=", "==", "!="):
+                return int({"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y, "==": x == y, "!=": x != y}[e.value])
+            if "uint" in (a.type, b.type, e.type):
+                raise why
+            if e.value == "+":
+                return inside(x + y)
+            if e.value == "-":
+                return inside(x - y)
+            if e.value == "*":
+                return inside(x * y)
+            if e.value in ("/", "%"):
+                if y == 0:
+                    raise Reject(f"{self.who}: a division by zero")
+                q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)       # C truncates toward zero
+                return inside(q if e.value == "/" else x - q * y)
+            raise why
+
+        def run(body, c):
+            if body.op == "block":
+                for k in body.kids:
+                    run(k, c)
+            elif body.op == "if":
+                if evaluate_node(body.kids[0], c):
+                    run(body.kids[1], c)
+                elif len(body.kids) > 2:
+                    run(body.kids[2], c)
+            else:
+                name, op, y = body.kids[0].value, body.value, evaluate_node(body.kids[1], c)
+                if op != "=" and name not in c:
+                    raise Reject(f"{self.who}: {name} is read before it has a value")
+                c[name] = inside(y if op == "=" else c[name] + y if op == "+=" else c[name] - y if op == "-=" else c[name] * y)
+
+        import itertools
+        final = {t: set() for t in targets}
+        for combo in itertools.product(*(range(n) for n in sizes)):
+            at = dict(zip(variables, combo))
+            c = {name: poly_value(_parts(v)[0], at) - poly_value(_parts(v)[1], at) for name, v in reads.items()}
+            if evaluate_node(cond, c):
+                run(then, c)
+            elif other is not None:
+                run(other, c)
+            for t in targets:
+                if t not in c:
+                    raise Reject(f"{self.who}: {t.split('#')[0]} is read before it has a value")
+                final[t].add(c[t])
+        for t in targets:
+            if len(final[t]) != 1:
+                raise Reject(f"{self.who}: the integer {t.split('#')[0]} is changed inside a loop around stores or "
+                             "under a condition on the thread: it gets different values in different threads")
+            (k,) = final[t]
+            if t not in self.frames[-1].local:
+                raise Reject(f"{self.who}: {t.split('#')[0]} is assigned in a branch, and is not declared here")
+            self.env[t] = ipoly.const(k) if k >= 0 else _Signed({}, ipoly.const(-k))
+        return
 
     def guarded(self, body: Node, top: bool):
         """A branch every thread takes."""
@@ -2473,6 +2789,11 @@ class _Kernel:
     def condition(self, e: Node):
         if e.op == "int":
             return ("const", bool(e.value))
+        if e.op == "var" and e.type == "bool":
+            k = _constant(self.read(e.value)) if isinstance(self.read(e.value), (dict, _Signed)) else None
+            if k is None:
+                self.fail("a bool is a constant")
+            return ("const", bool(k))
         if e.op == "unary" and e.value == "!":
             return ("not", self.condition(e.kids[0]))
         if e.op == "binary" and e.value in ("&&", "||"):
@@ -2482,7 +2803,14 @@ class _Kernel:
             if a.type == "float" and b.type == "float":
                 return ("float", e.value, self.value(a), self.value(b))
             if a.type in ("int", "uint", "long", "bool") and b.type in ("int", "uint", "long", "bool"):
-                return ("int", e.value, self.value(a), self.value(b))
+                p, q = self.value(a), self.value(b)
+                if isinstance(p, _Signed) or isinstance(q, _Signed):
+                    if "uint" in (a.type, b.type):
+                        self.fail("an unsigned integer is not compared with one that may be negative")
+                    # p - p' op q - q' is p + q' op q + p': natural numbers on both sides
+                    (pp, pn), (qp, qn) = _parts(p), _parts(q)
+                    p, q = ipoly.add(pp, qn), ipoly.add(qp, pn)
+                return ("int", e.value, p, q)
         self.fail("unsupported condition")
 
     def decide(self, cond):
@@ -2597,13 +2925,20 @@ class _Kernel:
                 if k is None:
                     self.fail("only a constant integer is converted to float")
                 return Const(float(k))
-            if isinstance(a, dict):
+            if isinstance(a, _Signed) and e.type != "int" and e.type != "long":
+                # a negative int made unsigned wraps around to a number of 2^32 or more
+                self.fail("a subtraction may go below zero, and an integer that does is not converted to an "
+                          f"unsigned integer or a float")
+            if isinstance(a, (dict, _Signed)):
                 self.checked(a)     # int and unsigned hold the same number only up to INT_MAX
             return a
         if op == "unary":
             a = self.value(e.kids[0])
             if e.type == "float":
                 return Const(-a.value) if isinstance(a, Const) else Neg(a)
+            if e.type in ("int", "long") and (isinstance(a, (dict, _Signed))):
+                # a signed integer: minus a natural number is no natural number unless it is zero
+                return self.checked(_signed(*reversed(_parts(a))))
             self.fail("integers are natural numbers: no unary minus")
         if op == "binary":
             return self.binary(e)
@@ -2677,12 +3012,14 @@ class _Kernel:
             pointee = e.type.removeprefix("const ")[:-1]
             scale = self.cells(pointee) if pointee.startswith("struct ") else 1
             return self.shifted(pointer, self.checked(ipoly.mul(offset, ipoly.const(scale))))
+        if isinstance(x, _Signed) or isinstance(y, _Signed):
+            return self.signed(op, x, y)
         if not isinstance(x, dict) or not isinstance(y, dict):
             self.fail(f"unsupported operands of {op}")
         if op == "+":
             return self.checked(self.rejoin(ipoly.add(x, y)))
         if op == "-":
-            return _sub(x, y, self.who)
+            return self.difference(x, y, e.type)
         if op == "*":
             return self.checked(ipoly.mul(x, y))
         k = _constant(y)
@@ -2695,6 +3032,42 @@ class _Kernel:
         if op == "%":
             return ipoly.divide(x, k, self.hi)[1]
         self.fail(f"unsupported integer operator {op}")
+
+    def remainder(self, x: dict, y: dict):
+        """`x - (x / w) * w` is `x % w`, for a constant w >= 1 and any natural x: the whole of
+        what the subtraction takes away is the quotient times w, so it cannot go below zero."""
+        for w in sorted({c for c in y.values()} | {a.b.value for m in y for a in m
+                         if isinstance(a, IBin) and a.op == "//" and isinstance(a.b, IConst)}):
+            if w >= 2:
+                quotient, rest = ipoly.divide(x, w)
+                if ipoly.mul(quotient, ipoly.const(w)) == y:
+                    return rest
+        return None
+
+    def difference(self, x: dict, y: dict, ctype: str):
+        """x - y for natural x and y: natural if it cannot be negative, `x % w` for `x - (x / w) * w`,
+        and otherwise (an int, which may be negative) a `_Signed`."""
+        try:
+            return _sub(x, y, self.who)
+        except Reject:
+            rest = self.remainder(x, y)
+            if rest is not None:
+                return rest
+            if ctype not in ("int", "long"):
+                raise
+            return self.checked(_signed(x, y))
+
+    def signed(self, op: str, x, y):
+        """+ - * on integers that may be negative (`_Signed`): pos - neg on each side."""
+        (a, b), (c, d) = _parts(x), _parts(y)
+        if op == "+":
+            return self.checked(_signed(ipoly.add(a, c), ipoly.add(b, d)))
+        if op == "-":
+            return self.checked(_signed(ipoly.add(a, d), ipoly.add(b, c)))
+        if op == "*":
+            return self.checked(_signed(ipoly.add(ipoly.mul(a, c), ipoly.mul(b, d)),
+                                        ipoly.add(ipoly.mul(a, d), ipoly.mul(b, c))))
+        self.fail(f"a subtraction may go below zero, and the integer that does is not an operand of {op}")
 
     def load(self, e: Node):
         if e.type.startswith("struct "):
@@ -2980,9 +3353,12 @@ def evaluate(e, values: dict) -> int:
     return a // b if e.op == "//" else a % b
 
 
-def lift(src: str, spec: Program) -> tuple[Program, Plan]:
-    """Lift CUDA with launch lines into a program with the spec's inputs and outputs."""
-    return _Lift(clang.parse(src), spec).run()
+def lift(src: str, spec: Program, unroll: bool = False) -> tuple[Program, Plan]:
+    """Lift CUDA with launch lines into a program with the spec's inputs and outputs. With
+    `unroll`, a loop of at most SHORT iterations that only accumulates is read one iteration
+    after another, as it runs, instead of as a sum over its counter: the same program for the
+    GPU, spelled as the terms added one by one."""
+    return _Lift(clang.parse(src), spec, unroll).run()
 
 
 def has_launches(src: str) -> bool:
