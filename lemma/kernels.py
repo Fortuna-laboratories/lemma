@@ -26,7 +26,16 @@ cannot account for.
 
 A launch is read once, for a thread that stands for all of them. Its position
 is a variable g ranging over grid * block, so `threadIdx.x` is g % block and
-`blockIdx.x` is g / block. Where a condition or the index of a store takes the
+`blockIdx.x` is g / block. (A launch line may say `grid dim3(x, y, z) block dim3(x, y, z)`
+instead of numbers: the block is then x * y * z threads, numbered as CUDA numbers them,
+x + X * (y + Y * z), so `threadIdx.y` is (g % block) / X % Y and `threadIdx.z` is
+(g % block) / (X * Y), and a block's place in its grid likewise. A kernel, or a function it
+calls, that uses an axis its launch line does not write is refused, whatever the axis is for:
+`block 128` states x only, and a kernel that reads `threadIdx.y` of it is not the program of
+an author who launched `dim3(32, 4)` and wrote `block 128` for short. The launcher launches
+with the dimensions the line wrote (`Launch.grid_dims`, `block_dims`). CUDA's limits hold:
+at most 1024 threads in a block, 1024 x 1024 x 64 in its dimensions, 65535 blocks in y and z of
+a grid. Dynamic shared memory (`smem N`) is not read: such a line is no launch line.) Where a condition or the index of a store takes the
 lane and the block apart, the position is read as those two variables
 instead; where the kernel takes one of them apart further with / and % (the
 row and the column of a lane in a tile), as those digits. Running the
@@ -335,6 +344,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import math
 import re
 
 import numpy as np
@@ -378,9 +388,14 @@ class Buffer:
 @dataclass(frozen=True)
 class Launch:
     kernel: str
-    grid: int
-    block: int
+    grid: int                      # the number of blocks, whatever its dimensions (the product of grid_dims)
+    block: int                     # the threads of a block, likewise
     args: tuple                    # for each parameter the buffer bound to it, or the number an `int` size is
+    # The dimensions the launch line wrote (`clang.launch_dims`) when it wrote `dim3(x, y[, z])`; empty
+    # for a number, a one-dimensional launch. The launcher launches with them, and the reader read a
+    # kernel that uses only the ones stated (a block of `dim3(32, 4)` is not a block of 128).
+    grid_dims: tuple = ()
+    block_dims: tuple = ()
 
 
 @dataclass
@@ -840,16 +855,22 @@ class _Lift:
             fn = self.unit.functions.get(kernel)
             if fn is None or fn.value[0] != "global":
                 raise Reject(f"launch of {kernel}: no such `__global__` function")
-            grid = clang.size_value(grid, self.sizes, f"launch of {kernel}")
-            block = clang.size_value(block, self.sizes, f"launch of {kernel}")
-            if not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX:
+            gdims = clang.launch_dims(grid, self.sizes, f"launch of {kernel}")
+            bdims = clang.launch_dims(block, self.sizes, f"launch of {kernel}")
+            grid, block = math.prod(gdims), math.prod(bdims)
+            # what CUDA launches: at most 1024 threads a block, of at most 1024 x 1024 x 64, and a grid
+            # of at most 2^31 - 1 x 65535 x 65535 blocks
+            if (not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX or any(
+                    d > m for d, m in zip(bdims, (1024, 1024, 64))) or any(
+                    d > m for d, m in zip(gdims, (INT_MAX, 65535, 65535)))):
                 raise Reject(f"launch of {kernel}: grid {grid} block {block} is not a launch geometry")
+            _states(self.unit, fn, gdims, bdims)
             if _shuffles(self.unit, fn):
-                thread = _Warps(self, fn, grid, block, k).run()
+                thread = _Warps(self, fn, grid, block, k, (gdims, bdims)).run()
             else:
-                thread = _Kernel(self, fn, grid, block, k)
+                thread = _Kernel(self, fn, grid, block, k, dims=(gdims, bdims))
                 thread.run()
-            launches.append(Launch(kernel, grid, block, thread.args))
+            launches.append(Launch(kernel, grid, block, thread.args, gdims * (len(gdims) > 1), bdims * (len(bdims) > 1)))
         updated = {out: source for source, out in self.updates.items()}
         for name in self.spec.outputs:
             buf = self.buffers.get(updated.get(name, name))
@@ -961,6 +982,35 @@ def _shuffles(unit: clang.Unit, fn: Node) -> bool:
     return False
 
 
+def _states(unit: clang.Unit, fn: Node, gdims: tuple, bdims: tuple):
+    """Refuse a kernel that names a dimension its launch line does not state. A launch of
+    `block 128` is a block of 128 threads in x: `threadIdx.y` would be 0 and `blockDim.y` 1, which
+    is not the program of an author who launched `dim3(32, 4)` and wrote `block 128` for short. The
+    kernel, and every function it calls, may use `.x`, `.y` and `.z` of `threadIdx` and `blockDim` as
+    far as the block line writes dimensions, and of `blockIdx` and `gridDim` as far as the grid
+    line does (`dim3(x, y)` states x and y, a number states x)."""
+    seen, stack, unstated = set(), [fn], set()
+    while stack:
+        n = stack.pop()
+        if not isinstance(n, Node):
+            continue
+        if n.op == "thread":
+            what, axis = n.value
+            if "xyz".index(axis) >= len((bdims if what in ("threadIdx", "blockDim") else gdims)):
+                unstated.add(n.value)
+        if n.op == "call" and n.kids and n.kids[0].op == "user" and n.value not in seen and n.value in unit.functions:
+            seen.add(n.value)
+            stack.append(unit.functions[n.value])
+        stack.extend(n.kids)
+    if unstated:
+        what, axis = min(unstated, key=lambda u: ("xyz".index(u[1]), u[0]))
+        block = what in ("threadIdx", "blockDim")
+        n = len(bdims if block else gdims)
+        raise Reject(f"{fn.value[1]}: {what}.{axis} is used, and the launch line states only the first "
+                     f"{n} dimension{'s' * (n > 1)} of its {'block' if block else 'grid'}: write "
+                     f"`{'block' if block else 'grid'} dim3(...)` with every dimension the kernel uses")
+
+
 class _Warps:
     """A launch whose kernel shuffles (`__shfl_xor_sync`), read one lane at a time.
 
@@ -971,7 +1021,7 @@ class _Warps:
     shuffle is where the lanes meet (`_Kernel.shuffle`). What the lanes store is put together
     here, into the stores of one thread that has a variable for the lane's place in the row."""
 
-    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int):
+    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int, dims: tuple = ((), ())):
         self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
         who = fn.value[1]
         if block % warp.LANES:
@@ -984,7 +1034,7 @@ class _Warps:
             self.ranges[name] = n
             self.warp = {(IVar(name),): 1}
         self.numbers: dict = {}             # the nodes of the text that lanes shuffle through, numbered as they are met
-        self.kernels = [_Kernel(lift, fn, grid, block, launch, lane, self) for lane in range(warp.LANES)]
+        self.kernels = [_Kernel(lift, fn, grid, block, launch, lane, self, dims) for lane in range(warp.LANES)]
         self.lockstep = warp.Lockstep([k.run for k in self.kernels], self.kernels[0].fail)
 
     def number(self, kind: str, node: int) -> int:
@@ -1066,8 +1116,10 @@ class _Kernel:
     """One launch, read for the thread at position g."""
 
     def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int, lane: int | None = None,
-                 warps: "_Warps | None" = None):
+                 warps: "_Warps | None" = None, dims: tuple = ((), ())):
         self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
+        # the dimensions the launch line states, for the grid and for the block (`thread`)
+        self.gdims, self.bdims = (dims[0] or (grid,)), (dims[1] or (block,))
         self.lane, self.warps = lane, warps     # a kernel with shuffles is read one lane at a time (`_Warps`)
         self.touched: list[tuple[str, str, frozenset]] = []     # ("load" | "store", buffer, where) in order
         self.who = fn.value[1]
@@ -1937,7 +1989,7 @@ class _Kernel:
         if self.upper(flat) >= buf.per_block:
             self.fail(f"{what} {where}: index may reach {self.upper(flat)}, past the end of "
                       f"a buffer of {buf.per_block}")
-        block = self.thread("blockIdx", "x")
+        block = self.env["%block"]           # the block's linear number: every block has its own copy
         if storing and self.phased is not None and buf.loop is None:
             if buf.regions:
                 self.fail(f"{where} is written before a loop with barriers and again inside it")
@@ -3606,13 +3658,29 @@ class _Kernel:
         return self.value(e)
 
     def thread(self, what: str, axis: str):
-        if axis != "x":
-            return ipoly.const(1 if what in ("blockDim", "gridDim") else 0)
-        if what == "blockDim":
-            return ipoly.const(self.block)
-        if what == "gridDim":
-            return ipoly.const(self.grid)
-        return self.env["%lane" if what == "threadIdx" else "%block"]
+        """`threadIdx`, `blockIdx`, `blockDim` or `gridDim` along one axis. A thread's place in its
+        block is the linear id `x + X * (y + Y * z)` (CUDA's own: its warp is that id / 32), so
+        `threadIdx.y` is `(id / X) % Y` and `threadIdx.z` is `id / (X * Y)`, and likewise for a
+        block in its grid. An axis the launch line does not state is refused (`_states`)."""
+        k = "xyz".index(axis)
+        dims = self.bdims if what in ("threadIdx", "blockDim") else self.gdims
+        if k >= len(dims):
+            self.fail(f"{what}.{axis}: the launch line does not state that dimension")
+        if what in ("blockDim", "gridDim"):
+            return ipoly.const(dims[k])
+        ident = self.env["%lane" if what == "threadIdx" else "%block"]
+        total = math.prod(dims)
+        below = math.prod(dims[:k])
+        if dims[k] == 1:
+            return {}
+        if k == 0 and total == dims[0]:
+            return ident                                            # the whole id: a one-dimensional launch
+        digit = ident
+        if below > 1:
+            digit = ipoly.poly(IBin("//", ipoly.expr(digit), IConst(below)), self.hi)
+        if below * dims[k] < total:
+            digit = ipoly.poly(IBin("%", ipoly.expr(digit), IConst(dims[k])), self.hi)
+        return digit
 
     def whole(self) -> IVar | None:
         """The position variable g, while the lane is still g % block and no thread has been set aside."""
@@ -4127,4 +4195,7 @@ def lift(src: str, spec: Program, unroll: bool = False) -> tuple[Program, Plan]:
 
 
 def has_launches(src: str) -> bool:
-    return bool(clang._LAUNCH.search(src))
+    """Whether the text states a launch, so that it is read by this reader and not by the older one-thread-
+    per-element format. A line that says `launch` and is not a launch line is one too: the reader then says
+    what is wrong with it (`clang.parse`) instead of the older reader refusing the text for no reason it names."""
+    return bool(clang._LAUNCH_ANY.search(src))
