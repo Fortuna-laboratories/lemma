@@ -51,3 +51,16 @@ to make a compiler or the verifier accept it.
 
 Only what makes it more faithful to the operation's definition: a missing output, an exact
 constant, a precondition. A spec is never rewritten to follow the kernel's order of evaluation.
+
+## Mutation testing a proved port
+
+`python benchmarks/production/mutate.py <kernel-dir> [--limit N] [--only-curated] [--list] [-j N] [--json out.json] [--keep DIR] [--timeout S]`
+makes one-token mutants of `kernel.cu` (operator swaps, bound flips, literal changes, swapped
+arguments or index terms, deleted barriers and stores, shuffle offsets, `threadIdx` to
+`blockIdx`, `.x` to `.y`), drops those NVRTC rejects, and runs `lemma verify` on each as
+`run.py` does. A mutant that is refused, undecided or times out is killed; one that is PROVED
+is a SURVIVOR and the exit code is 1, unless it is the same program (read each one). Exit 2:
+the unmutated kernel is not proved, so a kill rate means nothing. Curated mutants go in
+`<kernel-dir>/mutants.json` as `[{"id", "find", "replace", "why"}]`, `find` occurring exactly
+once in `kernel.cu`. Details are in the docstring of `mutate.py`. Its test is
+`tests/test_production_mutate.py`.
