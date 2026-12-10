@@ -1065,7 +1065,8 @@ class _Normalizer:
         mesh axis leave it ((u + 1) % n + (n - 1)) % n), brought to fewer: (x % n + y) % n
         is (x + y) % n (`mm_n`), constants added one after the other are their sum (`lit_`),
         (x + n) % n is x % n (`mp_n`), and x % n is x where x is below n (`lo_n`, the bound
-        from the facts in scope, `ml_`, `dl_`). Return (i, the new index, the proof of
+        from the facts in scope, `ml_`, `dl_`), and the digits of an index in the spelling a thread's
+        lane uses (`digit_rule`: (x % ab) % a is x % a, (x % ab) / a is (x / a) % (ab / a)). Return (i, the new index, the proof of
         their equality), or None when nothing changes."""
         new, proof = self._simplified(i)
         return None if proof is None else (i, new, proof)
@@ -1100,6 +1101,9 @@ class _Normalizer:
         """One rewrite at the top of the index x: (the new index, its proof), or None."""
         if not isinstance(x, IBin):
             return None
+        digits = digit_rule(x, em, known)
+        if digits is not None:
+            return digits
         if x.op == "%" and isinstance(x.b, IConst):
             n, sx = x.b.value, em.i(x.b)
             inner = x.a
@@ -1540,6 +1544,52 @@ def _nat_trans(a: str, b: str, c: str, p, q):
     if q is None:
         return p
     return f"Equal.trans(Nat, {a}, {b}, {c}, {p}, {q})"
+
+
+def digit_rule(x, em, known):
+    """One rewrite at the top of the index x by the facts of division by a size that divides
+    another: (y % ab) % a is y % a (`rm_ab_a`) and (y % ab) // a is (y // a) % b, where b is
+    ab / a (`rq_ab_a`). Return (the new index, its proof), or None. These put the digits of
+    an index in the one spelling a kernel's own thread arithmetic uses."""
+    if not (isinstance(x, IBin) and x.op in ("%", "//") and isinstance(x.b, IConst)
+            and isinstance(x.a, IBin) and x.a.op == "%" and isinstance(x.a.b, IConst)):
+        return None
+    a, ab, y = x.b.value, x.a.b.value, x.a.a
+    if a < 2 or ab <= a or ab % a:
+        return None
+    if x.op == "%" and f"rm_{ab}_{a}" in known:
+        return IBin("%", y, x.b), f"rm_{ab}_{a}({em.i(y)})"
+    if x.op == "//" and f"rq_{ab}_{a}" in known and ab // a in em.sid:
+        return IBin("%", IBin("//", y, x.b), IConst(ab // a)), f"rq_{ab}_{a}({em.i(y)})"
+    return None
+
+
+def digit_form(i, em, known):
+    """The index i with `digit_rule` applied everywhere, and a proof of {i == new : Nat}
+    (None when nothing changes)."""
+    if not isinstance(i, IBin):
+        return i, None
+    a, pa = digit_form(i.a, em, known)
+    b, pb = digit_form(i.b, em, known)
+    op = {"+": "Nat.add", "*": "Nat.mul"}.get(i.op)
+    code = None if op else ("0n" if i.op == "//" else "1n")
+
+    def at(x, y):
+        return f"{op}({x}, {y})" if op else f"io({code}, {x}, {y})"
+
+    current, proof = IBin(i.op, a, b), None
+    if pa is not None:
+        proof = f"Equal.cong(Nat, Nat, u => {at('u', em.i(i.b))}, {em.i(i.a)}, {em.i(a)}, {pa})"
+    if pb is not None:
+        step = f"Equal.cong(Nat, Nat, u => {at(em.i(a), 'u')}, {em.i(i.b)}, {em.i(b)}, {pb})"
+        proof = _nat_trans(em.i(i), em.i(IBin(i.op, a, i.b)), em.i(current), proof, step)
+    while True:
+        found = digit_rule(current, em, known)
+        if found is None:
+            return current, proof
+        after, step = found
+        proof = _nat_trans(em.i(i), em.i(current), em.i(after), proof, step)
+        current = after
 
 
 def join_three(i, em, known):

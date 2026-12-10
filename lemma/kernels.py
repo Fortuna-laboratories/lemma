@@ -182,7 +182,12 @@ What makes the reading sound:
   that tell the executions apart. Each element then has exactly one writer.
   An output is written once, whole, by one store. An output that is an input
   updated in place is whole by its definition: the stored row where the row
-  index is the position, the input everywhere else.
+  index is the position, the input everywhere else. Or, where one store rewrites
+  the whole input and every load of it in the phase is of an element that the
+  same execution stores (the same loops and branches, the index one of those the
+  store was made of, the load before the store), the stored value: no thread
+  reads what another writes, so each element is read, once, before it is
+  overwritten (`owned`, `rewrite`).
 * `__syncthreads()` splits a kernel into phases, and it must be reached by
   every thread: at the top level of the kernel, outside branches, or at the
   top level of the body of a loop over tiles. A value is read only from a
@@ -231,6 +236,25 @@ What makes the reading sound:
   plus the lane, the value is `select(lane == 0, v0, select(lane == 1, v1,
   ...))`. It is then held to everything a store is held to: its executions,
   lanes included, write each element once.
+* Stores made inside a call are put right at the end of the phase when they are not
+  a one-to-one position as they stand (`regroup`): the variables they take apart are
+  read as digits, and the stores of one thread to one buffer a fixed step apart are one
+  store with one more variable, the lane, as above. A store is held back only by
+  its own index and domain, so the result is held to everything a store is held to,
+  and what is refused is refused as before. A call whose body has a loop that strides
+  from `threadIdx.x` is entered after the thread's position is split into block and
+  lane (`inline`): the split cannot be made inside a call, where the caller's values
+  would keep the variables it replaces.
+* `__restrict__` on a `__device__` function's pointer parameters is read as if it
+  were not written, which is what the function computes if the promise holds, and
+  so it is checked at every call (`_restrict_arguments`): each such pointer is into a
+  buffer of the kernel, and no buffer is reached by two pointer parameters when one is
+  `__restrict__` and one is not `const`, since only a parameter that is not const can write.
+  Where that fails C++ leaves the call undefined, and NVRTC may move a load past a store
+  (tests/test_vllm_rotary_reader.py holds the PTX).
+* A pointer is compared with `nullptr` only, and only a buffer of the kernel, which is
+  never null, so the condition is decided. `int a;` followed by `a = e;` is read as
+  `int a = e;`; an int that is read before it is assigned is refused.
 * A value of a type aligned to more than four bytes (float2: 8, int4 and
   `alignas(16)` structs: 16) is used only at an address the alignment
   divides: C++ leaves anything else undefined, and the GPU stops a launch
@@ -356,6 +380,22 @@ class _Store:
     index: dict
     value: Expr
     domain: tuple[tuple[str, int], ...]
+    deep: bool = False             # made inside a call: `regroup` may take its variables apart at the end of the phase
+    parts: tuple = ()              # for a store `regroup` made of several: the index of each of them
+    lane: str | None = None        # ... and the variable that tells them apart, the last of its domain
+
+
+@dataclass
+class _Read:
+    """A load of an input that an update line says is updated in place, made in a phase that may
+    store into it: held back until the phase ends, when `owned` decides whether the thread that
+    reads the element is the one that overwrites it. `flat` is its place in the buffer, `lo` and
+    `hi` the interval it reaches."""
+    buffer: str
+    flat: dict
+    domain: tuple[tuple[str, int], ...]
+    lo: int
+    hi: int
 
 
 @dataclass(frozen=True)
@@ -442,6 +482,11 @@ class _Split(Reject):
     decided once the position is read as two variables, block and lane."""
 
 
+class _Null:
+    """The value of the literal `nullptr`: no place at all."""
+
+
+_NULL = _Null()
 _POISON = object()
 _UNSET = object()
 _MARK = "%carried#"         # while a loop that carries floats is read: what one held on entry to the iteration
@@ -835,6 +880,7 @@ class _Kernel:
         self.frames = [_Frame("top")]
         self.stores: list[_Store] = []
         self.loads: list[tuple[str, int, int]] = []
+        self.reads: list[_Read] = []        # loads of an input updated in place, until the phase ends (`owned`)
         self.earlier: list[tuple[str, int, int]] = []    # global memory read in the phases that have ended
         self.nested = 0             # inside a loop, a branch or a call: no barrier here
         self.uniform = True         # every thread is still running
@@ -1104,10 +1150,10 @@ class _Kernel:
                 if frame.kind == "sum":
                     raise _Unroll(f"{self.who}: the integer {name} is changed inside a loop")
                 self.fail(f"the integer {name} is changed inside a loop around stores or under a condition on the thread")
-            old = self.read(name)
             if op == "=":
-                new = value
+                new = value         # (what it held before is not read: `int a; a = e;` is a first value)
             elif op in ("+=", "-=", "*="):
+                old = self.read(name)
                 if isinstance(old, _Signed) or isinstance(value, _Signed):
                     new = self.signed(op[0], old, value)
                 elif op == "-=":
@@ -1179,7 +1225,8 @@ class _Kernel:
             base, index = self.value(target.kids[0]), self.value(target.kids[1])
             flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
-        self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+        self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain),
+                                  deep=bool(self.calls)))
         if self.carrying is not None:
             self.places.append((len(self.stores) - 1, self.env[_PLACE]))
 
@@ -1360,7 +1407,7 @@ class _Kernel:
                 value = Select(IVar(lane), IConst(k), values[k], value)
             flat = ipoly.add(flat, {(IVar(lane),): 1})
             domain += ((lane, n),)
-        self.stores.append(_Store(base.buffer, flat, value, domain))
+        self.stores.append(_Store(base.buffer, flat, value, domain, deep=bool(self.calls)))
         if self.carrying is not None:
             self.places.append((len(self.stores) - 1, self.env[_PLACE]))
 
@@ -1692,6 +1739,8 @@ class _Kernel:
         """End a phase: every store of the phase becomes a definition."""
         claimed: list[tuple[str, int, int]] = []
         pending = []
+        self.regroup()
+        whole = self.take_reads()
         for s in self.stores:
             buf = self.L.buffers[s.buffer]
             if buf.name in self.ldg:
@@ -1699,6 +1748,9 @@ class _Kernel:
                           "that no thread of the launch writes")
             if buf.name in self.peer_reads:
                 self.fail(f"{buf.name} is read on another rank and written by the same launch")
+            if buf.name in whole:
+                self.rewrite(s, buf)
+                continue
             if buf.name in self.L.updates:
                 self.update(s, buf)
                 continue
@@ -1754,7 +1806,186 @@ class _Kernel:
             buf.regions = kept + [Region(lo, hi, name, held, self.launch)]
             buf.written = self.launch
         self.earlier.extend(load for load in self.loads if not self.L.buffers[load[0]].shared)
-        self.stores, self.loads = [], []
+        self.stores, self.loads, self.reads = [], [], []
+
+    def regroup(self):
+        """Stores made inside a call that are not a one-to-one position of the executions as they
+        stand, put right at the end of the phase: the variables they take apart are read as
+        digits, and stores of one thread to one buffer a fixed step apart are one store with one
+        more variable, the way several cells stored at once are (`store_cells`).
+
+        Inside a call the variables cannot be changed where the store is made: what the caller
+        holds would still use the old ones (`take_apart`). A store holds its own index, value
+        and domain, so at the end of the phase its variables can be changed as a whole.
+        Stores that were made by the same executions (the same buffer, the same domain) are put
+        right together, for they must use the same digits. A group is left as it was unless the
+        result is a store that names its elements one to one, so what is refused is refused as
+        before, and what is read is held to everything a store is held to: it is one store whose
+        executions, lane included, write each element once.
+
+        The merged store's value chooses by the lane, `select(lane == 0, v0, select(lane == 1,
+        v1, ...))`: every store the thread made, in the element the lane names. Each store ran
+        for every execution of the domain, unconditionally (a branch on the thread narrows the
+        domain, so stores of two arms never share one), so the elements and the values are
+        those the stores wrote."""
+        groups: dict = {}
+        for s in self.stores:
+            if s.deep:
+                groups.setdefault((s.buffer, s.domain), []).append(s)
+        for (buffer, domain), group in groups.items():
+            try:
+                for s in group:
+                    self.cover(s)
+                continue                    # each is a one-to-one position already
+            except Reject:
+                pass
+            made = self.regrouped(buffer, domain, group)
+            if made is None:
+                continue
+            new, moved = made
+            first = next(k for k, s in enumerate(self.stores) if s is group[0])
+            self.stores = [s for s in self.stores if not any(s is g for g in group)]
+            self.stores.insert(first, new)
+            self.reads = [moved.get(id(r), r) for r in self.reads]
+
+    def regrouped(self, buffer: str, domain: tuple, group: list):
+        """The one store, and the loads of the buffer by the same executions with their variables
+        changed likewise, that a group of stores (`regroup`) is made into, or None."""
+        names = dict(domain)
+        mates = [r for r in self.reads if r.buffer == buffer and r.domain == domain]
+        for v, n in domain:
+            self.ranges.setdefault(v, n)
+        cuts: dict[str, set[int]] = {}
+
+        def walk(atom):
+            """(variable, the unit the atom counts it in) for v, v / c, v % c and their nestings."""
+            if isinstance(atom, IVar):
+                return (atom.name, 1) if atom.name in names else None
+            if isinstance(atom, IBin) and atom.op in ("//", "%") and isinstance(atom.b, IConst):
+                inner = walk(atom.a)
+                if inner is None:
+                    return None
+                v, unit = inner
+                cut = unit * atom.b.value
+                cuts.setdefault(v, set()).add(cut)
+                return (v, cut) if atom.op == "//" else (v, unit)
+            return None
+
+        for p in [s.index for s in group] + [r.flat for r in mates]:
+            for mono in p:
+                for atom in mono:
+                    if not isinstance(atom, IVar):
+                        walk(atom)
+        # a variable v below n that is used as v / c and v % c, for constants c1 | c2 | ... | n,
+        # is the mixed-radix number of its digits (`take_apart`)
+        mapping, new_domain = {}, []
+        for v, n in domain:
+            chain = sorted(c for c in cuts.get(v, ()) if 1 < c < n)
+            if not chain or any(b % a for a, b in zip(chain, chain[1:] + [n])):
+                new_domain.append((v, n))
+                continue
+            position, digits = {}, []
+            for unit, size in zip([1] + chain, [b // a for a, b in zip([1] + chain, chain + [n])]):
+                digit = self.variable(size)
+                digits = [(a.name, size) for m in digit for a in m] + digits
+                position = ipoly.add(position, ipoly.mul(digit, ipoly.const(unit)))
+            mapping[v] = ipoly.expr(position)
+            new_domain += digits
+        new_domain = tuple(new_domain)
+
+        def poly(p):
+            return self.checked(ipoly.poly(core.subst_i(ipoly.expr(p), mapping), self.hi)) if mapping else p
+
+        stores = [_Store(s.buffer, poly(s.index), self.tidy(core.subst(s.value, mapping)) if mapping else s.value,
+                         new_domain, s.deep) for s in group]
+        moved = {id(r): _Read(r.buffer, poly(r.flat), new_domain, r.lo, r.hi) for r in mates}
+        if len(stores) == 1:
+            merged = stores[0]
+        else:
+            # one store per element it writes, a fixed step apart: the lane takes it from one to the next
+            at = []
+            for s in stores:
+                diff = dict(s.index)
+                for m, c in stores[0].index.items():
+                    diff[m] = diff.get(m, 0) - c
+                diff = {m: c for m, c in diff.items() if c}
+                if not all(m == () for m in diff):
+                    return None             # they differ by more than a number
+                at.append(diff.get((), 0))
+            order = sorted(range(len(stores)), key=lambda k: at[k])
+            step = at[order[1]] - at[order[0]]
+            if step < 1 or any(at[order[k]] - at[order[0]] != k * step for k in range(len(order))):
+                return None                 # a fixed step, from the first to the last
+            lane, n = self.L.fresh(), len(stores)
+            first = stores[order[0]]
+            value = stores[order[-1]].value
+            for k in reversed(range(n - 1)):
+                value = Select(IVar(lane), IConst(k), stores[order[k]].value, value)
+            merged = _Store(buffer, ipoly.add(first.index, {(IVar(lane),): step}), value, new_domain + ((lane, n),),
+                            True, tuple(stores[k].index for k in order), lane)
+        try:
+            self.cover(merged)
+        except Reject:
+            return None
+        return merged, moved
+
+    def take_reads(self) -> set:
+        """The loads of this phase from inputs updated in place (`_Read`): which of those inputs
+        have only the thread's own elements read. The others are ordinary loads, and a store
+        to the same buffer in the phase is refused as one that is read and written between two
+        barriers."""
+        whole, held = set(), {}
+        for r in self.reads:
+            held.setdefault(r.buffer, []).append(r)
+        self.reads = []
+        for name, reads in held.items():
+            stores = [s for s in self.stores if s.buffer == name]
+            if len(stores) == 1 and self.owned(stores[0], reads):
+                whole.add(name)
+            else:
+                self.loads.extend((r.buffer, r.lo, r.hi) for r in reads)
+        return whole
+
+    def owned(self, s: _Store, reads: list) -> bool:
+        """Whether the phase's one store into an input that an update line says is overwritten
+        rewrites all of it, and every load of that input in the phase reads an element the same
+        execution writes: then no thread reads what another writes, whichever block or lane runs
+        first, and each read comes before the store of that element in the thread's own order
+        (a load made after a store to the buffer is no `_Read`: `load_at`).
+
+        The store names each of its elements once (`cover`), so the thread and iteration that
+        writes an element is the one whose index is that element. A load made by the same
+        executions (the same variables with the same ranges: it is in the same loops and
+        branches) at an index that is, as a polynomial in those variables, one of the
+        indexes the store was made of, reads exactly what that execution writes."""
+        buf = self.L.buffers[s.buffer]
+        try:
+            lo, order = self.cover(s)
+        except Reject:
+            return False
+        if lo != 0 or core._size(tuple(n for _, n in order) or (1,)) != buf.size or buf.written is not None:
+            return False
+        domain = s.domain[:-1] if s.lane is not None else s.domain
+        parts = s.parts or (s.index,)
+        return all(r.domain == domain and r.flat in parts for r in reads)
+
+    def rewrite(self, s: _Store, buf: Buffer):
+        """The phase's store into an input that an update line declares is overwritten, which
+        rewrites the whole of it from its own old elements (`owned`): the output is the stored
+        value, which reads the input as it was before the launch."""
+        where, out = buf.name, self.L.updates[buf.name]
+        if any(name == where for name, _, _ in self.loads + self.earlier):
+            self.fail(f"{where} is updated in place by one store, which no other load of {where} may come before "
+                      "or after")
+        shape = self.L.out_shapes[out]
+        lo, order = self.cover(s)
+        inner = tuple(n for _, n in order) or (1,)
+        d = Def(out, tuple(v for v, _ in order) or (self.L.fresh(),), inner, s.value)
+        if inner != shape:
+            d = self.reshape(d, shape)
+        self.L.defs.append(d)
+        buf.regions = [Region(0, buf.size, out, shape, self.launch)]
+        buf.written = self.launch
 
     def update(self, s: _Store, buf: Buffer):
         """A store into an input that an `// lemma: update OUTPUT INPUT` line declared: one
@@ -2042,10 +2273,11 @@ class _Kernel:
                 [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}, f.counter,
                   {k: list(v) for k, v in f.adds.items()}, set(f.reads), set(f.writes), set(f.carried))
                  for f in self.frames],
-                self.nested, self.uniform, self.exited, len(self.L.defs))
+                self.nested, self.uniform, self.exited, len(self.L.defs), len(self.reads))
 
     def restore(self, saved):
-        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs = saved
+        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs, reads = saved
+        del self.reads[reads:]
         del self.L.defs[defs:]              # the recurrences of loops read since then: they are read again
         self.env = dict(env)
         for array, elements, at, each in arrays.values():
@@ -2808,6 +3040,15 @@ class _Kernel:
     def condition(self, e: Node):
         if e.op == "int":
             return ("const", bool(e.value))
+        if e.op == "binary" and e.value in ("==", "!=") and e.kids[0].type.endswith("*") and e.kids[1].type.endswith("*"):
+            # A pointer is compared with nullptr, and only with that: a pointer the reader holds
+            # is a place (a buffer the launcher bound, something of the thread's own, or such a
+            # place and a number), which is not null; two places are not compared. A literal
+            # `nullptr` is null, so `p != nullptr` and `p == nullptr` are known.
+            x, y = self.value(e.kids[0]), self.value(e.kids[1])
+            if not (x is _NULL or y is _NULL) or not all(isinstance(v, (_Null, _Pointer, _Cells, _Array)) for v in (x, y)):
+                self.fail("a pointer is compared only with nullptr")
+            return ("const", (x is y) == (e.value == "=="))
         if e.op == "var" and e.type == "bool":
             k = _constant(self.read(e.value)) if isinstance(self.read(e.value), (dict, _Signed)) else None
             if k is None:
@@ -2933,6 +3174,8 @@ class _Kernel:
             return self.place(e.kids[0])        # a pointer to the struct, or to the array's first element
         if op == "cast":
             return self.pointer(e.kids[0])      # reinterpret_cast: the same address
+        if op == "null":
+            return _NULL
         if op == "var":
             return self.read(e.value)
         if op == "thread":
@@ -3140,7 +3383,14 @@ class _Kernel:
             if hi >= limit:
                 self.fail(f"reading {where}: index may reach {hi}, past the end of a buffer of {limit}")
             self.fail(f"reading {where}[{lo}..{hi}]: not one tensor written before the last barrier")
-        self.loads.append((buf.name, lo, hi + 1))
+        if (buf.name in self.L.updates and not buf.shared and base.rank is None
+                and not any(s.buffer == buf.name for s in self.stores)):
+            # An input that an update line says is overwritten, read before any store of the phase
+            # has been made to it: the phase's stores decide whether this is the thread's own
+            # element (`owned`). Until then it is held back; where it is not, it is an ordinary load.
+            self.reads.append(_Read(buf.name, flat, tuple((v, self.ranges[v]) for v in self.domain), lo, hi + 1))
+        else:
+            self.loads.append((buf.name, lo, hi + 1))
         rel = _sub(flat, ipoly.const(region.lo), self.who)
         try:
             axes = cuda._split(ipoly.expr(rel), region.shape, self.hi)
@@ -3203,8 +3453,17 @@ class _Kernel:
         *params, body = fn.kids
         if self.calls >= 32:
             self.fail("calls are nested too deeply")
+        if statement and self.calls == 0 and self.whole() is not None and self._lane_loop(name, set()):
+            # The function (or one it calls) has a loop that strides from the lane, which is read
+            # in the position split into block and lane (`loop`). The split is a change of
+            # variables for the whole thread, and inside a call it could not reach what the
+            # caller holds; so it is made here, before the call: a statement of its own, which no
+            # other value of the expression waits on.
+            self.split()
         born = len(self.arrays)             # what the thread declares from here on is the call's own
         values = [self.argument(p, a) for p, a in zip(params, args, strict=True)]
+        if fn.value[2]:
+            self._restrict_arguments(name, params, values, fn.value[2])
         outer_env, outer_who = self.env, self.who
         self.env = {p.value: v for p, v in zip(params, values, strict=True)}
         self.env["%lane"], self.env["%block"] = outer_env["%lane"], outer_env["%block"]
@@ -3247,6 +3506,53 @@ class _Kernel:
             self.calls -= 1
             self.env, self.who = outer_env, outer_who
         return result
+
+    def _restrict_arguments(self, name: str, params, values, restrict):
+        """A function whose pointer parameters are `__restrict__` (the reader blanked the
+        word, `clang.without_compiler_hints`) is read as a function without it, which is what
+        it computes when the promise holds: through a restrict pointer p, an object that is
+        modified is reached by no pointer that is not based on p. Where it does not hold, C++
+        leaves the function undefined and NVRTC may move a load past a store. So the promise is
+        checked at each call, on pointers into the buffers of the kernel (a pointer to the
+        thread's own array, or a peer's, is refused): no buffer is reached by two pointer
+        parameters when one of them is `__restrict__` and one is not `const`, which is the
+        only kind that can write it (the reader takes no const away). Buffers that all the
+        parameters reaching them only read may be reached by several."""
+        reaching: dict[str, list] = {}
+        for p, v in zip(params, values, strict=True):
+            if not p.type.endswith("*"):
+                continue
+            if not (isinstance(v, _Pointer) and v.rank is None):
+                self.fail(f"{name} has __restrict__ pointer parameters, which are checked only for pointers into "
+                          f"the kernel's buffers: the argument for {p.value} is not one")
+            reaching.setdefault(v.buffer, []).append(p)
+        for buffer, ps in reaching.items():
+            if len(ps) > 1 and any(p.value in restrict for p in ps) and any(not p.type.startswith("const ") for p in ps):
+                self.fail(f"{name}: its pointer parameters {' and '.join(p.value for p in ps)} all reach {buffer}, "
+                          "one of them __restrict__ and one that may write it: a restrict pointer may not share "
+                          "what is written")
+
+    def _lane_loop(self, name: str, seen: set) -> bool:
+        """Whether a function, or one it calls, has a `for` loop whose counter starts at `threadIdx.x`."""
+        if name in seen:
+            return False
+        seen.add(name)
+        stack = [self.L.unit.functions[name].kids[-1]]
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            if n.op == "for" and n.kids[0].op == "decl" and n.kids[0].kids:
+                start = n.kids[0].kids[0]
+                while start.op == "convert" and start.type in ("int", "uint", "long"):
+                    start = start.kids[0]
+                if start.op == "thread" and start.value == ("threadIdx", "x"):
+                    return True
+            if n.op == "call" and n.kids and n.kids[0].op in ("user", "maybe") and n.value in self.L.unit.functions \
+                    and self._lane_loop(n.value, seen):
+                return True
+            stack.extend(n.kids)
+        return False
 
     def argument(self, prm: Node, arg: Node):
         """What a parameter holds for an argument. A struct by value is a copy of its own. A

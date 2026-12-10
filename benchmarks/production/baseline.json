@@ -433,11 +433,11 @@
   },
   {
     "kernel": "vllm-rotary",
-    "verdict": "refused",
-    "seconds": 0.2,
-    "stage": "front-end",
+    "verdict": "proved",
+    "seconds": 1.38,
+    "stage": null,
     "nvrtc": "ok",
-    "output": "REFUSED  kernel.cu  against  rotary_embedding-ad94a8769891\n  spec   .lemma/rotary_embedding-ad94a8769891/spec.lm  (sha256 ad94a8769891, traced just now)\n  prover stock Tier 1 prover\n  stage  front-end\n  candidate rejected by the front-end: the name '__restrict__' is reserved\n\nIf the CUDA is right and the prover cannot follow it (a false negative): rewrite it closer to the spec, or write the proof yourself in PROOF.bend in the kernel dir (it is replayed), or teach the prover: `lemma prover init`, edit .lemma/prover/, then rerun with --prover .lemma/prover.\n"
+    "output": "PROVED  kernel.cu  against  rotary_embedding-ad94a8769891\n  spec   .lemma/rotary_embedding-ad94a8769891/spec.lm  (sha256 ad94a8769891, traced just now)\n  prover stock Tier 1 prover\n  bend: ALL PROOFS CHECK\n  claim  .lemma/rotary_embedding-ad94a8769891/CLAIM.bend  (2 tensors in 1 launches)\n"
   },
   {
     "kernel": "vllm-silu-and-mul",

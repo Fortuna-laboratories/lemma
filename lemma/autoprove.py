@@ -326,8 +326,11 @@ class _Prover:
                     f"~(+{var} => {proof}), {size})")
         if isinstance(left, core.Fn) and left.name != right.name:
             return None
+        if isinstance(left, core.Read):
+            # the same tensor read at indices that are equal as numbers (`_nat_eq`)
+            return self._expr_index_eq(left, right)
         if isinstance(left, core.Select) and (left.i, left.j) != (right.i, right.j):
-            return None
+            return self._condition_congruence(left, right, axes)
         if isinstance(left, (core.Neg, core.Fn)):
             children = ["a"]
         elif isinstance(left, (core.Add, core.Mul, core.Select)):
@@ -357,6 +360,35 @@ class _Prover:
             args[i] = self.render(after)
         return term
 
+
+    def _condition_congruence(self, left, right, axes):
+        """`left == right`, two selects whose conditions compare indices that are equal as
+        numbers (`_nat_eq`: the digits of one spelled the other way, a sum in another order):
+        the condition is moved to the right's, then the two arms are proved as usual."""
+        em = self.emitter
+        p_i = _nat_eq(em, left.i, right.i, self.known)
+        p_j = _nat_eq(em, left.j, right.j, self.known)
+        if p_i is None or p_j is None:
+            return None
+        a, b = self.render(left.a), self.render(left.b)
+        mid, moved = replace(left, i=right.i), replace(left, i=right.i, j=right.j)
+        proof = None
+        if p_i != "{==}":
+            proof = (f"Equal.cong(Nat, R, u => P.sel(~R, Nat.is_eq(u, {em.i(left.j)}), {a}, {b}), "
+                     f"{em.i(left.i)}, {em.i(right.i)}, {p_i})")
+        if p_j != "{==}":
+            step = (f"Equal.cong(Nat, R, u => P.sel(~R, Nat.is_eq({em.i(right.i)}, u), {a}, {b}), "
+                    f"{em.i(left.j)}, {em.i(right.j)}, {p_j})")
+            proof = step if proof is None else (f"Equal.trans(R, {self.render(left)}, {self.render(mid)}, "
+                                                f"{self.render(moved)}, {proof}, {step})")
+        if moved == right:
+            return proof
+        rest = self._congruence(moved, right, axes)
+        if rest is None:
+            return None
+        if proof is None:
+            return rest
+        return f"Equal.trans(R, {self.render(left)}, {self.render(moved)}, {self.render(right)}, {proof}, {rest})"
 
     # -- the last term of a sum of a + 1 terms ----------------------------------------------
 
@@ -1384,6 +1416,17 @@ def _nat_eq(em, lhs, rhs, known: set[str], depth: int = 0) -> str | None:
         return None
     if lhs == rhs:
         return "{==}"
+    if depth == 0:
+        # the digits of both sides in one spelling first: (y % 8) // 4 is (y // 4) % 2
+        new_l, p_l = normal.digit_form(lhs, em, known)
+        new_r, p_r = normal.digit_form(rhs, em, known)
+        if p_l is not None or p_r is not None:
+            middle = _nat_eq(em, new_l, new_r, known, 1)
+            if middle is None:
+                return None
+            back = None if p_r is None else f"Equal.sym(Nat, {em.i(rhs)}, {em.i(new_r)}, {p_r})"
+            first = _nat_trans(em.i(lhs), em.i(new_l), em.i(new_r), p_l, None if middle == "{==}" else middle)
+            return _nat_trans(em.i(lhs), em.i(new_r), em.i(rhs), first, back) or "{==}"
     p_ac = _nat_add_eq(em, lhs, rhs)
     if p_ac is not None:
         return p_ac

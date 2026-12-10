@@ -98,7 +98,8 @@ _KINDS = {
     "CALL_EXPR": "CallExpr", "PAREN_EXPR": "ParenExpr", "CSTYLE_CAST_EXPR": "CStyleCastExpr",
     "CXX_STATIC_CAST_EXPR": "CXXStaticCastExpr", "CXX_FUNCTIONAL_CAST_EXPR": "CXXFunctionalCastExpr",
     "INTEGER_LITERAL": "IntegerLiteral", "FLOATING_LITERAL": "FloatingLiteral",
-    "CXX_BOOL_LITERAL_EXPR": "CXXBoolLiteralExpr", "DECL_REF_EXPR": "DeclRefExpr",
+    "CXX_BOOL_LITERAL_EXPR": "CXXBoolLiteralExpr", "CXX_NULL_PTR_LITERAL_EXPR": "CXXNullPtrLiteralExpr",
+    "DECL_REF_EXPR": "DeclRefExpr",
     "MEMBER_REF_EXPR": "MemberExpr", "ARRAY_SUBSCRIPT_EXPR": "ArraySubscriptExpr",
     "CONDITIONAL_OPERATOR": "ConditionalOperator", "CUDAGLOBAL_ATTR": "CUDAGlobalAttr",
     "CUDADEVICE_ATTR": "CUDADeviceAttr", "CUDASHARED_ATTR": "CUDASharedAttr",
@@ -184,6 +185,8 @@ class _Walk:
             return "ArrayToPointerDecay"
         if a.kind in (K.FUNCTIONPROTO, K.FUNCTIONNOPROTO) and b.kind == K.POINTER:
             return "FunctionToPointerDecay"
+        if a.kind == K.NULLPTR and b.kind == K.POINTER:
+            return "NullToPointer"                # the literal nullptr, where a pointer is wanted
         if _bare(a) == _bare(b):
             return "NoOp"                         # the same type, but for const (or an lvalue read)
         if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "LONGLONG"):
