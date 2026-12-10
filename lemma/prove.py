@@ -715,15 +715,18 @@ def _divisors(p: Program) -> set[int]:
 
 
 def _lane_moduli(p: Program) -> set[int]:
-    """The constants b > 1 such that `p` chooses a value by a remainder by b: it holds a
-    `Select` one of whose two indices is `y % b`."""
+    """The constants b > 1 such that `p` chooses among b values by a remainder by b: it holds
+    select(i == 0, a0, select(i == 1, a1, ... a(b-1))) with i = `y % b` (what `autoprove.lanes`
+    reads). Other selections by a remainder need no such fact, and it would only grow the claim."""
     found: set[int] = set()
 
     def walk(x):
-        if isinstance(x, Select):
-            for i in (x.i, x.j):
-                if isinstance(i, IBin) and i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
-                    found.add(i.b.value)
+        if isinstance(x, Select) and x.j == IConst(0):
+            i, y, n = x.i, x, 0
+            while isinstance(y, Select) and y.i == i and y.j == IConst(n):
+                y, n = y.b, n + 1
+            if isinstance(i, IBin) and i.op == "%" and isinstance(i.b, IConst) and i.b.value == n + 1 > 1:
+                found.add(n + 1)
         if isinstance(x, (Add, Mul, Select)):
             walk(x.a), walk(x.b)
         elif isinstance(x, (Neg, Fn)):

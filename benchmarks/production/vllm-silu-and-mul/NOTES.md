@@ -138,3 +138,20 @@ found CXXRecordDecl float2` (no user structs).
 Inline PTX (README first pass) belongs only to the `use_256b` path (`ld256`/`st256`, SM100 with CUDA
 12.9 and > 128 tokens), not to the 128-bit instantiation ported here; bitwise/narrow-int: only the
 int4 reinterpretation (blocker 2).
+
+## Status: proved (fp32, vector path)
+
+`python benchmarks/production/run.py vllm-silu-and-mul` prints proved, nvrtc:ok, in under a second.
+No upstream statement and no spec line was changed for it; the only scaffolding is
+`typedef long long int64_t;` (NVRTC has no host headers). What the reader learned for it is general
+(structs as cells of four bytes, `reinterpret_cast` between float and struct pointers, `__ldg`,
+float2/int4, `typedef`/`using`, `long`): see the docstrings of lemma/clang.py and lemma/kernels.py
+and tests/test_structs.py. The prover side is `_lane_moduli` in lemma/prove.py (a remainder below its
+divisor, where a 16-byte store is a choice by lane) and tests/false_negatives/test_lane_select.py.
+
+Mutation testing (benchmarks/production/mutate.py): 62 of 65 mutants refused. The 3 survivors compute
+the same function and are not false positives:
+- `u.x + beta` -> `u.x - beta` and `u.y + beta` -> `u.y - beta`: beta is the constant 0.0f of this
+  instantiation, so both are `u`. (They differ only on the sign of a zero, which the real-number
+  model, and the spec, do not distinguish.)
+- `i += blockDim.x` -> `i += gridDim.x`: the launch is grid 2, block 2, so both are 2.
