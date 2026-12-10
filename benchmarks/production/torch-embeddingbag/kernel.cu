@@ -24,7 +24,9 @@
 // lemma: shape bag_size 5
 // lemma: launch EmbeddingBag_updateOutputKernel_sum_mean grid 1024 block 256
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): upstream takes int64_t from host headers (ATen), which NVRTC
+// does not have.
+typedef long long int64_t;
 
 // --- aten/src/ATen/native/EmbeddingBag.h
 enum class EmbeddingBagMode {
