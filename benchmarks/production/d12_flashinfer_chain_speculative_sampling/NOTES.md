@@ -188,3 +188,26 @@ listed in flattening change 3.
     `+=`), so those two are inputs as well as outputs, with no matching spec inputs. As structured, no verifier
     improvement alone can prove this pair: it needs a spec with integer and sampled outputs (and in-out counters),
     i.e. the spec-side gaps above.
+
+## NVRTC
+
+**blocked: the gate has no curand header.** `python benchmarks/production/nvrtc_check.py benchmarks/production/d12_flashinfer_chain_speculative_sampling/kernel.cu`
+now stops at `catastrophic error: cannot open source file "curand_kernel.h"`: the gate compiles with the CUDA toolkit
+runtime headers and CCCL only, and the Philox generator (`curand_init`, `curand_uniform`,
+`curandStatePhilox4_32_10_t`) lives in the separate curand header directory (pip `nvidia-curand-cu12`,
+`nvidia/curand/include`). With that one directory added (`-I`, checked with `nvidia-curand-cu12` 10.3.10.19 unpacked in a
+scratch directory) the text compiles: **ok** with `--std=c++14`, no `"std"` key needed. To accept it in the gate,
+`include_dirs()` of `nvrtc_check.py` would add `("nvidia", "curand", "include")`; that is a decision for the gate's
+owner, not made here (same as flashinfer-sampling). Before this change NVRTC rejected the text with
+`kernel.cu(44): error: redefinition of default argument` (the port redeclared `__shfl_sync` and friends with default
+`width` arguments NVRTC's own declarations already have). Scaffolding changes, nothing else:
+
+- The whole "Minimal declarations (NOT upstream code)" block deleted: NVRTC provides `__host__`, `__align__`, `size_t`,
+  `__shfl_sync`, `__shfl_up_sync`, `__shfl_xor_sync`, `atomicMin(int*, int)`, `make_float4` and `max(float, float)`
+  itself (the port had redefined `__host__` and `__align__` as macros). Kept as `typedef`s: `uint8_t`, `int32_t`,
+  `uint32_t`, `uint64_t` (NVRTC has no host headers).
+- The stubs of library classes (`curandStatePhilox4_32_10_t`, `curand_init`, `curand_uniform`, `cuda::maximum`,
+  `cub::BlockReduce`, `BlockScan`, `BlockAdjacentDifference`, all with no bodies) replaced by the real headers upstream
+  includes: `<cub/block/block_adjacent_difference.cuh>`, `<cub/block/block_reduce.cuh>`, `<cub/block/block_scan.cuh>`,
+  `<cuda/functional>`, `<curand_kernel.h>`. `using MaxReduceOp = cuda::maximum<>;` and `using namespace cub;` are as
+  upstream.
