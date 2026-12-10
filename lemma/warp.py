@@ -71,8 +71,10 @@ def leaves(x, op: str, fail) -> tuple:
 
 
 def combine(op: str, x, y, fail) -> Fold:
-    """max(x, y), or x + y, where one of them is a fold or a shuffled value."""
-    return Fold(op, leaves(x, op, fail) + leaves(y, op, fail))
+    """max(x, y), or x + y, where one of them is a fold or a shuffled value. A maximum counts a term once
+    (max(a, a) is a: the same real number), a sum as many times as it is added."""
+    both = leaves(x, op, fail) + leaves(y, op, fail)
+    return Fold(op, tuple(dict.fromkeys(both)) if op == "max" else both)
 
 
 def chain(op: str, terms: tuple) -> Expr:
@@ -146,6 +148,107 @@ def fill(u, at):
     if isinstance(u, tuple):
         return tuple(fill(v, at) for v in u)
     return u
+
+
+def fill_each(u, at):
+    """The unified expression with each hole, in the order of `holes`, replaced by the next of `at`."""
+    if isinstance(u, _Hole):
+        return next(at)
+    if isinstance(u, _Part):
+        return u.kind(**{k: fill_each(v, at) for k, v in u.parts.items()})
+    if isinstance(u, tuple):
+        return tuple(fill_each(v, at) for v in u)
+    return u
+
+
+def _digit(values: tuple):
+    """(a, b, u, m) if values[k] = a + b * ((k / u) % m) for every k, with b >= 1, u >= 1 and m >= 2 (a digit of k
+    in base m counted from u), or None. The first k where the value changes tells u; the first change tells b."""
+    n = len(values)
+    a = values[0]
+    for u in range(1, n):
+        if values[u] != a:
+            break
+    else:
+        return None
+    b = values[u] - a
+    if b < 1:
+        return None
+    for m in range(2, n // u + 1):
+        if all(values[k] == a + b * ((k // u) % m) for k in range(n)):
+            return a, b, u, m
+    return None
+
+
+def by_index(values: list, j: str):
+    """One formula in the variable `j` whose value at j = k is values[k], where the values are one formula that
+    differs only in index constants (`unify`) and each constant is a digit of k, a + b * ((k / u) % m): the
+    arms of `select(j == 0, v0, select(j == 1, v1, ...))` that are one formula of the place the arm is for
+    (the row and the half of a row that j counts). The constants are put back as those digits of j, so that the
+    result is checked by evaluation here at every k and not read on trust; None if they are not."""
+    from . import normal
+    n = len(values)
+    try:
+        # the same reduction in two arms has two names, and an index that adds 0 in one arm has no addition in another
+        values = [_padded(normal._rename(v, 0)) for v in values]
+    except TypeError:
+        return None
+    u = unify(list(values))
+    if u is None or isinstance(u, (_Hole, tuple)):
+        return None
+    atoms = []
+    for h in holes(u):
+        d = _digit(h.values)
+        if d is None or len(h.values) != n:
+            return None
+        a, b, unit, m = d
+        digit = IVar(j)
+        if unit > 1:
+            digit = core.IBin("//", digit, IConst(unit))
+        if unit * m < n or n % (unit * m):
+            digit = core.IBin("%", digit, IConst(m))
+        if b != 1:
+            digit = core.IBin("*", IConst(b), digit)
+        atoms.append(core.IBin("+", IConst(a), digit) if a else digit)
+    # the atoms again, at every k: the check that no digit was read on trust
+    for h, atom in zip(holes(u), atoms):
+        if any(_ieval(atom, j, k) != h.values[k] for k in range(n)):
+            return None
+    return fill_each(u, iter(atoms))
+
+
+def _padded(x):
+    """The expression with every index of a read written as a sum with a constant, `i + 0` for `i`: the same
+    shape in every arm that reads the same place at another distance."""
+    def i(e):
+        if isinstance(e, IConst):
+            return e
+        if isinstance(e, core.IBin) and e.op == "+" and isinstance(e.b, IConst):
+            return e
+        return core.IBin("+", e, IConst(0))
+    if isinstance(x, core.Read):
+        return core.Read(x.tensor, tuple(i(k) for k in x.idx))
+    if isinstance(x, core.Reduction):
+        return type(x)(x.var, x.size, _padded(x.body), _padded(x.init))
+    if isinstance(x, (core.Add, core.Mul)):
+        return type(x)(_padded(x.a), _padded(x.b))
+    if isinstance(x, (core.Neg, core.Fn)):
+        return dataclasses.replace(x, a=_padded(x.a))
+    if isinstance(x, core.Select):
+        return core.Select(x.i, x.j, _padded(x.a), _padded(x.b))
+    return x
+
+
+def _ieval(e, j: str, k: int) -> int:
+    """The number an index expression of constants, + * // % and the variable `j` is at j = k."""
+    if isinstance(e, IConst):
+        return e.value
+    if isinstance(e, IVar):
+        if e.name != j:
+            raise ValueError(e.name)
+        return k
+    a, b = _ieval(e.a, j, k), _ieval(e.b, j, k)
+    return a + b if e.op == "+" else a * b if e.op == "*" else a // b if e.op == "//" else a % b
 
 
 def columns(terms: tuple, var: str):

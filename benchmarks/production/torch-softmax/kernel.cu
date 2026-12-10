@@ -10,11 +10,10 @@
 // See NOTES.md.
 //
 // Upstream launch: blocks = (16 + 8 - 1) / 8 = 2, threads = dim3(32, 4, 1), no dynamic shared memory.
-// The lemma launch line takes a 1-D block only, so the block is written as its 128 threads (blocker).
 //
 // lemma: shape src 16 64
 // lemma: shape ret 16 64
-// lemma: launch softmax_warp_forward grid 2 block 128
+// lemma: launch softmax_warp_forward grid 2 block dim3(32, 4, 1)
 
 #include <cuda_fp16.h>
 #include <cuda/std/limits>

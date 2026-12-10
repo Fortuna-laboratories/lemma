@@ -215,14 +215,18 @@ class _Walk:
         return ""
 
     @staticmethod
-    def _names_assignment(k) -> bool:
+    def _names_method(k, spelling: str) -> bool:
         while k.kind.name == "UNEXPOSED_EXPR":
             inner = list(k.get_children())
             if len(inner) != 1:
                 return False
             k = inner[0]
         ref = k.referenced if k.kind.name == "DECL_REF_EXPR" else None
-        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == "operator="
+        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == spelling
+
+    @classmethod
+    def _names_assignment(cls, k) -> bool:
+        return cls._names_method(k, "operator=")
 
     def node(self, cur) -> dict:
         name = cur.kind.name
@@ -374,6 +378,12 @@ class _Walk:
                 if cur.spelling == "operator=" and len(kids) == 3 and named:
                     out["kind"] = "CXXOperatorCallExpr"
                     kids = [kids[1], kids[0], kids[2]]
+                elif cur.spelling == "operator()" and len(kids) >= 2 and self._names_method(kids[1], "operator()"):
+                    # `r(a, b)`: the library lists the object, the operator, the arguments; the JSON the
+                    # operator and the arguments, and here the object apart
+                    out["kind"] = "CXXOperatorCallExpr"
+                    out["object"] = self.node(kids[0])
+                    kids = kids[1:]
                 else:
                     out["kind"] = "CXXMemberCallExpr"       # refused by the reader
         elif name == "FOR_STMT":
@@ -390,8 +400,20 @@ class _Walk:
         elif name == "IF_STMT":
             if any(k.kind.is_declaration() or k.kind.name == "DECL_STMT" for k in kids[:1]):
                 out["hasVar"] = True
-        out["inner"] = [self.node(k) for k in kids]
+        out["inner"] = [self._default(cur, k) if name == "CALL_EXPR" else self.node(k) for k in kids]
         return out
+
+    def _default(self, call, k) -> dict:
+        """An argument of a call: its tree, or `CXXDefaultArgExpr` where the call leaves the argument out and the
+        callee's default stands in. The library gives that as an expression with no children that is written
+        outside the call, in the callee's declaration."""
+        if k.kind.name == "UNEXPOSED_EXPR" and not list(k.get_children()):
+            a, b = call.extent, k.extent
+            inside = (a.start.file is not None and b.start.file is not None and a.start.file.name == b.start.file.name
+                      and a.start.offset <= b.start.offset and b.end.offset <= a.end.offset)
+            if not inside:
+                return {"kind": "CXXDefaultArgExpr", "type": {"qualType": k.type.spelling}}
+        return self.node(k)
 
 
 def _is_float32(v: float) -> bool:

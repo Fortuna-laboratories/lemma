@@ -1,5 +1,5 @@
 {"kernel": "softmax",
  "source": "https://github.com/pytorch/pytorch/blob/7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962/aten/src/ATen/native/cuda/PersistentSoftmax.cuh#L73-L218",
  "instantiation": "softmax_warp_forward<input_t=float, output_t=float, acc_t=float, log2_elements=6, is_log_softmax=false, is_masked=false, WARP_SIZE_PARAM=32> (fp32 softmax, not masked, CUDA warp size 32), as dispatched by host_softmax (SoftMax.cu) via dispatch_softmax_forward with mask=nullptr, chunk_size=-1, is_transformer_mask=false",
- "shapes": "src [16, 64] (batch_count=16, softmax_elements=stride=64), ret [16, 64]; grid 2, block dim3(32, 4, 1) upstream (written as block 128: Lemma's launch line is 1-D)",
+ "shapes": "src [16, 64] (batch_count=16, softmax_elements=stride=64), ret [16, 64]; grid 2, block dim3(32, 4, 1) (as upstream)",
  "license": "BSD-3-Clause"}
