@@ -151,3 +151,15 @@ further would need the classes and unions removed, i.e. a rewrite.
     `uint32_t`/`uint16_t`, `const bool`. [front-end]
 12. Spec side: packed uint32 inputs as index tensors with no bound and values beyond int32 (see spec gaps);
     the proof would have to equate a bit-level dequant with the spec's `//`/`%`/`select` decode. [spec / claim]
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/q05_vllm_gptq_gemm/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(27): catastrophic error: cannot open source file "cstdint"` (the port's own `#include`, not an upstream
+line of this file).
+
+Scaffolding change, nothing else: `#include <cstdint>` removed and replaced by `typedef unsigned short uint16_t;` and
+`typedef unsigned int uint32_t;` (the only two fixed-width types the file names, in the `half2_uint32` and
+`half_uint16` unions and the dequantization code), with a comment saying so. `#include <cuda_fp16.h>` stays (the real
+header). No statement of a function body was touched.
