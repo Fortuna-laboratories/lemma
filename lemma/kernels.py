@@ -209,7 +209,10 @@ What makes the reading sound:
   same execution stores (the same loops and branches, the index one of those the
   store was made of, the load before the store), the stored value: no thread
   reads what another writes, so each element is read, once, before it is
-  overwritten (`owned`, `rewrite`).
+  overwritten (`owned`, `rewrite`). A kernel read lane by lane (`_Warps`) holds
+  no load back for this: `_Warps.in_place` checks each lane's loads and stores
+  of the buffer in order, and a lane reads only elements it stores, before its
+  first store.
 * `__syncthreads()` splits a kernel into phases, and it must be reached by
   every thread: at the top level of the kernel, outside branches, or at the
   top level of the body of a loop over tiles. A value is read only from a
