@@ -31,6 +31,19 @@ that with NVRTC on Linux and 32 bits on Windows, where `long < unsigned` is comp
 unsigned; so a text that has a value of type `long` is launched only where NVRTC confirms
 `sizeof(long) == 8` (`Unit.plain_long`, `kernels.Plan.assumes`). The lifter keeps every
 integer at or below INT_MAX in size, positive or negative, where int and the wider type agree.
+A pointer to `long long` (`const int64_t*` after `typedef long long int64_t;`) is an index
+buffer like one of int: its elements are "int64" on the parameter, so the launcher knows they
+are eight bytes, and a load is read as an int, so the index it gives is checked against the
+buffer it picks from. `nullptr` is read as the null pointer: `p == nullptr` and `p != nullptr`
+are decided (a kernel's buffer or a thread's own memory is never null, and the literal
+`nullptr` is); a pointer is compared with nothing else, and a null pointer is not read through.
+
+`__restrict__` is read on the pointer parameters of a `__device__` function, written
+`float* __restrict__ p` or `const float* __restrict__ p` (see `without_compiler_hints`): the word
+is blanked and each call is checked by the lifter (`_Kernel._restrict_arguments`), because on a
+helper the caller picks the pointers, so the promise holds only if no buffer that the call can
+write is reached by a second pointer parameter. On a kernel's parameters the word is blanked
+as before; anywhere else (a local, a value, a member) it is refused.
 
 Structs. A struct is read as its cells (`Record`): its fields in the order they are
 declared, each a float, an int, an unsigned, a struct, or an array of those, every cell
@@ -211,7 +224,8 @@ FLOATS = {"float": "float", "double": "double", "__half": "half", "half": "half"
 # each holds. A load is promoted to int before any arithmetic, so the reader reads it as an
 # int; a value of such a type is never declared, cast to or stored ("narrow" refuses it).
 INTEGERS = {"int": ("int", 2**31 - 1), "signed char": ("int8", 127), "unsigned char": ("uint8", 255),
-            "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1)}
+            "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1),
+            "long long": ("int64", 2**63 - 1)}
 # Conversions between floating types: the same real.
 CONVERSIONS = ("__half2float", "__float2half", "__float2half_rn", "__bfloat162float", "__float2bfloat16",
                "__float2bfloat16_rn")
@@ -455,7 +469,11 @@ def _tree(src: str) -> dict:
 _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]{0,3})?[ \t]*\Z")
 _INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in HEADERS) + r")>[ \t]*\Z")
 _KERNEL_HEAD = re.compile(r"__global__\s+void\s+[A-Za-z_]\w*\s*\(([^()]*)\)")
-_RESTRICT_PARAM = re.compile(r"(?:const\s+)?(?:float|int)\s*\*\s*__restrict__\s+[A-Za-z_]\w*")
+# The head of a `__device__` function with a plain return type, as `inline __device__ void f(`
+# or `__device__ float f(`; the parameters hold no parenthesis.
+_DEVICE_HEAD = re.compile(r"__device__\s+(?:(?:inline|__forceinline__)\s+)?(?:void|float|int)\s+([A-Za-z_]\w*)\s*"
+                          r"\(([^()]*)\)")
+_RESTRICT_PARAM = re.compile(r"(?:const\s+)?(?:float|int|int64_t)\s*\*\s*__restrict__\s+([A-Za-z_]\w*)")
 
 
 def _blank_comments(src: str) -> str:
@@ -496,6 +514,35 @@ def _crossed_lines(src: str) -> set[int]:
     return out
 
 
+def _restrict_spots(code: str) -> list[tuple[int, str, str, str]]:
+    """Every `__restrict__` on a pointer parameter of a kernel or of a `__device__` function
+    head, as (offset in the text, "global" | "device", the function's name, the parameter's
+    name). `code` is the text with its comments blanked."""
+    spots = []
+    for kind, head in (("global", _KERNEL_HEAD), ("device", _DEVICE_HEAD)):
+        for m in head.finditer(code):
+            group = 1 if kind == "global" else 2
+            name = m[1] if kind == "device" else ""
+            start = m.start(group)
+            for param in m[group].split(","):
+                p = _RESTRICT_PARAM.fullmatch(param.strip()) if "__restrict__" in param else None
+                if p:
+                    spots.append((start + param.index("__restrict__"), kind, name, p[1]))
+                start += len(param) + 1
+    return spots
+
+
+def device_restricts(src: str) -> dict[str, tuple[str, ...]]:
+    """The pointer parameters of each `__device__` function that were written with
+    `__restrict__` (and so are blanked out of the text the reader reads): function -> names.
+    `kernels` holds each call to the promise (`_Kernel.inline`)."""
+    found: dict[str, list[str]] = {}
+    for _, kind, name, param in _restrict_spots(_blank_comments(src)):
+        if kind == "device":
+            found.setdefault(name, []).append(param)
+    return {name: tuple(params) for name, params in found.items()}
+
+
 def without_compiler_hints(src: str) -> str:
     """The text the reader reads: hints that change only how NVRTC compiles the CUDA, not
     what it computes, are blanked out with spaces. NVRTC still compiles the text as written.
@@ -505,6 +552,11 @@ def without_compiler_hints(src: str) -> str:
       two parameters reach the same memory while one of them is written. Lemma launches
       every kernel on distinct buffers: inputs sit at disjoint places of one upload, and
       each output and scratch tensor has its own allocation.
+    - `__restrict__` on a pointer parameter of a `__device__` function. There the caller
+      picks the pointers, and NVRTC may move a load of the callee past a store if the
+      promise is false, so the text is not read on faith: `device_restricts` records which
+      parameters carry it, and the lifter refuses a call that gives the promise the lie
+      (a buffer the call writes, reached through two of the parameters: `kernels._Kernel.inline`).
 
     Any other `#pragma` or `__restrict__` is left in place, and `screen` refuses it."""
     code = _blank_comments(src)
@@ -519,14 +571,7 @@ def without_compiler_hints(src: str) -> str:
             # and NVRTC still agree on where every comment begins and ends.
             lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
     src = "\n".join(lines)
-    spots = []
-    for m in _KERNEL_HEAD.finditer(code):
-        start = m.start(1)
-        for param in m[1].split(","):
-            if "__restrict__" in param and _RESTRICT_PARAM.fullmatch(param.strip()):
-                spots.append(start + param.index("__restrict__"))
-            start += len(param) + 1
-    for at in spots:
+    for at, _, _, _ in _restrict_spots(code):
         src = src[:at] + " " * len("__restrict__") + src[at + len("__restrict__"):]
     lines = src.split("\n")
     for k, line in enumerate(code.split("\n")):
@@ -639,14 +684,19 @@ def launch_bounds(src: str) -> tuple[str, dict[str, int]]:
 
 
 def parse(src: str) -> Unit:
+    restricts = device_restricts(src)
     src = without_compiler_hints(src)
     src, bounds = launch_bounds(src)
     screen(src)
-    unit = _Reader(src).unit()
+    unit = _Reader(src, restricts).unit()
     # The bounds were read from the text as written, before clang saw it. Each must sit on a
     # kernel clang read under that very name: a name the preprocessor rewrites (`#define NAME k`)
     # would leave the bound of `k` unchecked.
     defined = macros(src)
+    for name in restricts:
+        function = unit.functions.get(name)
+        if function is None or function.value[0] != "device" or name in defined:
+            raise Reject(f"`__restrict__` on the parameters of `{name}`, which is not the name of a `__device__` function as written")
     for name in bounds:
         function = unit.functions.get(name)
         if function is None or function.value[0] != "global" or name in defined:
@@ -697,8 +747,9 @@ def top(element_type: str) -> int | None:
 
 
 class _Reader:
-    def __init__(self, src: str):
+    def __init__(self, src: str, restricts: dict | None = None):
         self.src = src
+        self.restricts = restricts or {}      # `__device__` function -> its parameters written with `__restrict__`
         self.who = "candidate"
         self.vars: dict[str, str] = {}       # clang declaration id -> our variable name
         self.used: set[str] = set()
@@ -1133,7 +1184,15 @@ class _Reader:
                 body = self.stmt(k)
             elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "CUDAHostAttr", "AlwaysInlineAttr"):
                 self.fail(f"unsupported {k.get('kind')}")
-        return Node("function", result, (kind, d["name"]), (*params, body))
+        # The pointer parameters that were written `__restrict__` (`device_restricts`). The text the
+        # reader reads has the word blanked out, and the lifter holds each call to the promise.
+        written = set(self.restricts.get(d["name"], ()))
+        declared = [k["name"] for k in d.get("inner", []) if k.get("kind") == "ParmVarDecl"]
+        by_name = {n: p for n, p in zip(declared, params)}
+        if written and (kind != "device" or not written <= set(by_name)
+                        or any(not by_name[w].type.endswith("*") for w in written)):
+            self.fail("`__restrict__` is read on a pointer parameter of a `__device__` function or a kernel")
+        return Node("function", result, (kind, d["name"], frozenset(by_name[w].value for w in written)), (*params, body))
 
     # -- statements ----------------------------------------------------------
 
@@ -1556,6 +1615,16 @@ class _Reader:
 
     def cast(self, e: dict, place: bool) -> Node:
         kind, inner = e.get("castKind"), e["inner"][0]
+        if kind == "NullToPointer":
+            # `nullptr` where a pointer is wanted: the null pointer, which only a comparison reads
+            # (`kernels._Kernel.condition`). Nothing else gives a null: a buffer is bound to every
+            # pointer parameter, and a pointer plus a number is not null.
+            while inner.get("kind") == "ParenExpr" and len(inner.get("inner", [])) == 1:
+                inner = inner["inner"][0]
+            to = self.ctype(e["type"]["qualType"])
+            if inner.get("kind") != "CXXNullPtrLiteralExpr" or not to.endswith("*"):
+                self.fail("only the literal nullptr is converted to a pointer")
+            return Node("null", to)
         frm, to = (self.consts(n.get("type", {}).get("qualType", "")) for n in (inner, e))
         if e.get("kind") != "ImplicitCastExpr":
             # A cast written in the text. It is a value: one that could be assigned to, or

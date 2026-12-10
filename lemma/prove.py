@@ -38,7 +38,9 @@ The laws the gate obeys:
       that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
       (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
       `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
-      quotient by k is below a); `ml_b` also for programs that choose a value
+      quotient by k is below a), and for a multiple ab of a, a quotient and a
+      remainder by both taken in the programs, `rm_ab_a` ((x % ab) % a is x % a) and
+      `rq_ab_a` ((x % ab) / a is (x / a) % (ab / a)); `ml_b` also for programs that choose a value
       by a remainder by b (`_lane_moduli`); and `cm_`, that the
       product of two constants of the programs (a constant, or 1 / a
       constant) is a third, where it is, in exact rational arithmetic
@@ -565,6 +567,19 @@ def _hypotheses(em, spec, *, block_widths):
                     na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
                     hyps.append((f"dl_{k}_{a}", f"@v: Nat -> {{Nat.is_lt(v, {nak}) == True{{}} : Bool}} -> "
                                                 f"{{Nat.is_lt(io(0n, v, {nk}), {na}) == True{{}} : Bool}}"))
+        for ab in sorted(moduli_here):
+            for a in sorted(moduli_here | divisors):
+                if not (1 < a < ab and ab % a == 0 and ab in em.sid and a in em.sid):
+                    continue
+                nab, na = f"n({_nat(em.sid[ab])})", f"n({_nat(em.sid[a])})"
+                if a in moduli_here:
+                    # a remainder by a of a remainder by a multiple of a: the digits below a
+                    hyps.append((f"rm_{ab}_{a}", f"@x: Nat -> {{io(1n, io(1n, x, {nab}), {na}) == io(1n, x, {na}) : Nat}}"))
+                if a in divisors and ab // a in em.sid:
+                    # a quotient by a of a remainder by a * b: the digit (x / a) % b
+                    nb = f"n({_nat(em.sid[ab // a])})"
+                    hyps.append((f"rq_{ab}_{a}", f"@x: Nat -> {{io(0n, io(1n, x, {nab}), {na}) == "
+                                                 f"io(1n, io(0n, x, {na}), {nb}) : Nat}}"))
     for b in sorted(_lane_moduli(spec) | _lane_moduli(em.cand)):
         # A remainder by b is below b. Stated also where a program chooses a value by a
         # remainder by b, as a store of b cells at once is read: with it the b values the

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "key-head-offset-minus",
+    "find": "token_idx * key_stride + head_idx * head_stride",
+    "replace": "token_idx * key_stride - head_idx * head_stride",
+    "why": "in the key loop i < nk = 4 and embed_dim = 4, so head_idx = i / 4 is 0 for every lane (num_kv_heads = 1): the head offset is 0 - 0 or 0 + 0",
+    "equivalent": true
+  },
+  {
+    "id": "key-head-offset-divided",
+    "find": "token_idx * key_stride + head_idx * head_stride",
+    "replace": "token_idx * key_stride + head_idx / head_stride",
+    "why": "head_idx is 0 for every lane of the key loop (num_kv_heads = 1) and head_stride is 8: 0 / 8 is 0 * 8",
+    "equivalent": true
+  }
+]

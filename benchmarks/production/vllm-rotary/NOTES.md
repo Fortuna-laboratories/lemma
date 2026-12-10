@@ -137,7 +137,7 @@ Numerical check: the lifter never reached a candidate, so Lemma's interpreter co
 A numpy emulation of the flattened kernel (block-stride loops over 2 blocks x 8 lanes, in-place updates; scratch,
 not in the repo) agrees with the traced spec's eager output on 5 random inputs (max abs diff ~3e-7, float32).
 
-## Baseline verdict
+## Baseline verdict (before the reader work below; kept for history)
 
 `python benchmarks/production/run.py vllm-rotary -v --timeout 300`:
 **refused, 0.2 s, stage front-end**:
@@ -190,3 +190,60 @@ Further failures found with scratch-only probes (modified copies outside the rep
 12. Claim level: the spec's `select(half == 0, o1, o2)` (the cat) must be matched to the two stores; and
     `x_f * cos_f - y_f * sin_f` vs the spec's `x1*c - x2*s` (the same terms).
 Not present in this kernel: warp shuffles, shared memory, atomics, inline PTX, reductions.
+
+## Verdict (after the reader work for this kernel)
+
+`python benchmarks/production/run.py vllm-rotary`: **proved, about 1.4 s, nvrtc:ok**. `kernel.cu` is
+unchanged by this work (the `typedef long long int64_t;` above is the port's only scaffolding); `spec.py` is
+unchanged. `lemma verify` reads the kernel as: each thread of block t rotates its own (x, y) pair in each head of
+query and key, `x' = x * cos - y * sin`, `y' = y * cos + x * sin`, with cos and sin read from row `positions[t]`
+of `cos_sin_cache`; the spec's gather, slices and cat are matched to it by Bend.
+
+How each blocker above is read now, and why that is sound (the tests are `tests/test_production_vllm_rotary.py`,
+`tests/test_vllm_rotary_reader.py` and `tests/false_negatives/test_position_spellings.py`):
+
+1. `__restrict__` (blockers 1, 7). On the kernel's parameters as before. On the pointer parameters of a
+   `__device__` function the word is blanked and each call is checked: every pointer argument is into a
+   buffer of the kernel, and no buffer is reached by two pointer parameters when one is `__restrict__` and one
+   is not `const` (only a non-const parameter can write). Here `arr` is the only pointer into query or key, and
+   `cos_ptr` and `sin_ptr`, both `const`, share the read-only cache. A mutant that passes the written query as
+   the cos pointer too is refused for that reason. `__restrict__` on a local or a value is still refused.
+2. `__ldg` (blocker 2): already read (a load of memory the launch does not write).
+3. `int64_t` (blocker 3): `long long` is an index element type of 8 bytes, `Plan.elements["positions"] == "int64"`;
+   loads of it are read as ints and bounded by the spec's index bound (4 rows), so a position that could reach past
+   the cache is refused (`a cache row too wide` mutant). The launcher allocates float and int buffers only and
+   raises `NotImplementedError` for another element type, so this kernel is proved but not yet run on a GPU by it.
+4. Gather by a loaded index (blocker 4): `cos_sin_cache + pos * rot_dim`, read at `positions[t]` times the row.
+5. `bool` (5): constant here, folded.
+6. `key != nullptr` (6): a kernel buffer is never null, so the test is decided; two pointers compared with each
+   other, or a null pointer read through, are refused.
+7-8. Lane loop in a called function (8): the thread's position is split into block and lane before the call
+   (`inline`), where the split is still a change of variables for the whole thread. `int x_index, y_index;` then
+   `x_index = ...;` is a first value, not a read.
+9-10. In place, two stores (9, 10): the stores of a call are put right at the end of the phase (`regroup`): the
+    variables they take apart are read as digits and the two stores a constant apart are one store with a lane,
+    which must still write every element once. The output is the input's memory rewritten (`owned`, `rewrite`) only
+    if the one store covers the whole buffer and every load of it in the phase, before the store, is of an
+    element the same execution stores: nobody reads what another writes. The mutants that read the next element,
+    the first element for every thread, or an element after the store are refused.
+11-12. Index arithmetic and the claim (11, 12): the prover shows the spec's `(y % 8) // 4` and `(y % 8) % 4` equal
+    to the thread's `(y / 4) % 2` and `y % 4` (facts `rq_ab_a`, `rm_ab_a` of division, stated in the claim only
+    where the programs divide), terms of an index added in another order, and select conditions that compare
+    equal indices.
+
+### Mutation testing
+
+`python benchmarks/production/mutate.py vllm-rotary`: 98 mutants, 6 rejected by NVRTC, 7 compile to the PTX of
+the kernel, 85 ran, 83 killed (74 refused by the front-end, 9 not proved by Bend), 2 survived. Both survivors
+change the key loop's head offset `token_idx * key_stride + head_idx * head_stride`, to `- head_idx * head_stride`
+and to `head_idx / head_stride`. In the key loop `i < nk = 4` and `embed_dim = 4`, so `head_idx = i / 4` is 0 for
+every lane (one kv head): the offset is the same number with every mutant, so they are the same program on this
+instantiation, though NVRTC compiles them to other PTX. They are declared equivalent in `mutants.json`. The same
+two mutations of the query loop (two heads) are killed.
+
+### Own doubts
+
+- The spec and kernel were checked against each other by Bend; nothing here ran on a GPU (no GPU, and the launcher
+  does not yet allocate an int64 buffer).
+- The restrict check refuses by buffer name, so a helper that gets two disjoint ranges of one written buffer
+  through two restrict pointers is refused, though it would be fine in C++.
