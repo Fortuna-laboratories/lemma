@@ -28,27 +28,16 @@
 // lemma: launch moe_align_block_size_kernel grid 2 block 1024
 // lemma: launch count_and_sort_expert_tokens_kernel grid 1 block 256
 
-#include <cstdint>
-#include <cstddef>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; int32_t is a typedef (size_t is NVRTC's own).
+// BlockScan is the real CUB class (upstream: <cub/block/block_scan.cuh>).
+typedef int int32_t;
+#include <cub/block/block_scan.cuh>
 
 // --- csrc/core/cuda_compat.h (not USE_ROCM)
 #define WARP_SIZE 32
 
 // --- csrc/moe/moe_align_sum_kernels.cu line 17
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
-
-// --- minimal declaration of cub::BlockScan<int32_t, 1024> (CUB, external library; not inlined)
-namespace cub {
-template <typename T, int BLOCK_DIM_X>
-class BlockScan {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X];
-  };
-  __device__ BlockScan(TempStorage& temp_storage);
-  __device__ void ExclusiveSum(T input, T& output);
-};
-}  // namespace cub
 
 // --- lines 118-131: get_local_expert_id<int32_t>
 __device__ __forceinline__ int get_local_expert_id(
