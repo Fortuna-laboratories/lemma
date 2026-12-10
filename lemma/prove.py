@@ -38,7 +38,8 @@ The laws the gate obeys:
       that take a quotient or remainder of one, `mm_b` ((x % b + y) % b is
       (x + y) % b), `mp_b` ((x + b) % b is x % b), `ml_b` (x % b is below b),
       `dz_k` (below k, the quotient by k is 0) and `dl_k_a` (below a * k, the
-      quotient by k is below a); and `cm_`, that the
+      quotient by k is below a); `ml_b` also for programs that choose a value
+      by a remainder by b (`_lane_moduli`); and `cm_`, that the
       product of two constants of the programs (a constant, or 1 / a
       constant) is a third, where it is, in exact rational arithmetic
       (`_hypotheses`, `_block_lengths`, `_remainder_lengths`, `_digit_bases`,
@@ -564,6 +565,13 @@ def _hypotheses(em, spec, *, block_widths):
                     na, nk, nak = (f"n({_nat(em.sid[v])})" for v in (a, k, a * k))
                     hyps.append((f"dl_{k}_{a}", f"@v: Nat -> {{Nat.is_lt(v, {nak}) == True{{}} : Bool}} -> "
                                                 f"{{Nat.is_lt(io(0n, v, {nk}), {na}) == True{{}} : Bool}}"))
+    for b in sorted(_lane_moduli(spec) | _lane_moduli(em.cand)):
+        # A remainder by b is below b. Stated also where a program chooses a value by a
+        # remainder by b, as a store of b cells at once is read: with it the b values the
+        # remainder can take are all there are.
+        if b in em.sid and all(name != f"ml_{b}" for name, _ in hyps):
+            nb = f"n({_nat(em.sid[b])})"
+            hyps.append((f"ml_{b}", f"@y: Nat -> {{Nat.is_lt(io(1n, y, {nb}), {nb}) == True{{}} : Bool}}"))
     for b in sorted(_digit_bases(spec) | _digit_bases(em.cand) | {v for pair in nested for v in pair}):
         # Division with remainder: k is (k / b) * b + k % b. Stated only where an index is
         # taken apart by b: it is what joins a tensor laid out in those digits back together.
@@ -703,6 +711,30 @@ def _divisors(p: Program) -> set[int]:
 
     for d in p.defs:
         core.map_index(d.body, gi)
+    return found
+
+
+def _lane_moduli(p: Program) -> set[int]:
+    """The constants b > 1 such that `p` chooses a value by a remainder by b: it holds a
+    `Select` one of whose two indices is `y % b`."""
+    found: set[int] = set()
+
+    def walk(x):
+        if isinstance(x, Select):
+            for i in (x.i, x.j):
+                if isinstance(i, IBin) and i.op == "%" and isinstance(i.b, IConst) and i.b.value > 1:
+                    found.add(i.b.value)
+        if isinstance(x, (Add, Mul, Select)):
+            walk(x.a), walk(x.b)
+        elif isinstance(x, (Neg, Fn)):
+            walk(x.a)
+        elif isinstance(x, core.Reduction):
+            walk(x.init), walk(x.body)
+        elif isinstance(x, core.Scan):
+            walk(x.base), walk(x.step)
+
+    for d in p.defs:
+        walk(d.body)
     return found
 
 

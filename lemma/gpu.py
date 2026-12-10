@@ -28,6 +28,19 @@ def _alone(updated, spans: dict) -> set:
         for other, (first, last) in spans.items())}
 
 
+def agreed(src: str, plan) -> str:
+    """The text NVRTC is given for a candidate that states its launches: the candidate's own,
+    as it stands, and after its last character what its reading took the compiler's types
+    to be (`kernels.Plan.assumes`: the size and alignment of the structs it used), as
+    `static_assert` lines in a namespace that declares nothing. Nothing before them is read
+    differently for it, and NVRTC does not build a kernel whose types the reader misjudged.
+    The blank line keeps a `\\` that ends the text from joining them to its last line."""
+    lines = tuple(getattr(plan, "assumes", ()))
+    if not lines:
+        return src
+    return src + "\n\nnamespace lemma_agree {\n" + "".join(line + "\n" for line in lines) + "}\n"
+
+
 def _aligned(n: int) -> int:
     """n elements, rounded up to a multiple of four: 16 bytes of float32 or int32."""
     return -(-n // 4) * 4
@@ -250,7 +263,7 @@ class GpuProgram:
             # kernel's linked name: a helper may then share a name with a CUDA built-in
             # of another signature, as it may for clang.
             names = tuple(dict.fromkeys(launch.kernel for launch in plan.launches))
-            self.module = cp.RawModule(code=src, options=("--std=c++14",), name_expressions=names)
+            self.module = cp.RawModule(code=agreed(src, plan), options=("--std=c++14",), name_expressions=names)
             produced = dict(plan.buffers)
             for launch in plan.launches:
                 self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),

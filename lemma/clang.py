@@ -17,13 +17,50 @@ The tree:
 
     function   Node("function", kind, name, (params..., body))    kind: "global" | "device"
     statements decl, assign, for, if, return, block, sync, eval
-    values     int, float, var, thread, unary, binary, convert, index, call, select
+    values     int, float, var, thread, unary, binary, convert, index, call, select,
+               member, deref, addr, decay, cast
 
-Every value carries its C type: "int", "uint", "bool", "float", "float*",
+Every value carries its C type: "int", "uint", "long", "bool", "float", "float*",
 "const float*", "int*", "const int*", "float[N]", or "const float**" (a table of
 peer pointers, on several GPUs). "float" is every floating type
 (float, double, __half, __nv_bfloat16): each holds a real. What a pointer parameter's
-elements are stored as is kept apart, on the parameter (`element`).
+elements are stored as is kept apart, on the parameter (`element`). "long" is `long` and
+`long long`: a signed integer at least as wide as int. The lifter keeps every integer
+inside 0 .. INT_MAX, where all three widths agree.
+
+Structs. A struct is read as its cells (`Record`): its fields in the order they are
+declared, each a float, an int, an unsigned, a struct, or an array of those, every cell
+four bytes, with no padding anywhere. clang lays the struct out by the same C++ rules
+NVRTC follows; a struct whose size or alignment is not what its cells add up to is refused
+(`_Reader.record`), and so is one with a base, a method, a bit-field, a member initializer
+or a `mutable` field. Its types are "struct S", "struct S*", "const struct S*", "struct S&",
+"const struct S&" and "struct S[N]" (an array inside a struct). `S v;` and `S v = e;`
+declare one; `v.f`, `p->f` (`member`), `*p` (`deref`), `&v` (`addr`), an array field used
+as a pointer (`decay`), `p[i]` and `p + i` name its parts; `a = b` copies it, as does
+passing or returning it by value and `S(v)`. `static constexpr int` members are the
+integers their initializers fold to. `float2` and `int4` are the structs CUDA declares
+(`PRELUDE`, with the alignments of CUDA's own headers).
+
+`reinterpret_cast<V*>(p)` (`cast`) is the same address read as another type, between
+pointers to float (the four-byte type itself) and pointers to structs: both are made of
+four-byte cells, so the cells p points at are the cells of a V, one for one. NVRTC compiles
+a load through one of these types after a store through another as a load of what was
+stored (it does no type-based alias analysis; tests/test_structs.py holds the PTX that shows
+it). A C cast to a pointer to a struct, and `const_cast`, are not read.
+
+Names for types. `typedef T name;` and `using name = T;`, at the top level or in a
+function, name a scalar type or a struct, never a pointer, an array or a const type; a
+name is declared once in the whole text, so it means one type wherever it is written.
+
+References. A parameter may be `S&` or `const S&` for a struct S, and nothing else is a
+reference: no reference to a scalar, no local reference, no function returning one. So a
+reference always names a struct, and the lifter binds it to the struct the argument names.
+C++ leaves the order of the operands of one expression open, so a call that is passed a
+struct it could write (through `S&` or `S*`) is read only as a statement of its own, where
+there is nothing to order it against.
+
+`__ldg(p)` is `*p` for the four overloads in `PRELUDE` (CUDA declares more). The lifter
+adds what the instruction asks: that no thread of the launch writes that memory.
 """
 from __future__ import annotations
 
@@ -91,6 +128,12 @@ __device__ __nv_bfloat16 __hmin(__nv_bfloat16, __nv_bfloat16);
 __device__ __nv_bfloat16 hexp(__nv_bfloat16);
 __device__ __nv_bfloat16 hlog(__nv_bfloat16);
 __device__ __nv_bfloat16 hsqrt(__nv_bfloat16);
+struct __attribute__((aligned(8))) float2 { float x, y; };
+struct __attribute__((aligned(16))) int4 { int x, y, z, w; };
+__device__ float __ldg(const float*);
+__device__ int __ldg(const int*);
+__device__ float2 __ldg(const float2*);
+__device__ int4 __ldg(const int4*);
 struct lemma_prelude_ends_here;
 """
 # The floating types, by the names a kernel writes them with. Each holds a real number: the
@@ -118,11 +161,21 @@ HALF_MATH = {"__hadd": "+", "__hsub": "-", "__hmul": "*", "__hdiv": "/", "__hneg
 HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
-BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", *CONVERSIONS, *HALF_MATH)
+BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
+            *HALF_MATH)
+# CUDA's own vector types that are read as structs, as NVRTC has them built in (vector_types.h):
+# float2 is two floats aligned to 8 bytes, int4 four ints aligned to 16. (float4 is read by the
+# older rule of `_Reader.vector`.)
+VECTORS = ("float2", "int4")
 _CUDA_WORDS = {"__global__", "__device__", "__shared__", "__forceinline__", "__syncthreads", "__half",
-               "__nv_bfloat16", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
+               "__nv_bfloat16", "__ldg", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
+# "long" is `long` and `long long`: a signed integer at least as wide as int. The lifter keeps
+# every integer at or below INT_MAX whatever its type, so nothing depends on how much wider.
 _SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
-            **{f: "float" for f in FLOATS}}
+            "long": "long", "long long": "long", **{f: "float" for f in FLOATS}}
+# What a struct is made of, by clang's spelling: cells of four bytes each.
+_LEAVES = {"float": "float", "int": "int", "unsigned int": "uint"}
+_INTS = ("int", "uint", "long")
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +196,16 @@ class Node:
 
 
 @dataclass(frozen=True, slots=True)
+class Record:
+    """A struct, as the cells it is made of. Every cell is four bytes, a float or an int, and
+    the struct has no padding: cell k is at byte 4 * k, in the order of declaration."""
+    name: str
+    fields: tuple            # ((name, type, first cell), ...): "float", "int", "uint", "struct N", or "T[n]" of those
+    cells: tuple             # each cell's type, in order: "float", "int" or "uint"
+    align: int               # in bytes
+
+
+@dataclass(frozen=True, slots=True)
 class Unit:
     functions: dict          # name -> Node("function", ...), in source order
     launches: tuple          # (kernel, grid, block), in launch order: the numbers as written
@@ -159,6 +222,7 @@ class Unit:
     splits: dict = field(default_factory=dict)
     rank_params: dict = field(default_factory=dict)
     peers: dict = field(default_factory=dict)
+    records: dict = field(default_factory=dict)      # struct name -> Record, CUDA's float2 and int4 among them
 
 
 def available() -> bool:
@@ -437,6 +501,12 @@ class _Reader:
         self.user: dict[str, str] = {}       # declaration id -> user function
         self.vectors: dict[str, str] = {}    # declaration id of a float4 -> our name for it
         self.inputs: set[str] = set()        # the current kernel's `const float*` parameters, by our name
+        self.records: dict[str, Record] = {} # struct name -> its cells
+        self.types: dict[str, str] = {}      # a typedef or `using` name -> the type it names, as clang spells it
+        self.constants: dict[str, int] = {}  # declaration id of a struct's static constexpr int -> its value
+        self.functions: dict[str, Node] = {} # the functions read so far
+        self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
+        self.alone: dict | None = None       # the call that is a statement of its own, while it is read
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -454,19 +524,28 @@ class _Reader:
                     self.thread[d["id"]] = d["name"]
                 elif d.get("kind") == "FunctionDecl" and d.get("name") in BUILTINS:
                     self.builtin[d["id"]] = d["name"]
+                elif d.get("kind") == "CXXRecordDecl" and d.get("name") in VECTORS:
+                    self.record(d)
                 if d.get("name") == SENTINEL:
                     prelude = False
                 continue
             decls.append(d)
         if prelude:
             self.fail("the prelude was not read")
-        functions = {}
+        functions = self.functions
         for d in decls:
+            self.who = "candidate"
+            if d.get("kind") in ("TypedefDecl", "TypeAliasDecl"):
+                self.alias(d)
+                continue
+            if d.get("kind") == "CXXRecordDecl":
+                self.record(d)
+                continue
             if d.get("kind") != "FunctionDecl" or not any(k.get("kind") == "CompoundStmt" for k in d.get("inner", [])):
-                self.fail(f"only function definitions may appear at the top level, found {d.get('kind')} "
-                          f"{d.get('name', '')}".rstrip())
+                self.fail("only function definitions, struct definitions and names for types may appear at the "
+                          f"top level, found {d.get('kind')} {d.get('name', '')}".rstrip())
             name = d["name"]
-            if name in functions or name in BUILTINS or name in THREAD:
+            if name in functions or name in BUILTINS or name in THREAD or name in self.records or name in self.types:
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
@@ -492,7 +571,129 @@ class _Reader:
             if m.start() not in known:
                 self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line (nor, on several GPUs, "
                           "a ranks, split, rank, peer or peers line)")
-        return Unit(functions, launches, shapes, sizes, updates, ranks, splits, rank_params, peers)
+        return Unit(functions, launches, shapes, sizes, updates, ranks, splits, rank_params, peers,
+                    dict(self.records))
+
+    # -- types ---------------------------------------------------------------
+
+    def resolve(self, qual: str) -> str:
+        """clang's spelling of a type with every name a typedef or `using` gave replaced by the
+        type it names. Such a name stands for a plain type (`alias`), so replacing the word
+        is replacing the type."""
+        return re.sub(r"[A-Za-z_]\w*", lambda m: self.types.get(m[0], m[0]), qual)
+
+    def ctype(self, qual: str) -> str:
+        """One of the value types. A struct S is "struct S"; a pointer to one "struct S*" or
+        "const struct S*"; a reference to one, on a parameter, "struct S&" or "const struct
+        S&"; an array of them inside a struct "struct S[n]"."""
+        q = " ".join(self.resolve(qual).split())
+        m = re.fullmatch(r"(const )?(\w+)( \*(?:const)?| &|\[\d+\])?", q)
+        if m and m[2] in self.records:
+            const, tail = m[1] or "", m[3] or ""
+            if tail.startswith(" *"):
+                return f"{const}struct {m[2]}*"
+            if tail == " &":
+                return f"{const}struct {m[2]}&"
+            return f"struct {m[2]}{tail}"
+        return _ctype(q, self.who)
+
+    def alias(self, d: dict):
+        """`typedef long long int64_t;` or `using vec = PackedVec;`: a second name for a scalar
+        type or a struct. The name means that one type wherever the text uses it: it is
+        declared once, and it is the name of nothing else that is a type."""
+        name = d.get("name", "")
+        target = " ".join(self.resolve(d["type"]["qualType"]).split())
+        if target not in self.records and (target not in _SCALARS or target == "void"):
+            self.fail(f"`{name}` names the type `{d['type']['qualType']}`; a typedef or `using` names a scalar "
+                      "type or a struct, not a pointer, an array or a const type")
+        if (self.types.get(name, target) != target or name in self.records or name in _SCALARS or name == "float4"
+                or name in THREAD or name in BUILTINS or name in self.functions):
+            self.fail(f"the type name {name} is declared twice or takes a name that is in use")
+        self.types[name] = target
+
+    def record(self, d: dict):
+        """A struct of floats and ints: `struct alignas(16) Vec { static constexpr int N = 2;
+        float2 elts[N]; };`. Its fields are float, int, unsigned, structs read earlier, and
+        arrays of those; it may hold static constexpr int members, which are constants.
+        Nothing else: no functions, constructors, bases, bit-fields or initializers, so
+        copying one copies its fields and nothing a user wrote runs.
+
+        Every cell is four bytes and the struct must have no padding: each field starts
+        where the one before ended, and the last ends at a multiple of the alignment. C++
+        lays the fields out in the order of declaration, so with no padding there is one
+        layout, the same for clang and for NVRTC: cell k at byte 4 * k."""
+        name = d.get("name", "")
+        if d.get("tagUsed") != "struct" or not d.get("completeDefinition") or not name or d.get("bases"):
+            self.fail(f"unsupported declaration of {name or 'a type'}: a struct is defined whole, with a name "
+                      "and without base classes")
+        if name in self.records or name in self.types or name in self.functions:
+            self.fail(f"{name} is defined twice")
+        fields, cells, align = [], [], 4
+        for k in d.get("inner", []):
+            if k.get("isImplicit"):
+                continue                    # itself, and the copies C++ declares for it
+            kind = k.get("kind")
+            if kind == "AlignedAttr":
+                # The JSON holds the number; the library only the struct's alignment as a whole.
+                given = [c["value"] for c in k.get("inner", []) if c.get("kind") == "ConstantExpr" and "value" in c]
+                wanted = int(given[0]) if given else d.get("align")
+                if not isinstance(wanted, int) or wanted < 1:
+                    self.fail(f"struct {name}: unsupported alignment")
+                align = max(align, wanted)
+            elif kind == "VarDecl":
+                self.constant(name, k)
+            elif kind == "FieldDecl" and not (k.get("isBitfield") or k.get("hasInClassInitializer") or k.get("inner")
+                                              or k.get("mutable")):
+                q = " ".join(self.resolve(k["type"]["qualType"]).split())
+                m = re.fullmatch(r"(\w+(?: \w+)*?)(?:\[(\d+)\])?", q)
+                base = m and (_LEAVES.get(m[1]) or (f"struct {m[1]}" if m[1] in self.records else None))
+                if not base or (m[2] is not None and int(m[2]) < 1):
+                    self.fail(f"struct {name}: field {k.get('name')} has type `{k['type']['qualType']}`; a field is "
+                              "a float, an int, an unsigned, a struct, or an array of those")
+                inner = self.records[base[7:]] if base.startswith("struct ") else None
+                each = inner.cells if inner else (base,)
+                need = inner.align if inner else 4
+                if (4 * len(cells)) % need:
+                    self.fail(f"struct {name}: padding before field {k.get('name')}")
+                if any(k.get("name") == f for f, _, _ in fields):
+                    self.fail(f"struct {name}: two fields named {k.get('name')}")
+                fields.append((k.get("name"), base if m[2] is None else f"{base}[{int(m[2])}]", len(cells)))
+                cells.extend(each * (1 if m[2] is None else int(m[2])))
+                align = max(align, need)
+            else:
+                self.fail(f"struct {name}: a struct holds plain fields and static constexpr int members, "
+                          f"found {kind} {k.get('name', '')}".rstrip())
+        if not cells or (4 * len(cells)) % align or align & (align - 1):
+            self.fail(f"struct {name}: it is empty, or has padding at its end")
+        if "size" in d and (d.get("size"), d.get("align")) != (4 * len(cells), align):
+            self.fail(f"struct {name}: clang lays it out in {d.get('size')} bytes aligned to {d.get('align')}, "
+                      f"not in {4 * len(cells)} aligned to {align}")
+        self.records[name] = Record(name, tuple(fields), tuple(cells), align)
+
+    def constant(self, owner: str, d: dict):
+        """`static constexpr int N = 2;` in a struct: a name for a number. Its initializer is
+        made of int literals, constants declared before it, and + - * / %."""
+        inits = [k for k in d.get("inner", []) if not k.get("kind", "").endswith("Attr")]
+        if (d.get("storageClass") != "static" or not d.get("constexpr") or len(inits) != 1 or d.get("init") != "c"
+                or " ".join(self.resolve(d["type"]["qualType"]).split()) != "const int"):
+            self.fail(f"struct {owner}: the only member that is not a field is `static constexpr int NAME = "
+                      f"constant;`, found {d.get('name', '')}")
+
+        def fold(n: Node) -> int:
+            if n.op == "int" and n.type == "int":
+                v = n.value
+            elif n.op == "binary" and n.type == "int" and n.value in ("+", "-", "*", "/", "%"):
+                a, b = fold(n.kids[0]), fold(n.kids[1])
+                if n.value in ("/", "%") and b == 0:
+                    self.fail(f"struct {owner}: {d['name']} divides by zero")
+                v = {"+": a + b, "-": a - b, "*": a * b, "/": a // max(b, 1), "%": a % max(b, 1)}[n.value]
+            else:
+                self.fail(f"struct {owner}: {d['name']} is an int made of int constants and + - * / %")
+            if not 0 <= v <= 2 ** 31 - 1:
+                self.fail(f"struct {owner}: {d['name']} is not between 0 and INT_MAX")
+            return v
+
+        self.constants[d["id"]] = fold(self.value(inits[0]))
 
     def several_gpus(self):
         """The lines of a text that runs on several GPUs (docs/multi-gpu.md), as written;
@@ -551,9 +752,11 @@ class _Reader:
             self.fail("a function is `__global__` or `__device__`")
         if d.get("variadic") or d.get("storageClass") not in (None, "static"):
             self.fail("unsupported function declaration")
-        result = _ctype(d["type"]["qualType"].split("(")[0].strip(), self.who)
+        result = self.ctype(d["type"]["qualType"].split("(")[0].strip())
         if result == "narrow":
             self.fail("a function returns int, not an integer of another width")
+        if result.endswith("&"):
+            self.fail("a function returns a value, not a reference")
         if kind == "global" and result != "void":
             self.fail("a kernel returns void")
         params, body = [], None
@@ -562,16 +765,18 @@ class _Reader:
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
-                ctype = _ctype(k["type"]["qualType"], self.who)
+                ctype = self.ctype(k["type"]["qualType"])
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
                               "from a buffer")
                 # a buffer's element type, as stored, for the launcher and across kernels
-                held = (element(k["type"]["qualType"]),) if ctype.endswith("*") else ()
+                held = ((element(self.resolve(k["type"]["qualType"])),)
+                        if ctype.endswith("*") and "struct " not in ctype else ())
                 params.append(Node("param", ctype, self.name(k), held))
                 if kind == "global" and params[-1].type == "const float*" and held == ("float",):
                     self.inputs.add(params[-1].value)
             elif k.get("kind") == "CompoundStmt":
+                self.signatures[d["name"]] = tuple(params)
                 body = self.stmt(k)
             elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "AlwaysInlineAttr"):
                 self.fail(f"unsupported {k.get('kind')}")
@@ -622,13 +827,32 @@ class _Reader:
             one = Node("int", target.type, 1)
             return Node("assign", value="+=" if s["opcode"] == "++" else "-=", kids=(target, one))
         if kind == "CallExpr":
+            self.alone = s
             call = self.value(s)
             return Node("sync") if call.value == "__syncthreads" else Node("eval", kids=(call,))
-        if kind in ("ExprWithCleanups", "ParenExpr") and len(kids) == 1:
+        if kind == "CXXOperatorCallExpr" and len(kids) == 3:
+            # `a = b;` for two structs of one type. A struct the reader knows declares no
+            # operator of its own (`record`), so this is C++'s own assignment: b's fields are
+            # copied into a's.
+            callee, left, right = kids
+            while callee.get("kind") == "ImplicitCastExpr" and len(callee.get("inner", [])) == 1:
+                callee = callee["inner"][0]
+            ref = callee.get("referencedDecl", {})
+            target, source = self.place(left), self.value(right)
+            if (callee.get("kind") != "DeclRefExpr" or ref.get("kind") != "CXXMethodDecl" or ref.get("name") != "operator="
+                    or not target.type.startswith("struct ") or target.type[-1] in "*&]" or source.type != target.type):
+                self.fail("the only operator of a struct is the assignment of another of its type")
+            return Node("assign", value="=", kids=(target, source))
+        if (kind in ("ExprWithCleanups", "ParenExpr") or (kind == "ImplicitCastExpr" and s.get("castKind") == "NoOp")
+                ) and len(kids) == 1:
+            # (the library shows the end of a full expression as a conversion that changes nothing)
             return self.stmt(kids[0])
         self.fail(f"unsupported statement {kind}")
 
     def decl(self, d: dict) -> Node:
+        if d.get("kind") in ("TypedefDecl", "TypeAliasDecl"):
+            self.alias(d)
+            return Node("block")
         if d.get("kind") != "VarDecl" or "name" not in d:
             self.fail(f"unsupported declaration {d.get('kind')}")
         attrs = [k for k in d.get("inner", []) if k.get("kind", "").endswith("Attr")]
@@ -641,11 +865,22 @@ class _Reader:
             self.fail(f"unsupported declaration of {d['name']}")
         if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
             return self.vector(d, inits)
-        ctype = _ctype(d["type"]["qualType"], self.who)
-        if shared and "[" not in ctype:
+        ctype = self.ctype(d["type"]["qualType"])
+        if shared and not ctype.startswith("float["):
             self.fail("__shared__ declares a float array")
-        if ctype in ("void", "bool", "narrow"):
+        if ctype in ("void", "bool", "narrow") or ctype.endswith("&") or ctype.startswith("struct ") and "[" in ctype:
             self.fail(f"unsupported type for {d['name']}")
+        if ctype.startswith("struct ") and not ctype.endswith("*"):
+            # A struct of the thread's own: `S v;` holds nothing yet, `S v = e;` is a copy of e.
+            if len(inits) == 1 and d.get("init") == "call" and inits[0].get("kind") == "CXXConstructExpr" \
+                    and not inits[0].get("inner"):
+                inits = []
+            if len(inits) > 1 or (inits and d.get("init") != "c"):
+                self.fail(f"unsupported initializer for {d['name']}: a struct is declared `S v;` or `S v = value;`")
+            init = tuple(self.value(k) for k in inits)
+            if init and init[0].type != ctype:
+                self.fail(f"unsupported initializer for {d['name']}")
+            return Node("decl", ctype, (self.name(d), False), init)
         if len(inits) > 1 or (inits and d.get("init") != "c"):
             self.fail(f"unsupported initializer for {d['name']}")
         if inits and "[" in ctype:
@@ -716,9 +951,9 @@ class _Reader:
     def place(self, e: dict) -> Node:
         """Something assigned to: a variable or an element."""
         node = self.value(e, place=True)
-        if node.op not in ("var", "index"):
+        if node.op not in ("var", "index", "member", "deref"):
             self.fail("assignment to something that is neither a variable nor an element")
-        if node.op == "index" and node.value == "const":
+        if node.op in ("index", "deref") and node.value == "const":
             self.fail("assignment through a const pointer")
         return node
 
@@ -737,14 +972,16 @@ class _Reader:
     def value(self, e: dict, place: bool = False) -> Node:
         kind = e.get("kind")
         kids = e.get("inner", [])
-        if kind in ("ParenExpr", "ExprWithCleanups", "ConstantExpr") and len(kids) == 1:
+        if kind in ("ParenExpr", "ExprWithCleanups", "ConstantExpr", "MaterializeTemporaryExpr") and len(kids) == 1:
+            # (a temporary bound to a reference is the value it holds: the lifter gives it a place)
             return self.value(kids[0], place)
-        if kind == "ImplicitCastExpr" or kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr"):
+        if kind == "ImplicitCastExpr" or kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr",
+                                                  "CXXReinterpretCastExpr"):
             return self.cast(e, place)
-        ctype = _ctype(e["type"]["qualType"], self.who)
+        ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
-            if ctype not in ("int", "uint"):
-                self.fail("integer literals are int or unsigned")
+            if ctype not in _INTS:
+                self.fail("integer literals are int, unsigned or long")
             return Node("int", ctype, int(e["value"]))
         if kind == "CXXBoolLiteralExpr":
             return Node("int", "bool", int(bool(e["value"])))
@@ -754,6 +991,8 @@ class _Reader:
             ref = e.get("referencedDecl", {})
             if ref.get("id") in self.vars:
                 return Node("var", ctype, self.vars[ref["id"]])
+            if ref.get("id") in self.constants and ctype == "int":
+                return Node("int", "int", self.constants[ref["id"]])      # a struct's static constexpr int
             self.fail(f"{ref.get('name')!r} is not a local variable or a parameter")
         if kind == "MemberExpr":
             base = kids[0] if kids else {}
@@ -764,10 +1003,22 @@ class _Reader:
                 if place:
                     self.fail("a float4 is only read")
                 return Node("var", "float", f"{self.vectors[ref['id']]}.{e['name']}")
-            self.fail("the only members are threadIdx, blockIdx, blockDim and gridDim .x .y .z, and a float4's .x .y .z .w")
+            if len(kids) == 1 and not (base.get("kind") == "DeclRefExpr" and ref.get("id") in self.thread):
+                # A field of a struct: `v.x`, `v.elts`, `p->x` (which is `(*p).x`).
+                whole = self.value(kids[0], place)
+                if e.get("isArrow") and whole.type.endswith("*") and "struct " in whole.type:
+                    whole = Node("deref", whole.type.removeprefix("const ")[:-1],
+                                 "const" if whole.type.startswith("const ") else None, (whole,))
+                record = self.records.get(whole.type[7:]) if whole.type.startswith("struct ") else None
+                found = [f for f in (record.fields if record else ()) if f[0] == e.get("name")]
+                if found:
+                    # its type, and the cell of the struct it starts at
+                    return Node("member", found[0][1], (found[0][0], found[0][2]), (whole,))
+            self.fail("the only members are threadIdx, blockIdx, blockDim and gridDim .x .y .z, a float4's "
+                      ".x .y .z .w, and the fields of a struct")
         if kind == "ArraySubscriptExpr":
             base, index = self.value(kids[0]), self.value(kids[1])
-            if not base.type.endswith("*") or index.type not in ("int", "uint"):
+            if not base.type.endswith("*") or index.type not in _INTS:
                 self.fail("a subscript is pointer[int]")
             if base.type == "const float**":
                 # a table of peer pointers: its element is a pointer to another rank's memory
@@ -777,7 +1028,20 @@ class _Reader:
                         "const" if base.type.startswith("const ") else None, (base, index))
         if kind == "UnaryOperator":
             op = e.get("opcode")
+            if op == "&":
+                # The address of a struct, or of an element of an array of structs: a pointer
+                # to a place the lifter knows. Nothing else has its address taken.
+                a = self.value(kids[0], place=True)
+                if (a.op in ("var", "member", "index", "deref") and a.type.startswith("struct ")
+                        and a.type[-1] not in "*&]" and ctype in (a.type + "*", "const " + a.type + "*")):
+                    return Node("addr", ctype, None, (a,))
+                self.fail("& takes the address of a struct")
             a = self.value(kids[0])
+            if op == "*" and a.type.endswith("*") and a.type != "const float**":
+                pointee, const = a.type.removeprefix("const ")[:-1], "const" if a.type.startswith("const ") else None
+                if pointee.startswith("struct "):
+                    return Node("deref", pointee, const, (a,))
+                return Node("index", pointee, const, (a, Node("int", "int", 0)))      # *p is p[0]
             if op == "-" and a.type in ("float", "int"):
                 return Node("unary", ctype, "-", (a,))
             if op == "+":
@@ -804,8 +1068,28 @@ class _Reader:
                 self.fail("a call names a built-in or a function defined earlier in this file")
             name = self.builtin.get(ref["id"]) or self.user[ref["id"]]
             who = "builtin" if ref["id"] in self.builtin else "user"
-            result = _ctype(e["type"]["qualType"], self.who)
+            result = self.ctype(e["type"]["qualType"])
+            alone, self.alone = e is self.alone, None
             values = tuple(self.value(a) for a in args)
+            if who == "user":
+                params = self.signatures[name]
+                if len(params) != len(values):
+                    self.fail(f"call of {name}: one argument for each parameter")
+                for prm, v in zip(params, values):
+                    if "struct " not in prm.type:
+                        continue
+                    # A struct is passed as itself: by value a copy, by reference the struct
+                    # the argument names (or, for a const reference, a temporary holding the
+                    # argument's value), by pointer its address.
+                    want = prm.type.removeprefix("const ").removesuffix("&")
+                    if v.type.removeprefix("const ") != want:
+                        self.fail(f"call of {name}: parameter {prm.value} takes a {want}")
+                    if prm.type[-1] in "&*" and not prm.type.startswith("const ") and not alone:
+                        # C++14 does not order the operands of an expression. A call that can
+                        # write a struct of its caller is read only where nothing else is
+                        # evaluated around it: as a statement of its own.
+                        self.fail(f"call of {name}: it is passed a struct it can write, so it is a statement "
+                                  "of its own")
             def converted(a):
                 while a.get("kind") == "ParenExpr" and len(a.get("inner", [])) == 1:
                     a = a["inner"][0]
@@ -815,8 +1099,10 @@ class _Reader:
                 # parameter's type cannot be a better match for one of those.
                 self.fail(f"call of {name}: pass each argument with its parameter's own type (no conversion "
                           "between int and float or between floating types)")
-            if who == "user" and self.unsure and any(v.type.endswith("*") and not v.type.startswith("const ")
-                                                     for v in values):
+            if who == "user" and self.unsure and any(
+                    (v.type.endswith("*") and not v.type.startswith("const "))
+                    or (prm.type.endswith("&") and not prm.type.startswith("const "))
+                    for prm, v in zip(self.signatures[name], values)):
                 # The equations take both arms of `c ? a : b`, both sides of `&&` and `||`, and
                 # the condition and increment of a loop, as values read once. C++ runs one arm
                 # only, and a loop's header once an iteration: a store made there happens
@@ -832,25 +1118,50 @@ class _Reader:
                     return Node("binary", "float", op, values)
                 name = op
             return Node("call", result, name, (Node(who), *values))
+        if kind == "CXXConstructExpr":
+            # A struct built from another of its type: C++'s own copy, since a struct the
+            # reader knows declares no constructor (`record`).
+            if (len(kids) == 1 and ctype.startswith("struct ") and ctype[-1] not in "*&]"
+                    and self.ctype(kids[0]["type"]["qualType"]) == ctype):
+                return self.value(kids[0])
+            self.fail("a struct is built as a copy of another of its type")
         self.fail(f"unsupported expression {kind}")
 
     def cast(self, e: dict, place: bool) -> Node:
         kind, inner = e.get("castKind"), e["inner"][0]
+        if e.get("kind") == "CXXReinterpretCastExpr":
+            # `reinterpret_cast<V*>(p)`: the same address, read as another type. Both types are
+            # float (the four-byte type itself, not a floating type of another width) or a
+            # struct, which is made of four-byte cells: the cells p points at are then the
+            # cells of a V, one for one. The lifter checks the address against V's alignment
+            # where it is used, and that an integer is never read from a float's cell.
+            def pointee(node):
+                m = re.fullmatch(r"(?:const )?(\w+) \*(?:const)?", " ".join(self.resolve(node["type"]["qualType"]).split()))
+                return m[1] if m and (m[1] == "float" or m[1] in self.records) else None
+            if kind not in ("BitCast", "NoOp") or pointee(e) is None or pointee(inner) is None:
+                self.fail("reinterpret_cast is from a pointer to float or to a struct, to a pointer to float "
+                          "or to a struct")
+            return Node("cast", self.ctype(e["type"]["qualType"]), "view", (self.value(inner),))
         if kind in ("LValueToRValue", "NoOp", "ArrayToPointerDecay"):
             a = self.value(inner, place)
             if kind == "ArrayToPointerDecay":
+                if a.op == "member" and "[" in a.type:
+                    # an array inside a struct: a pointer to its first element
+                    return Node("decay", self.ctype(e["type"]["qualType"]), None, (a,))
                 if a.op != "var" or "[" not in a.type:
                     self.fail("unsupported array expression")
                 return Node("var", "float*", a.value)
             return a
         a = self.value(inner)
-        to = _ctype(e["type"]["qualType"], self.who)
-        if kind == "IntegralCast" and a.type in ("int", "uint", "bool") and to in ("int", "uint"):
+        to = self.ctype(e["type"]["qualType"])
+        if kind == "ConstructorConversion" and to.startswith("struct ") and a.type == to:
+            return a                    # `S(v)` for a struct v of type S: a copy of it
+        if kind == "IntegralCast" and a.type in (*_INTS, "bool") and to in _INTS:
             return Node("convert", to, kids=(a,))
-        if kind == "IntegralToFloating" and a.type in ("int", "uint") and to == "float":
+        if kind == "IntegralToFloating" and a.type in _INTS and to == "float":
             return Node("convert", "float", kids=(a,))
         if kind == "FloatingCast" and a.type == "float" and to == "float":
             return a                    # from one floating type to another: the same real
-        if kind == "IntegralToBoolean" and a.type in ("int", "uint"):
+        if kind == "IntegralToBoolean" and a.type in _INTS:
             return Node("binary", "bool", "!=", (a, Node("int", a.type, 0)))
         self.fail(f"unsupported conversion {kind} from {a.type} to {to}")

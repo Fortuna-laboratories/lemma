@@ -73,6 +73,20 @@ The language:
   Conditional expressions: `i == j ? a : b` on indices, and on floats the
   forms that are a maximum, a minimum, relu (`x > 0.0f ? x : 0.0f`) or step
   (`x > 0.0f ? 1.0f : 0.0f`).
+  `long` and `long long` integers are read as int: every integer stays inside
+  0 .. INT_MAX. `typedef` and `using` name a scalar type or a struct.
+* Structs (`clang`: fields of four bytes, no padding). A struct of the
+  thread's own, `S v;` or `S v = e;`, is its cells, each holding a float or
+  nothing yet. `v.f`, `p->f`, `v.a[k]`, `*p`, `&v`, `p + k` and `p[k]` name
+  cells, at constant positions; `a = b` copies a struct, and so does passing
+  it or returning it by value. A function may take `S&`, `const S&`, `S*` or
+  `const S*`: it then reads and writes the caller's struct itself. A call
+  that could write a struct it is passed stands as a statement of its own.
+  `reinterpret_cast` between pointers to float and to structs is the same
+  address, so a pointer into a buffer may be read as a pointer to a struct:
+  `*q` is then as many floats of the buffer as the struct has cells, and
+  `*q = v` stores them all (a float2 moves two floats, an int4 or a struct of
+  16 bytes four). `__ldg(p)` is `*p`, for memory the launch does not write.
 * Loops are `for (int k = start; k < stop; k += step)`, of six kinds. A
   loop that only accumulates into floats declared outside it (`s += e`,
   `s -= e`, or the single update `s = fmaxf(s, e)`) is a sum or a maximum,
@@ -174,6 +188,36 @@ What makes the reading sound:
   whether or not its value is used, and no index arithmetic overflows.
 * Integers are natural numbers throughout, which is also why unsigned
   wrap-around cannot occur.
+* Every cell of the memory a struct is read from or written to holds a float:
+  an element of a float32 buffer, or a cell of a struct or float array of the
+  thread's own. A struct's value is therefore the floats in its cells in
+  layout order, whatever its fields are declared as, and a copy moves them
+  bit for bit: 16 bytes moved as an int4 are four floats unchanged. What is
+  refused is to give an integer's meaning to a float's bits, or a float's to
+  an integer's: an int field is never read as a number and never assigned,
+  and an int buffer is never read as a struct. A cell read before it is
+  written is refused.
+* Several cells stored at once into a buffer are one store with one more
+  variable, the lane, below their number: the element is the first cell's
+  plus the lane, the value is `select(lane == 0, v0, select(lane == 1, v1,
+  ...))`. It is then held to everything a store is held to: its executions,
+  lanes included, write each element once.
+* A value of a type aligned to more than four bytes (float2: 8, int4 and
+  `alignas(16)` structs: 16) is used only at an address the alignment
+  divides: C++ leaves anything else undefined, and the GPU stops a launch
+  that loads 16 bytes at once from another address. A buffer starts at a
+  multiple of 16 bytes (`gpu._Packed` places them so), so the offset decides,
+  and each of its terms must be a multiple for every thread. A struct of the
+  thread's own lies where its declaration says. `__shared__` memory and
+  several GPUs are not read this way.
+* `__ldg` loads through a cache that a store of the same launch may not
+  reach, so the buffer it reads is one that no phase of the launch writes,
+  before or after; memory an earlier launch wrote is as good as an input.
+* A reference parameter is bound to a struct of the thread's own, never to a
+  buffer, and the callee's reads and writes go to that struct, so two
+  references to one struct see each other's writes as in C++. Nothing else
+  can hold a reference, and a pointer to a thread's struct is a place in it,
+  checked against its end wherever it is used.
 """
 from __future__ import annotations
 
@@ -244,6 +288,10 @@ class Plan:
     ranks: tuple = ()
     splits: dict = field(default_factory=dict)
     peers: dict = field(default_factory=dict)
+    # What the reading took the compiler's types to be, as `static_assert` lines: the size
+    # and alignment of every struct whose layout it used. The launcher has NVRTC compile them
+    # with the text (`gpu.agreed`), so a kernel whose types the reader misjudged is not built.
+    assumes: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -293,9 +341,24 @@ class _Array(list):
     calls that were open where it was declared: the ones opened since are those that can
     run a statement on it more than once."""
 
-    def __init__(self, elements, uid: int, home: int, at: str | None = None, each: Expr | None = None):
+    def __init__(self, elements, uid: int, home: int, at: str | None = None, each: Expr | None = None,
+                 align: int = 4):
         super().__init__(elements)
         self.uid, self.home, self.at, self.each = uid, home, at, each
+        self.align = align          # in bytes: what the declaration promises about its address
+
+
+@dataclass(frozen=True, eq=False)
+class _Cells:
+    """A place in a thread's own struct or array: element `start` of `array` and what follows.
+    It is what a reference parameter is bound to, what `&v` and an array inside a struct point
+    at, and where a field of a struct lies. Two of them on one array are the same memory."""
+    array: _Array
+    start: int
+
+
+class _Record(tuple):
+    """The value of a struct: what its cells hold, in order. Every cell holds a float."""
 
 
 class _Unroll(Reject):
@@ -430,6 +493,7 @@ class _Lift:
         self.defs: list[Def] = []
         self.taken = {i.name for i in spec.inputs} | set(spec.outputs) | set(cuda.RESERVED)
         self.counter = 0
+        self.layouts: set[str] = set()          # the structs whose size or alignment a launch used
         self.unit_splits = dict(unit.splits)
         for i in spec.inputs:
             n = core._size(i.shape)
@@ -564,8 +628,27 @@ class _Lift:
         defs, extra = self.over_ranks(self.defs) if self.mesh else (self.defs, [])
         prog = Program(list(self.spec.inputs), defs, list(self.spec.outputs) + extra)
         plan = Plan(tuple(launches), written, updated, dict(self.elements), self.mesh,
-                    dict(self.unit_splits) if self.mesh else {}, dict(self.peers))
+                    dict(self.unit_splits) if self.mesh else {}, dict(self.peers), self.assumptions())
         return core.normalize(prog), plan
+
+    def assumptions(self) -> tuple:
+        """`Plan.assumes`: every struct a launch used, and the structs inside them, has the
+        size its cells add up to and the alignment the reader took."""
+        records, names, todo = self.unit.records, [], sorted(self.layouts)
+        while todo:
+            name = todo.pop()
+            if name not in names:
+                names.append(name)
+                todo += [m[1] for m in (re.match(r"struct (\w+)", t) for _, t, _ in records[name].fields) if m]
+        if not names:
+            return ()
+        lines = ['static_assert(sizeof(float) == 4 && sizeof(int) == 4 && sizeof(unsigned int) == 4, '
+                 '"lemma: a cell is four bytes");']
+        for name in sorted(names):
+            r = records[name]
+            lines.append(f'static_assert(sizeof({name}) == {4 * len(r.cells)} && alignof({name}) == {r.align}, '
+                         f'"lemma: the layout of {name}");')
+        return tuple(lines)
 
     def over_ranks(self, defs: list[Def]) -> tuple[list[Def], list[str]]:
         """Every definition a launch made has the rank's coordinates as its leading axes.
@@ -643,6 +726,7 @@ class _Kernel:
         self.places: list = []              # ... for each store made in it: its number, and the thread's place then
         self.arrays: list[_Array] = []      # every array the thread has declared, and every copy of one
         self.peer_reads: set[str] = set()   # buffers this launch reads on another rank
+        self.ldg: set[str] = set()          # buffers this launch reads with __ldg: it may not write them
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -835,6 +919,13 @@ class _Kernel:
             else:
                 self.env[name] = _Array([None] * n, len(self.arrays), len(self.frames))
                 self.arrays.append(self.env[name])
+        elif st.type.startswith("struct ") and not st.type.endswith("*"):
+            # A struct of the thread's own: its cells, held one by one like the elements of an
+            # array. Declared without a value it holds nothing yet.
+            held = [None] * self.cells(st.type)
+            if st.kids:
+                held = list(self.record(st.kids[0], st.type))
+            self.env[name] = self.own(held, st.type)
         elif st.kids:
             self.env[name] = self.value(st.kids[0])
         else:
@@ -849,6 +940,8 @@ class _Kernel:
         op = st.value
         if target.op == "index":
             return self.store(target, op, source)
+        if target.op in ("member", "deref") or target.type.startswith("struct "):
+            return self.put(self.place(target), target.type, op, source)
         name = target.value
         if name not in self.env:
             self.fail(f"assignment to {name}, which is not in scope")
@@ -867,7 +960,7 @@ class _Kernel:
                 self.env[name] = value if op == "=" else self.combine(op, self.read(name), value)
             else:
                 self.fail(f"{name} is assigned inside a loop around stores, or under a condition on the thread")
-        elif target.type in ("int", "uint"):
+        elif target.type in ("int", "uint", "long"):
             if name not in frame.local:
                 if frame.kind == "sum":
                     raise _Unroll(f"{self.who}: the integer {name} is changed inside a loop")
@@ -911,9 +1004,13 @@ class _Kernel:
         return value
 
     def store(self, target: Node, op: str, source: Node):
+        if target.type.startswith("struct "):
+            return self.put(self.place(target), target.type, op, source)
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
         if isinstance(base, _Array):
             return self.write(base, index, op, self.value(source))
+        if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
+            return self.put(self.shifted(base, index), target.type, op, source)
         if op != "=":
             self.fail("a store is `buffer[index] = value`")
         if base.const:
@@ -936,6 +1033,185 @@ class _Kernel:
             flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+        if self.carrying is not None:
+            self.places.append((len(self.stores) - 1, self.env[_PLACE]))
+
+    # -- structs ---------------------------------------------------------------
+    #
+    # A struct is cells of four bytes (`clang.Record`), and the cells of the memory a struct
+    # is read from or written to are floats: a real buffer's elements, or a struct or float
+    # array of the thread's own. So a struct's value is the floats in its cells, whatever its
+    # fields are declared as, and copying one copies the cells bit for bit: through an int4,
+    # 16 bytes of floats move as four floats. What is refused is giving an integer meaning to
+    # a float's bits: an int field is never read as a number, nor stored from one.
+
+    def cells(self, ctype: str) -> int:
+        """How many cells a float, an int, a struct or an array of them takes."""
+        t = ctype.removeprefix("const ").removesuffix("&")
+        m = re.fullmatch(r"(.+)\[(\d+)\]", t)
+        if m:
+            return int(m[2]) * self.cells(m[1])
+        if t.startswith("struct ") and t[7:] in self.L.unit.records:
+            self.L.layouts.add(t[7:])
+            return len(self.L.unit.records[t[7:]].cells)
+        if t in ("float", "int", "uint"):
+            return 1
+        self.fail(f"unsupported type {ctype}")
+
+    def alignment(self, ctype: str) -> int:
+        """The multiple of bytes at which C++ requires a value of this type to lie."""
+        t = ctype.removeprefix("const ").removesuffix("&").split("[")[0]
+        if not t.startswith("struct "):
+            return 4
+        self.L.layouts.add(t[7:])
+        return self.L.unit.records[t[7:]].align
+
+    def own(self, held: list, ctype: str) -> _Array:
+        """A new struct of the thread's own, holding `held`."""
+        array = _Array(held, len(self.arrays), len(self.frames), align=self.alignment(ctype))
+        self.arrays.append(array)
+        return array
+
+    def record(self, e: Node, ctype: str) -> _Record:
+        """The value of an expression whose type is the struct `ctype`."""
+        value = self.value(e)
+        if not isinstance(value, _Record) or len(value) != self.cells(ctype):
+            self.fail(f"a {ctype.removesuffix('&')} is given the value of another of its type")
+        return value
+
+    @staticmethod
+    def _lvalue(e: Node) -> bool:
+        """Whether an expression names a place: a variable, an element, `*p`, or a field of one."""
+        while e.op == "member":
+            e = e.kids[0]
+        return e.op in ("var", "index", "deref")
+
+    def pointer(self, e: Node):
+        """What a pointer points at: a place in a buffer or in a thread's own struct or array."""
+        held = self.value(e)
+        if isinstance(held, _Array):
+            return _Cells(held, 0)
+        if not isinstance(held, (_Pointer, _Cells)):
+            self.fail("unsupported pointer")
+        return held
+
+    def place(self, e: Node):
+        """Where a struct, or a part of one, lies: `_Cells` of the thread's own, or a `_Pointer`
+        into a buffer."""
+        if e.op == "var":
+            held = self.read(e.value)
+            if isinstance(held, _Array):
+                return _Cells(held, 0)
+            if isinstance(held, _Cells):        # a reference parameter
+                return held
+            self.fail(f"{e.value.split('#')[0]} is not a struct")
+        if e.op == "member":
+            return self.shifted(self.place(e.kids[0]), ipoly.const(e.value[1]))
+        if e.op == "deref":
+            return self.aligned(self.pointer(e.kids[0]), e.type)
+        if e.op == "index":
+            base, index = self.pointer(e.kids[0]), self.value(e.kids[1])
+            if not isinstance(index, dict):
+                self.fail("a subscript is pointer[int]")
+            return self.aligned(self.shifted(base, ipoly.mul(index, ipoly.const(self.cells(e.type)))), e.type)
+        self.fail("unsupported place")
+
+    def shifted(self, where, offset: dict):
+        """The place `offset` cells after `where`."""
+        if isinstance(where, _Pointer):
+            return _Pointer(where.buffer, self.checked(ipoly.add(where.offset, offset)), where.const, where.rank)
+        k = _constant(offset)
+        if k is None:
+            # each cell is held on its own; a short loop is executed iteration by iteration instead
+            raise _Unroll(f"{self.who}: a thread's own struct is used at a position that is not a constant")
+        return _Cells(where.array, where.start + k)
+
+    def inside(self, where: _Cells, n: int):
+        if where.start + n > len(where.array):
+            self.fail(f"a thread's own struct or array of {len(where.array)} cells is used up to cell "
+                      f"{where.start + n - 1}")
+
+    def aligned(self, where, ctype: str):
+        """C++ lets a value of a type be used only at an address the type's alignment divides,
+        and the GPU stops a launch that loads or stores 16 bytes at once from any other. A
+        struct of the thread's own lies where its declaration says. A buffer starts at a
+        multiple of 16 bytes (the launcher sees to it), so there the offset decides, for
+        every thread: each of its terms must be a multiple."""
+        need = self.alignment(ctype)
+        if need <= 4:
+            return where
+        if isinstance(where, _Cells):
+            fits = where.array.align % need == 0 and (4 * where.start) % need == 0
+        else:
+            fits = (not self.L.buffers[where.buffer].shared and not self.L.mesh and need <= 16
+                    and all(c % (need // 4) == 0 for c in where.offset.values()))
+        if not fits:
+            self.fail(f"a {ctype} is used at an address that is not known to be a multiple of {need} bytes")
+        return where
+
+    def fetch(self, where, ctype: str):
+        """What a place holds: a float, or for a struct the floats in its cells."""
+        n = self.cells(ctype)
+        if isinstance(where, _Pointer):
+            got = [self.load_at(where, ipoly.const(k)) for k in range(n)]
+        else:
+            self.inside(where, n)
+            self.touch(where.array, writing=False)
+            got = [self.element(where.array, where.start + k) for k in range(n)]
+        if ctype.startswith("struct ") and "[" not in ctype and all(isinstance(v, Expr) for v in got):
+            return _Record(got)
+        if n == 1 and (isinstance(got[0], Expr) if ctype == "float" else
+                       isinstance(got[0], dict) and ctype in ("int", "uint")):
+            return got[0]
+        self.fail(f"a {ctype} is read from memory that holds "
+                  f"{'floats' if isinstance(got[0], Expr) else 'integers'}")
+
+    def put(self, where, ctype: str, op: str, source: Node):
+        """`place op value` for a struct or for a float in one. In a buffer that is a store of
+        every cell; in a struct of the thread's own, a write of each cell."""
+        n = self.cells(ctype)
+        if ctype.startswith("struct ") and "[" not in ctype:
+            if op != "=":
+                self.fail("a struct is assigned with =")
+            values = list(self.record(source, ctype))
+        else:
+            values = [self.value(source)]
+            if ctype != "float" or not isinstance(values[0], Expr):
+                self.fail("the cells of a struct hold floats: only a float is stored in one")
+        if isinstance(where, _Pointer):
+            if op != "=":
+                self.fail("a store is `place = value`")
+            return self.store_cells(where, values)
+        self.inside(where, n)
+        for k, v in enumerate(values):
+            self.write(where.array, ipoly.const(where.start + k), op, v)
+
+    def store_cells(self, base: _Pointer, values: list):
+        """Store `values` into the cells of a buffer from `base` on.
+
+        Several cells stored at once are one store that runs once for each cell: a variable
+        `lane`, below their number, tells the cells apart as a loop's counter would, the
+        index is `base + lane`, and the value is the cell's own, chosen by `lane`. The
+        values do not mention `lane`: they were read before it existed, so every load in
+        them was checked for every thread whichever cell is chosen."""
+        if base.const:
+            self.fail("store through a const pointer")
+        if self.summing:
+            self.fail("a store inside a loop that also accumulates")
+        if self.phased is not None and not self.L.buffers[base.buffer].shared:
+            self.fail("a loop with __syncthreads() inside stores only into __shared__ memory")
+        n = len(values)
+        self.position(base, ipoly.const(n - 1), "store to", storing=True)     # the last cell is inside too
+        flat = self.position(base, {}, "store to", storing=True)
+        domain = tuple((v, self.ranges[v]) for v in self.domain)
+        value = values[-1]
+        if n > 1:
+            lane = self.L.fresh()
+            for k in reversed(range(n - 1)):
+                value = Select(IVar(lane), IConst(k), values[k], value)
+            flat = ipoly.add(flat, {(IVar(lane),): 1})
+            domain += ((lane, n),)
+        self.stores.append(_Store(base.buffer, flat, value, domain))
         if self.carrying is not None:
             self.places.append((len(self.stores) - 1, self.env[_PLACE]))
 
@@ -1199,6 +1475,9 @@ class _Kernel:
         pending = []
         for s in self.stores:
             buf = self.L.buffers[s.buffer]
+            if buf.name in self.ldg:
+                self.fail(f"{buf.name} is read with __ldg and written by the same launch: __ldg reads memory "
+                          "that no thread of the launch writes")
             if buf.name in self.peer_reads:
                 self.fail(f"{buf.name} is read on another rank and written by the same launch")
             if buf.name in self.L.updates:
@@ -1343,12 +1622,12 @@ class _Kernel:
 
     def loop(self, st: Node, top: bool = False):
         init, cond, step, body = st.kids
-        if init.op != "decl" or init.type not in ("int", "uint") or not init.kids:
+        if init.op != "decl" or init.type not in ("int", "uint", "long") or not init.kids:
             self.fail("a loop declares its counter: for (int k = start; ...")
         name = init.value[0]
         start = self.value(init.kids[0])
         counter = cond.kids[0] if cond.op == "binary" else cond
-        while counter.op == "convert" and counter.type in ("int", "uint"):
+        while counter.op == "convert" and counter.type in ("int", "uint", "long"):
             counter = counter.kids[0]
         if cond.op != "binary" or cond.value not in ("<", "<=") or counter.op != "var" or counter.value != name:
             self.fail("a loop runs while its counter is below a bound: k < n")
@@ -1526,10 +1805,19 @@ class _Kernel:
                 continue
             if n.op == "sync":
                 barrier = True
-            elif n.op == "assign" and n.kids[0].op == "index":
-                base = n.kids[0].kids[0]
+            elif n.op == "assign" and n.kids[0].op != "var":
+                # An element, a field, or `*p`. What it is a part of decides: a struct the
+                # thread declared (or was passed by reference: a reference names no buffer)
+                # is the thread's own, and so is an array of its own; anything reached
+                # through another pointer may be a buffer.
+                base = n.kids[0]
+                while base.op in ("member", "decay") or (base.op == "index" and base.kids[0].op == "decay"):
+                    base = base.kids[0]
+                if base.op == "index":
+                    base = base.kids[0]
                 held = self.env.get(base.value) if base.op == "var" else None
-                if not isinstance(held, _Array) and not (base.op == "var" and base.value in self._arrays(body)):
+                own = base.op == "var" and base.type.startswith("struct ") and not base.type.endswith("*")
+                if not own and not isinstance(held, _Array) and not (base.op == "var" and base.value in self._arrays(body)):
                     stores = True
             elif n.op == "call" and n.kids and n.kids[0].op == "user" and n.value not in seen:
                 seen.add(n.value)
@@ -1590,8 +1878,11 @@ class _Kernel:
                 if id(v) not in copies:     # one copy, whichever names reach the array
                     copies[id(v)] = _Array((None if x is None else one(x) for x in v), v.uid, v.home, v.at,
                                            None if v.each is None else one(v.each))
+                    copies[id(v)].align = v.align
                     self.arrays.append(copies[id(v)])
                 return copies[id(v)]
+            if isinstance(v, _Cells):
+                return _Cells(one(v.array), v.start)
             return v
 
         self.env = {k: one(v) for k, v in self.env.items()}
@@ -2055,7 +2346,7 @@ class _Kernel:
             a, b = e.kids
             if a.type == "float" and b.type == "float":
                 return ("float", e.value, self.value(a), self.value(b))
-            if a.type in ("int", "uint", "bool") and b.type in ("int", "uint", "bool"):
+            if a.type in ("int", "uint", "long", "bool") and b.type in ("int", "uint", "long", "bool"):
                 return ("int", e.value, self.value(a), self.value(b))
         self.fail("unsupported condition")
 
@@ -2145,6 +2436,21 @@ class _Kernel:
                 # a float literal past float's range is inf, or 0, on the GPU: not the number
                 self.fail(f"float literal {e.value!r} is outside the float32 range")
             return Const(core.real_literal(v))               # 0.1 and 0.1f both stand for 0.1
+        if op in ("member", "deref") or (op == "var" and e.type.startswith("struct ") and e.type[-1] not in "*&"):
+            if op == "member" and not self._lvalue(e):
+                # a field of a value that has no place, as of what a function returned
+                whole, first = self.value(e.kids[0]), e.value[1]
+                part = whole[first:first + self.cells(e.type)] if isinstance(whole, _Record) else ()
+                if e.type.startswith("struct ") and "[" not in e.type and part:
+                    return _Record(part)
+                if e.type != "float" or len(part) != 1:
+                    self.fail(f"unsupported use of the field {e.value[0]}")
+                return part[0]
+            return self.fetch(self.place(e), e.type)
+        if op in ("addr", "decay"):
+            return self.place(e.kids[0])        # a pointer to the struct, or to the array's first element
+        if op == "cast":
+            return self.pointer(e.kids[0])      # reinterpret_cast: the same address
         if op == "var":
             return self.read(e.value)
         if op == "thread":
@@ -2229,11 +2535,13 @@ class _Kernel:
                 return Fn("recip", y) if x == Const(1.0) else Mul(x, Fn("recip", y))
             self.fail(f"unsupported float operator {op}")
         if e.type.endswith("*"):
-            pointer, offset = (x, y) if isinstance(x, _Pointer) else (y, x)
-            if op != "+" or not isinstance(pointer, _Pointer) or not isinstance(offset, dict):
+            pointer, offset = (y, x) if isinstance(x, dict) else (x, y)
+            if op != "+" or not isinstance(pointer, (_Pointer, _Cells)) or not isinstance(offset, dict):
                 self.fail("pointer arithmetic is pointer + offset")
-            return _Pointer(pointer.buffer, self.checked(ipoly.add(pointer.offset, offset)), pointer.const,
-                            pointer.rank)
+            # in units of what it points at: an element of a buffer, or the cells of a struct
+            pointee = e.type.removeprefix("const ")[:-1]
+            scale = self.cells(pointee) if pointee.startswith("struct ") else 1
+            return self.shifted(pointer, self.checked(ipoly.mul(offset, ipoly.const(scale))))
         if not isinstance(x, dict) or not isinstance(y, dict):
             self.fail(f"unsupported operands of {op}")
         if op == "+":
@@ -2254,7 +2562,11 @@ class _Kernel:
         self.fail(f"unsupported integer operator {op}")
 
     def load(self, e: Node):
+        if e.type.startswith("struct "):
+            return self.fetch(self.place(e), e.type)
         base, index = self.value(e.kids[0]), self.value(e.kids[1])
+        if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
+            return self.fetch(self.shifted(base, index), e.type)
         if isinstance(base, _Table):
             # entry v of a table of peer pointers: the buffer on the rank v along its axis
             n = self.L.mesh[base.axis][1]
@@ -2278,6 +2590,10 @@ class _Kernel:
             return self.at(base, index)
         if not isinstance(base, _Pointer):
             self.fail("unsupported subscript")
+        return self.load_at(base, index)
+
+    def load_at(self, base: _Pointer, index: dict):
+        """What the buffer holds at `base[index]`, a load that is checked and recorded."""
         flat = self.position(base, index, "reading")
         buf = self.L.buffers[base.buffer]
         where = buf.name.split("@")[0]
@@ -2320,6 +2636,18 @@ class _Kernel:
             return self.inline(name, args, statement)
         if statement:
             self.fail(f"the value of {name}(...) is not used")
+        if name == "__ldg":
+            # `__ldg(p)` is `*p`, loaded in a way that is right only for memory no thread of
+            # the launch writes: the GPU may answer from a cache that a store does not reach.
+            where = self.pointer(args[0])
+            if not isinstance(where, _Pointer) or self.L.buffers[where.buffer].shared:
+                self.fail("__ldg reads a buffer, not __shared__ memory or a thread's own")
+            buf = self.L.buffers[where.buffer]
+            if buf.written == self.launch:
+                self.fail(f"{buf.name} is read with __ldg and written by the same launch: __ldg reads memory "
+                          "that no thread of the launch writes")
+            self.ldg.add(buf.name)
+            return self.fetch(self.aligned(where, e.type), e.type)
         xs = [self.value(a) for a in args]
         if name in ("expf", "logf", "sqrtf"):
             return Fn(name[:-1], xs[0])
@@ -2345,7 +2673,7 @@ class _Kernel:
         *params, body = fn.kids
         if self.calls >= 32:
             self.fail("calls are nested too deeply")
-        values = [self.value(a) for a in args]
+        values = [self.argument(p, a) for p, a in zip(params, args, strict=True)]
         outer_env, outer_who = self.env, self.who
         self.env = {p.value: v for p, v in zip(params, values, strict=True)}
         self.env["%lane"], self.env["%block"] = outer_env["%lane"], outer_env["%block"]
@@ -2377,6 +2705,26 @@ class _Kernel:
             self.calls -= 1
             self.env, self.who = outer_env, outer_who
         return result
+
+    def argument(self, prm: Node, arg: Node):
+        """What a parameter holds for an argument. A struct by value is a copy of its own. A
+        reference is the struct the argument names: the function reads and writes that
+        struct itself, so two references to one struct see each other's writes, as in C++.
+        An argument that names no place (what another call returned) is held in a temporary
+        that the const reference names."""
+        ctype = prm.type
+        if ctype.endswith("&"):
+            if self._lvalue(arg):
+                where = self.place(arg)
+                if not isinstance(where, _Cells):
+                    self.fail(f"parameter {prm.value}: a reference names a struct of the thread's own, not "
+                              "a buffer's memory")
+                self.inside(where, self.cells(ctype))
+                return where
+            return _Cells(self.own(list(self.record(arg, ctype)), ctype), 0)
+        if ctype.startswith("struct ") and not ctype.endswith("*"):
+            return self.own(list(self.record(arg, ctype)), ctype)
+        return self.value(arg)
 
     def select(self, e: Node):
         c, a, b = e.kids

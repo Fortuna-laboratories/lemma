@@ -1148,3 +1148,78 @@ def sum_permutation(~R: Data, ~add: R -> R -> R, ~zero: R,
       Equal.trans(R, ranked_sum, ys_sum, right,
         Equal.cong(List<&2,R>, R, ts => term_sum(~R, ~add, ts, zero), ranked, ys, same),
         tree_sum(~R, ~add, ~zero, ~assoc, ~comm, ~unit, target))))
+
+# A selection is decided either way: what equals the value chosen where the condition
+# holds, and the other value where it does not, equals the selection.
+law sel_split:
+  for ~R: Data
+  for +b: Bool
+  for x: R
+  for y: R
+  for z: R
+  for hit: {b == True{} : Bool} -> {z == x : R}
+  for miss: {b == False{} : Bool} -> {z == y : R}
+  {z == P.sel(~R, b, x, y) : R}
+
+def sel_split(R, b, x, y, z, hit, miss):
+  match b:
+    case True{}:
+      hit({==})
+    case False{}:
+      miss({==})
+
+# Two numbers that test equal are equal.
+law eq_true:
+  for +m: Nat
+  for +k: Nat
+  for a: {Nat.is_eq(m, k) == True{} : Bool}
+  {m == k : Nat}
+
+def eq_true(m, k, a):
+  match m k:
+    case 0n 0n:
+      {==}
+    case 0n 1n+q:
+      lt_never({0n == 1n+q : Nat}, a)
+    case 1n+p 0n:
+      lt_never({1n+p == 0n : Nat}, a)
+    case 1n+p 1n+q:
+      Equal.cong(Nat, Nat, u => 1n+u, p, q, eq_true(p, q, a))
+
+# Not below k and not k: not below k + 1.
+law ge_step:
+  for +m: Nat
+  for +k: Nat
+  for a: {Nat.is_lt(m, k) == False{} : Bool}
+  for b: {Nat.is_eq(m, k) == False{} : Bool}
+  {Nat.is_lt(m, 1n+k) == False{} : Bool}
+
+def ge_step(m, k, a, b):
+  match m k:
+    case 0n 0n:
+      b
+    case 0n 1n+q:
+      a
+    case 1n+p 0n:
+      lt_zero(p)
+    case 1n+p 1n+q:
+      ge_step(p, q, a, b)
+
+# Below k + 1 and not below k: k.
+law lt_last:
+  for +m: Nat
+  for +k: Nat
+  for a: {Nat.is_lt(m, 1n+k) == True{} : Bool}
+  for b: {Nat.is_lt(m, k) == False{} : Bool}
+  {m == k : Nat}
+
+def lt_last(m, k, a, b):
+  match m k:
+    case 0n 0n:
+      {==}
+    case 0n 1n+q:
+      lt_never({0n == 1n+q : Nat}, Equal.sym(Bool, True{}, False{}, b))
+    case 1n+p 0n:
+      lt_never({1n+p == 0n : Nat}, Equal.trans(Bool, False{}, Nat.is_lt(p, 0n), True{}, Equal.sym(Bool, Nat.is_lt(p, 0n), False{}, lt_zero(p)), a))
+    case 1n+p 1n+q:
+      Equal.cong(Nat, Nat, u => 1n+u, p, q, lt_last(p, q, a, b))

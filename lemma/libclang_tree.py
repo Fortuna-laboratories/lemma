@@ -4,7 +4,10 @@
 same front-end as a library, so Lemma needs no system clang. This module walks the
 library's tree and writes the subset of that JSON that `clang._Reader` reads: `kind`,
 `inner`, `type.qualType`, `name`, `id`, `referencedDecl`, `opcode`, `value`, `castKind`,
-`init`, `storageClass`, `constexpr`, `variadic`, `hasVar`.
+`init`, `storageClass`, `constexpr`, `variadic`, `hasVar`, and for structs `tagUsed`,
+`completeDefinition`, `isBitfield`, `hasInClassInitializer`, `isArrow`. A struct also carries
+`size` and `align`, clang's own layout of it in bytes, which the JSON does not have: the
+reader works the layout out for itself and refuses a struct where clang disagrees.
 
 It is part of the trusted reader, and it is written to fail closed. A cursor it does not
 know becomes a kind that `_Reader` refuses. libclang does not expose an implicit
@@ -93,12 +96,16 @@ _KINDS = {
     "CONDITIONAL_OPERATOR": "ConditionalOperator", "CUDAGLOBAL_ATTR": "CUDAGlobalAttr",
     "CUDADEVICE_ATTR": "CUDADeviceAttr", "CUDASHARED_ATTR": "CUDASharedAttr",
     "CUDACONSTANT_ATTR": "CUDAConstantAttr", "UNEXPOSED_EXPR": "ImplicitCastExpr",
+    "TYPEDEF_DECL": "TypedefDecl", "TYPE_ALIAS_DECL": "TypeAliasDecl", "FIELD_DECL": "FieldDecl",
+    "ALIGNED_ATTR": "AlignedAttr", "CXX_REINTERPRET_CAST_EXPR": "CXXReinterpretCastExpr",
     # Never accepted by the reader; named as clang names them, for its messages.
     "WHILE_STMT": "WhileStmt", "DO_STMT": "DoStmt", "SWITCH_STMT": "SwitchStmt", "BREAK_STMT": "BreakStmt",
-    "CONTINUE_STMT": "ContinueStmt", "GOTO_STMT": "GotoStmt", "TYPEDEF_DECL": "TypedefDecl",
+    "CONTINUE_STMT": "ContinueStmt", "GOTO_STMT": "GotoStmt", "CXX_METHOD": "CXXMethodDecl",
+    "CONSTRUCTOR": "CXXConstructorDecl", "DESTRUCTOR": "CXXDestructorDecl",
     "INIT_LIST_EXPR": "InitListExpr", "CXX_UNARY_EXPR": "UnaryExprOrTypeTraitExpr",
 }
-_CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR"}
+_CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR",
+          "CXX_REINTERPRET_CAST_EXPR"}
 _INTEGERS = {"INT", "UINT", "BOOL", "SHORT", "USHORT", "LONG", "ULONG", "LONGLONG", "ULONGLONG",
              "CHAR_S", "CHAR_U", "SCHAR", "UCHAR"}
 # The floating types a value may have, as clang spells them canonically: CUDA's half and
@@ -136,17 +143,23 @@ class _Walk:
         finally:
             self.c.clang_EvalResult_dispose(r)
 
-    def _cast_kind(self, to, inner) -> str:
-        """The implicit or explicit conversion from `inner`'s type to `to`, as clang names it."""
+    def _cast_kind(self, to, inner, how: str = "") -> str:
+        """The implicit or explicit conversion from `inner`'s type to `to`, as clang names it.
+        `how` is the cursor that converts: only a reinterpret_cast turns one pointer type into
+        another."""
         a, b = inner.get_canonical(), to.get_canonical()
         K = self.ci.TypeKind
+        if how == "CXX_REINTERPRET_CAST_EXPR":
+            if a.kind == K.POINTER and b.kind == K.POINTER:
+                return "NoOp" if _bare(a) == _bare(b) else "BitCast"
+            return f"Unknown({a.spelling} to {b.spelling})"
         if a.kind == K.CONSTANTARRAY and b.kind == K.POINTER:
             return "ArrayToPointerDecay"
         if a.kind in (K.FUNCTIONPROTO, K.FUNCTIONNOPROTO) and b.kind == K.POINTER:
             return "FunctionToPointerDecay"
         if _bare(a) == _bare(b):
             return "NoOp"                         # the same type, but for const (or an lvalue read)
-        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT"):
+        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "LONGLONG"):
             return "IntegralCast"
         if a.kind.name in _INTEGERS and b.kind == K.BOOL:
             return "IntegralToBoolean"
@@ -159,6 +172,27 @@ class _Walk:
         if _bare(a) in _FLOATING | {"long double"} and b.kind.name in _INTEGERS:
             return "FloatingToBoolean" if b.kind == K.BOOL else "FloatingToIntegral"
         return f"Unknown({a.spelling} to {b.spelling})"
+
+    def _callee(self, call) -> str:
+        """What a CALL_EXPR calls: "CONSTRUCTOR", "CXX_METHOD", or "" for a function. Copying
+        a struct by its implicit constructor has no declaration to point at: a call with no
+        callee among its children whose value is a struct is that."""
+        ref = call.referenced
+        if ref is not None and ref.kind.name in ("CONSTRUCTOR", "CXX_METHOD"):
+            return ref.kind.name
+        if ref is None and call.type.get_canonical().kind == self.ci.TypeKind.RECORD:
+            return "CONSTRUCTOR"
+        return ""
+
+    @staticmethod
+    def _names_assignment(k) -> bool:
+        while k.kind.name == "UNEXPOSED_EXPR":
+            inner = list(k.get_children())
+            if len(inner) != 1:
+                return False
+            k = inner[0]
+        ref = k.referenced if k.kind.name == "DECL_REF_EXPR" else None
+        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == "operator="
 
     def node(self, cur) -> dict:
         name = cur.kind.name
@@ -173,6 +207,25 @@ class _Walk:
             storage = cur.storage_class.name if cur.storage_class else "NONE"
             if storage not in ("NONE", "INVALID"):
                 out["storageClass"] = storage.lower()
+        if name == "STRUCT_DECL":
+            out["tagUsed"] = "struct"
+            if cur.is_definition():
+                out["completeDefinition"] = True
+                out["size"], out["align"] = cur.type.get_size(), cur.type.get_align()
+        elif name in ("TYPEDEF_DECL", "TYPE_ALIAS_DECL"):
+            # the type it names, as the JSON gives it; the type's own nodes are not read
+            out["type"] = {"qualType": cur.underlying_typedef_type.spelling}
+            return out
+        elif name == "FIELD_DECL":
+            # An array bound is in the type, as in the JSON. An initializer of its own is
+            # only marked: the reader refuses it.
+            if cur.is_bitfield():
+                out["isBitfield"] = True
+            if any(t.spelling in ("=", "{") for t in cur.get_tokens()):
+                out["hasInClassInitializer"] = True
+            if any(t.spelling == "mutable" for t in cur.get_tokens()):
+                out["mutable"] = True
+            return out
         if name == "FUNCTION_DECL":
             args = ", ".join(a.type.spelling for a in cur.get_arguments())
             out["type"] = {"qualType": f"{cur.result_type.spelling} ({args})"}
@@ -195,6 +248,9 @@ class _Walk:
                 start = init.extent.start.offset
                 before = [t.spelling for t in tokens if t.extent.end.offset <= start]
                 out["init"] = {"=": "c", "(": "call"}.get(before[-1] if before else "", "list")
+                if (init.kind.name == "CALL_EXPR" and not list(init.get_children())
+                        and not any(t.spelling in ("=", "{", "(") for t in tokens)):
+                    out["init"] = "call"        # `T x;` for a struct: its default constructor
                 kids = attrs + [init]
         elif name in ("BINARY_OPERATOR", "COMPOUND_ASSIGNMENT_OPERATOR"):
             out["opcode"] = self._string(self.c.clang_getBinaryOperatorKindSpelling(
@@ -217,7 +273,10 @@ class _Walk:
         elif name in ("DECL_REF_EXPR", "MEMBER_REF_EXPR"):
             ref = cur.referenced
             if ref is not None and name == "DECL_REF_EXPR":
-                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling}
+                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling,
+                                         "kind": _KINDS.get(ref.kind.name, f"Unsupported{ref.kind.name}")}
+            if name == "MEMBER_REF_EXPR" and kids:
+                out["isArrow"] = kids[0].type.get_canonical().kind == self.ci.TypeKind.POINTER
             out["name"] = cur.spelling
         elif name in _CASTS:
             exprs = [k for k in kids if k.kind.is_expression()]
@@ -225,7 +284,25 @@ class _Walk:
                 out["kind"] = f"Unsupported{name}"
             else:
                 kids = exprs
-                out["castKind"] = self._cast_kind(cur.type, exprs[0].type)
+                out["castKind"] = self._cast_kind(cur.type, exprs[0].type, name)
+                if (name == "CXX_FUNCTIONAL_CAST_EXPR" and exprs[0].kind.name == "CALL_EXPR"
+                        and self._callee(exprs[0]) == "CONSTRUCTOR"):
+                    out["castKind"] = "ConstructorConversion"      # `T(v)` for a struct
+        elif name == "CALL_EXPR":
+            # What a struct does is a call to clang: building one is a call of a constructor,
+            # assigning one a call of `operator=`. The JSON names them apart.
+            callee = self._callee(cur)
+            if callee == "CONSTRUCTOR":
+                out["kind"] = "CXXConstructExpr"            # its children are its arguments
+            elif callee == "CXX_METHOD":
+                # `a = b`: the library lists the object, the operator, the argument; the JSON
+                # the operator first.
+                named = [k for k in kids[1:2] if self._names_assignment(k)]
+                if cur.spelling == "operator=" and len(kids) == 3 and named:
+                    out["kind"] = "CXXOperatorCallExpr"
+                    kids = [kids[1], kids[0], kids[2]]
+                else:
+                    out["kind"] = "CXXMemberCallExpr"       # refused by the reader
         elif name == "FOR_STMT":
             # clang's JSON keeps a slot for every part (init, condition variable, condition,
             # increment, body); the library lists only those present.

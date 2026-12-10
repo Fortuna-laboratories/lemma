@@ -148,9 +148,102 @@ class _Prover:
             if result is not None:
                 return result
             del self.helpers[checkpoint:]
-        return (algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
+        return (self.lanes(left, right, axes)
+                or algebra.proof(left, right, self.render) or self._normalize(left, right, axes)
                 or self.blocked(left, right, axes) or self.appended(left, right, axes)
                 or self.shifted_one(left, right, axes) or self.exchanged(left, right, axes))
+
+    # -- a value chosen lane by lane ----------------------------------------------------------
+
+    def lanes(self, left, right, axes):
+        """`left == right` where one side chooses among b values by one index i,
+        select(i == 0, a0, select(i == 1, a1, ... a(b-1))): what a store of b cells at once
+        (a float2, an int4) leaves, lane k of the store holding value k. i is below b
+        (`_below`: a remainder by b, `ml_b`, or a variable inside its axis), so it is one of
+        0 to b - 1, and the other side is shown equal to each value in turn, read with i
+        being that lane's number (`Lem.sel_split`, `Lem.eq_true`); in the last lane i is
+        none of the others (`Lem.ge_step`, `Lem.lt_last`). Where i is the remainder y % b
+        of a variable y, the other side is first read at y = (y / b) * b + y % b (`qr_b`).
+        Needs the values of the literals 1 to b (`lit_`)."""
+        chain, other, turned = right, left, False
+        found = _lane_chain(chain)
+        if found is None:
+            chain, other, turned = left, right, True
+            found = _lane_chain(chain)
+        if found is None:
+            return None
+        i, arms = found
+        b, em, known = len(arms), self.emitter, self.known
+        if any(f"lit_{k}" not in known for k in range(1, b + 1)):
+            return None
+        below = self._below(i, b)
+        if below is None:
+            return None
+        u, at_i = "lane", em.i(i)
+        lit = [em.i(core.IConst(k)) for k in range(b)]
+        if isinstance(i, core.IVar):
+            def read(k, equal):
+                """{other == other with i being k : R}, from `equal`: {i == k : Nat}."""
+                hole, there = core.subst(other, {i.name: core.IVar(u)}), core.subst(other, {i.name: core.IConst(k)})
+                return there, f"Equal.cong(Nat, R, {u} => {self.render(hole)}, {at_i}, {lit[k]}, {equal})"
+        elif (isinstance(i, core.IBin) and i.op == "%" and isinstance(i.a, core.IVar) and i.b == core.IConst(b)
+              and f"qr_{b}" in known):
+            y = i.a.name
+            blocks = core.IBin("*", core.IBin("//", i.a, i.b), i.b)
+            whole = core.IBin("+", blocks, i)
+            apart = core.subst(other, {y: whole})
+            split = (f"Equal.cong(Nat, R, {u} => {self.render(core.subst(other, {y: core.IVar(u)}))}, {y}, "
+                     f"{em.i(whole)}, Equal.sym(Nat, {em.i(whole)}, {y}, qr_{b}({y})))")
+
+            def read(k, equal):
+                hole = core.subst(other, {y: core.IBin("+", blocks, core.IVar(u))})
+                there = core.subst(other, {y: core.IBin("+", blocks, core.IConst(k))})
+                step = f"Equal.cong(Nat, R, {u} => {self.render(hole)}, {at_i}, {lit[k]}, {equal})"
+                return there, self.chain([other, apart, there], [split, step])
+        else:
+            return None
+
+        def lane(k, equal):
+            """{other == arms[k] : R} where i is k."""
+            there, moved = read(k, equal)
+            rest = None if there == arms[k] else self._term(there, arms[k], axes)
+            if rest is None and there != arms[k]:
+                return None
+            return self.chain([other, there, arms[k]], [moved, rest]) or "{==}"
+
+        def number(k, text):
+            """{i == k : Nat} with k as the programs write it, from the same of the numeral k."""
+            if k == 0:
+                return text
+            return f"Equal.trans(Nat, {at_i}, {k}n, {lit[k]}, {text}, Equal.sym(Nat, {lit[k]}, {k}n, lit_{k}))"
+
+        self.lane_count = n = getattr(self, "lane_count", 0) + 1
+        hits, misses = [f"hit{n}_{k}" for k in range(b)], [f"miss{n}_{k}" for k in range(b)]
+        # the last lane: i is not below 0, nor 0, so not below 1, ... not below b - 1; and below b
+        above = f"Lem.lt_zero({at_i})"
+        for k in range(b - 1):
+            differs = misses[k]
+            if k:
+                differs = (f"Equal.trans(Bool, Nat.is_eq({at_i}, {k}n), Nat.is_eq({at_i}, {lit[k]}), False{{}}, "
+                           f"Equal.cong(Nat, Bool, {u} => Nat.is_eq({at_i}, {u}), {k}n, {lit[k]}, "
+                           f"Equal.sym(Nat, {lit[k]}, {k}n, lit_{k})), {differs})")
+            above = f"Lem.ge_step({at_i}, {k}n, {above}, {differs})"
+        inside = self._literal_bound(at_i, b, below)
+        proof = lane(b - 1, number(b - 1, f"Lem.lt_last({at_i}, {b - 1}n, {inside}, {above})"))
+        rest = arms[b - 1]
+        for k in reversed(range(b - 1)):
+            if proof is None:
+                return None
+            hit = lane(k, f"Lem.eq_true({at_i}, {lit[k]}, {hits[k]})")
+            if hit is None:
+                return None
+            here = core.Select(i, core.IConst(k), arms[k], rest)
+            proof = (f"Lem.sel_split(~R, Nat.is_eq({at_i}, {lit[k]}), {self.render(arms[k])}, {self.render(rest)}, "
+                     f"{self.render(other)}, {hits[k]} => {hit}, {misses[k]} => {proof})")
+            rest = here
+        if proof is None or rest != chain:
+            return None
+        return self.sym(other, chain, proof) if turned else proof
 
     def exchanged(self, left, right, axes):
         """Sums nested the other way round on each side: sum over k of (sum over j of f) * g
@@ -1062,6 +1155,18 @@ def _lockstep_law(name: str, laws: prove.Laws, s: _Expander, c: _Expander, prove
     if left == right:
         return "{==}"
     return prover.body(left, right, axes) or "{==}"
+
+
+def _lane_chain(x):
+    """(i, [a0, ... a(b-1)]) when x is select(i == 0, a0, select(i == 1, a1, ... a(b-1))) for
+    one index i and b >= 2 values; None for any other expression."""
+    if not (isinstance(x, core.Select) and x.j == core.IConst(0)):
+        return None
+    i, arms = x.i, []
+    while isinstance(x, core.Select) and x.i == i and x.j == core.IConst(len(arms)):
+        arms.append(x.a)
+        x = x.b
+    return i, arms + [x]
 
 
 def _computed(i):
