@@ -238,3 +238,23 @@ atomics, data-dependent loops) sits behind top-level declarations the reader doe
 15. Claim / prover: the scatter (sum over every pixel and intersection with `flatten_ids[j] == g`) against warp
     sums plus atomics; real step-encoded comparisons in the spec against integer comparisons in the kernel;
     float32 literals (`0.99f`, `1.f / 255.f`, `1e-6f`).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/gsplat-raster-bwd/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(45): catastrophic error: cannot open source file "cstdint"`. Scaffolding changes, nothing else:
+
+- `#include <cstdint>` removed (host header). Added `typedef int int32_t;`, `typedef unsigned int uint32_t;`,
+  `typedef long long int64_t;`.
+- The port's declarations of CUDA builtins deleted: the `#define __restrict__ __restrict` macro and `__expf(float)`,
+  `min(float, float)`, `min(unsigned int, unsigned int)`, `abs(float)`, `atomicAdd_system(float*, float)` are NVRTC's
+  own.
+- The stub `namespace cooperative_groups { class thread_block ...; thread_block_tile; tiled_partition; plus; greater;
+  reduce }`, all declarations with no bodies (a call of nothing), deleted and replaced by the real
+  `#include <cooperative_groups.h>` and `#include <cooperative_groups/reduce.h>`, the headers upstream includes
+  (`cg::this_thread_block`, `cg::tiled_partition`, `cg::thread_block_tile`, `cg::reduce`, `cg::plus`, `cg::greater`
+  are the real ones). `namespace cg = cooperative_groups;` is as upstream.
+- Kept: the `namespace glm { template <> struct vec<2, float> { float x, y; }; template <> struct vec<3, float> {
+  float x, y, z; }; }` data-only declarations. GLM is not in the CUDA toolkit or CCCL, and the kernel reads only the
+  `.x`, `.y`, `.z` members (no GLM function is called), so this declares layout, not a call of nothing.
