@@ -152,6 +152,7 @@ PRELUDE = """\
 #define __shared__ __attribute__((shared))
 #define __forceinline__ inline
 #define __inline__ inline
+#define __align__(n) __attribute__((aligned(n)))
 struct uint3 { unsigned int x, y, z; };
 struct dim3 { unsigned int x, y, z; };
 extern const __device__ uint3 threadIdx, blockIdx;
@@ -165,6 +166,10 @@ __device__ float fmaxf(float, float);
 __device__ float fminf(float, float);
 __device__ float fmaf(float, float, float);
 __device__ float max(float, float);
+__device__ float min(float, float);
+__device__ int max(int, int);
+__device__ int min(int, int);
+__device__ float rsqrtf(float);
 __device__ float __expf(float);
 __device__ float __fdividef(float, float);
 __device__ float __int_as_float(int);
@@ -237,21 +242,23 @@ HALF_MATH = {"__hadd": "+", "__hsub": "-", "__hmul": "*", "__hdiv": "/", "__hneg
 HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
-BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
-            *HALF_MATH, "max", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
+BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "rsqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
+            *HALF_MATH, "max", "min", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
 # CUDA's functions of floats that are read by `_Reader.cuda_math`.
-CUDA_MATH = ("max", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
+CUDA_MATH = ("max", "min", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
 # CUDA's own vector types that are read as structs, as NVRTC has them built in (vector_types.h):
 # float2 is two floats aligned to 8 bytes, int4 four ints aligned to 16. (float4 is read by the
 # older rule of `_Reader.vector`.)
 VECTORS = ("float2", "int4")
 _CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinline__", "__inline__", "__syncthreads",
+               "__align__",
                "__half", "__nv_bfloat16", "__ldg", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync",
                *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
 # "long" is `long` and `long long`, read as 64 bits wide (the module docstring says on what
 # ground for `long`). The lifter keeps every integer at or below INT_MAX in size whatever its type.
 _SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
-            "long": "long", "long long": "long", **{f: "float" for f in FLOATS}}
+            "long": "long", "long long": "long", "unsigned long": "uint", "unsigned long long": "uint",
+            **{f: "float" for f in FLOATS}}
 # What a struct is made of, by clang's spelling: cells of four bytes each.
 _LEAVES = {"float": "float", "int": "int", "unsigned int": "uint"}
 _INTS = ("int", "uint", "long")
@@ -305,6 +312,12 @@ class Unit:
     # Whether a value of the text has the C type `long` (not `long long`). It is read as 64 bits
     # wide, which NVRTC is made to confirm (`kernels.Plan.assumes`): on Windows it is 32.
     plain_long: bool = False
+    # The `__device__` functions that are called with an argument converted between integer types
+    # (`threadIdx.x`, an unsigned, for an int parameter). NVRTC knows functions that clang was not shown, and
+    # a hidden overload of the same name could take such an argument better than the function the reading
+    # calls: the launcher has NVRTC confirm that the name is of one function (`kernels.Plan.assumes`).
+    converted: frozenset = frozenset()
+    templated: frozenset = frozenset()       # the functions that are instances of a function template
 
 
 def available() -> bool:
@@ -765,6 +778,16 @@ class _Reader:
         self.functions: dict[str, Node] = {} # the functions read so far
         self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
+        self.templated: set[str] = set()     # ... and the ones that are instances of a function template
+        self.converted: set[str] = set()     # the functions called with an argument converted between integer types
+        self.cells: set[str] = set()          # declaration ids of the float locals that a lambda captures by reference
+        self.lambdas: dict[str, tuple] = {}   # "L:C" of a lambda expression -> (its function's name, ((capture, type), ...))
+        self.closures: dict[str, tuple] = {}  # declaration id of a closure variable or parameter -> (function, capture arguments)
+        self.instances: dict[tuple, str] = {} # (usr, type) of an instance of a function template -> its function's name
+        self.templates: set[str] = set()      # the names of the function templates
+        self.in_instance = False              # whether the function being read is an instance of a function template
+        self.shared_scalars: set[str] = set()    # declaration ids of `__shared__ float s;`, read as `float s[1]`
+        self.addresses: set[str] = set()     # the locals of the function being read that hold an address (type "addr")
         self.reserved: set[str] = set()      # every name the prelude declares
         self.macros = macros(src)            # every name the text defines with `#define`
         self.accessors: dict[str, tuple] = {}    # class name -> (its base's name or None, the pointer field's type, ints)
@@ -803,6 +826,15 @@ class _Reader:
             if d.get("kind") in ("TypedefDecl", "TypeAliasDecl"):
                 self.alias(d)
                 continue
+            if d.get("kind") == "FunctionTemplateDecl":
+                # Never read as written: a call of it is read as the instance clang made for that call
+                # (`instance`), with the types filled in, which is the function that runs.
+                if d["name"] in functions or d["name"] in self.templates or d["name"] in BUILTINS \
+                        or d["name"] in THREAD or d["name"] in self.records or d["name"] in self.types \
+                        or d["name"] in self.reserved:
+                    self.fail(f"{d['name']} is defined twice or redefines a built-in")
+                self.templates.add(d["name"])
+                continue
             if d.get("kind") == "CXXRecordDecl":
                 if d.get("tagUsed") == "class" or d.get("bases"):
                     self.accessor(d)
@@ -814,7 +846,7 @@ class _Reader:
                           f"top level, found {d.get('kind')} {d.get('name', '')}".rstrip())
             name = d["name"]
             if (name in functions or name in BUILTINS or name in THREAD or name in self.records or name in self.types
-                    or name in self.reserved):
+                    or name in self.reserved or name in self.templates):
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
@@ -841,7 +873,7 @@ class _Reader:
                 self.fail(f"`{m[0].strip()}` is not a launch, shape, size or update line (nor, on several GPUs, "
                           "a ranks, split, rank, peer or peers line)")
         return Unit(functions, launches, shapes, sizes, updates, ranks, splits, rank_params, peers,
-                    dict(self.records), self.plain_long)
+                    dict(self.records), self.plain_long, frozenset(self.converted), frozenset(self.templated))
 
     # -- types ---------------------------------------------------------------
 
@@ -1126,18 +1158,22 @@ class _Reader:
         return ranks, splits, rank_params, peers
 
     def name(self, d: dict) -> str:
-        name = base = d["name"]
-        k = 1
+        name = self.fresh(d["name"])
+        self.vars[d["id"]] = name
+        return name
+
+    def fresh(self, base: str) -> str:
+        name, k = base, 1
         while name in self.used:
             k += 1
             name = f"{base}#{k}"
         self.used.add(name)
-        self.vars[d["id"]] = name
         return name
 
     def function(self, d: dict) -> Node:
         self.who = d["name"]
         self.used = set()
+        self.addresses = set()
         attrs = {k.get("kind") for k in d.get("inner", [])}
         kind = "global" if "CUDAGlobalAttr" in attrs else "device" if "CUDADeviceAttr" in attrs else None
         if kind is None:
@@ -1157,6 +1193,23 @@ class _Reader:
             if k.get("kind") == "ParmVarDecl":
                 if "name" not in k:
                     self.fail("unnamed parameter")
+                key = self.closure_key(k["type"]["qualType"])
+                if key is not None:
+                    # A closure passed to a function template (`VecOp&& op`): the function that the lambda was made
+                    # into, and what it captured, which the instance takes as parameters of its own.
+                    if kind != "device" or key not in self.lambdas:
+                        self.fail(f"parameter {k['name']}: a closure is a parameter of a function template, made by a "
+                                  "lambda that is declared earlier")
+                    fname, captured = self.lambdas[key]
+                    names = []
+                    for cname, ctype_c in captured:
+                        pname = self.fresh(f"{k['name']}${cname}")
+                        params.append(Node("param", ctype_c, pname, ()))
+                        names.append(Node("var", ctype_c, pname))
+                    self.closures[k["id"]] = (fname, tuple(names))
+                    continue
+                if k["id"] in self.cells and not k.get("capture"):
+                    self.fail(f"parameter {k['name']}: a lambda captures a parameter by reference")
                 held_by = " ".join(self.resolve(k["type"]["qualType"]).split()).removeprefix("const ")
                 if held_by in self.accessors:
                     # a tensor accessor, by value: the buffer pointer it holds is the parameter
@@ -1169,19 +1222,26 @@ class _Reader:
                     if params[-1].type == "const float*" and params[-1].kids[0] == "float":
                         self.inputs.add(params[-1].value)
                     continue
-                ctype = self.ctype(k["type"]["qualType"])
+                by_reference = " ".join(self.resolve(k["type"]["qualType"]).split()) == "const float &"
+                if by_reference and kind == "global":
+                    self.fail(f"parameter {k['name']}: a kernel takes a float by value")
+                # `const float& x`: the float itself while nothing writes the object it names, which the
+                # lifter checks at each call (`Kernel.argument`); it is read as a float parameter
+                ctype = "float" if by_reference else self.ctype(k["type"]["qualType"])
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
                               "from a buffer")
                 # a buffer's element type, as stored, for the launcher and across kernels
                 held = ((element(self.resolve(k["type"]["qualType"])),)
-                        if ctype.endswith("*") and "struct " not in ctype else ())
+                        if ctype.endswith("*") and "struct " not in ctype else ("const&",) if by_reference else ())
                 params.append(Node("param", ctype, self.name(k), held))
                 if kind == "global" and params[-1].type == "const float*" and held == ("float",):
                     self.inputs.add(params[-1].value)
             elif k.get("kind") == "CompoundStmt":
                 self.signatures[d["name"]] = tuple(params)
+                self.find_cells(k)
                 body = self.stmt(k)
+                self.addresses_stay(body)
             elif k.get("kind") not in ("CUDAGlobalAttr", "CUDADeviceAttr", "CUDAHostAttr", "AlwaysInlineAttr"):
                 self.fail(f"unsupported {k.get('kind')}")
         # The pointer parameters that were written `__restrict__` (`device_restricts`). The text the
@@ -1241,7 +1301,7 @@ class _Reader:
             target = self.place(kids[0])
             one = Node("int", target.type, 1)
             return Node("assign", value="+=" if s["opcode"] == "++" else "-=", kids=(target, one))
-        if kind == "CallExpr":
+        if kind in ("CallExpr", "LambdaCallExpr"):
             self.alone = s
             call = self.value(s)
             return Node("sync") if call.value == "__syncthreads" else Node("eval", kids=(call,))
@@ -1264,6 +1324,174 @@ class _Reader:
             return self.stmt(kids[0])
         self.fail(f"unsupported statement {kind}")
 
+    # -- lambdas and function templates ---------------------------------------------------------
+    #
+    # A lambda is read as the function it is: `[&x, y](a) { body }` is a `__device__` function of the captured
+    # things and the parameters, named by where the lambda is written. A float captured by reference is a
+    # `float*` parameter, because the variable it names is a one-element array of the thread's own (`cell`: x is
+    # x[0] wherever it is named); one captured by value is a parameter of its own, given the value it had where
+    # the lambda was made. A closure is only ever named: called, or passed to a function template, which is read
+    # as the instance clang made for that call, its closure parameters taken as the captures of the lambda.
+    # Nothing else is done with a closure: it is not copied, stored, returned or passed to anything else.
+
+    _CLOSURE = re.compile(r"^(?:const )?\(lambda at [^)]*:(\d+):(\d+)\)(?: ?(?:&&|&))?$")
+
+    def closure_key(self, qual: str) -> str | None:
+        """"L:C" for the spelling of a lambda's closure type (`(lambda at file:L:C)`, perhaps a reference), else None."""
+        m = self._CLOSURE.match(" ".join(qual.split()))
+        return f"{m[1]}:{m[2]}" if m else None
+
+    def find_cells(self, node):
+        """Every float local that a lambda inside `node` captures by reference: it is read as a cell."""
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, list):
+                stack.extend(n)
+            elif isinstance(n, dict):
+                if n.get("kind") == "LambdaExpr":
+                    for (name, by_ref), c in zip(self.capture_items(n), [k for k in n["inner"] if k.get("kind") == "LambdaCapture"]):
+                        if by_ref:
+                            if " ".join(c["type"]["qualType"].split()) != "float":
+                                self.fail(f"a lambda captures {name} by reference: only a float local (not const) is")
+                            self.cells.add(c["referencedDecl"]["id"])
+                stack.extend(n.get("inner", []))
+
+    def capture_items(self, e: dict) -> list:
+        """The capture list of a lambda expression, `[&x, y]`: (name, by reference) for each, as written; nothing
+        else (no default capture, `this`, initializer, pack) is read."""
+        tokens = e.get("captureList")
+        refs = [k for k in e.get("inner", []) if k.get("kind") == "LambdaCapture"]
+        if tokens is None:
+            self.fail("a lambda lists what it captures: [&x, y]")
+        items, now = [], []
+        for t in [*tokens, ","] if tokens else []:
+            if t == ",":
+                items.append(now)
+                now = []
+            else:
+                now.append(t)
+        parsed = []
+        for item in items:
+            if len(item) == 2 and item[0] == "&" and item[1].isidentifier():
+                parsed.append((item[1], True))
+            elif len(item) == 1 and item[0].isidentifier() and item[0] != "this":
+                parsed.append((item[0], False))
+            else:
+                self.fail("a lambda captures variables by name, by reference or by value: [&x, y]")
+        if len(parsed) != len(refs) or any(name != r.get("referencedDecl", {}).get("name") for (name, _), r in zip(parsed, refs)):
+            self.fail("a lambda lists what it captures: [&x, y]")
+        return parsed
+
+    def cell_decl(self, d: dict, attrs: list, inits: list) -> Node:
+        """`float x = e;` where a lambda captures x by reference: `float x[1]` and the store of e into x[0]."""
+        if (attrs or d.get("constexpr") or d.get("storageClass") or len(inits) > 1 or (inits and d.get("init") != "c")
+                or self.ctype(d["type"]["qualType"]) != "float" or " ".join(d["type"]["qualType"].split()) != "float"):
+            self.fail(f"{d['name']}: a float that a lambda captures by reference is declared `float {d['name']} = e;`")
+        value = self.value(inits[0]) if inits else None
+        name = self.name(d)
+        cell = Node("decl", "float[1]", (name, False), ())
+        if value is None:
+            return cell
+        target = Node("index", "float", None, (Node("var", "float*", name), Node("int", "int", 0)))
+        return Node("block", value="declarations", kids=(cell, Node("assign", value="=", kids=(target, value))))
+
+    def lambda_decl(self, d: dict, attrs: list, inits: list) -> Node:
+        """`auto op = [&x, y](params) { body };`: reads the lambda as a function (above) and names the closure."""
+        if attrs or d.get("constexpr") or d.get("storageClass") or len(inits) != 1 or d.get("init") != "c":
+            self.fail(f"{d['name']}: a closure is declared `auto name = [captures](params) {{ body }};`")
+        e = inits[0]
+        while e.get("kind") in ("ImplicitCastExpr", "ExprWithCleanups", "CXXConstructExpr", "MaterializeTemporaryExpr",
+                                "ParenExpr") and len(e.get("inner", [])) == 1:
+            e = e["inner"][0]
+        key = self.closure_key(d["type"]["qualType"])
+        if e.get("kind") != "LambdaExpr" or self.closure_key(e.get("type", {}).get("qualType", "")) != key:
+            self.fail(f"{d['name']}: a closure is made by a lambda expression, not copied from another")
+        if self.in_instance or key in self.lambdas or e.get("isConst") is not True:
+            self.fail(f"{d['name']}: a lambda is declared once, in a function that is not a template, and is not `mutable`")
+        result = e.get("result")
+        if result is None:
+            self.fail(f"{d['name']}: the lambda's result type is not known")
+        refs = [k for k in e["inner"] if k.get("kind") == "LambdaCapture"]
+        params = [k for k in e["inner"] if k.get("kind") == "ParmVarDecl"]
+        bodies = [k for k in e["inner"] if k.get("kind") == "CompoundStmt"]
+        if len(bodies) != 1 or len(params) + len(refs) + 1 != len(e["inner"]):
+            self.fail(f"{d['name']}: unsupported lambda")
+        fname = f"lambda@{key}"
+        if fname in self.functions:
+            self.fail(f"{fname} is defined twice")
+        synthetic, arguments, snapshots, captured = [], [], [], []
+        for (cname, by_ref), c in zip(self.capture_items(e), refs):
+            rid = c["referencedDecl"]["id"]
+            if rid not in self.vars:
+                self.fail(f"{cname}: a lambda captures a local variable or a parameter of the function it is in")
+            qual = " ".join(c["type"]["qualType"].split())
+            if by_ref:
+                ptype = "float *"       # (find_cells made it a cell, which a `float*` parameter reaches)
+                arguments.append(Node("var", "float*", self.vars[rid]))
+            else:
+                ptype, ctype_c = qual, self.ctype(qual)
+                if ctype_c.startswith(("struct ", "float[")) or ctype_c.endswith(("&", "**")):
+                    self.fail(f"{cname}: a lambda captures a number or a pointer by value")
+                # what it held when the closure was made, kept in a local of its own, which the call is given
+                if rid in self.cells:
+                    held = Node("index", "float", None, (Node("var", "float*", self.vars[rid]), Node("int", "int", 0)))
+                else:
+                    held = Node("var", ctype_c, self.vars[rid])
+                hidden = self.fresh(f"{cname}${d['name']}")
+                snapshots.append(Node("decl", ctype_c, (hidden, False), (held,)))
+                arguments.append(Node("var", ctype_c, hidden))
+            synthetic.append({"kind": "ParmVarDecl", "name": cname, "id": rid, "type": {"qualType": ptype}, "capture": True})
+            captured.append((cname, "float*" if by_ref else self.ctype(qual)))
+        outer = {c["referencedDecl"]["id"]: self.vars[c["referencedDecl"]["id"]] for c in refs}
+        function = {"kind": "FunctionDecl", "name": fname, "id": f"lambda:{key}", "type": {"qualType": f"{result} ()"},
+                    "inner": [{"kind": "CUDADeviceAttr"}, *synthetic, *params, bodies[0]]}
+        self.functions[fname] = self.aside(function)
+        self.vars.update(outer)         # the captured variables are what the function they were made in calls them
+        self.lambdas[key] = (fname, tuple(captured))
+        self.closures[d["id"]] = (fname, tuple(arguments))
+        return Node("block", value="declarations", kids=tuple(snapshots))
+
+    def aside(self, d: dict, instance: bool = False) -> Node:
+        """Read a function in the middle of reading another: what the first held is put back after."""
+        saved = (self.who, self.used, self.inputs, self.addresses, self.alone, self.unsure, dict(self.vars), self.in_instance)
+        self.alone, self.unsure, self.in_instance = None, 0, instance
+        try:
+            return self.function(d)
+        finally:
+            (self.who, self.used, self.inputs, self.addresses, self.alone, self.unsure, self.vars,
+             self.in_instance) = saved
+
+    def instance(self, ref: dict) -> str:
+        """The function that an instance of a function template is: read once, from what clang made of it."""
+        d = ref["instance"]
+        key = (ref.get("usr"), " ".join(d.get("type", {}).get("qualType", "").split()))
+        if key[0] is None or d.get("kind") != "FunctionDecl" or not any(k.get("kind") == "CompoundStmt" for k in d.get("inner", [])):
+            self.fail("a call of a function template that clang has no definition of")
+        if key not in self.instances:
+            name = f"{d['name']}<{sum(1 for n in self.instances.values() if n.startswith(d['name'] + '<')) + 1}>"
+            self.instances[key] = name
+            self.templated.add(name)
+            self.functions[name] = self.aside(dict(d, name=name), instance=True)
+        return self.instances[key]
+
+    def closure_decl(self, a: dict) -> str | None:
+        """The declaration id of the closure that an argument names, or None where it is no closure."""
+        while a.get("kind") in ("ImplicitCastExpr", "ParenExpr", "MaterializeTemporaryExpr") and len(a.get("inner", [])) == 1:
+            a = a["inner"][0]
+        if a.get("kind") != "DeclRefExpr" or self.closure_key(a.get("type", {}).get("qualType", "")) is None:
+            return None
+        ref = a.get("referencedDecl", {}).get("id")
+        if ref not in self.closures:
+            self.fail("a closure is named by the variable it was made into, or the parameter that took it")
+        return ref
+
+    def closure_of(self, a: dict) -> tuple:
+        shut = self.closure_decl(a)
+        if shut is None:
+            self.fail("a closure is called by the name of the variable or parameter that holds it")
+        return self.closures[shut]
+
     def decl(self, d: dict) -> Node:
         if d.get("kind") in ("TypedefDecl", "TypeAliasDecl"):
             self.alias(d)
@@ -1273,16 +1501,25 @@ class _Reader:
         attrs = [k for k in d.get("inner", []) if k.get("kind", "").endswith("Attr")]
         inits = [k for k in d.get("inner", []) if not k.get("kind", "").endswith("Attr")]
         shared = any(k["kind"] == "CUDASharedAttr" for k in attrs)
+        if self.closure_key(d["type"]["qualType"]) is not None:
+            return self.lambda_decl(d, attrs, inits)
+        if d["id"] in self.cells:
+            return self.cell_decl(d, attrs, inits)
         # clang gives a __shared__ array static storage; nothing else may be static
         storage = d.get("storageClass")
-        if (any(k["kind"] != "CUDASharedAttr" for k in attrs) or d.get("constexpr")
+        if (any(k["kind"] != "CUDASharedAttr" for k in attrs) or (d.get("constexpr") and (shared or len(inits) != 1))
                 or storage not in ((None,) if not shared else (None, "static"))):
             self.fail(f"unsupported declaration of {d['name']}")
         if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
             return self.vector(d, inits)
         ctype = self.ctype(d["type"]["qualType"])
+        if shared and ctype == "float" and not inits and d.get("init") is None:
+            # `__shared__ float s;`: one float, which every block has its own of. It is read as `float s[1]`
+            # and every use of the name as `s[0]` (`value`): there is nothing more to a scalar in shared memory.
+            self.shared_scalars.add(d["id"])
+            return Node("decl", "float[1]", (self.name(d), True), ())
         if shared and not ctype.startswith("float["):
-            self.fail("__shared__ declares a float array")
+            self.fail("__shared__ declares a float array or one float")
         if ctype in ("void", "narrow") or (ctype == "bool" and (shared or len(inits) != 1)) or ctype.endswith("&") or ctype.startswith("struct ") and "[" in ctype:
             self.fail(f"unsupported type for {d['name']}")
         if ctype.startswith("struct ") and not ctype.endswith("*"):
@@ -1301,7 +1538,34 @@ class _Reader:
         if inits and "[" in ctype:
             self.fail("an array has no initializer")
         init = tuple(self.value(k) for k in inits)
+        if init and init[0].type == "addr":
+            if (ctype != "uint" or shared or " ".join(self.resolve(d["type"]["qualType"]).split()).removeprefix("const ")
+                    != "unsigned long long"):
+                self.fail(f"{d['name']} holds an address: it is declared `uintptr_t`, which is `unsigned long long`")
+            held = self.name(d)
+            self.addresses.add(held)
+            return Node("decl", "addr", (held, False), init)
         return Node("decl", ctype, (self.name(d), shared), init)
+
+    def addresses_stay(self, body: Node):
+        """A number made of an address (`reinterpret_cast<uintptr_t>(p)`, type "addr") is held in a local
+        declared with it and used only as an operand of `&`, the one operation the lifter knows of it:
+        `addr & 15`, the remainder of the address by a power of two that the launcher's buffers are
+        aligned to. It is not assigned, converted, compared, passed, returned or added to."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, Node):
+                continue
+            for k in n.kids:
+                if not isinstance(k, Node):
+                    continue
+                if k.type == "addr" and k.op != "decl" and not (
+                        (n.op == "binary" and n.value == "&" and not all(x.type == "addr" for x in n.kids))
+                        or (n.op == "decl" and n.type == "addr" and k.op == "cast")):
+                    self.fail("an address (uintptr_t) is declared with `uintptr_t a = reinterpret_cast<uintptr_t>(p);` "
+                              "and only masked with `&`: `a & 15`")
+            stack.extend(n.kids)
 
     def vector(self, d: dict, inits: list) -> Node:
         """`float4 v = *(const float4*)(p + i);`, four floats read at once: v.x is p[i], v.y
@@ -1418,8 +1682,15 @@ class _Reader:
             return Node("float", "float", float(e["value"]))
         if kind == "DeclRefExpr":
             ref = e.get("referencedDecl", {})
+            if ref.get("id") in self.cells and ref["id"] in self.vars:
+                held = Node("var", "float*", self.vars[ref["id"]])
+                return Node("index", "float", None, (held, Node("int", "int", 0)))       # the cell: x is x[0]
+            if ref.get("id") in self.shared_scalars:
+                held = Node("var", "float*", self.vars[ref["id"]])
+                return Node("index", "float", None, (held, Node("int", "int", 0)))       # s is s[0]
             if ref.get("id") in self.vars:
-                return Node("var", ctype, self.vars[ref["id"]])
+                held = self.vars[ref["id"]]
+                return Node("var", "addr" if held in self.addresses else ctype, held)
             if ref.get("id") in self.constants and ctype == "int":
                 return Node("int", "int", self.constants[ref["id"]])      # a struct's static constexpr int
             self.fail(f"{ref.get('name')!r} is not a local variable or a parameter")
@@ -1480,7 +1751,7 @@ class _Reader:
             self.fail(f"unsupported unary operator {op} on {a.type}")
         if kind == "BinaryOperator":
             op = e.get("opcode")
-            if op not in ("+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "<<", ">>"):
+            if op not in ("+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "<<", ">>", "&"):
                 self.fail(f"unsupported operator {op}")
             a = self.value(kids[0])
             b = self.maybe(kids[1]) if op in ("&&", "||") else self.value(kids[1])
@@ -1488,18 +1759,30 @@ class _Reader:
         if kind == "ConditionalOperator":
             c, a, b = self.value(kids[0]), self.maybe(kids[1]), self.maybe(kids[2])
             return Node("select", ctype, kids=(c, a, b))
-        if kind == "CallExpr":
-            callee, *args = kids
-            while callee.get("kind") == "ImplicitCastExpr":
-                callee = callee["inner"][0]
-            ref = callee.get("referencedDecl", {})
-            if callee.get("kind") != "DeclRefExpr" or ref.get("id") not in {**self.builtin, **self.user}:
-                self.fail("a call names a built-in or a function defined earlier in this file")
-            name = self.builtin.get(ref["id"]) or self.user[ref["id"]]
-            who = "builtin" if ref["id"] in self.builtin else "user"
+        if kind in ("CallExpr", "LambdaCallExpr"):
+            leading = ()
+            if kind == "LambdaCallExpr":
+                # `closure(args)`: a call of the function that the lambda was made into, given what it captured
+                (name, leading), (args, who) = self.closure_of(kids[0]), (kids[1:], "user")
+            else:
+                callee, *args = kids
+                while callee.get("kind") == "ImplicitCastExpr":
+                    callee = callee["inner"][0]
+                ref = callee.get("referencedDecl", {})
+                if callee.get("kind") == "DeclRefExpr" and "instance" in ref:
+                    name, who = self.instance(ref), "user"
+                elif callee.get("kind") != "DeclRefExpr" or ref.get("id") not in {**self.builtin, **self.user}:
+                    self.fail("a call names a built-in or a function defined earlier in this file")
+                else:
+                    name = self.builtin.get(ref["id"]) or self.user[ref["id"]]
+                    who = "builtin" if ref["id"] in self.builtin else "user"
             result = self.ctype(e["type"]["qualType"])
             alone, self.alone = e is self.alone, None
-            values = tuple(self.value(a) for a in args)
+            values = list(leading)
+            for a in args:
+                shut = self.closure_decl(a)
+                values.extend(self.closures[shut][1] if shut is not None else (self.value(a),))
+            values = tuple(values)
             if who == "user":
                 params = self.signatures[name]
                 if len(params) != len(values):
@@ -1523,11 +1806,16 @@ class _Reader:
                 while a.get("kind") == "ParenExpr" and len(a.get("inner", [])) == 1:
                     a = a["inner"][0]
                 return a.get("kind") == "ImplicitCastExpr" and a.get("castKind") == "FloatingCast"
-            if who == "user" and (any(v.op == "convert" for v in values) or any(converted(a) for a in args)):
+            if who == "user" and (any(v.op == "convert" and not (v.type in _INTS and v.kids[0].type in (*_INTS, "bool"))
+                                      for v in values) or any(converted(a) for a in args)):
                 # NVRTC knows functions clang was not shown. An argument of exactly the
                 # parameter's type cannot be a better match for one of those.
                 self.fail(f"call of {name}: pass each argument with its parameter's own type (no conversion "
                           "between int and float or between floating types)")
+            if who == "user" and any(v.op == "convert" for v in values):
+                # an integer of one type for a parameter of another (`threadIdx.x` for an int): a hidden overload
+                # of the same name could be the better match, so the launcher has NVRTC confirm there is none
+                self.converted.add(name)
             if who == "user" and self.unsure and any(
                     (v.type.endswith("*") and not v.type.startswith("const "))
                     or (prm.type.endswith("&") and not prm.type.startswith("const "))
@@ -1563,8 +1851,8 @@ class _Reader:
         self.fail(f"unsupported expression {kind}")
 
     def cuda_math(self, name: str, values: tuple, args: list, converted) -> Node:
-        """`max`, `__expf`, `__fdividef`, `__int_as_float` and `__shfl_xor_sync`: CUDA's functions
-        of floats, read for floats passed as floats. CUDA has `max` for every number type and
+        """`max`, `min`, `__expf`, `__fdividef`, `__int_as_float` and `__shfl_xor_sync`: CUDA's functions
+        of floats (`max` and `min` also of ints), read for floats passed as floats. CUDA has `max` for every number type and
         `__shfl_xor_sync` for ints and half floats as well: an argument that clang had to convert
         to the float the prelude declares may call another function in NVRTC, so it is refused."""
         def bare(n: Node) -> Node:
@@ -1575,10 +1863,15 @@ class _Reader:
                                          or any(converted(a) for a in args)):
             self.fail(f"call of {name}: pass each argument with the type of its parameter (no conversion between "
                       "int and float or between floating types: NVRTC may choose another overload)")
-        if name == "max":
-            if len(values) != 2 or any(v.type != "float" for v in values):
-                self.fail("max is read for two floats")
-            return Node("call", "float", "fmaxf", (Node("builtin"), *values))
+        if name in ("max", "min"):
+            # CUDA's max and min exist for every number type; the prelude declares them for two floats
+            # and for two ints, and an argument of exactly such a type picks that overload (no
+            # conversion was applied above): the real function of the two.
+            if len(values) != 2 or len({v.type for v in values}) != 1 or values[0].type not in ("float", "int"):
+                self.fail(f"{name} is read for two floats or for two ints")
+            if values[0].type == "float":
+                return Node("call", "float", "fmaxf" if name == "max" else "fminf", (Node("builtin"), *values))
+            return Node("call", "int", "imax" if name == "max" else "imin", (Node("builtin"), *values))
         if name == "__expf":
             return Node("call", "float", "expf", (Node("builtin"), *values))
         if name == "__fdividef":
@@ -1625,6 +1918,20 @@ class _Reader:
             if inner.get("kind") != "CXXNullPtrLiteralExpr" or not to.endswith("*"):
                 self.fail("only the literal nullptr is converted to a pointer")
             return Node("null", to)
+        if kind == "PointerToIntegral":
+            # `reinterpret_cast<uintptr_t>(p)`: where p points, as a number. The reader gives it a type of
+            # its own, "addr", which is only ever masked with a constant (`addresses_stay`): what the
+            # lifter knows of it is p's place in its buffer, and the launcher's promise about the
+            # buffers' own addresses.
+            if (e.get("kind") not in ("CXXReinterpretCastExpr", "CStyleCastExpr") or place
+                    or " ".join(self.resolve(e["type"]["qualType"]).split()) != "unsigned long long"):
+                self.fail("an address is read as `reinterpret_cast<uintptr_t>(p)` or `(uintptr_t)p`, where uintptr_t "
+                          "is `unsigned long long`")
+            a = self.value(inner)
+            if a.type not in ("float*", "const float*", "int*", "const int*") and not (
+                    a.type.endswith("*") and "struct " in a.type and not a.type.endswith("**")):
+                self.fail("an address is taken of a pointer to float, int or a struct")
+            return Node("cast", "addr", "address", (a,))
         frm, to = (self.consts(n.get("type", {}).get("qualType", "")) for n in (inner, e))
         if e.get("kind") != "ImplicitCastExpr":
             # A cast written in the text. It is a value: one that could be assigned to, or

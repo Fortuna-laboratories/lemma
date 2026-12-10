@@ -58,7 +58,8 @@ def _cindex():
             ("clang_EvalResult_getAsLongLong", [ctypes.c_void_p], ctypes.c_longlong),
             ("clang_EvalResult_getAsDouble", [ctypes.c_void_p], ctypes.c_double),
             ("clang_EvalResult_dispose", [ctypes.c_void_p], None),
-            ("clang_Cursor_getVarDeclInitializer", [cursor], cursor)):
+            ("clang_Cursor_getVarDeclInitializer", [cursor], cursor),
+            ("clang_getSpecializedCursorTemplate", [cursor], cursor)):
         f = getattr(c, name, None)
         if f is None:
             return None
@@ -112,7 +113,8 @@ _KINDS = {
     "CONSTRUCTOR": "CXXConstructorDecl", "DESTRUCTOR": "CXXDestructorDecl",
     "INIT_LIST_EXPR": "InitListExpr", "CXX_UNARY_EXPR": "UnaryExprOrTypeTraitExpr",
     "CLASS_DECL": "CXXRecordDecl", "CUDAHOST_ATTR": "CUDAHostAttr", "CXX_BASE_SPECIFIER": "CXXBaseSpecifier",
-    "CXX_ACCESS_SPEC_DECL": "AccessSpecDecl",
+    "CXX_ACCESS_SPEC_DECL": "AccessSpecDecl", "FUNCTION_TEMPLATE": "FunctionTemplateDecl",
+    "LAMBDA_EXPR": "LambdaExpr", "VARIABLE_REF": "LambdaCapture",
 }
 _CASTS = {"CSTYLE_CAST_EXPR", "CXX_STATIC_CAST_EXPR", "CXX_FUNCTIONAL_CAST_EXPR", "UNEXPOSED_EXPR",
           "CXX_REINTERPRET_CAST_EXPR"}
@@ -127,6 +129,7 @@ _EVAL_INT, _EVAL_FLOAT = 1, 2                     # CXEval_Int, CXEval_Float
 class _Walk:
     def __init__(self, ci, c):
         self.ci, self.c = ci, c
+        self.instances: dict[tuple, dict] = {}       # (usr, type) -> the JSON of an instance of a function template
 
     @staticmethod
     def _id(cursor) -> str:
@@ -177,6 +180,9 @@ class _Walk:
         another."""
         a, b = inner.get_canonical(), to.get_canonical()
         K = self.ci.TypeKind
+        if a.kind == K.POINTER and b.kind in (K.ULONG, K.ULONGLONG) and how in (
+                "CXX_REINTERPRET_CAST_EXPR", "CSTYLE_CAST_EXPR"):
+            return "PointerToIntegral"            # `reinterpret_cast<uintptr_t>(p)`, `(uintptr_t)p`
         if how == "CXX_REINTERPRET_CAST_EXPR":
             if a.kind == K.POINTER and b.kind == K.POINTER:
                 return "NoOp" if _bare(a) == _bare(b) else "BitCast"
@@ -189,7 +195,7 @@ class _Walk:
             return "NullToPointer"                # the literal nullptr, where a pointer is wanted
         if _bare(a) == _bare(b):
             return "NoOp"                         # the same type, but for const (or an lvalue read)
-        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "LONGLONG"):
+        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "ULONG", "LONGLONG", "ULONGLONG"):
             return "IntegralCast"
         if a.kind.name in _INTEGERS and b.kind == K.BOOL:
             return "IntegralToBoolean"
@@ -223,6 +229,16 @@ class _Walk:
             k = inner[0]
         ref = k.referenced if k.kind.name == "DECL_REF_EXPR" else None
         return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == "operator="
+
+    @staticmethod
+    def _names_call_operator(k) -> bool:
+        while k.kind.name == "UNEXPOSED_EXPR":
+            inner = list(k.get_children())
+            if len(inner) != 1:
+                return False
+            k = inner[0]
+        ref = k.referenced if k.kind.name == "DECL_REF_EXPR" else None
+        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == "operator()"
 
     def node(self, cur) -> dict:
         name = cur.kind.name
@@ -335,17 +351,62 @@ class _Walk:
                 out["kind"] = "UnsupportedLiteral"
             else:
                 out["value"] = (v != 0) if name == "CXX_BOOL_LITERAL_EXPR" else str(v)
+        elif name == "CXX_UNARY_EXPR":
+            # `sizeof(T)`, `alignof(T)`: clang's own constant. Nothing is kept of the operand, which
+            # is not evaluated; where clang finds no integer constant the node stays one the reader refuses.
+            v = self._evaluate(cur)
+            toks = self._tokens(cur) or []
+            if v is None or not toks or toks[0] not in ("sizeof", "alignof"):
+                out["kind"] = "UnsupportedUnaryExprOrTypeTrait"
+            else:
+                out["kind"], out["value"] = "IntegerLiteral", str(v)
+                return out
         elif name == "FLOATING_LITERAL":
             v = self._evaluate(cur)
             if v is None:
                 out["kind"] = "UnsupportedLiteral"
             else:
                 out["value"] = _nine_digits(v)
+        elif name == "FUNCTION_TEMPLATE":
+            return out                              # the pattern is never read: only what clang instantiates from it
+        elif name == "VARIABLE_REF":
+            ref = cur.referenced
+            if ref is not None:
+                out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling,
+                                         "kind": _KINDS.get(ref.kind.name, f"Unsupported{ref.kind.name}")}
+            return out
+        elif name == "LAMBDA_EXPR":
+            # the capture list as written (`[&x, y]`), and what the closure's call operator returns and
+            # whether it is const (a lambda that is not `mutable`): the body is the last child
+            tokens = self._tokens(cur) or []
+            depth, close = 0, None
+            for i, t in enumerate(tokens):
+                depth += t == "["
+                depth -= t == "]"
+                if depth == 0 and i > 0:
+                    close = i
+                    break
+            out["captureList"] = tokens[1:close] if tokens[:1] == ["["] and close is not None else None
+            for k in cur.type.get_declaration().get_children():
+                if k.kind.name == "CXX_METHOD" and k.spelling == "operator()":
+                    out["result"], out["isConst"] = k.result_type.get_canonical().spelling, k.is_const_method()
         elif name in ("DECL_REF_EXPR", "MEMBER_REF_EXPR"):
             ref = cur.referenced
             if ref is not None and name == "DECL_REF_EXPR":
                 out["referencedDecl"] = {"id": self._id(ref), "name": ref.spelling,
                                          "kind": _KINDS.get(ref.kind.name, f"Unsupported{ref.kind.name}")}
+                if ref.kind.name == "FUNCTION_DECL":
+                    template = self.c.clang_getSpecializedCursorTemplate(ref)
+                    if not self.ci.conf.lib.clang_Cursor_isNull(template):
+                        # an instance of a function template: what clang made of it, the body with the types
+                        # filled in, which is what runs. One instance per (name, types).
+                        usr = ref.get_usr()
+                        out["referencedDecl"]["usr"] = usr
+                        kind = (usr, ref.type.spelling)
+                        if kind not in self.instances:
+                            self.instances[kind] = {}           # (a call of itself finds this and not a body)
+                            self.instances[kind] = self.node(ref)
+                        out["referencedDecl"]["instance"] = self.instances[kind]
             if name == "MEMBER_REF_EXPR" and kids:
                 out["isArrow"] = kids[0].type.get_canonical().kind == self.ci.TypeKind.POINTER
             out["name"] = cur.spelling
@@ -374,6 +435,12 @@ class _Walk:
                 if cur.spelling == "operator=" and len(kids) == 3 and named:
                     out["kind"] = "CXXOperatorCallExpr"
                     kids = [kids[1], kids[0], kids[2]]
+                elif (cur.spelling == "operator()" and len(kids) >= 2 and self._names_call_operator(kids[1])
+                      and "(lambda at" in kids[0].type.spelling):
+                    # `closure(args)`: the library lists the object, the operator, the arguments; the JSON
+                    # the object and then the arguments
+                    out["kind"] = "LambdaCallExpr"
+                    kids = [kids[0], *kids[2:]]
                 else:
                     out["kind"] = "CXXMemberCallExpr"       # refused by the reader
         elif name == "FOR_STMT":
