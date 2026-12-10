@@ -133,3 +133,14 @@ inside it ...` (elements / max_value / sum read and rewritten across loops). Pro
 10. Prover/claim (expected once the reader works): the max must be matched as a max over 2 per-lane values then a
     32-lane butterfly, starting from `elements[i][0]` (the spec's `init=src[v0, 0]`); the sum likewise as a split sum
     lane + 32 * it, each term exp(x - max) stored back and divided by the warp total.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/torch-softmax/kernel.cu` says ok under `--std=c++14`.
+Scaffolding changes only (no statement of the kernel or the inlined helpers was touched):
+
+- Removed the host includes `<cfloat>`, `<limits>`, `<stdint.h>` (no fixed-width integer or FLT_* is used in the text).
+  Kept `<cuda_fp16.h>` as upstream has it.
+- Added `#include <cuda/std/limits>` and `namespace std { using namespace ::cuda::std; using ::exp; }`, so
+  `std::numeric_limits<float>` is libcudacxx's and `std::exp(float)` is CUDA's own float overload of `exp`
+  (`using ::exp` re-exports the global device overloads; upstream gets `std::exp` from `<cmath>`).

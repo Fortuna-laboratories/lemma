@@ -16,10 +16,9 @@
 // lemma: shape ret 16 64
 // lemma: launch softmax_warp_forward grid 2 block 128
 
-#include <cfloat>
-#include <limits>
-#include <stdint.h>
 #include <cuda_fp16.h>
+#include <cuda/std/limits>
+namespace std { using namespace ::cuda::std; using ::exp; }
 
 // --- aten/src/ATen/cuda/DeviceUtils.cuh lines 39-47: WARP_SHFL_XOR<float> (non-ROCm branch)
 __device__ __forceinline__ float WARP_SHFL_XOR(float value, int laneMask, int width = warpSize, unsigned int mask = 0xffffffff)
