@@ -262,3 +262,40 @@ there: what follows needs structural support (below).
     instead of fp32), nor one buffer bound to two parameters, nor a device-dependent grid.
 12. Spec side: no sort primitive and no integer outputs (see Spec gaps). Even once lifted, the claim needs reasoning that a
     data-dependent scatter is a permutation equal to the counting characterization (prover / claim layer).
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written (`exception specification is incompatible with that of previous
+function "operator new(size_t, void *)"`, then `inline specifier allowed on function declarations only`,
+one-argument `static_assert`, and `ptxas fatal: Unresolved extern function` for the bodiless stubs); it is now
+accepted (c++17, sm_90). No statement of the inlined CUB code was edited. `meta.json` gets `"std": "c++17"`:
+the upstream code uses inline variables (`inline constexpr int warp_threads`) and `static_assert` without a
+message (Lemma's launcher compiles c++14 only, so the text waits for that dialect).
+
+"Minimal declarations for calls that stay calls" (changes 10 and 11 above) is replaced by the real library:
+
+- `cuda::std::countl_zero`, `popcount`, `to_address`, `min`, `max`, `plus<>`, `cuda::ceil_div`,
+  `cuda::ptx::get_sreg_laneid` / `get_sreg_lanemask_le`: `<cuda/std/bit>`, `<cuda/std/functional>`,
+  `<cuda/std/memory>`, `<cuda/std/__algorithm/min.h>`, `<cuda/std/__algorithm/max.h>`, `<cuda/cmath>`,
+  `<cuda/ptx>` (CCCL 12.9 has no public `<cuda/std/algorithm>`).
+- placement `operator new(unsigned long, void*)` declaration deleted (NVRTC predeclares it, hence the
+  exception-specification error).
+- the `BlockScan` class and `BlockScanAlgorithm` enum declarations replaced by `#include <cub/block/block_scan.cuh>`
+  and `using cub::BlockScan; using cub::BlockScanAlgorithm; using cub::BLOCK_SCAN_RAKING;
+  using cub::BLOCK_SCAN_RAKING_MEMOIZE; using cub::BLOCK_SCAN_WARP_SCANS;` (the kernel names `::BlockScan` and
+  `BLOCK_SCAN_RAKING_MEMOIZE` at global scope). The placeholder `TempStorage` (`T storage[BlockDimX]`) is gone:
+  the real `BlockScan<int, 512, BLOCK_SCAN_RAKING_MEMOIZE>::TempStorage` and `BlockScan<unsigned int,
+  256>::TempStorage` are 16-byte aligned (checked with `static_assert(alignof(...) == 16)`), not 4-byte.
+  Flag for the port owner: change 9's `Uninitialized<AgentRadixSortOnesweep::TempStorage_>` specialization
+  keeps `DeviceWord = unsigned int` (chosen for 4-byte alignment) with `alignas(T) storage[WORDS]`; upstream's
+  `UnitWord` may pick a wider word for a 16-byte-aligned type. Only the element type of the backing array
+  changes, not what the kernel computes; left as is.
+- `cuda::ptx::exit()`: the gate's CCCL (12.9) has no `exit` (it is in libcu++ at the pinned commit, behind
+  `__cccl_ptx_isa >= 100`). Defined in the file exactly as upstream
+  (`template <typename = void> ... void exit() { asm volatile("exit;" : : :); }`, generated/exit.h @ 9d7c10c8).
+- `cudaGridDependencySynchronize()` / `cudaTriggerProgrammaticLaunchCompletion()` (what
+  `_CCCL_PDL_GRID_DEPENDENCY_SYNC()` / `_CCCL_PDL_TRIGGER_NEXT_LAUNCH()` expand to; the call statements are
+  as before): NVRTC does not declare these nvcc built-ins (`identifier "cudaGridDependencySynchronize" is
+  undefined`), and an `extern "C"` declaration without a body is a ptxas error. Defined as `__device__ inline`
+  functions with the PTX the built-ins stand for: `griddepcontrol.wait` and `griddepcontrol.launch_dependents`.
+  Flag for review: this puts inline asm in two helper bodies the port wrote, not in an upstream statement.
