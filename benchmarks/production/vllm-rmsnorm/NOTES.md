@@ -114,3 +114,13 @@ declarations first.
     spec `* 0.125`.
 In-place read-modify-write (README first pass) does not apply to this kernel (it belongs to
 `fused_add_rms_norm_kernel`, not ported here; `rms_norm_kernel` writes a separate `out`).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/vllm-rmsnorm/kernel.cu` says ok (c++14).
+Scaffolding changes only, no statement of the kernel or the inlined helpers touched:
+
+- `#include <cstdint>` removed; `typedef long long int64_t;` and `typedef unsigned long long uintptr_t;` added.
+- Port-written stubs of `cuda::std::plus` and `cub::BlockReduce` deleted; `#include <cuda/std/functional>`
+  (as upstream cub_helpers.h does) and `#include <cub/block/block_reduce.cuh>` added, so the call is the real CUB one.
+- `min`, `rsqrtf`, `__align__` come from NVRTC already; nothing declared for them.

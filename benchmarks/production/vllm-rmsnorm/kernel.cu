@@ -3,7 +3,7 @@
 //   scalar_t = float, VEC_SIZE = 4 (= gcd(16 / sizeof(float), hidden_size)), NUM_DIMS = 2,
 //   HasWeight = true   (1-D weight: weight_stride = 0; epsilon = 1e-6)
 // Helpers inlined from csrc/quantization/vectorization.cuh, csrc/quantization/vectorization_utils.cuh
-// and csrc/cub_helpers.h at the same commit. CUB is kept as a call (minimal declarations below).
+// and csrc/cub_helpers.h at the same commit. CUB is the real library call.
 // See NOTES.md.
 //
 // lemma: shape input 2 8
@@ -11,32 +11,11 @@
 // lemma: shape ret 2 8
 // lemma: launch rms_norm grid 2 block 2
 
-#include <cstdint>
-
-// --- minimal declarations for the external CUB / libcu++ library (not upstream code; blocker) ---
-namespace cuda {
-namespace std {
-template <class T = void>
-struct plus;
-template <>
-struct plus<void> {
-  template <class A, class B>
-  __device__ auto operator()(A a, B b) const -> decltype(a + b);
-};
-}  // namespace std
-}  // namespace cuda
-namespace cub {
-template <typename T, int BLOCK_DIM_X>
-class BlockReduce {
- public:
-  struct TempStorage {
-    T storage[BLOCK_DIM_X];
-  };
-  __device__ BlockReduce(TempStorage& temp_storage);
-  template <typename ReductionOp>
-  __device__ T Reduce(T input, ReductionOp reduction_op, int num_valid);
-};
-}  // namespace cub
+// --- scaffolding (not upstream code): fixed-width types and the real CUB / libcu++ headers
+typedef long long int64_t;
+typedef unsigned long long uintptr_t;
+#include <cuda/std/functional>
+#include <cub/block/block_reduce.cuh>
 
 // --- csrc/cub_helpers.h (CUB_VERSION >= 200800 branch)
 using CubAddOp = cuda::std::plus<>;
