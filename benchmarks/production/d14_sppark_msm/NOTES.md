@@ -246,3 +246,29 @@ All four must-fix items of the adversarial review were checked against the pinne
 3. Shapes text about the order of atomics corrected (see Shapes).
 4. Missed blockers 11-14 added; all four are real.
 
+## NVRTC
+
+Still rejected by `nvrtc_check.py` (status: needs-statement-change). Scaffolding applied (nothing in a
+statement or declaration of upstream code was edited):
+
+- `#include <cstddef>` / `<cstdint>` removed: `typedef unsigned int uint32_t;` (the only fixed-width integer
+  named; `size_t` is built in).
+- The port's bodiless `cooperative_groups::grid_group` / `this_grid()` stub replaced by the real
+  `#include <cooperative_groups.h>` (`this_grid().sync()` compiles through ptxas in a probe kernel).
+- `#define __asm__ asm` / `#define __volatile__ volatile` ahead of pippenger.cuh's own
+  `# define asm __asm__ __volatile__` (upstream, kept): NVRTC does not know the GCC spellings of the keywords.
+
+What NVRTC still rejects, all of it upstream text of ff/mont_t.cuh (compiled by nvcc, whose EDG front end is in
+GNU mode and accepts these; NVRTC does not). Probing in a scratch copy shows these are the only blockers:
+
+1. `size_t n=n)` in the default argument of `mul_n`, `cmad_n`, `cadd_n` and `mad_row` (kernel.cu lines 152, 161,
+   173, 203): `error: a parameter is not allowed`. The default is meant to be the static member `n`;
+   `size_t n=mont_t::n` is accepted.
+2. `mont_t s[2];` in the anonymous union of `class wide_t` (line 185): `error: incomplete type
+   "mont_t<N, MOD, M0, RR, ONE, MODx> [2]" is not allowed` (member array of the still incomplete enclosing
+   class template). No scaffolding can add a definition of it.
+3. `template<typename... Ts> constexpr fp_t(Ts... a)  : fp_mont{a...} {}` (line 599): `A function without
+   execution space annotations ... is considered a host function, and host functions are not allowed in JIT
+   mode` (upstream relies on nvcc `--expt-relaxed-constexpr`); `__device__ constexpr fp_t(...)` is accepted.
+
+Item 2 has no declaration-only fix, so the file cannot be accepted without editing upstream text.

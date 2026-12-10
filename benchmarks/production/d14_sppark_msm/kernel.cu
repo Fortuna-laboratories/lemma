@@ -45,16 +45,13 @@
 //
 // Every change against upstream is listed in NOTES.md.
 
-#include <cstddef>
-#include <cstdint>
-
-// --- <cooperative_groups.h>: minimal declarations for the call that stays a call (blocker)
-namespace cooperative_groups {
-struct grid_group {
-    __device__ void sync() const;
-};
-__device__ grid_group this_grid();
-}
+// Port scaffolding (NOTES.md, NVRTC): no host headers; uint32_t is a typedef (size_t is built in). NVRTC
+// spells the inline assembly keywords asm and volatile; pippenger.cuh's `# define asm __asm__ __volatile__`
+// (below, upstream) needs the GCC spellings, so the two macros rename them.
+typedef unsigned int uint32_t;
+#define __asm__ asm
+#define __volatile__ volatile
+#include <cooperative_groups.h>
 
 // --- msm/pippenger.cuh lines 18-25 (__GNUC__ is defined)
 # define WARP_SZ 32
