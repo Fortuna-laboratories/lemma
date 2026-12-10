@@ -124,10 +124,12 @@ for ints and half floats too, and a converted argument may call another overload
 `fmaxf`, `__expf(x)` is `expf` and `__fdividef(a, b)` is `a / b`: the real functions, as every
 float operation here is (the faster and less accurate way the GPU computes the last two is not
 part of the claim). `__int_as_float(0x7f800000U)` is infinity (`Node("inf")`) and no other bits
-are read; the lifter lets it stand only as the start of a maximum (`-1 * CUDART_INF_F`).
+are read; the lifter lets it stand only as the start of a maximum (`-CUDART_INF_F`, or `-1 * CUDART_INF_F` with
+-1 an int, a long or a float: `(unsigned)-1 * CUDART_INF_F` is +infinity on the GPU and is refused).
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
-is refused. `__inline__` is `inline`.
+is refused. `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the counter of
+a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter refuses them.
 """
 from __future__ import annotations
 
@@ -1234,7 +1236,7 @@ class _Reader:
             op = s["opcode"]
             if op in ("==", "!=", "<=", ">="):
                 self.fail("a comparison is not a statement")
-            if op not in ("=", "+=", "-=", "*=", "/="):
+            if op not in ("=", "+=", "-=", "*=", "/=", "<<=", ">>="):      # (<<= and >>= only step a lane's loop counter)
                 self.fail(f"unsupported assignment {op}")
             return Node("assign", value=op, kids=(self.place(kids[0]), self.value(kids[1])))
         if kind == "UnaryOperator" and s.get("opcode") in ("++", "--"):
