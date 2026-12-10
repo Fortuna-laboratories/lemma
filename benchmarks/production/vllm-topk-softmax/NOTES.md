@@ -214,3 +214,18 @@ composite early exit). Probing stopped there.
 - must_fix 2 (docstring / spec gaps): accepted; spec gaps 1-2 and the spec.py docstring rewritten.
 - Missed blockers (`uint32_t(-1)` cast, `sizeof`): real; added under blocker 9.
 - Baseline after the fix: unchanged, refused at the front end (`no string literals`), 0.2 s.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/vllm-topk-softmax/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(24): catastrophic error: cannot open source file "cfloat"`. Scaffolding changes, nothing else:
+
+- `#include <cfloat>` and `<cstdint>` removed (host headers). Added `typedef long long int64_t;` and
+  `typedef unsigned int uint32_t;` (the kernel's `row_stride` local and the `uint32_t(-1)` shuffle masks).
+- `FLT_MAX` (used once, `-FLT_MAX` for a masked column) is defined as `#define FLT_MAX
+  3.40282346638528859811704183484516925e+38F`, the `<float.h>` value. NVRTC defines no `FLT_MAX`, and
+  `<cuda/std/cfloat>` defines nothing under NVRTC (checked in the header), so a macro is the scaffolding that
+  replaces the host header. Checked in a scratch kernel: `-FLT_MAX` compiles to the bit pattern `0xFF7FFFFF`.
+
+`max` and `__shfl_xor_sync` (with `uint32_t(-1)` as mask) are NVRTC's own and accepted as written.
