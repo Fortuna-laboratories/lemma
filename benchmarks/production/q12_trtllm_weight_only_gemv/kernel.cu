@@ -30,8 +30,8 @@
 // lemma: shape ret 2 16
 // lemma: launch kernel grid 1 block 128
 //
-// The CUTLASS NumericArrayConverter and the fp16 vector intrinsics stay calls, with minimal declarations
-// below (not upstream code; blockers). See NOTES.md for every change.
+// The CUTLASS NumericArrayConverter stays a call, with minimal declarations below (not upstream code; blocker);
+// the fp16 vector intrinsics are the real <cuda_fp16.h> ones. See NOTES.md for every change.
 
 // Port scaffolding (NOTES.md, NVRTC): no host headers. int8_t / uint8_t are typedefs; the half2 type and the
 // intrinsics __half2half2, __hfma2, __hmul2 and __shfl_xor_sync come from <cuda_fp16.h> / NVRTC itself;

@@ -281,9 +281,12 @@ message (Lemma's launcher compiles c++14 only, so the text waits for that dialec
 - placement `operator new(unsigned long, void*)` declaration deleted (NVRTC predeclares it, hence the
   exception-specification error).
 - the `BlockScan` class and `BlockScanAlgorithm` enum declarations replaced by `#include <cub/block/block_scan.cuh>`
-  and `using cub::BlockScan; using cub::BlockScanAlgorithm; using cub::BLOCK_SCAN_RAKING;
-  using cub::BLOCK_SCAN_RAKING_MEMOIZE; using cub::BLOCK_SCAN_WARP_SCANS;` (the kernel names `::BlockScan` and
-  `BLOCK_SCAN_RAKING_MEMOIZE` at global scope). The placeholder `TempStorage` (`T storage[BlockDimX]`) is gone:
+  and `using cub::BlockScanAlgorithm; using cub::BLOCK_SCAN_RAKING; using cub::BLOCK_SCAN_RAKING_MEMOIZE;
+  using cub::BLOCK_SCAN_WARP_SCANS;` (the kernel names the enum and its values at global scope; upstream names them
+  from inside namespace cub). The two class uses are spelled as upstream: `cub::BlockScan<int, BLOCK_THREADS,
+  InnerScanAlgorithm>` (block_radix_rank.cuh line 948) and `cub::BlockScan<OffsetT, BLOCK_THREADS>`
+  (kernel_radix_sort.cuh line 604); the audit restored them from `::BlockScan<...>` (the flattening of namespace cub
+  had changed the spelling) and dropped `using cub::BlockScan;`; the PTX is byte-identical. The placeholder `TempStorage` (`T storage[BlockDimX]`) is gone:
   the real `BlockScan<int, 512, BLOCK_SCAN_RAKING_MEMOIZE>::TempStorage` and `BlockScan<unsigned int,
   256>::TempStorage` are 16-byte aligned (checked with `static_assert(alignof(...) == 16)`), not 4-byte.
   Flag for the port owner: change 9's `Uninitialized<AgentRadixSortOnesweep::TempStorage_>` specialization
@@ -295,7 +298,13 @@ message (Lemma's launcher compiles c++14 only, so the text waits for that dialec
   (`template <typename = void> ... void exit() { asm volatile("exit;" : : :); }`, generated/exit.h @ 9d7c10c8).
 - `cudaGridDependencySynchronize()` / `cudaTriggerProgrammaticLaunchCompletion()` (what
   `_CCCL_PDL_GRID_DEPENDENCY_SYNC()` / `_CCCL_PDL_TRIGGER_NEXT_LAUNCH()` expand to; the call statements are
-  as before): NVRTC does not declare these nvcc built-ins (`identifier "cudaGridDependencySynchronize" is
-  undefined`), and an `extern "C"` declaration without a body is a ptxas error. Defined as `__device__ inline`
-  functions with the PTX the built-ins stand for: `griddepcontrol.wait` and `griddepcontrol.launch_dependents`.
-  Flag for review: this puts inline asm in two helper bodies the port wrote, not in an upstream statement.
+  as before): NVRTC does not see these functions unless `<cuda_device_runtime_api.h>` is included
+  (`identifier "cudaGridDependencySynchronize" is undefined`), and an `extern "C"` declaration without a body is a
+  ptxas error. The toolkit defines them there (lines 450 and 466 of CUDA 12.9: `asm volatile("griddepcontrol.
+  launch_dependents;":::);` and `asm volatile("griddepcontrol.wait;":::"memory");`), but that header includes
+  `crt/host_defines.h`, which the gate's include directories (runtime and CCCL) do not carry. So they are defined
+  here as `__device__ inline` functions with the same two asm strings (and the same `"memory"` clobber on the wait).
+  Audit check: with `nvidia/cuda_nvcc/include` (the `crt/` directory) added to the include path, a copy that
+  replaces the two definitions by `#include <cuda_device_runtime_api.h>` is accepted and its PTX is byte-identical
+  to this file's. Flag for review: this puts inline asm in two helper bodies the port wrote, not in an upstream
+  statement; if the gate ever carries `crt/`, the real header replaces them.

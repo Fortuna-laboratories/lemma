@@ -255,3 +255,15 @@ text). Missed blocker from the review recorded: the pointer-typed local `masks` 
   float x, y, z; }; }` data-only declarations. GLM is not in the CUDA toolkit or CCCL, and the kernel reads only the
   `.x`, `.y`, `.z` members of `vec2` / `vec3` (no GLM function is called), so this declares layout, not a call of
   nothing. A real GLM header would be the faithful replacement if the gate ever carries it.
+
+### Proposed changes
+
+- Audit finding, `__builtin_ctz`: the helper above has the builtin's meaning (checked: NVRTC has no `__builtin_ctz`
+  (`identifier "__builtin_ctz" is undefined`), the helper returns 2 for the one call `__builtin_ctz(4)`), but
+  Lemma's own front end (libclang, the prelude of lemma/clang.py) rejects the definition: `1:26: error: __device__
+  function '__builtin_ctz' cannot overload __host__ __device__ function '__builtin_ctz'` (clang knows the builtin
+  and declares it `__host__ __device__`). So the text compiles with NVRTC and cannot be read by the reader. No
+  scaffolding-only fix exists: guarding the helper with `#ifdef __CUDACC_RTC__` would make clang and NVRTC read
+  different texts, and replacing the call by `2` or `__clz`-based code edits the upstream statement. Decision for
+  the reader owner: either the reader accepts a prelude-level alias for this builtin, or the port stays NVRTC-only
+  until then. Not fixed by the audit.
