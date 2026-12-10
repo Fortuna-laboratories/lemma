@@ -9,6 +9,10 @@
 // lemma: shape ret 2 8
 // lemma: launch silu_and_mul grid 2 block 2
 
+// Port scaffolding (NOTES.md, NVRTC): upstream takes int64_t from host headers, which NVRTC
+// does not have.
+typedef long long int64_t;
+
 // --- csrc/cuda_vec_utils.cuh: PackedVec<float, false> (VecTraits<false>::ARCH_MAX_VEC_SIZE = 16,
 //     PackedTypeConverter<float>::Type = float2, NUM_ELTS = 16 / sizeof(float2) = 2)
 struct alignas(16) PackedVec_float_128 {

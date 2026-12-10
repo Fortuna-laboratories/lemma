@@ -65,6 +65,34 @@ vector of two float2 (as at every d <= 4096 upstream).
 No other change: loop structure, `#pragma unroll`, block-stride loop, vector loads/stores, `__ldg`,
 int64_t token index and pointer arithmetic are as upstream.
 
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/vllm-silu-and-mul/kernel.cu`:
+**ok** with `--std=c++14` (no `"std"` key needed in `meta.json`). Before this change NVRTC rejected
+the text with one error: `kernel.cu(72): error: identifier "int64_t" is undefined`
+(`const int64_t token_idx = blockIdx.x;`, an upstream statement, left as it is).
+
+Scaffolding changes, nothing else:
+
+1. Added `typedef long long int64_t;` at the top of the file, after the `// lemma:` lines.
+   Upstream gets `int64_t` from host headers (`<cmath>`, the torch headers), which NVRTC does not
+   have. `long long` is 64 bits on every NVRTC target. Including `<cuda/std/cstdint>` with
+   `using ::cuda::std::int64_t;` instead gives the same PTX (checked in a scratch copy); the
+   typedef is used because it needs no header.
+
+Nothing else needed changing. The port had no host include, and it does not declare `float2`,
+`int4` or `__ldg`: they are NVRTC's own. No statement of a function body was touched. The PTX
+NVRTC makes of the text has the expected shape: two `ld.global.nc.v4.s32` (the `__ldg` of an
+`int4`), four `ex2.approx`/`div.rn` pairs, one `st.global.v4.f32`.
+
+`python benchmarks/production/run.py vllm-silu-and-mul`: `refused, front-end, nvrtc:ok`, the same
+verdict and message as the baseline (`the name '__ldg' is reserved`). For the reader this adds one
+thing to blocker 3 below: `int64_t` now reaches the text as a top-level `typedef`.
+
+A note for other ports: the front end's text screen refuses an apostrophe or a double quote
+anywhere in the file, comments included (`no character literals`, `no string literals`), so
+scaffolding comments must not contain them.
+
 ## Spec
 
 `F.silu(input[:, :d]) * input[:, d:]` with `F.silu(x) = x / (1 + exp(-x))`. No spec gap. The kernel
