@@ -17,25 +17,30 @@
 // lemma: launch absmax_reduction_flat grid 1 block 256
 // lemma: launch scaled_fp8_quant_kernel_strided_dynamic grid 2 block 256
 
-#include <cstdint>
-#include <type_traits>
-#include <utility>
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs; the fp8 types and
+// __nv_cvt_float_to_fp8 are the real <cuda_fp8.h> (upstream includes it through quant_utils.cuh).
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uintptr_t;
+#include <cuda_fp8.h>
 
-// --- minimal declarations for external headers (not upstream code; blockers) ---
-// cuda_fp8.h (CUDA toolkit)
-typedef unsigned char __nv_fp8_storage_t;
-typedef enum __nv_saturation_t { __NV_NOSAT, __NV_SATFINITE } __nv_saturation_t;
-typedef enum __nv_fp8_interpretation_t { __NV_E4M3, __NV_E5M2 } __nv_fp8_interpretation_t;
-__device__ __nv_fp8_storage_t __nv_cvt_float_to_fp8(const float x, const __nv_saturation_t saturate,
-                                                    const __nv_fp8_interpretation_t fp8_interpretation);
-// torch/headeronly/util/Float8_e4m3fn.h (PyTorch; c10::Float8_e4m3fn)
+// --- torch/headeronly/util/Float8_e4m3fn.h @ 7c9dacc9f66c9b48da8b0d1acf5ec8824c91c962 (PyTorch), lines 38-54,
+// verbatim except C10_HOST_DEVICE written out (Macros.h, __CUDACC__) and the members the kernel does not use
+// left out (the float constructor, operator float, isnan, isinf: declared there, defined further down).
 namespace c10 {
 struct alignas(1) Float8_e4m3fn {
   uint8_t x;
+
   struct from_bits_t {};
-  __host__ __device__ static from_bits_t from_bits();
+  __host__ __device__ static constexpr from_bits_t from_bits() {
+    return from_bits_t();
+  }
+
   Float8_e4m3fn() = default;
-  __host__ __device__ Float8_e4m3fn(uint8_t bits, from_bits_t);
+
+  constexpr __host__ __device__ Float8_e4m3fn(uint8_t bits, from_bits_t /*unused*/)
+      : x(bits) {}
 };
 }  // namespace c10
 
