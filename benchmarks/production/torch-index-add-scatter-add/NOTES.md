@@ -179,3 +179,16 @@ Found by reading the kernel and by successive scratch probes (scratch copies onl
 The README's "bitwise ops / narrow int types / dp4a" blocker does not apply at this instantiation (fp32
 path, int32 index; the Half/BFloat16 `fastSpecializedAtomicAdd` overloads that pair 16-bit atomics are
 not instantiated).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/torch-index-add-scatter-add/kernel.cu`: **ok**
+with `--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with one error:
+`kernel.cu(21): catastrophic error: cannot open source file "cstdint"` (the port's own `#include`, not an
+upstream line of this file).
+
+Scaffolding change, nothing else: `#include <cstdint>` removed and replaced by `typedef long long int64_t;` at
+the same place, with a two-line comment saying so. `int64_t` is used by the inlined `fastAtomicAdd` /
+`fastSpecializedAtomicAdd`, the `operator()` and the kernel's `dstAddDimSize` / `dstNumel` locals, left as
+upstream wrote them (upstream gets `int64_t` from the ATen/c10 headers). `atomicAdd(float*, float)` is NVRTC's
+own. No statement of a function body was touched.

@@ -18,7 +18,8 @@
 // lemma: update ret self
 // lemma: launch indexFuncSmallIndex grid 2 block 128
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; int64_t is a typedef.
+typedef long long int64_t;
 
 // --- aten/src/ATen/cuda/detail/TensorInfo.cuh line 7
 #define MAX_TENSORINFO_DIMS 25
