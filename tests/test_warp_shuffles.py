@@ -123,7 +123,7 @@ MUTANTS = {
     "the shuffled sum is compared": (
         "rs", BUTTERFLY, "for (int m = 1; m < 32; m *= 2) v = (v + __shfl_xor_sync(0xffffffff, v, m)) > 0.0f ? "
                          "(v + __shfl_xor_sync(0xffffffff, v, m)) : 0.0f;", "front-end",
-        "an arm of ?: on a float comparison is executed by the lanes whose values compare that way"),
+        "is executed by the lanes whose values compare that way"),
     # the guard `if (w < 3)` ends the warps from the third on, when nothing follows it; whatever follows it is read by
     # all six warps, however the guard is wrapped
     "a read follows the guard": ("rs_guarded", GUARD, GUARD + READ, "front-end", "past the end of a buffer of 96"),
@@ -361,7 +361,7 @@ EXTRA["relu2"] = (RELU_SPEC, "relu2", DIVERGENT)
 def test_a_shuffle_in_an_arm_that_only_the_lanes_with_a_positive_value_run_is_refused(work, capsys):
     assert run(work, "relu2", DIVERGENT) == cli.REFUSED
     out = capsys.readouterr().out
-    assert "stage  front-end" in out and "an arm of ?: on a float comparison is executed by the lanes" in out, out
+    assert "stage  front-end" in out and "is executed by the lanes whose values compare that way" in out, out
     # the same kernel with the arm's shuffle taken out of it is proved: the value is the one the lanes hold together
     together = DIVERGENT.replace("float t = step(v, 0);\n  v = (t > 0.0f) ? step(v, 0) : 0.0f;",
                                  "float t = step(v, 0);\n  v = (t > 0.0f) ? t : 0.0f;")
@@ -420,6 +420,10 @@ LOOP_MUTANTS = {
     "shifts by 32": ("rs_shr", "m >>= 1", "m >>= 32", "front-end", "divides its counter by a positive number, or shifts it"),
     "divides by 0": ("rs_div", "m /= 2", "m /= 0", "front-end", "divides its counter by a positive number, or shifts it"),
     "shifts left past INT_MAX": ("rs_shl", "m < 32", "m > 0", "front-end", "may overflow int"),
+    "counts down while an unsigned 0 is not above it": ("rs_down", "i >= 0", "i >= 0u", "front-end",
+                                                         "goes below zero where the test is unsigned"),
+    "the same, the unsigned 0 on the left": ("rs_down", "i >= 0", "0u <= i", "front-end",
+                                             "goes below zero where the test is unsigned"),
     "counts below zero": ("rs_down", "i >= 0", "i >= -1", "front-end", "starts, steps and stops at numbers that are known"),
     "steps by a float": ("rs_div", "m /= 2", "m /= 2.0f", "front-end", "the step of a loop in a lane is an integer number"),
     "a long counter": ("rs_div", "int m = 16", "long m = 16", "front-end", "pass each argument with the type of its parameter"),
@@ -459,6 +463,19 @@ def test_a_shift_assignment_is_read_as_a_loop_step_and_nowhere_else(work, capsys
     assert run(work, "rs", text) == cli.REFUSED
     out = capsys.readouterr().out
     assert "stage  front-end" in out and "unsupported integer assignment <<=" in out, out
+
+
+def test_a_shuffle_in_an_arm_chosen_by_a_loaded_index_is_refused():
+    """`idx[lane] == 3 ? step(v, 0) : v`: C++ runs the shuffle for the lanes whose index is 3, the reader read both arms."""
+    from lemma import core, kernels
+    from lemma.core import Const, Def, Input, Program
+    text = ("// lemma: launch rs grid 1 block 32\n" + STEP + "__global__ void rs(float* ret, const float* x, const int* idx) {\n"
+            "  int lane = threadIdx.x;\n  float v = x[lane];\n  v = (idx[lane] == 3) ? @ARM@ : v;\n  ret[lane] = v;\n}\n")
+    spec = Program([Input("x", (32,)), Input("idx", (32,), "index", 8)], [Def("ret", ("v0",), (32,), Const(0.0))], ["ret"])
+    for arm in ("step(v, 0)", "v + __shfl_xor_sync(0xffffffff, v, 0)"):
+        with pytest.raises(clang.Reject, match="is executed by the lanes whose values compare that way"):
+            kernels.lift(text.replace("@ARM@", arm), spec)
+    kernels.lift(text.replace("@ARM@", "v + 1.0f"), spec)        # the arm that no lane has to meet at is read
 
 
 # -- a shuffled value used as a value ----------------------------------------------------------------------------------
@@ -552,11 +569,12 @@ __global__ void rs(float* ret, const float* x) {
 }
 """
 EXTRA["rs_long"] = (LONG_SPEC, "rowsum", LONG)
-LONG_MUTANTS = {
-    "one iteration short": ("i < 70", "i < 69"),
-    "the lanes' rows overlap": ("lane * 70 + i", "lane * 69 + i"),
+LONG_MUTANTS = {       # (what is replaced, by what, the stage, what it says)
+    "one iteration short": ("i < 70", "i < 69", "prove", "not proven"),
+    "the lanes' rows overlap": ("lane * 70 + i", "lane * 69 + i", "prove", "not proven"),
     "a shuffle in the long loop": ("v += x[w * 2240 + lane * 70 + i];",
-                                   "v += x[w * 2240 + lane * 70 + i] + __shfl_xor_sync(0xffffffff, v, 1);"),
+                                   "v += x[w * 2240 + lane * 70 + i] + __shfl_xor_sync(0xffffffff, v, 1);", "front-end",
+                                   "a shuffle is not read inside a loop that is read as a sum or a recurrence"),
 }
 
 
@@ -569,11 +587,11 @@ def test_a_lane_loop_of_more_than_64_iterations_is_read_as_a_recurrence_not_iter
 
 @pytest.mark.parametrize("name", LONG_MUTANTS)
 def test_a_lane_loop_of_more_than_64_iterations_that_is_wrong_is_not_proved(name, work, capsys):
-    old, new = LONG_MUTANTS[name]
+    old, new, stage, why = LONG_MUTANTS[name]
     assert LONG.count(old) == 1
     assert run(work, "rs_long", LONG.replace(old, new)) == cli.REFUSED
     out = capsys.readouterr().out
-    assert "stage  front-end" in out or "stage  prove" in out, out
+    assert f"stage  {stage}" in out and why in out, out
 
 
 def test_the_review_kernels_and_their_mutants_compile_under_nvrtc():
@@ -583,7 +601,7 @@ def test_the_review_kernels_and_their_mutants_compile_under_nvrtc():
     sources = [(k, EXTRA[k][2]) for k in EXTRA] + [(n, text) for n, text in SITES.items()] + [
         ("divergent", DIVERGENT)] + [(n, loop_mutant(n)) for n in LOOP_MUTANTS if "float" not in n] + [
         (n, plain_mutant(n)) for n in PLAIN_MUTANTS] + [(n, infinity(s)) for n, s in enumerate(MINUS_INF)] + [
-        (n, LONG.replace(*LONG_MUTANTS[n])) for n in LONG_MUTANTS]
+        (n, LONG.replace(*LONG_MUTANTS[n][:2])) for n in LONG_MUTANTS]
     for name, src in sources:
         ok, log, _ = nvrtc.compile_cuda(src)
         assert ok, (name, log)

@@ -1096,7 +1096,7 @@ class _Kernel:
         self.active: list[_Call] = []       # the calls being run, outermost first
         self.fulls: list[_Full] = []        # the full expressions being evaluated, outermost first
         self.serial = 0                     # calls run so far
-        self.divergent = 0                  # arms of a `?:` on a float comparison being read: C++ runs each for some lanes only
+        self.divergent = 0                  # arms of a `?:` that C++ runs for some lanes only (a float or loaded-index test)
         self.tail = False                   # the statement being read is the last one of the kernel
         self.iterating: list[tuple[int, int]] = []  # the loops being run iteration by iteration: (body, iteration)
 
@@ -2448,6 +2448,9 @@ class _Kernel:
             how, amount = amount.value + "=", bare(amount.kids[1])
         if amount.type not in clang._INTS or name in self._names(amount):
             self.fail("the step of a loop in a lane is an integer number")
+        # C compares as unsigned when either side is: `int i; i >= 0u` is always true, and a counter below zero is a
+        # huge number there (`bare` has stripped the conversion that says so)
+        unsigned = ctype == "uint" or any(k.type == "uint" for k in cond.kids)
         a, stop, c = _constant(start), _constant(self.value(bound)), _constant(self.value(amount))
         if a is None or stop is None or c is None:
             self.fail("a loop in a lane starts, steps and stops at numbers that are known (natural numbers)")
@@ -2469,8 +2472,9 @@ class _Kernel:
                 self.fail("a loop in a lane runs more than 64 iterations, or does not end: it is read iteration by "
                           "iteration")
             v = advance(v)
-            if v > INT_MAX or (v < 0 and ctype != "int"):
-                self.fail("the counter of a loop in a lane may overflow int, or an unsigned counter goes below zero")
+            if v > INT_MAX or (v < 0 and (ctype != "int" or unsigned)):
+                self.fail("the counter of a loop in a lane may overflow int, or goes below zero where the test is "
+                          "unsigned")
         for k, v in enumerate(values):
             self.env[name] = ipoly.const(v)
             self.frames[-1].local.add(name)
@@ -3860,8 +3864,8 @@ class _Kernel:
         if self.summing or self.carrying is not None or self.phased is not None:
             self.fail("a shuffle is not read inside a loop that is read as a sum or a recurrence")
         if self.divergent:
-            self.fail("a shuffle is executed by every lane of the warp, and an arm of ?: on a float comparison is "
-                      "executed by the lanes whose values compare that way")
+            self.fail("a shuffle is executed by every lane of the warp, and an arm of ?: on a float comparison or on "
+                      "a loaded index is executed by the lanes whose values compare that way")
         # the same shuffle of the text, reached through the same calls from the same call sites of the text, in the
         # same iteration of every loop around it: the lanes meet at one instruction of the compiled code, not at two
         # that the compiler could tell apart (`if (lane < 16) v = step(v, 1); else v = step(v, 1);` is two call
@@ -4036,7 +4040,12 @@ class _Kernel:
                 pass
             if not isinstance(verdict, bool):
                 i, j = ipoly.expr(cond[2]), ipoly.expr(cond[3])
-                return Select(i, j, self.value(a), self.value(b))
+                self.divergent += 1     # a test that is not decided here may be on loaded indices: one arm per lane
+                try:
+                    x, y = self.value(a), self.value(b)
+                finally:
+                    self.divergent -= 1
+                return Select(i, j, x, y)
         verdict = self.decide(cond)
         if isinstance(verdict, bool):
             return self.value(a if verdict else b)

@@ -190,7 +190,8 @@ This is an overflow, not rounding, and it is a boundary of what a proof here cov
 exists so that `exp` stays below `FLT_MAX` (ln = 88.72): with the shift every `exp` is at most 1. On the GPU the
 unshifted forms overflow for large inputs, and the result is NaN where the spec is finite. In float32, one row of 33
 values 45.0: the kernel as written gives `exp(0) / 33 = 0.0303`, the `+ warp_max` mutant computes `exp(90)` = inf (the
-lane's `__expf` is `ex2.approx` of 129.8, past 2^128), the sum is inf and inf / inf is NaN; with no shift the same
+lane's `__expf` compiles with NVRTC to `mul.f32 x, 0f3FB8AA3B` (log2 e) and `ex2.approx.f32`, and 90 * log2 e = 129.8 is
+past 2^128), the sum is inf and inf / inf is NaN (the float32 arithmetic was run in numpy; no GPU was available); with no shift the same
 happens from x = 88.8 on. A kernel proved against `F.softmax` here is the softmax for inputs whose exponentials are in
 range, and the proof is silent about inputs where they are not.
 
