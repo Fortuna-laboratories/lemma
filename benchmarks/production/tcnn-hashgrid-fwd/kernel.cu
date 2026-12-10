@@ -26,17 +26,15 @@
 // x extent (1) but not the y extent (2): see NOTES.md (blocker).
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit.
-// Each is a blocker: a C++ library header or a CUDA built-in outside the Lemma prelude.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. uint32_t is a typedef (size_t is NVRTC's own);
+// std::true_type, std::conditional_t, std::enable_if_t, std::is_same, std::make_signed_t, std::remove_const_t
+// and std::ptrdiff_t come from libcudacxx. __host__, __restrict__, exp2f, ceilf and floorf are NVRTC builtins
+// and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-#include <cstddef>
-#include <cstdint>
-#include <type_traits>
-#define __host__ __attribute__((host))
-#define __restrict__ __restrict
-__device__ float exp2f(float);
-__device__ float ceilf(float);
-__device__ float floorf(float);
+typedef unsigned int uint32_t;
+#include <cuda/std/cstddef>
+#include <cuda/std/type_traits>
+namespace std { using namespace ::cuda::std; }
 
 // common.h lines 52-54 (the __CUDA_ARCH__ branch, device compilation) define TCNN_PRAGMA_UNROLL as
 // _Pragma with the string unroll; each use below is that macro expanded, written `#pragma unroll`.
