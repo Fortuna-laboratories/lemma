@@ -263,7 +263,11 @@ class GpuProgram:
             # kernel's linked name: a helper may then share a name with a CUDA built-in
             # of another signature, as it may for clang.
             names = tuple(dict.fromkeys(launch.kernel for launch in plan.launches))
-            self.module = cp.RawModule(code=agreed(src, plan), options=("--std=c++14",), name_expressions=names)
+            if not getattr(plan, "assumes", ()):
+                # nothing was taken for granted about NVRTC's types: the text as given, alone
+                self.module = cp.RawModule(code=src, options=("--std=c++14",), name_expressions=names)
+            else:
+                self.module = cp.RawModule(code=agreed(src, plan), options=("--std=c++14",), name_expressions=names)
             produced = dict(plan.buffers)
             for launch in plan.launches:
                 self.launches.append((launch.kernel, launch.args, self.module.get_function(launch.kernel),

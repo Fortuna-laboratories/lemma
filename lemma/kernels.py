@@ -65,7 +65,9 @@ The language:
   `+ * / % << >>` and a `-` that cannot go below zero; a thread's own
   `float a[n]`, used at constant positions or at the counters of loops (below);
   `__device__` functions, which are read in place of their calls and return in
-  their last statement. Four floats read at once from a kernel's `const float*`
+  their last statement. A function that writes a struct or an array of its
+  caller's is called as a statement of its own, or from an expression that
+  uses that struct or array nowhere else. Four floats read at once from a kernel's `const float*`
   parameter, `float4 v = *(const float4*)(p + i);`, are the four reads p[i] to
   p[i + 3] as `v.x` to `v.w` (`clang._Reader.vector`); the GPU stops a launch that
   reads them from an address that is not a multiple of 16 bytes, and every buffer
@@ -82,6 +84,9 @@ The language:
   it or returning it by value. A function may take `S&`, `const S&`, `S*` or
   `const S*`: it then reads and writes the caller's struct itself. A call
   that could write a struct it is passed stands as a statement of its own.
+  A pointer to a struct or an array of the thread's own is given its value
+  where it is declared, and a function returns none to its own parameters
+  or locals.
   `reinterpret_cast` between pointers to float and to structs is the same
   address, so a pointer into a buffer may be read as a pointer to a struct:
   `*q` is then as many floats of the buffer as the struct has cells, and
@@ -217,10 +222,28 @@ What makes the reading sound:
   buffer, and the callee's reads and writes go to that struct, so two
   references to one struct see each other's writes as in C++. Nothing else
   can hold a reference, and a pointer to a thread's struct is a place in it,
-  checked against its end wherever it is used.
+  checked against its end wherever it is used. It does not outlive what it
+  points at: a pointer variable points at a struct or an array of the
+  thread's own only from its declaration on, so at one declared before it,
+  in its own scope or one around it; and a function returns no pointer to
+  a parameter, a local or a temporary of its own (`inline`).
+* C++14 does not order the operands of an expression, and a function called
+  from one runs before or after the others. The statements are read in
+  order and each expression from left to right, which is one of the orders
+  C++ allows; it is the only result where no other order gives another.
+  Reading a buffer, a local or a thread's own memory changes nothing, and a
+  store into a buffer is not read in its phase. What is left is a call that
+  writes a struct or an array of its caller's: within one full expression
+  nothing else reads or writes that struct or array, or the text is refused
+  (`access`). A call that is a statement of its own has nothing beside it
+  but its arguments, which C++ evaluates first. Where C++ may evaluate a
+  call never or many times (an arm of `?:`, the right side of `&&` or `||`,
+  a loop's condition or increment), it is read as a value: it stores
+  nothing and writes nothing of its caller's.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import re
 
@@ -359,6 +382,29 @@ class _Cells:
 
 class _Record(tuple):
     """The value of a struct: what its cells hold, in order. Every cell holds a float."""
+
+
+@dataclass(frozen=True)
+class _Call:
+    """A `__device__` function being run in place of its call (`_Kernel.inline`)."""
+    name: str
+    serial: int                    # which call it is, among all the launch has run
+    born: int                      # how many arrays and structs the thread had declared when it was called
+    alone: bool                    # the call is a statement of its own
+    maybe: bool                    # C++ may evaluate it another number of times than once
+
+
+@dataclass
+class _Full:
+    """One full expression being evaluated: a statement that assigns, declares or calls, the
+    condition of a branch, the start of a loop, what a function returns. `depth` is how many
+    calls were being run where it stands. For every struct and array of the thread's own
+    that existed there, it holds who has read it and who has written it so far: None for
+    the expression itself, or the call made from it in whose run it happened
+    (`_Kernel.access`)."""
+    depth: int
+    reads: dict = field(default_factory=dict)
+    writes: dict = field(default_factory=dict)
 
 
 class _Unroll(Reject):
@@ -727,6 +773,9 @@ class _Kernel:
         self.arrays: list[_Array] = []      # every array the thread has declared, and every copy of one
         self.peer_reads: set[str] = set()   # buffers this launch reads on another rank
         self.ldg: set[str] = set()          # buffers this launch reads with __ldg: it may not write them
+        self.active: list[_Call] = []       # the calls being run, outermost first
+        self.fulls: list[_Full] = []        # the full expressions being evaluated, outermost first
+        self.serial = 0                     # calls run so far
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -881,9 +930,11 @@ class _Kernel:
             else:
                 self.block_(st)
         elif op == "decl":
-            self.declare(st, declared)
+            with self.full():
+                self.declare(st, declared)
         elif op == "assign":
-            self.assign(st)
+            with self.full():
+                self.assign(st)
         elif op == "for":
             self.loop(st, top)
         elif op == "if":
@@ -897,7 +948,8 @@ class _Kernel:
                 self.fail("a kernel returns only from its own top level")
             self.exited = True
         elif op == "eval":
-            self.call(st.kids[0], statement=True)
+            with self.full():
+                self.call(st.kids[0], statement=True)
         else:
             self.fail(f"unsupported statement {op}")
 
@@ -980,6 +1032,12 @@ class _Kernel:
         elif target.type.endswith("*") and op == "=":
             if name not in frame.local:
                 self.fail(f"the pointer {name} is changed inside a loop or a branch")
+            if isinstance(value, (_Array, _Cells)):
+                # A pointer set where it is declared points at something declared before it,
+                # which is there for as long as the pointer is. One set later could outlive
+                # what it points at (`float* p; { float a[1]; p = a; } p[0]`).
+                self.fail(f"the pointer {name} is set to a struct or an array of the thread's own after its "
+                          "declaration: such a pointer is given its value where it is declared")
             self.env[name] = value
         else:
             self.fail(f"unsupported assignment to {name}")
@@ -1015,6 +1073,7 @@ class _Kernel:
             self.fail("a store is `buffer[index] = value`")
         if base.const:
             self.fail("store through a const pointer")
+        self.access(None, writing=True)
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
         if self.phased is not None and not self.L.buffers[base.buffer].shared:
@@ -1156,6 +1215,7 @@ class _Kernel:
             got = [self.load_at(where, ipoly.const(k)) for k in range(n)]
         else:
             self.inside(where, n)
+            self.access(where.array, writing=False)
             self.touch(where.array, writing=False)
             got = [self.element(where.array, where.start + k) for k in range(n)]
         if ctype.startswith("struct ") and "[" not in ctype and all(isinstance(v, Expr) for v in got):
@@ -1196,6 +1256,7 @@ class _Kernel:
         them was checked for every thread whichever cell is chosen."""
         if base.const:
             self.fail("store through a const pointer")
+        self.access(None, writing=True)
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
         if self.phased is not None and not self.L.buffers[base.buffer].shared:
@@ -1228,6 +1289,9 @@ class _Kernel:
         once for every iteration of the sums: the loops collect those terms and add their
         sum when they end. Anything else is not read this way."""
         n = len(array)
+        self.access(array, writing=True)
+        if op != "=":
+            self.access(array, writing=False)       # `+=` reads what it adds to
         k = _constant(index)
         if k is not None and not 0 <= k < n:
             self.fail("a thread's own array is written at a position inside it")
@@ -1269,6 +1333,73 @@ class _Kernel:
             value = self.combine(op, self.at(array, {(IVar(at),): 1}), value)
         array[:] = [None] * n
         array.at, array.each = at, value
+
+    @contextmanager
+    def full(self):
+        """Evaluate one full expression: see `access`."""
+        self.fulls.append(_Full(len(self.active)))
+        try:
+            yield
+        finally:
+            self.fulls.pop()
+
+    def access(self, array: _Array | None, writing: bool):
+        """A store into a buffer (`array` is None), or a read or a write of a struct or an array
+        of the thread's own, is about to be made: refuse it where the calls being run do not
+        let its moment be known.
+
+        C++14 does not order the operands of an expression, and a function called from one
+        runs before or after the others, the compiler's choice. `ret[i + bump(a)] = a[0]`
+        stores the old a[0] or the one bump wrote. So within one full expression, if a call
+        writes a struct or an array of its caller's, nothing else in that expression reads
+        or writes the same struct or array: not the expression itself, not another call made
+        from it. Then every order gives one result, and the order the reader takes is as
+        good as any. What a call does to itself is its own business (the reads and writes of
+        one call are ordered by its statements), and so is everything a call does that is a
+        statement of its own, `f(v, v.x);`: its arguments are evaluated before it runs, and
+        nothing comes after. The store an assignment ends with comes after both its sides
+        and counts for nothing here; what `+=` reads of its target does count. A whole
+        struct or array is one thing here, whichever cell is touched.
+
+        A store into a buffer needs no such rule: a phase does not read memory it stores,
+        and stores each element once (`finish`).
+
+        The arms of `?:`, the right side of `&&` and `||`, and the condition and increment
+        of a loop are read as values, once, where C++ evaluates them once, never, or once an
+        iteration. A call there (`maybe`, marked by the reader) makes no store and no write
+        to its caller's memory at all.
+
+        All this looks at what a call does, not at the types it is passed: what it may
+        write by its parameters' types is the reader's matter (`clang._Reader.value`), and
+        this holds whether or not const kept its word. The caller's memory is what the
+        thread had declared before the call: a struct passed by value, or a local of the
+        callee, is the callee's own."""
+        for call in self.active:
+            if call.maybe and writing and (array is None or array.uid < call.born):
+                self.fail(f"call of {call.name} where C++ may not evaluate it exactly once: it stores, or "
+                          "writes a struct or an array of its caller's")
+        if array is None:
+            return
+        opened = {full.depth for full in self.fulls}
+        for depth, call in enumerate(self.active):
+            if writing and not call.alone and array.uid < call.born and depth not in opened:
+                self.fail(f"call of {call.name} writes a struct or an array of its caller's from an expression "
+                          "the reader does not follow the order of")
+        for full in self.fulls:
+            tag = None
+            if len(self.active) > full.depth:
+                call = self.active[full.depth]
+                if array.uid >= call.born or call.alone:
+                    continue        # the call's own memory, or all of the statement that it is
+                tag = call
+            elif writing:
+                continue            # the store an assignment ends with
+            (full.writes if writing else full.reads).setdefault(array.uid, set()).add(tag)
+            writers = full.writes.get(array.uid, set())
+            if writers and len(writers | full.reads.get(array.uid, set())) > 1:
+                self.fail(f"call of {sorted(w.name for w in writers)[0]} inside an expression writes a struct or "
+                          "an array of its caller's that the expression also uses elsewhere: C++ does not say "
+                          "in which order, so such a call is a statement of its own")
 
     def touch(self, array: _Array, writing: bool):
         """Note that the loops being read, opened since the array was declared, read or
@@ -1625,7 +1756,8 @@ class _Kernel:
         if init.op != "decl" or init.type not in ("int", "uint", "long") or not init.kids:
             self.fail("a loop declares its counter: for (int k = start; ...")
         name = init.value[0]
-        start = self.value(init.kids[0])
+        with self.full():
+            start = self.value(init.kids[0])
         counter = cond.kids[0] if cond.op == "binary" else cond
         while counter.op == "convert" and counter.type in ("int", "uint", "long"):
             counter = counter.kids[0]
@@ -1656,7 +1788,8 @@ class _Kernel:
                 # The start is read again in the split position: a call in it would run twice.
                 self.fail("a loop that strides from the lane starts at a value that calls a function")
             self.split()                    # each block strides over its own lanes
-            start = self.value(init.kids[0])
+            with self.full():
+                start = self.value(init.kids[0])
         if barrier:
             return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
@@ -2254,13 +2387,15 @@ class _Kernel:
         cond, then, *other = st.kids
         other = other[0] if other else None
         try:
-            verdict = self.decide(self.condition(cond))
+            with self.full():
+                verdict = self.decide(self.condition(cond))
         except _Split:
             if self._calls_in(cond):
                 # The condition is read again in the split position: a call in it would run twice.
                 self.fail("a condition on the lane or the block of a thread calls a function")
             self.split()
-            verdict = self.decide(self.condition(cond))
+            with self.full():
+                verdict = self.decide(self.condition(cond))
         if verdict is True:
             return self.guarded(then, top)
         if verdict is False:
@@ -2577,6 +2712,7 @@ class _Kernel:
                            for k, u in enumerate(self.L.rank_vars.values()))
             return _Pointer(base.buffer, {}, True, coords)
         if isinstance(base, _Array):
+            self.access(base, writing=False)
             self.touch(base, writing=False)
             if self.upper(index) >= len(base):
                 self.fail(f"a thread's own array of {len(base)} elements is read at a position that may reach "
@@ -2633,7 +2769,7 @@ class _Kernel:
         marker, *args = e.kids
         name = e.value
         if marker.op == "user":
-            return self.inline(name, args, statement)
+            return self.inline(name, args, statement, marker.value == "maybe")
         if statement:
             self.fail(f"the value of {name}(...) is not used")
         if name == "__ldg":
@@ -2667,12 +2803,15 @@ class _Kernel:
             return Add(Mul(xs[0], xs[1]), xs[2])
         self.fail(f"unsupported call {name}(...)")
 
-    def inline(self, name: str, args, statement: bool):
-        """Run a `__device__` function in place of its call."""
+    def inline(self, name: str, args, statement: bool, maybe: bool = False):
+        """Run a `__device__` function in place of its call. `statement`: the call is a
+        statement of its own. `maybe`: C++ may evaluate it another number of times than once
+        (`effect`)."""
         fn = self.L.unit.functions[name]
         *params, body = fn.kids
         if self.calls >= 32:
             self.fail("calls are nested too deeply")
+        born = len(self.arrays)             # what the thread declares from here on is the call's own
         values = [self.argument(p, a) for p, a in zip(params, args, strict=True)]
         outer_env, outer_who = self.env, self.who
         self.env = {p.value: v for p, v in zip(params, values, strict=True)}
@@ -2682,6 +2821,8 @@ class _Kernel:
         self.frames.append(_Frame("top", {p.value for p in params}))
         self.calls += 1
         self.nested += 1
+        self.serial += 1
+        self.active.append(_Call(name, self.serial, born, statement, maybe))
         result = None
         try:
             statements = list(body.kids)
@@ -2696,10 +2837,19 @@ class _Kernel:
                     self.fail(f"{name} returns only in its last statement")
                 self.stmt(st, declared)
             if fn.type != "void":
-                result = self.value(last.kids[0])
+                with self.full():
+                    result = self.value(last.kids[0])
             elif not statement:
                 self.fail(f"{name} has no value")
+            where = result.array if isinstance(result, _Cells) else result
+            if isinstance(where, _Array) and where.uid >= born:
+                # Its parameters, its locals and the temporaries made for its arguments are
+                # gone when it returns: C++ leaves a use of such a pointer undefined, and
+                # NVRTC compiles one to anything (a kernel that stores nothing, for one).
+                self.fail(f"{name} returns a pointer to a parameter or a local of its own, which does not "
+                          "outlive the call")
         finally:
+            self.active.pop()
             self.frames.pop()
             self.nested -= 1
             self.calls -= 1

@@ -169,6 +169,28 @@ captures) and the roots it reads, and refuses a conflict between operands that C
 sequence. `&&`, `||`, `?:` and the comma sequence their operands. The existing refusal of a
 writing call where C++ may not run it exactly once stays.
 
+As built so far (`kernels._Kernel.access`, after the review of vllm-silu-and-mul): the check
+is made while the text is executed, on what a call does and not on the types it is passed.
+Per full expression, every read and write of a thread's own struct or array is recorded with
+the call (made from that expression) it happened in; a call that writes one that the
+expression uses anywhere else is refused, and so is any store or write of caller memory by a
+call the reader marked as not run exactly once. It is coarser than the rule above (a whole
+struct is one root, `&&` and the arguments of a call are not taken as sequenced), which only
+costs refusals. **(checked)** NVRTC reads the right side of `ret[i + bump(a)] = a[0]` before
+it runs the call; the executor's own order (target first) would have proved the other value.
+
+Three more facts from that review, all **(checked)** against NVRTC:
+- const is only as good as the casts the reader accepts. `(float2&)v`, `(float*)p` and
+  `const_cast` write through a const reference or pointer, and so does a `mutable` field;
+  a callee called behind `i == 7 &&` then never runs on the GPU. The reader refuses every
+  cast that drops a const and every struct that is not a POD without mutable fields.
+- `cursor.get_tokens()` is wrong for a declaration whose first token comes from a macro: it
+  starts at the macro's definition. `libclang_tree._spelled` tokenizes the cursor's own file
+  range instead; `is_mutable_field()`, the field's child expressions (bounds, then an
+  initializer) and `type.is_pod()` answer what the tokens were used for.
+- A pointer to a callee's parameter or local, returned and used, makes NVRTC emit a kernel
+  that stores nothing. A function may return a pointer only to what existed before the call.
+
 ### A8. Dialect
 
 `// lemma: std c++17` (or `c++14`, the default) is a line of the text. `_ARGS` takes it,

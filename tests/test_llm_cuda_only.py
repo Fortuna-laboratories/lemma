@@ -28,14 +28,22 @@ def test_only_the_gpu_runner_compiles_cuda_and_only_text_it_is_given():
     compiling = re.compile(r"RawModule|RawKernel|ElementwiseKernel|ReductionKernel")
     users = sorted(p.name for p in PACKAGE.glob("**/*.py") if compiling.search(p.read_text()))
     assert users == ["gpu.py"]
-    calls = re.findall(r"RawModule\(code=([^,]+),", (PACKAGE / "gpu.py").read_text())
-    # the text as given; for a candidate that states its launches, `agreed` adds after its last
-    # character only `static_assert` lines (below), which build no code
-    assert calls == ["agreed(src", "src"]
+    source = (PACKAGE / "gpu.py").read_text()
+    # One more call, for a candidate whose reading took the layout of a struct for granted
+    # (`Plan.assumes`): `agreed` adds after the text's last character only `static_assert`
+    # lines (below), which build no code. It is the branch taken when there is something to
+    # assert, and only then.
+    layouts = "RawModule(code=agreed(src, plan),"
+    assert source.count(layouts) == 1 and source.count("agreed(") == 2      # its definition, and this call
+    before = [line.strip() for line in source[:source.index(layouts)].split("\n")[-5:-1]]
+    assert before[0] == 'if not getattr(plan, "assumes", ()):' and before[2].startswith("self.module = cp.RawModule(code=src,")
+    assert before[3] == "else:"
+    calls = re.findall(r"RawModule\(code=([^,]+),", source.replace(layouts, ""))
+    assert calls == ["src", "src"]              # the text as given, with nothing around it
     plan = type("P", (), {"assumes": ('static_assert(sizeof(int) == 4, "x");',)})()
     text = "__global__ void k() {}\\"
     given = gpu.agreed(text, plan)
-    assert given.startswith(text + "\n\n") and gpu.agreed(text, type("P", (), {})()) == text
+    assert given.startswith(text + "\n\n") and gpu.agreed(text, type("P", (), {})()) is text
     assert [l for l in given[len(text):].split("\n") if l.strip()] == [
         "namespace lemma_agree {", 'static_assert(sizeof(int) == 4, "x");', "}"]
     # One kernel of the runtime's own, outside every proof: `lemma_as_index` turns numbers

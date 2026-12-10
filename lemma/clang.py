@@ -9,9 +9,10 @@ here is refused, so nothing is read that the lifter does not understand.
 
 What this trusts: that clang reads the text the way NVRTC compiles it. To keep
 the two from seeing different programs, the preprocessor is limited to
-object-like `#define`, the only names with two leading underscores are CUDA's
-own, and the built-in functions and variables are the ones declared in
-`PRELUDE`, recognized by declaration and not by spelling.
+object-like `#define` of a name that is no C++ keyword, the only names with
+two leading underscores are CUDA's own, and the built-in functions and
+variables are the ones declared in `PRELUDE`, recognized by declaration and
+not by spelling.
 
 The tree:
 
@@ -33,7 +34,9 @@ declared, each a float, an int, an unsigned, a struct, or an array of those, eve
 four bytes, with no padding anywhere. clang lays the struct out by the same C++ rules
 NVRTC follows; a struct whose size or alignment is not what its cells add up to is refused
 (`_Reader.record`), and so is one with a base, a method, a bit-field, a member initializer
-or a `mutable` field. Its types are "struct S", "struct S*", "const struct S*", "struct S&",
+or a `mutable` field. (The last two are asked of clang's declaration and not of the
+spelling, which a macro can hide, and of the struct as a whole: it is a POD without mutable
+fields.) A struct does not take the name of a macro or of anything CUDA declares. Its types are "struct S", "struct S*", "const struct S*", "struct S&",
 "const struct S&" and "struct S[N]" (an array inside a struct). `S v;` and `S v = e;`
 declare one; `v.f`, `p->f` (`member`), `*p` (`deref`), `&v` (`addr`), an array field used
 as a pointer (`decay`), `p[i]` and `p + i` name its parts; `a = b` copies it, as does
@@ -46,18 +49,34 @@ pointers to float (the four-byte type itself) and pointers to structs: both are 
 four-byte cells, so the cells p points at are the cells of a V, one for one. NVRTC compiles
 a load through one of these types after a store through another as a load of what was
 stored (it does no type-based alias analysis; tests/test_structs.py holds the PTX that shows
-it). A C cast to a pointer to a struct, and `const_cast`, are not read.
+it).
+
+Casts. No other cast changes what a pointer points at, and no cast takes a const away: a C
+cast, a functional cast or a `static_cast` is read where it converts a number, leaves the
+type as it is, or adds a const, and nowhere else (`(float2*)p` for a `const float2* p`, or
+`(float2&)v` for a const v, is refused); `const_cast` is not read. A cast is a value: it is
+not assigned to and its address is not taken, which only a cast to a reference allows. So
+const keeps its word: what a function reaches only through a pointer or a reference to
+const, it does not write. `place` refuses an assignment whose way to the place goes through
+anything const, whatever let it through.
 
 Names for types. `typedef T name;` and `using name = T;`, at the top level or in a
-function, name a scalar type or a struct, never a pointer, an array or a const type; a
-name is declared once in the whole text, so it means one type wherever it is written.
+function, name a scalar type or a struct, never a pointer, an array or a const type. A
+name is declared once in the whole text (or again as the same type), and it is the name of
+nothing else: not of a struct, a function or a macro of the text, nor of anything CUDA
+declares (`dim3`, `float4`). So it means one type wherever it is written.
 
 References. A parameter may be `S&` or `const S&` for a struct S, and nothing else is a
 reference: no reference to a scalar, no local reference, no function returning one. So a
 reference always names a struct, and the lifter binds it to the struct the argument names.
 C++ leaves the order of the operands of one expression open, so a call that is passed a
 struct it could write (through `S&` or `S*`) is read only as a statement of its own, where
-there is nothing to order it against.
+there is nothing to order it against. That is a rule on types. The lifter holds every call
+to the same by what it does, whatever it is passed (`kernels._Kernel.access`): a call inside
+an expression does not write a struct or an array of its caller's that the expression uses
+elsewhere, and a call where C++ may not evaluate it exactly once (an arm of `?:`, the right
+side of `&&` or `||`, the condition or increment of a loop) writes nothing of its caller's
+and stores nothing.
 
 `__ldg(p)` is `*p` for the four overloads in `PRELUDE` (CUDA declares more). The lifter
 adds what the instruction asks: that no thread of the launch writes that memory.
@@ -310,6 +329,22 @@ def size_value(text: str, sizes: dict[str, int], who: str) -> int:
         raise Reject(f"{who}: `{text}` is not a number")
     return value
 _DEFINE = re.compile(r"[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])[^\n]*\Z")
+# The words C++ keeps for itself. A translation unit may not `#define` one ([macro.names]),
+# and the lines the launcher adds after the text (`gpu.agreed`) are written in them.
+_KEYWORDS = frozenset("""alignas alignof and and_eq asm auto bitand bitor bool break case catch char char16_t
+    char32_t class compl const constexpr const_cast continue decltype default delete do double dynamic_cast else
+    enum explicit export extern false final float for friend goto if inline int long mutable namespace new
+    noexcept not not_eq nullptr operator or or_eq override private protected public register reinterpret_cast
+    return short signed sizeof static static_assert static_cast struct switch template this thread_local throw
+    true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq""".split())
+# The namespace of those lines: the text has no name like it.
+AGREE = "lemma_agree"
+
+
+def macros(src: str) -> set[str]:
+    """The names the text defines with `#define`."""
+    found = (_DEFINE.match(line) for line in strip_comments(src).split("\n") if "#" in line)
+    return {m[1] for m in found if m}
 
 
 def screen(src: str) -> None:
@@ -329,10 +364,11 @@ def screen(src: str) -> None:
             m = _DEFINE.match(line)
             if not m:
                 raise Reject("the only preprocessor directive is an object-like `#define NAME value`")
-            if m[1].startswith("__") or m[1] in THREAD or m[1] in BUILTINS or m[1] in FLOATS:
+            if (m[1].startswith("__") or m[1] in THREAD or m[1] in BUILTINS or m[1] in FLOATS
+                    or m[1] in _KEYWORDS):
                 raise Reject(f"`#define {m[1]}` redefines a reserved name")
     for word in re.findall(r"[A-Za-z_]\w*", code):
-        if (word.startswith("__") and word not in _CUDA_WORDS) or word in ("asm", "defined", SENTINEL):
+        if (word.startswith("__") and word not in _CUDA_WORDS) or word in ("asm", "defined", SENTINEL, AGREE):
             raise Reject(f"the name {word!r} is reserved")
 
 
@@ -507,6 +543,8 @@ class _Reader:
         self.functions: dict[str, Node] = {} # the functions read so far
         self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
+        self.reserved: set[str] = set()      # every name the prelude declares
+        self.macros = macros(src)            # every name the text defines with `#define`
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -520,6 +558,7 @@ class _Reader:
             if d.get("isImplicit"):
                 continue
             if prelude:
+                self.reserved.add(d.get("name", ""))
                 if d.get("kind") == "VarDecl" and d.get("name") in THREAD:
                     self.thread[d["id"]] = d["name"]
                 elif d.get("kind") == "FunctionDecl" and d.get("name") in BUILTINS:
@@ -545,7 +584,8 @@ class _Reader:
                 self.fail("only function definitions, struct definitions and names for types may appear at the "
                           f"top level, found {d.get('kind')} {d.get('name', '')}".rstrip())
             name = d["name"]
-            if name in functions or name in BUILTINS or name in THREAD or name in self.records or name in self.types:
+            if (name in functions or name in BUILTINS or name in THREAD or name in self.records or name in self.types
+                    or name in self.reserved):
                 self.fail(f"{name} is defined twice or redefines a built-in")
             self.user[d["id"]] = name
             functions[name] = self.function(d)
@@ -599,15 +639,18 @@ class _Reader:
 
     def alias(self, d: dict):
         """`typedef long long int64_t;` or `using vec = PackedVec;`: a second name for a scalar
-        type or a struct. The name means that one type wherever the text uses it: it is
-        declared once, and it is the name of nothing else that is a type."""
+        type or a struct. The name means that one type wherever the text uses it, inside the
+        function that declares it or outside: it is declared once (or again as the same
+        type), and it is the name of nothing else, not of a type of CUDA's (`dim3`), of a
+        function or of a macro. `resolve` replaces the word by the type on that ground."""
         name = d.get("name", "")
         target = " ".join(self.resolve(d["type"]["qualType"]).split())
         if target not in self.records and (target not in _SCALARS or target == "void"):
             self.fail(f"`{name}` names the type `{d['type']['qualType']}`; a typedef or `using` names a scalar "
                       "type or a struct, not a pointer, an array or a const type")
         if (self.types.get(name, target) != target or name in self.records or name in _SCALARS or name == "float4"
-                or name in THREAD or name in BUILTINS or name in self.functions):
+                or name in THREAD or name in BUILTINS or name in self.functions or name in self.reserved
+                or name in self.macros):
             self.fail(f"the type name {name} is declared twice or takes a name that is in use")
         self.types[name] = target
 
@@ -628,6 +671,17 @@ class _Reader:
                       "and without base classes")
         if name in self.records or name in self.types or name in self.functions:
             self.fail(f"{name} is defined twice")
+        if name in self.macros or (name in self.reserved and name not in VECTORS):
+            # (the launcher's `sizeof(NAME)` after the text must mean this struct to NVRTC)
+            self.fail(f"struct {name} takes the name of a macro or of something CUDA declares")
+        data = d.get("definitionData", {})
+        if not data.get("isPOD") or data.get("hasMutableFields"):
+            # clang's own word on the definition as a whole. A struct that is no POD runs
+            # something when it is built or copied (a member with an initializer has a
+            # constructor that sets it); a `mutable` field is written through a const
+            # reference. Both are also refused field by field below.
+            self.fail(f"struct {name}: a struct holds plain fields and static constexpr int members, without "
+                      "initializers and without `mutable`")
         fields, cells, align = [], [], 4
         for k in d.get("inner", []):
             if k.get("isImplicit"):
@@ -955,6 +1009,18 @@ class _Reader:
             self.fail("assignment to something that is neither a variable nor an element")
         if node.op in ("index", "deref") and node.value == "const":
             self.fail("assignment through a const pointer")
+        # Nothing on the way to the place is const: not the struct a field is taken from,
+        # nor what a pointer on the way points at. C++ says so of every assignment unless a
+        # field is `mutable` or a cast took the const away, and neither is read (`record`,
+        # `cast`); this holds the tree itself to it, whatever let it through.
+        at = e
+        while at.get("kind") in ("MemberExpr", "ArraySubscriptExpr", "ParenExpr", "ImplicitCastExpr") or (
+                at.get("kind") == "UnaryOperator" and at.get("opcode") == "*"):
+            if not at.get("inner"):
+                break
+            at = at["inner"][0]
+            if " ".join(at.get("type", {}).get("qualType", "").split()).startswith("const "):
+                self.fail("assignment through a const pointer or into a const struct")
         return node
 
     # -- values --------------------------------------------------------------
@@ -1108,6 +1174,10 @@ class _Reader:
                 # only, and a loop's header once an iteration: a store made there happens
                 # another number of times than the one the equations assume.
                 self.fail(f"call of {name} where C++ may not evaluate it exactly once: it is passed memory it can write")
+            if who == "user" and self.unsure:
+                # The lifter holds the call to the same from its side: it refuses a store or a
+                # write to the caller's memory made while such a call runs, however it got there.
+                return Node("call", result, name, (Node(who, value="maybe"), *values))
             if who == "builtin" and name in CONVERSIONS:
                 return values[0]                # the same real, in another floating type
             if who == "builtin" and name in HALF_MATH:
@@ -1127,8 +1197,36 @@ class _Reader:
             self.fail("a struct is built as a copy of another of its type")
         self.fail(f"unsupported expression {kind}")
 
+    @staticmethod
+    def consts(qual: str) -> str:
+        """Where a type has its consts: clang's spelling with every name replaced by `T`, and
+        without the const of a pointer that is itself const (`float *const`: what it points
+        at is not). `const float *` is `const T *`."""
+        out = []
+        for word in qual.replace("*", " * ").replace("&", " & ").split():
+            if word in ("const", "*", "&"):
+                out.append(word)
+            elif not out or out[-1] != "T":
+                out.append("T")
+        return " ".join(out[:-1] if out[-2:] == ["*", "const"] else out)
+
     def cast(self, e: dict, place: bool) -> Node:
         kind, inner = e.get("castKind"), e["inner"][0]
+        frm, to = (self.consts(n.get("type", {}).get("qualType", "")) for n in (inner, e))
+        if e.get("kind") != "ImplicitCastExpr":
+            # A cast written in the text. It is a value: one that could be assigned to, or
+            # have its address taken, is a cast to a reference, which is not read. And it
+            # never takes a const away, as `(float2&)v` and `(float*)p` do for a const v and
+            # a pointer p to const: const is what says that a function does not write what
+            # it is passed, and the rules on calls below rest on it.
+            if place:
+                self.fail("a cast is a value: it is not assigned to, and its address is not taken")
+            if (frm.startswith("const ") and not to.startswith("const ")) or (
+                    kind == "NoOp" and to not in (frm, "const " + frm)):
+                self.fail(f"a cast from `{inner.get('type', {}).get('qualType')}` to `{e['type']['qualType']}` takes "
+                          "a const away, or is no cast the reader knows")
+        elif kind == "NoOp" and frm.endswith("*") and frm.startswith("const ") and not to.startswith("const "):
+            self.fail("unsupported conversion from a pointer to const")       # (C++ has none: not clang's tree)
         if e.get("kind") == "CXXReinterpretCastExpr":
             # `reinterpret_cast<V*>(p)`: the same address, read as another type. Both types are
             # float (the four-byte type itself, not a floating type of another width) or a

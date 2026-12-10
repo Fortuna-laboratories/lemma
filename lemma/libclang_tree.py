@@ -5,9 +5,16 @@ same front-end as a library, so Lemma needs no system clang. This module walks t
 library's tree and writes the subset of that JSON that `clang._Reader` reads: `kind`,
 `inner`, `type.qualType`, `name`, `id`, `referencedDecl`, `opcode`, `value`, `castKind`,
 `init`, `storageClass`, `constexpr`, `variadic`, `hasVar`, and for structs `tagUsed`,
-`completeDefinition`, `isBitfield`, `hasInClassInitializer`, `isArrow`. A struct also carries
-`size` and `align`, clang's own layout of it in bytes, which the JSON does not have: the
-reader works the layout out for itself and refuses a struct where clang disagrees.
+`completeDefinition`, `isBitfield`, `hasInClassInitializer`, `mutable`, `isArrow`, and of
+`definitionData` `isPOD` and `hasMutableFields`. A struct also carries `size` and `align`,
+clang's own layout of it in bytes, which the JSON does not have: the reader works the layout
+out for itself and refuses a struct where clang disagrees.
+
+What a declaration is comes from clang's cursor wherever the library answers the question
+(`mutable`, a field's initializer, whether a struct is a POD). The few answers it does not
+give (`constexpr`, and whether a variable is initialized with `=`) are read from the tokens
+of the declaration's own text (`_spelled`); a macro there can only hide the word, and a
+declaration without it is read as less, never as more.
 
 It is part of the trusted reader, and it is written to fail closed. A cursor it does not
 know becomes a kind that `_Reader` refuses. libclang does not expose an implicit
@@ -143,6 +150,24 @@ class _Walk:
         finally:
             self.c.clang_EvalResult_dispose(r)
 
+    def _spelled(self, cur):
+        """The tokens of the text between a cursor's first character and its last, or None if
+        that is not a stretch of one file. `cur.get_tokens()` is not used: for a declaration
+        whose first token comes from a macro (`#define scalar_t float`, `scalar_t a;`) it
+        starts at the macro's definition and takes in everything from there on."""
+        start, end = cur.extent.start, cur.extent.end
+        if start.file is None or end.file is None or start.file.name != end.file.name or end.offset < start.offset:
+            return None
+        tu = cur.translation_unit
+        extent = self.ci.SourceRange.from_locations(self.ci.SourceLocation.from_offset(tu, start.file, start.offset),
+                                                    self.ci.SourceLocation.from_offset(tu, end.file, end.offset))
+        return list(tu.get_tokens(extent=extent))
+
+    def _tokens(self, cur):
+        """Those tokens as text."""
+        tokens = self._spelled(cur)
+        return None if tokens is None else [t.spelling for t in tokens]
+
     def _cast_kind(self, to, inner, how: str = "") -> str:
         """The implicit or explicit conversion from `inner`'s type to `to`, as clang names it.
         `how` is the cursor that converts: only a reinterpret_cast turns one pointer type into
@@ -212,19 +237,37 @@ class _Walk:
             if cur.is_definition():
                 out["completeDefinition"] = True
                 out["size"], out["align"] = cur.type.get_size(), cur.type.get_align()
+                # What the JSON says of the definition as a whole, as far as the reader asks:
+                # whether C++ builds and copies the struct without running anything (a member
+                # with an initializer makes it no POD), and whether a field is `mutable`.
+                out["definitionData"] = {"isPOD": bool(cur.type.is_pod())}
+                if any(k.kind.name == "FIELD_DECL" and k.is_mutable_field() for k in kids):
+                    out["definitionData"]["hasMutableFields"] = True
         elif name in ("TYPEDEF_DECL", "TYPE_ALIAS_DECL"):
             # the type it names, as the JSON gives it; the type's own nodes are not read
             out["type"] = {"qualType": cur.underlying_typedef_type.spelling}
             return out
         elif name == "FIELD_DECL":
-            # An array bound is in the type, as in the JSON. An initializer of its own is
-            # only marked: the reader refuses it.
+            # An array bound is in the type, as in the JSON. An initializer of its own and
+            # `mutable` are only marked: the reader refuses them. Both are asked of clang's
+            # declaration, not of the spelling, which a macro can hide (`#define M mutable`,
+            # `#define INIT = 5.0f`): the field's children are one expression for each bound
+            # of an array type, and after them its initializer if it has one. The tokens are
+            # looked at as well, so that either sign is enough.
             if cur.is_bitfield():
                 out["isBitfield"] = True
-            if any(t.spelling in ("=", "{") for t in cur.get_tokens()):
+            bounds, t = 0, cur.type
+            while t.kind == self.ci.TypeKind.CONSTANTARRAY:
+                bounds, t = bounds + 1, t.element_type
+            tokens = self._tokens(cur)
+            if (sum(k.kind.is_expression() for k in kids) != bounds or tokens is None
+                    or any(t in ("=", "{") for t in tokens)):
                 out["hasInClassInitializer"] = True
-            if any(t.spelling == "mutable" for t in cur.get_tokens()):
+            if cur.is_mutable_field() or tokens is None or "mutable" in tokens:
                 out["mutable"] = True
+            other = [k for k in kids if not k.kind.is_expression()]
+            if other:                           # an attribute of the field: refused by the reader
+                out["inner"] = [self.node(k) for k in other]
             return out
         if name == "FUNCTION_DECL":
             args = ", ".join(a.type.spelling for a in cur.get_arguments())
@@ -232,7 +275,10 @@ class _Walk:
             if cur.type.kind == self.ci.TypeKind.FUNCTIONPROTO and cur.type.is_function_variadic():
                 out["variadic"] = True
         elif name == "VAR_DECL":
-            tokens = list(cur.get_tokens())
+            tokens = self._spelled(cur)
+            if tokens is None:
+                out["kind"] = "UnsupportedVAR_DECL"
+                tokens = []
             if any(t.spelling == "constexpr" for t in tokens):
                 out["constexpr"] = True
             init = self.c.clang_Cursor_getVarDeclInitializer(cur)
