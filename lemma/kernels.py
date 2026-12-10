@@ -153,6 +153,28 @@ The language:
   `threadIdx.x`, or its block `blockIdx.x`, or the counter of a loop around
   stores. `if (i >= n) return;` at the top of a kernel ends the other
   threads. A condition that is the same for every thread is simply taken.
+* Warp shuffles. A launch that calls `__shfl_xor_sync(0xffffffff, v, k)` (a float `v`, a constant
+  lane mask `k` below 32, the width 32 if given) is not read for one thread that stands for all
+  of them but for the 32 lanes of a warp, one after the other and side by side (`_Warps`): the
+  position is 32 * w + lane, the lane a number and the warp w a variable, the block a multiple of
+  32 threads. Every loop runs iteration by iteration (`for (mask = 1; mask < 32; mask *= 2)`
+  too), and `__shared__` memory, `__syncthreads()` and stores of structs are refused. A
+  shuffle is where the lanes meet: all 32 reach the same call, from the same calls, in the same
+  iteration of every loop around it, with the same lane mask, and lane l then holds what
+  lane l ^ k held. A lane that has returned, or reached another shuffle, refuses the launch. The floats that went through shuffles, or
+  that are `-1 * CUDART_INF_F`, are folds (`warp.Fold`): the maximum or the sum of the values the
+  lanes held, which `max`, `fmaxf`, `+`, assignments, arguments and returns carry on, and which
+  every other use turns into an expression of the spec's calculus (`warp.realize`): a
+  reduction over the columns `0..n-1` of one formula, checked by substituting each column, or
+  else the explicit chain of the leaves. Minus infinity is only the start of a maximum (a
+  fold with no leaf): used as a number, in a sum or compared, it is refused. `max`, `__expf` and
+  `__fdividef` are `fmaxf`, `expf` and `/` (`clang.CUDA_MATH`). The stores of the lanes to a
+  buffer are put together into one store with one more variable, the lane's place in the
+  row (`_Warps.together`), held to what a store is held to. A branch without an else, on a
+  condition that the warps below some number meet (`if (row < rows) { ... }`), as the last
+  statement of the kernel, ends the other warps: they do nothing after it.
+  A buffer updated in place by such a launch is rewritten whole (`update_whole`): every lane
+  reads it only where it stores it, and before it stores there (`_Warps.in_place`).
 * Several GPUs (docs/multi-gpu.md). `// lemma: ranks tp 2` (one or two mesh
   axes) says every rank runs the launches; the rank's coordinates are the
   variables u0, u1, and a launch is read once for a rank that stands for all
@@ -273,7 +295,7 @@ import re
 
 import numpy as np
 
-from . import clang, core, cuda, devices, ipoly
+from . import clang, core, cuda, devices, ipoly, warp
 from .clang import Node, Reject
 from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
 
@@ -442,6 +464,13 @@ class _Split(Reject):
     decided once the position is read as two variables, block and lane."""
 
 
+def _minus_one(e: Node) -> bool:
+    """Is it the number -1, written -1, -1.0 or -1.0f (an int converted to float, or a float)?"""
+    while e.op == "convert":
+        e = e.kids[0]
+    return e.op == "unary" and e.value == "-" and e.kids[0].op in ("int", "float") and e.kids[0].value == 1
+
+
 _POISON = object()
 _UNSET = object()
 _MARK = "%carried#"         # while a loop that carries floats is read: what one held on entry to the iteration
@@ -608,6 +637,7 @@ class _Lift:
         self.defs: list[Def] = []
         self.taken = {i.name for i in spec.inputs} | set(spec.outputs) | set(cuda.RESERVED)
         self.counter = 0
+        self.folds: dict = {}                   # the expressions folds have been turned into (`warp.realize`)
         self.layouts: set[str] = set()          # the structs whose size or alignment a launch used
         self.accessors: dict[str, int] = {}     # the tensor accessor classes a kernel takes -> the ints after their pointer
         self.unit_splits = dict(unit.splits)
@@ -726,8 +756,11 @@ class _Lift:
             block = clang.size_value(block, self.sizes, f"launch of {kernel}")
             if not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX:
                 raise Reject(f"launch of {kernel}: grid {grid} block {block} is not a launch geometry")
-            thread = _Kernel(self, fn, grid, block, k)
-            thread.run()
+            if _shuffles(self.unit, fn):
+                thread = _Warps(self, fn, grid, block, k).run()
+            else:
+                thread = _Kernel(self, fn, grid, block, k)
+                thread.run()
             launches.append(Launch(kernel, grid, block, thread.args))
         updated = {out: source for source, out in self.updates.items()}
         for name in self.spec.outputs:
@@ -823,11 +856,125 @@ class _Lift:
         return out, extra
 
 
-class _Kernel:
-    """One launch, read for the thread at position g."""
+def _shuffles(unit: clang.Unit, fn: Node) -> bool:
+    """Whether the function, or one that it calls, shuffles."""
+    seen, stack = set(), [fn]
+    while stack:
+        n = stack.pop()
+        if not isinstance(n, Node):
+            continue
+        if n.op == "call":
+            if n.value == "__shfl_xor_sync":
+                return True
+            if n.kids and n.kids[0].op == "user" and n.value not in seen and n.value in unit.functions:
+                seen.add(n.value)
+                stack.append(unit.functions[n.value])
+        stack.extend(n.kids)
+    return False
+
+
+class _Warps:
+    """A launch whose kernel shuffles (`__shfl_xor_sync`), read one lane at a time.
+
+    The kernel is run for each of the 32 lanes of a warp, side by side (`warp.Lockstep`): the
+    position of a thread is 32 * w + lane, with the lane a constant and w the warp, a variable
+    over all the warps of the launch (blocks are whole warps). Every integer of a lane is then a
+    number or a function of w, so its branches are decided and its loops run as they run; and a
+    shuffle is where the lanes meet (`_Kernel.shuffle`). What the lanes store is put together
+    here, into the stores of one thread that has a variable for the lane's place in the row."""
 
     def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int):
         self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
+        who = fn.value[1]
+        if block % warp.LANES:
+            raise Reject(f"{who}: a kernel with warp shuffles runs blocks of whole warps (a multiple of 32 threads)")
+        n = grid * block // warp.LANES
+        self.ranges: dict[str, int] = {}
+        self.warp: dict = {}
+        if n > 1:
+            name = lift.fresh()
+            self.ranges[name] = n
+            self.warp = {(IVar(name),): 1}
+        self.kernels = [_Kernel(lift, fn, grid, block, launch, lane, self) for lane in range(warp.LANES)]
+        self.lockstep = warp.Lockstep([k.run for k in self.kernels], self.kernels[0].fail)
+
+    def run(self) -> _Kernel:
+        self.lockstep.run()
+        return self.finish()
+
+    def finish(self) -> _Kernel:
+        k0 = self.kernels[0]
+        for k in self.kernels[1:]:
+            if k.args != k0.args:
+                k0.fail("the lanes of the warp are not given the same arguments")
+        self.in_place()
+        k0.stores = [self.together(buffer, [s for k in self.kernels for s in k.stores if s.buffer == buffer])
+                     for buffer in dict.fromkeys(s.buffer for k in self.kernels for s in k.stores)]
+        k0.loads = [x for k in self.kernels for x in k.loads]
+        for k in self.kernels[1:]:
+            k0.ldg |= k.ldg
+            k0.peer_reads |= k.peer_reads
+        k0.finish()
+        for name in k0.shared:
+            del self.L.buffers[name]
+        return k0
+
+    def in_place(self):
+        """A buffer that the launch updates in place is read, by each lane, only at elements that
+        the same lane stores, and before its first store to the buffer. Every element is then
+        stored by one lane only (checked in `together`), so no lane reads what another one
+        writes, and what a lane reads it has not yet written itself: in any order the lanes
+        and warps run, the launch reads the input as it was."""
+        k0 = self.kernels[0]
+        for name in self.L.updates:
+            for lane, k in enumerate(self.kernels):
+                events = [(kind, where) for kind, buffer, where in k.touched if buffer == name]
+                stored = {where for kind, where in events if kind == "store"}
+                first = next((i for i, (kind, _) in enumerate(events) if kind == "store"), len(events))
+                for i, (kind, where) in enumerate(events):
+                    if kind == "load" and (where not in stored or i > first):
+                        k0.fail(f"{name} is updated in place: lane {lane} reads an element that it does not "
+                                "store, or reads one after it has stored, and another lane or warp may be "
+                                "writing it")
+
+    def together(self, buffer: str, group: list) -> _Store:
+        """The stores of every lane to one buffer, as one store of a thread with a variable c for
+        the place in the row: lane l's store is element c = its offset. The lanes' stores must
+        differ only in that offset and in the columns their values read, one formula of c."""
+        k0 = self.kernels[0]
+        where = buffer.split("@")[0]
+        domain = group[0].domain
+        positional = {m: c for m, c in group[0].index.items() if m != ()}
+        n = len(group)
+        if any(s.domain != domain or {m: c for m, c in s.index.items() if m != ()} != positional for s in group):
+            k0.fail(f"the lanes store to {where} under different conditions or at positions that differ in more "
+                    "than a constant")
+        if n == 1:
+            return group[0]
+        group = sorted(group, key=lambda s: s.index.get((), 0))
+        if [s.index.get((), 0) for s in group] != list(range(n)):
+            k0.fail(f"the lanes' stores to {where} are one to one with the places of a row of {n} elements: they "
+                    "skip or repeat some")
+        u = warp.unify([s.value for s in group])
+        found = warp.holes(u) if u is not None else None
+        if u is None or isinstance(u, (warp._Hole, tuple)) or any(h.values != tuple(range(n)) for h in found):
+            k0.fail(f"the lanes' stored values to {where} are not one formula of the element's place in the row")
+        c = self.L.fresh()
+        k0.ranges[c] = n
+        k0.domain.append(c)
+        index = dict(positional)
+        index[(IVar(c),)] = 1
+        return _Store(buffer, index, warp.fill(u, IVar(c)), (*domain, (c, n)))
+
+
+class _Kernel:
+    """One launch, read for the thread at position g."""
+
+    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int, lane: int | None = None,
+                 warps: "_Warps | None" = None):
+        self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
+        self.lane, self.warps = lane, warps     # a kernel with shuffles is read one lane at a time (`_Warps`)
+        self.touched: list[tuple[str, str, frozenset]] = []     # ("load" | "store", buffer, where) in order
         self.who = fn.value[1]
         self.ranges: dict[str, int] = {}
         self.domain: list[str] = []
@@ -853,6 +1000,8 @@ class _Kernel:
         self.active: list[_Call] = []       # the calls being run, outermost first
         self.fulls: list[_Full] = []        # the full expressions being evaluated, outermost first
         self.serial = 0                     # calls run so far
+        self.tail = False                   # the statement being read is the last one of the kernel
+        self.iterating: list[tuple[int, int]] = []  # the loops being run iteration by iteration: (body, iteration)
 
     def fail(self, why: str):
         raise Reject(f"{self.who}: {why}")
@@ -892,8 +1041,15 @@ class _Kernel:
         self.ranges.update(self.L.rank_ranges)
         # The thread's position g, and from it the lane and the block. They live with the
         # thread's variables, so whatever narrows or renames g rewrites them too.
-        g = self.variable(self.grid * self.block)
-        self.domain = [a.name for m in g for a in m]
+        if self.lane is not None:
+            # One lane of a warp: the position is 32 * (the warp) + the lane, the lane a constant.
+            w = self.warps.warp
+            self.ranges.update(self.warps.ranges)
+            g = ipoly.add(ipoly.mul(w, ipoly.const(warp.LANES)), ipoly.const(self.lane))
+            self.domain = [a.name for m in w for a in m]
+        else:
+            g = self.variable(self.grid * self.block)
+            self.domain = [a.name for m in g for a in m]
         if self.grid == 1 or not g:
             lane, block = g, {}
         elif self.block == 1:
@@ -988,6 +1144,8 @@ class _Kernel:
             self.frames[0].local.add(name)
         self.args = tuple(args)
         self.block_(body, top=True)
+        if self.lane is not None:
+            return                  # the warp's lanes are put together (`_Warps.finish`)
         self.finish()
         for name in self.shared:
             del self.L.buffers[name]
@@ -999,9 +1157,11 @@ class _Kernel:
 
     def block_(self, body: Node, top: bool = False):
         declared = []
-        for st in body.kids if body.op == "block" else (body,):
+        kids = body.kids if body.op == "block" else (body,)
+        for k, st in enumerate(kids):
             if self.exited:
                 break
+            self.tail = top and k == len(kids) - 1      # the last statement of the kernel's own body
             self.stmt(st, declared, top)
         for name in declared:
             self.env.pop(name, None)
@@ -1027,6 +1187,8 @@ class _Kernel:
         elif op == "if":
             self.branch(st, top)
         elif op == "sync":
+            if self.lane is not None:
+                self.fail("a kernel with warp shuffles is read lane by lane, without barriers")
             if not top or self.nested or not self.uniform:
                 self.fail("__syncthreads() must be reached by every thread, outside loops and branches")
             self.finish()
@@ -1047,6 +1209,8 @@ class _Kernel:
             if n < 1:
                 self.fail(f"{name} is an empty array")
             if shared:
+                if self.lane is not None:
+                    self.fail("a kernel with warp shuffles is read lane by lane, without __shared__ memory")
                 if self.nested:
                     self.fail("__shared__ memory is declared at the top of the kernel")
                 # Every block has its own copy. Read as one buffer, block after block:
@@ -1066,7 +1230,7 @@ class _Kernel:
                 held = list(self.record(st.kids[0], st.type))
             self.env[name] = self.own(held, st.type)
         elif st.kids:
-            self.env[name] = self.value(st.kids[0])
+            self.env[name] = self.lanes(st.kids[0]) if st.type == "float" else self.value(st.kids[0])
         else:
             self.env[name] = _UNSET
         declared.append(name)
@@ -1084,8 +1248,9 @@ class _Kernel:
         name = target.value
         if name not in self.env:
             self.fail(f"assignment to {name}, which is not in scope")
-        value = self.value(source)
         frame = self.frames[-1]
+        # a float that is a fold stays one in a local of the thread's own, and is an expression elsewhere
+        value = self.lanes(source) if target.type == "float" and name in frame.local else self.value(source)
         if target.type == "float":
             if name in frame.local:
                 self.env[name] = value if op == "=" else self.combine(op, self.read(name), value)
@@ -1131,6 +1296,9 @@ class _Kernel:
             self.fail(f"unsupported assignment to {name}")
 
     def combine(self, op: str, old: Expr, value: Expr) -> Expr:
+        if op == "+=" and (warp.folded(old) or warp.folded(value)):
+            return warp.combine("sum", old, value, self.fail)
+        old, value = self.realize(old), self.realize(value)
         if op == "+=":
             return Add(old, value)
         if op == "-=":
@@ -1180,6 +1348,7 @@ class _Kernel:
             flat = self.position(base, index, "store to", storing=True)
         value = self.value(source)
         self.stores.append(_Store(base.buffer, flat, value, tuple((v, self.ranges[v]) for v in self.domain)))
+        self.touched.append(("store", base.buffer, frozenset(flat.items())))
         if self.carrying is not None:
             self.places.append((len(self.stores) - 1, self.env[_PLACE]))
 
@@ -1344,6 +1513,8 @@ class _Kernel:
         them was checked for every thread whichever cell is chosen."""
         if base.const:
             self.fail("store through a const pointer")
+        if self.lane is not None:
+            self.fail("a kernel with warp shuffles stores one float at a time")
         self.access(None, writing=True)
         if self.summing:
             self.fail("a store inside a loop that also accumulates")
@@ -1700,7 +1871,7 @@ class _Kernel:
             if buf.name in self.peer_reads:
                 self.fail(f"{buf.name} is read on another rank and written by the same launch")
             if buf.name in self.L.updates:
-                self.update(s, buf)
+                (self.update_whole if self.warps is not None else self.update)(s, buf)
                 continue
             lo, order = self.cover(s)
             shape = tuple(n for _, n in order) or (1,)
@@ -1801,6 +1972,28 @@ class _Kernel:
         buf.regions = [Region(0, buf.size, out, shape, self.launch)]
         buf.written = self.launch
 
+    def update_whole(self, s: _Store, buf: Buffer):
+        """A store into an input that an `// lemma: update OUTPUT INPUT` line declared, by a kernel
+        whose lanes were read one at a time (`_Warps`): the launch rewrites every element of the
+        input once, and the output is those new values. `_Warps.finish` has seen to what makes
+        that right wherever the lanes run: an element is read only by the lane that stores it,
+        before it stores it, and the stores of the lanes are one to one with the elements."""
+        where, out = buf.name, self.L.updates[buf.name]
+        shape = self.L.out_shapes[out]
+        if buf.written is not None:
+            self.fail(f"{where} is updated in place by one store, and it has one already")
+        lo, order = self.cover(s)
+        inner = tuple(n for _, n in order) or (1,)
+        if lo != 0 or core._size(inner) != core._size(shape):
+            self.fail(f"the launch rewrites {where} whole and once: {core._size(inner)} elements from {lo} "
+                      f"of the {core._size(shape)} there are")
+        d = Def(out, tuple(v for v, _ in order) or (self.L.fresh(),), inner, s.value)
+        if inner != shape:
+            d = self.reshape(d, shape)
+        self.L.defs.append(d)
+        buf.regions = [Region(0, buf.size, out, shape, self.launch)]
+        buf.written = self.launch
+
     def cover(self, s: _Store) -> tuple[int, list[tuple[str, int]]]:
         """Check that the store's executions and the elements they write correspond
         one to one, and return the first element and the variables from the
@@ -1853,6 +2046,9 @@ class _Kernel:
             counter = counter.kids[0]
         if cond.op != "binary" or cond.value not in ("<", "<=") or counter.op != "var" or counter.value != name:
             self.fail("a loop runs while its counter is below a bound: k < n")
+        if (self.lane is not None and step.op == "assign" and step.value == "*=" and step.kids[0].op == "var"
+                and step.kids[0].value == name):
+            return self.geometric(name, start, cond, step, body)
         if (step.op != "assign" or step.value != "+=" or step.kids[0].op != "var"
                 or step.kids[0].value != name):
             self.fail("a loop advances its counter by a constant: k++ or k += c")
@@ -1883,9 +2079,13 @@ class _Kernel:
             with self.full():
                 start = self.value(init.kids[0])
         if barrier:
+            if self.lane is not None:
+                self.fail("a kernel with warp shuffles is read lane by lane, without barriers")
             return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
         try:
+            if self.lane is not None:
+                raise _Unroll("a lane's loops are read as they run")
             if self.L.unroll and not stores and trip is not None and trip <= SHORT:
                 raise _Unroll("read iteration by iteration, as it runs")
             if stores and any(isinstance(self.env.get(t), Expr) for t in self._targets(body)):
@@ -1915,10 +2115,49 @@ class _Kernel:
                 self.env[name] = ipoly.const(a + k * stride)
                 self.frames[-1].local.add(name)
                 self.nested += 1
-                self.block_(body)
+                self.iterating.append((id(body), k))
+                try:
+                    self.block_(body)
+                finally:
+                    self.iterating.pop()
                 self.nested -= 1
             self.env.pop(name, None)
             self.frames[-1].local.discard(name)
+
+    def geometric(self, name, start, cond: Node, step: Node, body: Node):
+        """`for (int k = a; k < b; k *= m)`, in a lane's own run, where a, b and m are numbers: the
+        counter takes the values a, a * m, a * m * m, ... below b, and the body is read for each,
+        as it runs (the butterfly of a warp shuffle: `for (int mask = 1; mask < 32; mask *= 2)`)."""
+        a, m = _constant(start), _constant(self.value(step.kids[1]))
+        stop = self.value(cond.kids[1])
+        b = None if isinstance(stop, _Signed) else _constant(stop)
+        if a is None or b is None or m is None or a < 1 or m < 2 or isinstance(start, _Signed):
+            self.fail("a loop that multiplies its counter starts at a positive number, multiplies by a number "
+                      "of at least 2, and runs below a number")
+        if cond.value == "<=":
+            b += 1
+        for fixed in {name} | self._names(cond.kids[1]) | self._names(step.kids[1]):
+            if self._assigns(body, fixed):
+                self.fail(f"{fixed.split('#')[0]} is changed inside the loop whose range it sets")
+        values, v = [], a
+        while v < b:
+            values.append(v)
+            if len(values) > UNROLL or v * m > INT_MAX:
+                self.fail("a loop that multiplies its counter runs too long to read iteration by iteration, "
+                          "or its counter may overflow int")
+            v *= m
+        for k, v in enumerate(values):
+            self.env[name] = ipoly.const(v)
+            self.frames[-1].local.add(name)
+            self.nested += 1
+            self.iterating.append((id(body), k))
+            try:
+                self.block_(body)
+            finally:
+                self.iterating.pop()
+            self.nested -= 1
+        self.env.pop(name, None)
+        self.frames[-1].local.discard(name)
 
     def strided_once(self, st: Node):
         """The grid-stride loop of CUDA's own macro, `for (int i = t; t < n; t += s, i = t) body`,
@@ -2042,11 +2281,12 @@ class _Kernel:
                 [(f.kind, set(f.local), {k: list(v) for k, v in f.deltas.items()}, f.counter,
                   {k: list(v) for k, v in f.adds.items()}, set(f.reads), set(f.writes), set(f.carried))
                  for f in self.frames],
-                self.nested, self.uniform, self.exited, len(self.L.defs))
+                self.nested, self.uniform, self.exited, len(self.L.defs), len(self.touched))
 
     def restore(self, saved):
-        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs = saved
+        env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs, touched = saved
         del self.L.defs[defs:]              # the recurrences of loops read since then: they are read again
+        del self.touched[touched:]
         self.env = dict(env)
         for array, elements, at, each in arrays.values():
             array[:] = elements
@@ -2136,6 +2376,10 @@ class _Kernel:
                 return _Signed(poly(v.pos), poly(v.neg))
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
+            if isinstance(v, warp.Fold):
+                return warp.Fold(v.op, tuple(one(x) for x in v.leaves))
+            if isinstance(v, warp.Shfl):
+                return warp.Shfl(one(v.value))
             if isinstance(v, _Pointer):
                 # a table entry may name its rank by the thread's variables: they change too
                 rank = None if v.rank is None else tuple(core.subst_i(c, m) for c in v.rank)
@@ -2519,6 +2763,7 @@ class _Kernel:
     def branch(self, st: Node, top: bool):
         cond, then, *other = st.kids
         other = other[0] if other else None
+        tail, self.tail = self.tail, False
         try:
             with self.full():
                 verdict = self.decide(self.condition(cond))
@@ -2546,6 +2791,14 @@ class _Kernel:
                                                               "around stores or under a condition on the thread"))
         kind, v, c = verdict            # the domain variable v is below c, or not
         n = self.ranges[v]
+        if self.lane is not None and tail and top and not self.nested and kind == "below" and other is None:
+            # `if (warp < n) { ... }` ending a kernel that is read lane by lane: the warps that fail
+            # it do nothing after it, so it is `if (warp >= n) return;` and the rest of the kernel, and
+            # what the body writes to arrays declared before it is not read by anything after.
+            self.ranges[v] = c
+            self.narrowed(v)
+            self.uniform = False
+            return self.guarded(then, top)
         low, high = (then, other) if kind == "below" else (other, then)
         returns = [self._returns(b) for b in (low, high)]
         if top and not self.nested and (returns[0] or returns[1]) and not (returns[0] and returns[1]):
@@ -2934,9 +3187,13 @@ class _Kernel:
         if op == "cast":
             return self.pointer(e.kids[0])      # reinterpret_cast: the same address
         if op == "var":
-            return self.read(e.value)
+            return self.realize(self.read(e.value))
         if op == "thread":
             return self.thread(*e.value)
+        if op == "inf":
+            self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
+        if op in ("unary", "binary") and e.type == "float" and any(k.op == "inf" for k in e.kids):
+            return self.realize(self.lanes(e))
         if op == "convert":
             a = self.value(e.kids[0])
             if e.type == "float":
@@ -2964,10 +3221,46 @@ class _Kernel:
         if op == "index":
             return self.load(e)
         if op == "call":
-            return self.call(e)
+            return self.realize(self.call(e))
         if op == "select":
             return self.select(e)
         self.fail(f"unsupported expression {op}")
+
+    # -- floats that are folds -------------------------------------------------
+    #
+    # A float is an expression (`Expr`), except while it is the start of a maximum (-infinity)
+    # or has passed through a shuffle: then it is a `warp.Fold` or `warp.Shfl`, which `max`, `+`,
+    # a shuffle, an assignment, a declaration and a call of a function with it as an argument
+    # carry along (`lanes`), and every other use turns into the expression it stands for
+    # (`realize`, which refuses what it cannot: -infinity, and a value another lane held).
+
+    def realize(self, x):
+        if not warp.folded(x):
+            return x
+        return warp.realize(x, self.L.fresh, self.L.folds, self.fail)
+
+    def lanes(self, e: Node):
+        """The value of a float expression, which may be a fold, as `value` reads it otherwise."""
+        op = e.op
+        if e.type != "float":
+            return self.value(e)
+        if op == "var":
+            return self.read(e.value)
+        if op == "unary" and e.value == "-" and e.kids[0].op == "inf":
+            return warp.Fold("max", ())
+        if op == "binary" and e.value == "*" and any(k.op == "inf" for k in e.kids):
+            other = e.kids[1] if e.kids[0].op == "inf" else e.kids[0]
+            if other.op == "inf" or not _minus_one(other):
+                self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
+            return warp.Fold("max", ())
+        if op == "binary" and e.value == "+":
+            x, y = self.lanes(e.kids[0]), self.lanes(e.kids[1])
+            return warp.combine("sum", x, y, self.fail) if warp.folded(x) or warp.folded(y) else Add(x, y)
+        if op == "call":
+            return self.call(e)
+        if op in ("unary", "binary") and any(k.op == "inf" for k in e.kids):
+            self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
+        return self.value(e)
 
     def thread(self, what: str, axis: str):
         if axis != "x":
@@ -3141,6 +3434,7 @@ class _Kernel:
                 self.fail(f"reading {where}: index may reach {hi}, past the end of a buffer of {limit}")
             self.fail(f"reading {where}[{lo}..{hi}]: not one tensor written before the last barrier")
         self.loads.append((buf.name, lo, hi + 1))
+        self.touched.append(("load", buf.name, frozenset(flat.items())))
         rel = _sub(flat, ipoly.const(region.lo), self.who)
         try:
             axes = cuda._split(ipoly.expr(rel), region.shape, self.hi)
@@ -3176,7 +3470,16 @@ class _Kernel:
                           "that no thread of the launch writes")
             self.ldg.add(buf.name)
             return self.fetch(self.aligned(where, e.type), e.type)
-        xs = [self.value(a) for a in args]
+        if name == "__shfl_xor_sync":
+            return self.shuffle(e)
+        if name == "fmaxf":
+            # max is where -infinity ends up and where lanes' values meet: its operands may be folds
+            x, y = (self.lanes(a) for a in args)
+            if warp.folded(x) or warp.folded(y):
+                return warp.combine("max", x, y, self.fail)
+            xs = [x, y]
+        else:
+            xs = [self.value(a) for a in args]
         if name in ("expf", "logf", "sqrtf"):
             return Fn(name[:-1], xs[0])
         if name == "fmaxf":
@@ -3194,6 +3497,25 @@ class _Kernel:
         if name == "fmaf":
             return Add(Mul(xs[0], xs[1]), xs[2])
         self.fail(f"unsupported call {name}(...)")
+
+    def shuffle(self, e: Node):
+        """`__shfl_xor_sync(0xffffffff, v, k)`: the value v of lane l ^ k, for k a constant below
+        32. The 32 lanes of a warp are run side by side, and this is where they meet
+        (`warp.Lockstep`): every lane must arrive at this shuffle of the text, in the same call,
+        with the same warps still running and the same k."""
+        if self.lane is None:
+            self.fail("a warp shuffle is read in a kernel whose block is whole warps, one lane at a time")
+        value = self.lanes(e.kids[1])
+        k = _constant(self.value(e.kids[2]))
+        if k is None or not 0 <= k < warp.LANES:
+            self.fail("the lane mask of a shuffle is a constant below 32")
+        if self.summing or self.carrying is not None or self.phased is not None:
+            self.fail("a shuffle is not read inside a loop that is read as a sum or a recurrence")
+        # the same call of the text, from the same calls, in the same iteration of every loop around it: the
+        # lanes meet at one instance of the shuffle, not at two instances that the compiler could tell apart
+        key = (id(e), tuple((c.name, c.serial) for c in self.active), tuple(self.iterating),
+               tuple((v, self.ranges[v]) for v in self.domain))
+        return self.warps.lockstep.exchange(self.lane, key, k, value)
 
     def inline(self, name: str, args, statement: bool, maybe: bool = False):
         """Run a `__device__` function in place of its call. `statement`: the call is a
@@ -3230,7 +3552,7 @@ class _Kernel:
                 self.stmt(st, declared)
             if fn.type != "void":
                 with self.full():
-                    result = self.value(last.kids[0])
+                    result = self.lanes(last.kids[0]) if fn.type == "float" else self.value(last.kids[0])
             elif not statement:
                 self.fail(f"{name} has no value")
             where = result.array if isinstance(result, _Cells) else result
@@ -3266,7 +3588,7 @@ class _Kernel:
             return _Cells(self.own(list(self.record(arg, ctype)), ctype), 0)
         if ctype.startswith("struct ") and not ctype.endswith("*"):
             return self.own(list(self.record(arg, ctype)), ctype)
-        return self.value(arg)
+        return self.lanes(arg) if ctype == "float" else self.value(arg)
 
     def select(self, e: Node):
         c, a, b = e.kids
