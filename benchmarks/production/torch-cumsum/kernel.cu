@@ -16,18 +16,12 @@
 // lemma: shape ret 33 33
 // lemma: launch tensor_kernel_scan_innermost_dim grid 2 block 512
 
-#include <stdint.h>
-#include <stddef.h>
-#include <limits.h>
-
-// Minimal declaration of the C++ standard library functor the dispatch passes as binary_op
-// (CumsumKernel.cu: std::plus<scalar_t>(); <functional>). Declaration only: its body belongs to the
-// standard library, not to this repository (blocker, NOTES.md).
-namespace std {
-template <class _Tp> struct plus {
-  __device__ _Tp operator()(const _Tp& __x, const _Tp& __y) const;
-};
-}
+// Port scaffolding (NOTES.md, NVRTC): no host headers. uint32_t is a typedef, UINT_MAX comes from
+// libcudacxx, and std::plus is the real libcudacxx functor (CumsumKernel.cu passes std::plus<scalar_t>).
+typedef unsigned int uint32_t;
+#include <cuda/std/climits>
+#include <cuda/std/functional>
+namespace std { using namespace ::cuda::std; }
 
 __device__ void tensor_kernel_scan_innermost_dim_impl(float* row_buf, float *tgt_, const float *src_,
                                       const uint32_t num_rows, const uint32_t row_size,
