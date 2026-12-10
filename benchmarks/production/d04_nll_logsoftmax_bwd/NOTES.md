@@ -236,3 +236,23 @@ nll launch:
    would have to show cannot wrap (holds given 0 <= t < 5).
 No warp shuffles, block reductions, shared memory, atomics or barriers occur in either launch (the README's
 first-pass guess listed some of those; they belong to the forward 2-D reduce kernel at lines 222-280, not here).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py --all` says ok for this port (dialect `c++17`, `"std": "c++17"` in
+`meta.json`). Before this change NVRTC rejected the text with
+`kernel.cu(31): catastrophic error: cannot open source file "array"`. Scaffolding changes, nothing else:
+
+- `#include <array>`, `<cstdint>`, `<tuple>` removed (host headers). Added `typedef long long int64_t;`,
+  `typedef unsigned int uint32_t;`, `typedef unsigned long long uint64_t;` and `#include <cuda/std/array>`,
+  `#include <cuda/std/tuple>` with `namespace std { using namespace ::cuda::std; }`, so `std::array<char*, 1>`,
+  `std::tuple<>` and `std::apply` are libcudacxx's.
+- `meta.json`: `"std": "c++17"`. Upstream calls `std::apply(f, args[i])` in both elementwise kernel bodies, which
+  is C++17 (under c++14 NVRTC says `namespace "std" has no member "apply"`). Not edited.
+- `__device__` added to the declarations of the four unannotated `constexpr` helpers `num_threads()`,
+  `sum_of_sizes(std::tuple<>)`, `elems_per_thread()`, `calc_io_size()` (their bodies are unchanged). Upstream
+  leaves them unannotated and PyTorch builds with nvcc `--expt-relaxed-constexpr`, which lets device code call
+  them; NVRTC refuses any unannotated function (`A function without execution space annotations ... is
+  considered a host function, and host functions are not allowed in JIT mode`). The helpers are only used in
+  constant expressions inside the kernels (`constexpr auto io_size = calc_io_size();`), so this does not change
+  what runs.
