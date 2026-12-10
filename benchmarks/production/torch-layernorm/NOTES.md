@@ -196,6 +196,13 @@ A generic lambda (`auto` parameters) inside a `__device__` function does not inh
 needs `--extended-lambda`, which the launcher does not pass, so only rewriting the statement (a non-generic lambda
 or inlining `a * (1.0f / b)`) would make NVRTC accept it. Both are statement changes; left as upstream.
 
+Found afterwards: the same file, text unchanged, is accepted by NVRTC when it is given the option
+`-default-device` (c++17, sm_90, passed as an extra NVRTC option in a scratch run): the generic lambdas are then
+compiled as `__device__`. The gate and the launcher do not pass it. Proposed (gate / launcher owner, not this
+lane): add `-default-device` to the NVRTC options. In scratch runs it also made the `__device__` annotations
+added to unannotated helpers in d04_nll_logsoftmax_bwd, mamba-selective-scan-fwd, q07_marlin_int4_gemm and
+fbgemm-tbe-fwd unnecessary (those files compile with the annotations removed and the option set).
+
 Scaffolding changes made (the only other errors NVRTC gave, all gone):
 
 - `#include <cstdint>` and `<type_traits>` removed (host headers; `<type_traits>` is not used by any line of the
