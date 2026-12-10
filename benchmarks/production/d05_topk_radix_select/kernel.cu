@@ -23,7 +23,9 @@
 // lemma: shape ret1 2 4
 // lemma: launch gatherTopK grid 2 block 64
 
-#include <cstdint>
+// Port scaffolding (NOTES.md, NVRTC): no host headers; fixed-width integers are typedefs.
+typedef long long int64_t;
+typedef unsigned int uint32_t;
 
 // --- torch/headeronly/macros/Macros.h line 412 (#else of USE_ROCM)
 #define C10_WARP_SIZE 32
