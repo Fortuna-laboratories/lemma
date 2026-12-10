@@ -3,7 +3,7 @@
 // quantizeBlockwise<float, 0, NF4> (csrc/ops.cu lines 42-81) for blocksize = 128:
 //   kQuantizeBlockwise<T = float, BLOCK_SIZE = 128, NUM_PER_TH = 2, STOCHASTIC = 0, DATA_TYPE = NF4 (= 2)>
 //   <<<num_blocks = (n + 127) / 128, 64>>>       (CUDA path: BNB_HIP = 0, BNB_WARP_SIZE = 32)
-// CUB is kept as calls (minimal declarations below). See NOTES.md for every change.
+// CUB is kept as calls (the real CUB headers, included below). See NOTES.md for every change.
 //
 // lemma: shape A 256
 // lemma: shape ret0 128 1

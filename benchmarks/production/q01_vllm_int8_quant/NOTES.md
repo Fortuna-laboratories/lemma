@@ -197,3 +197,6 @@ Scaffolding changes made (the only other errors NVRTC gave, all gone):
   }` (declarations with no bodies, a call of nothing) deleted and replaced by the real `#include <cuda/functional>`
   (`cuda::maximum<>`) and `#include <cub/block/block_reduce.cuh>`, the headers upstream reaches through
   `csrc/cub_helpers.h`.
+- Audit check of the functor: vLLM `csrc/cub_helpers.h` @ 8fd55d77 defines `CubMaxOp = cuda::maximum<>` for
+  `CUB_VERSION >= 200800` and `cub::Max` below that; the gate's `cub/version.cuh` says `CUB_VERSION 200802`, so the
+  kernel's `cuda::maximum<>` is the entity upstream uses with this CCCL.

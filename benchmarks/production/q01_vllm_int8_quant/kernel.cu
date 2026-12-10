@@ -3,7 +3,7 @@
 // dynamic_scaled_int8_quant (lines 300-333) with azp absent (symmetric), instantiated for
 //   scalar_t = float, scale_t = float   (CUDA path: USE_ROCM undefined)
 // Helpers inlined from csrc/quantization/vectorization.cuh, csrc/quantization/vectorization_utils.cuh
-// and csrc/cub_helpers.h at the same commit. CUB is kept as a call (minimal declarations below).
+// and csrc/cub_helpers.h at the same commit. CUB is kept as a call (the real CUB header, included below).
 // See NOTES.md.
 //
 // lemma: shape input 2 32

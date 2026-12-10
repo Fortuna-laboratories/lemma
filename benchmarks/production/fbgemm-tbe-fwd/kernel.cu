@@ -20,7 +20,7 @@
 //   include/fbgemm_gpu/utils/vec4.cuh                    (Vec4BaseT<float>, Vec4T<float>)
 //   include/fbgemm_gpu/utils/weight_row.cuh              (dequantize_load, WeightRowAccessor)
 // at::PackedTensorAccessor32/64 (PyTorch ATen, `namespace pta = at` without
-// FBGEMM_GPU_MEMCHECK) are declared minimally below so clang can parse; they are external.
+// FBGEMM_GPU_MEMCHECK) are the classes of PyTorch @ 7c9dacc9, written out below (host-only members left out).
 // See NOTES.md for every change.
 //
 // Host launch (embedding_forward_split_template.cu lines 805-850):

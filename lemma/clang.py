@@ -117,6 +117,17 @@ is refused, since C++ reads `010` as 8.
 
 `__ldg(p)` is `*p` for the four overloads in `PRELUDE` (CUDA declares more). The lifter
 adds what the instruction asks: that no thread of the launch writes that memory.
+
+CUDA's own math and warp functions (`_Reader.cuda_math`), read for floats passed as floats: no
+argument may be converted, because NVRTC has `max` for every number type and `__shfl_xor_sync`
+for ints and half floats too, and a converted argument may call another overload. `max(a, b)` is
+`fmaxf`, `__expf(x)` is `expf` and `__fdividef(a, b)` is `a / b`: the real functions, as every
+float operation here is (the faster and less accurate way the GPU computes the last two is not
+part of the claim). `__int_as_float(0x7f800000U)` is infinity (`Node("inf")`) and no other bits
+are read; the lifter lets it stand only as the start of a maximum (`-1 * CUDART_INF_F`).
+`__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
+one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
+is refused. `__inline__` is `inline`.
 """
 from __future__ import annotations
 
@@ -140,6 +151,7 @@ PRELUDE = """\
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __forceinline__ inline
+#define __inline__ inline
 struct uint3 { unsigned int x, y, z; };
 struct dim3 { unsigned int x, y, z; };
 extern const __device__ uint3 threadIdx, blockIdx;
@@ -152,6 +164,12 @@ __device__ float fabsf(float);
 __device__ float fmaxf(float, float);
 __device__ float fminf(float, float);
 __device__ float fmaf(float, float, float);
+__device__ float max(float, float);
+__device__ float __expf(float);
+__device__ float __fdividef(float, float);
+__device__ float __int_as_float(int);
+__device__ float __shfl_xor_sync(unsigned int, float, int);
+__device__ float __shfl_xor_sync(unsigned int, float, int, int);
 struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
 typedef __fp16 __half;
 typedef __half half;
@@ -220,13 +238,16 @@ HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
-            *HALF_MATH)
+            *HALF_MATH, "max", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
+# CUDA's functions of floats that are read by `_Reader.cuda_math`.
+CUDA_MATH = ("max", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
 # CUDA's own vector types that are read as structs, as NVRTC has them built in (vector_types.h):
 # float2 is two floats aligned to 8 bytes, int4 four ints aligned to 16. (float4 is read by the
 # older rule of `_Reader.vector`.)
 VECTORS = ("float2", "int4")
-_CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinline__", "__syncthreads", "__half",
-               "__nv_bfloat16", "__ldg", *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
+_CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinline__", "__inline__", "__syncthreads",
+               "__half", "__nv_bfloat16", "__ldg", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync",
+               *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
 # "long" is `long` and `long long`, read as 64 bits wide (the module docstring says on what
 # ground for `long`). The lifter keeps every integer at or below INT_MAX in size whatever its type.
 _SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
@@ -1520,6 +1541,8 @@ class _Reader:
                 # The lifter holds the call to the same from its side: it refuses a store or a
                 # write to the caller's memory made while such a call runs, however it got there.
                 return Node("call", result, name, (Node(who, value="maybe"), *values))
+            if who == "builtin" and name in CUDA_MATH:
+                return self.cuda_math(name, values, args, converted)
             if who == "builtin" and name in CONVERSIONS:
                 return values[0]                # the same real, in another floating type
             if who == "builtin" and name in HALF_MATH:
@@ -1538,6 +1561,44 @@ class _Reader:
                 return self.value(kids[0])
             self.fail("a struct is built as a copy of another of its type")
         self.fail(f"unsupported expression {kind}")
+
+    def cuda_math(self, name: str, values: tuple, args: list, converted) -> Node:
+        """`max`, `__expf`, `__fdividef`, `__int_as_float` and `__shfl_xor_sync`: CUDA's functions
+        of floats, read for floats passed as floats. CUDA has `max` for every number type and
+        `__shfl_xor_sync` for ints and half floats as well: an argument that clang had to convert
+        to the float the prelude declares may call another function in NVRTC, so it is refused."""
+        def bare(n: Node) -> Node:
+            while n.op == "convert":
+                n = n.kids[0]
+            return n
+        if name != "__int_as_float" and (any(v.op == "convert" for v in values)
+                                         or any(converted(a) for a in args)):
+            self.fail(f"call of {name}: pass each argument with the type of its parameter (no conversion between "
+                      "int and float or between floating types: NVRTC may choose another overload)")
+        if name == "max":
+            if len(values) != 2 or any(v.type != "float" for v in values):
+                self.fail("max is read for two floats")
+            return Node("call", "float", "fmaxf", (Node("builtin"), *values))
+        if name == "__expf":
+            return Node("call", "float", "expf", (Node("builtin"), *values))
+        if name == "__fdividef":
+            return Node("binary", "float", "/", values)
+        if name == "__int_as_float":
+            bits = bare(values[0])
+            if bits.op != "int" or bits.value != 0x7f800000:
+                self.fail("__int_as_float is read for 0x7f800000, the bits of +infinity, and no other number")
+            return Node("inf", "float", 1)
+        # __shfl_xor_sync(mask, value, laneMask[, width]): every lane of a warp, in one butterfly step
+        if len(values) not in (3, 4):
+            self.fail("__shfl_xor_sync takes a mask, a value, a lane mask and a width")
+        mask = bare(values[0])
+        if mask.op != "int" or mask.value != 0xffffffff:
+            self.fail("__shfl_xor_sync is read with the mask 0xffffffff, every lane of the warp")
+        if len(values) == 4 and (bare(values[3]).op != "int" or bare(values[3]).value != 32):
+            self.fail("__shfl_xor_sync is read with the width 32, the whole warp")
+        if values[1].type != "float" or values[2].type not in ("int", "uint", "long"):
+            self.fail("__shfl_xor_sync shuffles a float by an integer lane mask")
+        return Node("call", "float", name, (Node("builtin"), *values[1:3]))
 
     @staticmethod
     def consts(qual: str) -> str:

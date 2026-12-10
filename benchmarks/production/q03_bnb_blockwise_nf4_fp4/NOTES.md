@@ -227,3 +227,6 @@ not used by this kernel). `kQuantizeBlockwiseSmall` (blocksize 64/32 default pat
   `csrc/compat_device.cuh`. The kernel's `cub::BlockLoad<float, THREADS, 2, LOAD_ALGO>`, `cub::BlockStore<...>`,
   `cub::BlockReduce<float, THREADS>` and `BlockReduce(reduce).Reduce(local_abs_max, cuda::maximum<> {}, valid_items)`
   now resolve to the real classes.
+- Audit check of the functor: upstream picks it by a version test, and the gate's CCCL takes the `cuda::maximum<>` branch:
+  bitsandbytes `csrc/compat_device.cuh` @ 003a9ca6 uses `cuda::maximum<> {}` for `CCCL_VERSION >= 2008002` (the gate's
+  `cuda/std/__cccl/version.h` says 2008002) and `cub::Max()` below that.

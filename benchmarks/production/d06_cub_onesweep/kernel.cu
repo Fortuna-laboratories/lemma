@@ -47,8 +47,9 @@
 
 // ---------------------------------------------------------------------------------------------------------------
 // Port scaffolding (NOTES.md, NVRTC): the library calls are the real headers, not declarations.
-// libcu++ and CUB come from the toolkit's CCCL; CUB's BlockScan lives in namespace cub, the kernel names it
-// at global scope (::BlockScan), so it is brought in by using-declarations.
+// libcu++ and CUB come from the toolkit's CCCL. CUB's BlockScan lives in namespace cub and the kernel names it
+// as upstream does (cub::BlockScan); the scan algorithm enum and its values, which upstream names unqualified
+// from inside namespace cub, are brought in by using-declarations.
 // ---------------------------------------------------------------------------------------------------------------
 #include <cuda/std/bit>
 #include <cuda/std/functional>
@@ -58,7 +59,6 @@
 #include <cuda/cmath>
 #include <cuda/ptx>
 #include <cub/block/block_scan.cuh>
-using cub::BlockScan;
 using cub::BlockScanAlgorithm;
 using cub::BLOCK_SCAN_RAKING;
 using cub::BLOCK_SCAN_RAKING_MEMOIZE;
@@ -77,8 +77,10 @@ __device__ inline void exit()
 } // namespace cuda
 
 // _CCCL_PDL_GRID_DEPENDENCY_SYNC() / _CCCL_PDL_TRIGGER_NEXT_LAUNCH() expand to these two nvcc built-ins on SM90
-// (libcudacxx cuda/std/__cccl/cuda_capabilities.h). NVRTC does not declare them; their documented PTX
-// equivalents are griddepcontrol.wait and griddepcontrol.launch_dependents.
+// (libcudacxx cuda/std/__cccl/cuda_capabilities.h). The toolkit defines them in cuda_device_runtime_api.h (lines
+// 450 and 466 of CUDA 12.9) with exactly these asm bodies, but that header includes crt/host_defines.h, which is
+// not in the gate's include directories; so they are written out here (the PTX of this file is byte-identical
+// to the one made with the real header, checked with crt/ on the include path).
 __device__ inline void cudaGridDependencySynchronize(void)
 {
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -583,7 +585,7 @@ struct BlockRadixRankMatchEarlyCounts
                 "1)");
 
   // types
-  using BlockScan = ::BlockScan<int, BLOCK_THREADS, InnerScanAlgorithm>;
+  using BlockScan = cub::BlockScan<int, BLOCK_THREADS, InnerScanAlgorithm>;
 
   struct TempStorage
   {
@@ -1687,7 +1689,7 @@ __global__ void DeviceRadixSortExclusiveSumKernel(unsigned int* const d_bins)
   constexpr int RADIX_DIGITS    = 1 << RADIX_BITS;
   constexpr int BLOCK_THREADS   = 256;
   constexpr int BINS_PER_THREAD = (RADIX_DIGITS + BLOCK_THREADS - 1) / BLOCK_THREADS;
-  using BlockScan               = ::BlockScan<OffsetT, BLOCK_THREADS>;
+  using BlockScan               = cub::BlockScan<OffsetT, BLOCK_THREADS>;
   __shared__ typename BlockScan::TempStorage temp_storage;
 
   // Make sure the histograms are done
