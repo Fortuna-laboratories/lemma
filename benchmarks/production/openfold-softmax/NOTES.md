@@ -129,8 +129,9 @@ column 31 or a repeated column stay unproved).
 ## Mutation testing
 
 `python benchmarks/production/mutate.py openfold-softmax -j 4`: 109 mutants generated; 2 rejected by NVRTC and
-6 compile to the very PTX of kernel.cu (not counted); of the 101 that ran, 96 killed (95 refused, 1 undecided: see
-below) and 5 survive. Every survivor computes the same function; none is a false positive of the reading:
+6 compile to the very PTX of kernel.cu (not counted); of the 101 that ran,
+96 killed (all refused) and 5 survive. Every survivor computes the same function over the reals; none is a false
+positive of the reading (the last one is the one that differs on the GPU, in float range):
 
 - `shuffle:20:57:offset+1` and `shuffle:27:49:offset+1`: the butterflies shuffle by `mask + 1` = 2, 3, 5, 9, 17.
   Those five numbers are linearly independent over GF(2), so the XOR of each subset of them is a different lane
@@ -143,12 +144,19 @@ below) and 5 survive. Every survivor computes the same function; none is a false
 - `aor:78:36:+` (`__expf(buf[i] + warp_max)` for `- warp_max`): the shift by the row maximum is a numerical device only.
   Over the reals `exp(x + m) / sum(exp(x + m)) = exp(x) / sum(exp(x))` for any m that is the same in every lane,
   so it is the same function; on the GPU it would overflow for large inputs. That is a limit of every proof here,
-  which is about real numbers, not about float range or rounding (the kernel with no shift at all is proved the same way). What is refused is a shift that differs between lanes (`thread_max`).
-  The 1 undecided one (`-1 / CUDART_INF_F`, minus zero) crashed the reader with a recursion error before the
-  fix in `kernels._Kernel.lanes`; it is refused now ("infinity is read as -INF"), pinned by the mutant "minus one over infinity" in both test files.
+  which is about real numbers, not about float range or rounding (the kernel with no shift at all is proved the same way).
+  What is refused is a shift that differs between lanes (`thread_max`).
+  (An earlier run had one undecided mutant, `-1 / CUDART_INF_F`: the reader recursed on an infinity that was not
+  `-1 * INF`. It is refused now, "infinity is read as -INF", pinned by the mutant "minus one over infinity" in both
+  test files.)
 
 ## Doubts / what is not claimed
 
+- The survivor `aor:78:36:+` is proved and is equal only over the reals (`exp(x + max)` overflows in float where
+  `exp(x - max)` does not); it is the one survivor that `EQUIVALENTS` does not pin as intended behaviour.
+- The lockstep key did not contain the loop iteration at first: a kernel whose lanes 16-31 ran the butterfly one
+  loop iteration behind lanes 0-15, at the one shuffle of the text, was proved before the key had it. It is refused
+  now ("the lanes meet in different iterations").
 - `__expf` / `__fdividef` accuracy and the rounding order of the butterflies are not modeled: the claim is over the
   reals, as everywhere in Lemma.
 - The lanes are run as 32 threads of Python in lockstep (`warp.Lockstep`, one at a time, so no data races in the

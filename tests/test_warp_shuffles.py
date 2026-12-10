@@ -38,6 +38,31 @@ __global__ void rs(float* ret, const float* x) {
   if (lane == 0) ret[w] = v;
 }
 """
+ROWSUM_3_SPEC = ROWSUM_SPEC.replace("rand(6, 32)", "rand(3, 32)")
+# six warps, three rows: the warps from the third on do nothing
+GUARDED = """// lemma: launch rs grid 1 block 192
+__global__ void rs(float* ret, const float* x) {
+  int w = threadIdx.x / 32;
+  int lane = threadIdx.x % 32;
+  if (w < 3) {
+    float v = x[w * 32 + lane];
+    for (int m = 1; m < 32; m *= 2) v += __shfl_xor_sync(0xffffffff, v, m);
+    if (lane == 0) ret[w] = v;
+  }
+}
+"""
+HELPER = """// lemma: launch rs grid 1 block 192
+__device__ float step(float v, int m) { return v + __shfl_xor_sync(0xffffffff, v, m); }
+__global__ void rs(float* ret, const float* x) {
+  int w = threadIdx.x / 32;
+  int lane = threadIdx.x % 32;
+  float v = x[w * 32 + lane];
+  for (int m = 1; m < 32; m *= 2) v = step(v, m);
+  if (lane == 0) ret[w] = v;
+}
+"""
+GUARD = GUARDED[GUARDED.index("  if (w < 3) {"):GUARDED.rindex("}\n")]
+READ = "  float y = x[w * 32 + lane];\n"
 SOFTMAX_SPEC = """import lemma as lm
 import lemma.nn.functional as F
 
@@ -62,7 +87,8 @@ __global__ void sm(float* ret, const float* input) {
 """
 
 # the kernel -> (its spec, its name, its file); every mutant: name -> (text, text in its place, stage, what it says)
-KERNELS = {"rs": (ROWSUM_SPEC, "rowsum", ROWSUM), "sm": (SOFTMAX_SPEC, "softmax", SOFTMAX)}
+KERNELS = {"rs": (ROWSUM_SPEC, "rowsum", ROWSUM), "sm": (SOFTMAX_SPEC, "softmax", SOFTMAX),
+           "rs_guarded": (ROWSUM_3_SPEC, "rowsum", GUARDED), "rs_helper": (ROWSUM_SPEC, "rowsum", HELPER)}
 BUTTERFLY = "for (int m = 1; m < 32; m *= 2) v += __shfl_xor_sync(0xffffffff, v, m);"
 SHUFFLE = "__shfl_xor_sync(0xffffffff, v, m)"
 # the butterfly in a loop of six iterations whose last shuffles nothing; and the same with the lanes from 16 on one
@@ -85,6 +111,23 @@ MUTANTS = {
     "the mask names 16 lanes": ("rs", "0xffffffff, v", "0xffffU, v", "front-end", "the mask 0xffffffff"),
     "the width is 16": ("rs", SHUFFLE, "__shfl_xor_sync(0xffffffff, v, m, 16)", "front-end", "width 32"),
     "the lanes meet in different iterations": ("rs", BUTTERFLY, OUT_OF_STEP, "front-end", "reach different shuffles"),
+    "the shuffle is in an arm of a conditional on the lane": (
+        "rs", BUTTERFLY, "for (int m = 1; m < 32; m *= 2) v = lane == 3 ? v + __shfl_xor_sync(0xffffffff, v, m) : v;",
+        "front-end", "a lane has returned while 1 wait at a shuffle"),
+    "a function with the shuffle is called under a condition on the lane": (
+        "rs_helper", "v = step(v, m);", "v = lane < 16 ? step(v, m) : v;", "front-end",
+        "a lane has returned while 16 wait at a shuffle"),
+    "the shuffled sum is compared": (
+        "rs", BUTTERFLY, "for (int m = 1; m < 32; m *= 2) v = (v + __shfl_xor_sync(0xffffffff, v, m)) > 0.0f ? "
+                         "(v + __shfl_xor_sync(0xffffffff, v, m)) : 0.0f;", "front-end",
+        "a value from another lane is used by max and by +, nothing else"),
+    # the guard `if (w < 3)` ends the warps from the third on, when nothing follows it; whatever follows it is read by
+    # all six warps, however the guard is wrapped
+    "a read follows the guard": ("rs_guarded", GUARD, GUARD + READ, "front-end", "past the end of a buffer of 96"),
+    "a read follows the guard in a block": ("rs_guarded", GUARD, "  {\n" + GUARD + "  }\n" + READ, "front-end",
+                                            "past the end of a buffer of 96"),
+    "a read follows the guard in a true conditional": ("rs_guarded", GUARD, "  if (lane < 32) {\n" + GUARD + "  }\n" + READ,
+                                                       "front-end", "past the end of a buffer of 96"),
     "half the lanes shuffle": ("rs", BUTTERFLY, "for (int m = 1; m < 32; m *= 2) if (lane < 16) v += __shfl_xor_sync("
                                                 "0xffffffff, v, m);", "front-end", "a lane has returned while 16 wait"),
     "a lane returns first": ("rs", "float v = x[w * 32 + lane];", "if (lane == 7) return;\n  float v = x[w * 32 + lane];",
