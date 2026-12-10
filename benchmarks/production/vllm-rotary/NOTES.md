@@ -69,6 +69,53 @@ No other change: `__restrict__`, `inline`, `__ldg`, `int64_t` positions and stri
 the `if (inverse)` negation, both block-stride loops, the in-place stores through `arr`, and all arithmetic are
 as upstream.
 
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/vllm-rotary/kernel.cu`:
+**ok** with `--std=c++14` (no `"std"` key needed in `meta.json`). Before this change NVRTC rejected
+the text with 12 errors, all the same one: `error: identifier "int64_t" is undefined`, first at
+`kernel.cu(47)` (`const int64_t query_stride, const int64_t key_stride,` in the parameter list of
+`apply_rotary_embedding`), then at the other `int64_t` parameters, at `const int64_t token_head`
+in both loops, at `const int64_t* __restrict__ positions`, at the four `const int64_t` locals of
+the kernel and at `int64_t pos = positions[token_idx];`. Those lines are upstream's (or the port's
+const locals with upstream's types) and are left as they are.
+
+Scaffolding changes, nothing else:
+
+1. Added `typedef long long int64_t;` at the top of the file, after the `// lemma:` lines.
+   Upstream gets `int64_t` from host headers (`torch_utils.h` includes the torch headers and
+   `<deque>`, `<mutex>`, `<string>`, `<vector>`), which NVRTC does not have. `long long` is 64 bits
+   on every NVRTC target. Including `<cuda/std/cstdint>` with `using ::cuda::std::int64_t;` instead
+   gives the same PTX, line for line (checked in a scratch copy); the typedef is used because it
+   needs no header.
+
+Nothing else needed changing. The port had no host include and no port-written declaration of
+something NVRTC has: `__ldg`, `threadIdx`, `blockIdx`, `blockDim` and `nullptr` are NVRTC's own.
+No statement of a function body was touched; a diff of the text against upstream L8-L99 with the
+templates instantiated shows only the changes listed above (the dropped GPT-J branch, the kernel's
+name, the scalar parameters as const locals) and this typedef.
+
+The PTX NVRTC makes of the text has the expected shape. The entry is
+`_Z16rotary_embeddingPKxPfS1_PKf` (`x` is `long long`; the launcher finds it through
+`name_expressions`, so the spelling of the 64-bit type does not matter to it). There is one
+`ld.global.nc.u64` (`positions[token_idx]`, a 64-bit load), and for each of the two block-stride
+loops two `ld.global.nc.f32` (the `__ldg` of cos and sin), two `ld.global.f32` (`arr[x_index]`,
+`arr[y_index]`), `mul.f32`, `mul.f32`, `sub.f32` and a `st.global.f32` for the x half, and
+`mul.f32`, `fma.rn.f32` and a `st.global.f32` for the y half. Both helpers are inlined; `inverse`
+is false, so no negation is left.
+
+`python benchmarks/production/run.py vllm-rotary`: `refused, front-end, nvrtc:ok`, the same
+verdict and message as the baseline (`the name '__restrict__' is reserved`). For the reader this
+adds one thing to blocker 3 below: `int64_t` now reaches the text as a top-level `typedef`
+(`typedef long long int64_t;`). The scratch probe 2 of the baseline list (drop `__restrict__`,
+`__ldg(p)` -> `*(p)`) no longer ends in `unknown type name 'int64_t'`; on a scratch copy of the
+new text it ends in `only function definitions may appear at the top level, found TypedefDecl
+int64_t`. The reader has to take the typedef before it reaches the later blockers.
+
+The scaffolding comment in `kernel.cu` has no apostrophe and no double quote: the front end's text
+screen refuses them anywhere in the file, comments included (`no character literals`, checked on a
+scratch copy with an apostrophe in the comment).
+
 ## Spec
 
 `spec.py` follows `RotaryEmbedding.forward_static`: `F.embedding(cos_sin_cache, positions)` for `index_select`,

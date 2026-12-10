@@ -13,6 +13,10 @@
 // lemma: update ret1 key
 // lemma: launch rotary_embedding grid 2 block 8
 
+// Port scaffolding (NOTES.md, NVRTC): upstream takes int64_t from host headers (torch_utils.h),
+// which NVRTC does not have.
+typedef long long int64_t;
+
 // --- pos_encoding_kernels.cu L8-L33: apply_token_rotary_embedding<float, float, true>
 inline __device__ void apply_token_rotary_embedding(
     float* __restrict__ arr, const float* __restrict__ cos_ptr,
