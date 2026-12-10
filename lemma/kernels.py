@@ -50,16 +50,35 @@ The language:
   the input's own memory after the launches. One launch takes the input as
   `float*` and stores the row there, at `position[0]` along the first axis and
   every element of the row once: `keys[(p * B + b) * H + h] = k;` with
-  `int p = position[0];`. That launch reads nothing from the buffer. Launches
+  `int p = position[0];`. A launch of this form reads nothing from the buffer. Launches
   before it read the old tensor through a const pointer, launches after it the
-  updated one, and the rows it did not store keep what the input held.
+  updated one, and the rows it did not store keep what the input held. The other
+  form of an update is a launch that rewrites the whole buffer from its own old
+  elements (`q[i] = q[i] * 2.0f;`, rotary embedding in place): its one store covers
+  every element, and every load of the buffer in that phase is of an element the same
+  execution stores, before it stores it (`owned`, `rewrite`, below): it reads nothing
+  that another execution writes. Stores that take the thread apart into digits (a row and
+  a place in it) are put together by `regroup` only when they are made inside a call; the
+  same stores written in the kernel's own loop are refused.
 * Buffers. A kernel's parameters are `const float*`, `const int*` or
   `float*`, and each is named after the buffer it is bound to: an input of
   the spec (read through a const pointer), an output of the spec, or private
   memory, which exists from the first launch that writes it. A flat buffer
   holds a tensor in row-major order. `__shared__ float name[n]` declares
   memory for one launch; every block has its own copy, and a thread reaches
-  only its block's. `p + offset` is a pointer.
+  only its block's. `p + offset` is a pointer. `float` stands for every floating
+  type (`double`, `__half`, `__nv_bfloat16` hold the reals as `float` does), and
+  `int` for an index buffer of any C integer type that holds the spec's indices:
+  `signed char`, `unsigned char`, `short`, `unsigned short`, `int`, `unsigned int`,
+  `long long`, `unsigned long long`, and `long` and `unsigned long`, which are 64 bits
+  wide with NVRTC on Linux (a text with one is launched only where NVRTC confirms
+  `sizeof(long) == 8`: `Plan.assumes`). The plan says how wide its elements are
+  (`Plan.elements`: `int64` is eight bytes), a buffer holds one element type in every
+  kernel that takes it, and a pointer to one integer type is not converted to a pointer
+  to another (`(const long*)p` for a `const int*` p, or `long long` and `long`, are
+  refused). A plain `char`, a `bool` and any other integer type are refused. An unsigned
+  element is a natural number like any other index; what C++ would wrap is refused
+  (below, with the integers).
 * Values. `int`, `unsigned` and `float` locals; float literals with an `f`
   suffix; `+ - * /`, `expf logf sqrtf fabsf fmaxf fminf fmaf`; integer
   `+ * / % << >>` and `-` (one that may go below zero is read as said below); a thread's own
@@ -101,6 +120,20 @@ The language:
   `long` and `long long` integers are read as int: every integer stays inside
   -INT_MAX - 1 .. INT_MAX. `long` is taken to be 64 bits wide, as `long long` is; a text
   with a value of type `long` is launched only where NVRTC confirms it (`Plan.assumes`). `typedef` and `using` name a scalar type or a struct.
+  `unsigned`, `unsigned long` and `unsigned long long` are one reading, the natural numbers
+  up to INT_MAX, where nothing wraps and nothing truncates: a subtraction that may go below
+  zero, the unary minus of one, and a conversion to one of an integer that may be negative are
+  refused, since C++ wraps them modulo 2^32 or 2^64, and so is a conversion to a narrower
+  type of a value that may pass INT_MAX. The elements of a `const unsigned long long*`
+  buffer are read the same way: the spec's index bound must be one the type holds.
+* `__restrict__` on the pointer parameters of a `__global__` kernel or of a `__device__`
+  function is accepted wherever the parameter is a pointer to a type this page reads (any
+  floating type, any integer type above, a struct), whatever the function returns, in any
+  spelling (`T* __restrict__ p`, `T* const __restrict__ p`, a typedef for `T`); on a local, a
+  value, a reference or a pointer to a pointer it is refused. On a kernel it promises nothing
+  that Lemma's launches do not already give (distinct buffers). On a helper it is checked at each
+  call (`_restrict_arguments`, below). `p != nullptr` and `p == nullptr` on a pointer are
+  decided, as below.
 * Structs (`clang`: fields of four bytes, no padding). A struct of the
   thread's own, `S v;` or `S v = e;`, is its cells, each holding a float or
   nothing yet. `v.f`, `p->f`, `v.a[k]`, `*p`, `&v`, `p + k` and `p[k]` name
@@ -226,7 +259,8 @@ What makes the reading sound:
   at the end of the body makes true, and nothing reads it after the loop. Between blocks
   nothing orders a launch's stores, so with more than one block a launch
   does not read what it writes, except in `__shared__` memory, which no
-  other block can reach.
+  other block can reach, and in an input updated in place that each execution
+  reads only where it stores it (`owned`, above).
 * A loop read once for any value of its counter stands for iterations that
   do not depend on each other. For a loop over a thread's own array that
   means: the counters of the loops name every element exactly once, the loop
@@ -835,7 +869,8 @@ class _Lift:
     def assumptions(self) -> tuple:
         """`Plan.assumes`: every struct a launch used, and the structs inside them, has the
         size its cells add up to and the alignment the reader took; and `long` is 64 bits
-        wide, if the text has a value of that type (`clang.Unit.plain_long`)."""
+        wide, if the text has a value of that type, an `unsigned long` or a pointer to
+        either, whatever it is spelled through (`clang.Unit.plain_long`)."""
         records, names, todo = self.unit.records, [], sorted(self.layouts)
         while todo:
             name = todo.pop()
