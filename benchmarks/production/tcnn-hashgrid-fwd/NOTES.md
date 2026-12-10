@@ -214,3 +214,17 @@ Blockers added after the adversarial review (each confirmed against kernel.cu):
 22. Function templates taking function names as by-value functor arguments: `pos_fract<F, FPRIME>` called with
     `identity_fun`/`identity_derivative` and `smoothstep`/`smoothstep_derivative` (function pointers / template
     argument deduction).
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/tcnn-hashgrid-fwd/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(32): catastrophic error: cannot open source file "cstddef"`. Scaffolding changes, nothing else:
+
+- `#include <cstddef>`, `<cstdint>`, `<type_traits>` removed (host headers). Added `typedef unsigned int uint32_t;`
+  (`size_t` is NVRTC's own), `#include <cuda/std/cstddef>`, `#include <cuda/std/type_traits>` and
+  `namespace std { using namespace ::cuda::std; }`, so `std::ptrdiff_t`, `std::true_type`, `std::conditional_t`,
+  `std::enable_if_t`, `std::is_same`, `std::make_signed_t`, `std::make_unsigned_t`, `std::remove_const_t` are
+  libcudacxx's (the `MatrixView` and `tvec` templates use them verbatim).
+- The port's declarations of builtins deleted: the `#define __host__ __attribute__((host))` and `#define __restrict__
+  __restrict` macros and `exp2f(float)`, `ceilf(float)`, `floorf(float)`; NVRTC provides all of them.

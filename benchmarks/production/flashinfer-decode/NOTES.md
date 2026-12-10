@@ -289,3 +289,26 @@ accept non-function top-level declarations first.
 - Optional `const Params params = {...}` aggregate init: not applied (the sequential writes mirror the host
   setter lines one for one, which is easier to check against single_decode.cu).
 
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/flashinfer-decode/kernel.cu`: **ok** with
+`--std=c++14` (no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(43): error: identifier "__SIZE_TYPE__" is undefined` (the port's own `typedef __SIZE_TYPE__ size_t;`).
+Scaffolding changes, nothing else:
+
+- The port's "Minimal declarations (NOT upstream code)" block deleted. NVRTC (and `<cuda_fp16.h>`, which stays
+  included) provides what it redeclared: the `__host__` macro, `size_t`, `float2`, `int4`, `half2` (the port had
+  defined its own `struct half2 { half x, y; }` over the real one), `make_float4`, `__half22float2`,
+  `__float22half2_rn`, `__cvta_generic_to_shared`, `max(float, float)`, `min(unsigned, unsigned)`. Added
+  `typedef unsigned char uint8_t;`, `typedef unsigned int uint32_t;`, `typedef int int32_t;` (NVRTC has no host
+  headers).
+- The stub `namespace cooperative_groups { class thread_block { sync }; class grid_group { sync }; this_thread_block;
+  this_grid }`, declarations with no bodies, replaced by the real `#include <cooperative_groups.h>` (`cg::this_thread_block()`,
+  `cg::this_grid()`, `block.sync()`, `grid.sync()` are the real ones).
+- The stub `namespace cuda { namespace std { class numeric_limits<float> { infinity(), max() } } }` (hand-written
+  bodies `__builtin_huge_valf()` and `3.40282347e+38F`) replaced by the real `#include <cuda/std/limits>`
+  (`cuda::std::numeric_limits<float>::infinity()` and `max()`, used in `math::inf` and in the `m_scaled` line).
+- The stub `namespace std { template <typename _Tp> constexpr const _Tp& max(...) }` (a hand-written libstdc++ `max`)
+  replaced by `#include <cuda/std/__algorithm/max.h>` with `namespace std { using namespace ::cuda::std; }`, so
+  `std::max` in a constant expression is libcudacxx's (CCCL 12.9 has no public `<cuda/std/algorithm>`).

@@ -35,62 +35,18 @@
 #include <cuda_fp16.h>
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal declarations (NOT upstream code) so that clang can parse the kernel without the CUDA toolkit,
-// cooperative_groups, libcu++ or libstdc++ headers. Each one is a blocker: a library call or a CUDA built-in
-// that the Lemma prelude does not declare.
+// Port scaffolding (NOTES.md, NVRTC): no host headers. Fixed-width integers are typedefs. cooperative_groups is
+// the real header, cuda::std::numeric_limits and std::max come from libcudacxx (upstream gets std::max from
+// <algorithm>). __host__, size_t, float2, int4, half2, make_float4, __half22float2, __float22half2_rn,
+// __cvta_generic_to_shared, max and min are NVRTC and <cuda_fp16.h> builtins and are not declared here.
 // ---------------------------------------------------------------------------------------------------
-#define __host__ __attribute__((host))
-typedef __SIZE_TYPE__ size_t;
 typedef unsigned char uint8_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
-struct __attribute__((aligned(8))) float2 { float x, y; };
-struct __attribute__((aligned(16))) int4 { int x, y, z, w; };
-struct __attribute__((aligned(4))) half2 { half x, y; };
-__device__ float4 make_float4(float x, float y, float z, float w);
-__device__ float2 __half22float2(const half2 a);
-__device__ half2 __float22half2_rn(const float2 a);
-__device__ size_t __cvta_generic_to_shared(const void* ptr);
-__device__ float max(float a, float b);
-__device__ unsigned int min(unsigned int a, unsigned int b);
-
-// <cooperative_groups.h>
-namespace cooperative_groups {
-class thread_block {
- public:
-  __device__ void sync() const;
-};
-class grid_group {
- public:
-  __device__ void sync() const;
-};
-__device__ thread_block this_thread_block();
-__device__ grid_group this_grid();
-}  // namespace cooperative_groups
-
-// <cuda/std/limits> (libcu++)
-namespace cuda {
-namespace std {
-template <class T>
-class numeric_limits;
-template <>
-class numeric_limits<float> {
- public:
-  __host__ __device__ static constexpr float infinity() noexcept { return __builtin_huge_valf(); }
-  __host__ __device__ static constexpr float max() noexcept { return 3.40282347e+38F; }
-};
-}  // namespace std
-}  // namespace cuda
-
-// <algorithm> (libstdc++), used in a constant expression
-namespace std {
-template <typename _Tp>
-constexpr const _Tp& max(const _Tp& __a, const _Tp& __b) {
-  if (__a < __b) return __b;
-  return __a;
-}
-}  // namespace std
-// ---------------------------------------------------------------------------------------------------
+#include <cooperative_groups.h>
+#include <cuda/std/limits>
+#include <cuda/std/__algorithm/max.h>
+namespace std { using namespace ::cuda::std; }
 
 // --- include/flashinfer/attention/decode.cuh line 38
 namespace cg = cooperative_groups;

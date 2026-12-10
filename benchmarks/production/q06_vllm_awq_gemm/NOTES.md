@@ -141,3 +141,16 @@ The backslashes are the `\n` inside the inline-PTX string literals. A diagnostic
    guarded store.
 9. **Rounding** (claim/semantics): fp16 dequantization (`fma.rn.f16x2`) and `__float2half` on store;
    Lemma proves over reals, so this is outside the model rather than a proof obligation.
+
+## NVRTC
+
+`nvrtc_check.py` rejected the file as written; it is now accepted (c++14, sm_90). Scaffolding only; no
+statement of the upstream kernel or of the upstream `dequantize.cuh` helpers was edited.
+
+- Before: `kernel.cu: error: identifier "uint32_t" is undefined` (the port relied on a host header for the
+  fixed-width integer). Fix: `typedef unsigned int uint32_t;` ahead of `#include <cuda_fp16.h>`.
+- Next error: `identifier "__asm__" is undefined` / `expected a ";"` at the kernel's
+  `__asm__ __volatile__(` statements (the TVM-generated main loop, upstream text, not edited). NVRTC
+  spells these keywords `asm` and `volatile`. Fix: `#define __asm__ asm` and `#define __volatile__ volatile`
+  before the include; the statements stay byte-identical to upstream. Flag for review: this is a keyword
+  alias, not a statement change, but it is the one scaffolding line here that is not a typedef or a header.
