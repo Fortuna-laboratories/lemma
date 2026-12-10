@@ -158,3 +158,14 @@ The later stages (data-dependent loop, prover) were not reached.
 - int64 index tensors are int32 in Lemma.
 - reduce = mean (count -> real conversion with max(count, 1)), min/max (arg_out integer output,
   empty-row zero) are not expressible; only sum is specified.
+
+## NVRTC
+
+`python benchmarks/production/nvrtc_check.py benchmarks/production/pyg-spmm/kernel.cu`: **ok** with `--std=c++14`
+(no `"std"` key needed). Before this change NVRTC rejected the text with
+`kernel.cu(91): error: more than one instance of overloaded function "__shfl_sync" matches the argument list`: the
+port declared `__shfl_sync(unsigned, int, int)` and `__shfl_sync(unsigned, float, int)` (no `width` parameter), which
+every call matched together with NVRTC's own `__shfl_sync(unsigned, T, int, int width = warpSize)`. This supersedes
+the declarations of the change list above. Scaffolding change, nothing else: the four declarations (`__ldg(const
+int64_t*)`, `__ldg(const float*)`, the two `__shfl_sync`) deleted, since they are NVRTC builtins. `typedef long long
+int64_t;` stays (NVRTC has no host headers). No statement of the kernel was touched.
