@@ -1465,8 +1465,10 @@ def _template(term, base):
 
 def _runs(terms):
     """(base, template, the terms at base + 0, 1, ..., b - 1) for runs of at least two
-    terms, longest first. Terms with a reduction in them are left alone."""
+    terms, longest first. A term with a reduction in it (the maximum a softmax subtracts) is
+    a member only where the reduction reads nothing at base + j: it is common to the run."""
     plain = [t for t in terms if not _reduces(t)]
+    reducing = [t for t in terms if _reduces(t)]
     bases = []
 
     def look(r):
@@ -1475,12 +1477,12 @@ def _runs(terms):
                 bases.append(i.a)
         return r
 
-    for t in plain:
+    for t in plain + reducing:
         core.map_reads(t, look, lambda r: r)
     found = []
     for base in bases:
         groups: dict = {}
-        for t in plain:
+        for t in plain + [t for t in reducing if not _read_under_reduction(t, base)]:
             hit = _template(t, base)
             if hit is not None:
                 groups.setdefault(hit[1], {}).setdefault(hit[0], t)
@@ -1492,6 +1494,26 @@ def _runs(terms):
                 found.append((base, template, run))
     found.sort(key=lambda f: -len(f[2]))
     return found
+
+
+def _read_under_reduction(x, base, inside: bool = False) -> bool:
+    """Whether `x` reads at base + j inside a reduction's size, body or start value."""
+    if isinstance(x, core.Read):
+        return inside and any(_offset(i, base) is not None for i in x.idx)
+    if isinstance(x, core.Reduction):
+        return (_read_under_reduction(x.body, base, True) or _read_under_reduction(x.init, base, True)
+                or (not isinstance(x.size, int) and _index_under(x.size, base)))
+    if isinstance(x, (core.Add, core.Mul)):
+        return _read_under_reduction(x.a, base, inside) or _read_under_reduction(x.b, base, inside)
+    if isinstance(x, (core.Neg, core.Fn)):
+        return _read_under_reduction(x.a, base, inside)
+    if isinstance(x, core.Select):
+        return True
+    return False
+
+
+def _index_under(i, base) -> bool:
+    return _offset(i, base) is not None or (isinstance(i, IBin) and (_index_under(i.a, base) or _index_under(i.b, base)))
 
 
 def _reduces(x) -> bool:
