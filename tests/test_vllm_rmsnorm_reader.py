@@ -104,6 +104,7 @@ SQUARES = ("    float v = x[blockIdx.x * 4 + threadIdx.x];\n    v = v * v;\n")
 ONE_ROW = ("    if (threadIdx.x == 0) {\n        o[blockIdx.x] = v;\n    }\n")
 
 FAITHFUL_REDUCE = {
+    "a block written as a row of a two-dimensional launch": (reduced().replace("block 4", "block dim3(4, 1)"), scaled_by_row_sum(2, 4)),
     "a block smaller than a warp": (reduced(), scaled_by_row_sum(2, 4)),
     "two full warps, n = N": (reduced(64, 64), scaled_by_row_sum(2, 64)),
     "two warps of a class of 1024": (reduced(64, 1024), scaled_by_row_sum(2, 64)),
@@ -148,7 +149,26 @@ WRONG_REDUCE = {
 }
 
 FIRST_ONLY = "the result of a block reduction is read by the first thread of the block only"
+def sized_by(what):
+    use = (f"    int n = {what};\n    if (threadIdx.x == 0) {{\n        total[0] = v;\n    }}\n    __syncthreads();\n"
+           "    o[blockIdx.x * 4 + threadIdx.x] = x[blockIdx.x * 4 + threadIdx.x] * total[0] * (float)n;\n")
+    return reduced(use=use)
+
+
+ONE_DIMENSIONAL = "a block whose block is one-dimensional|one-dimensional"
 REFUSED_REDUCE = {
+    "the size of the storage": (sized_by("sizeof(store)"), scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the size of the storage's class": (sized_by("sizeof(typename BlockReduce::TempStorage)"), scaled_by_row_sum(2, 4),
+                                        "sizeof and alignof are read for"),
+    "the size of the reduction's class": (sized_by("sizeof(BlockReduce)"), scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the size of the operator": (sized_by("sizeof(CubAddOp)"), scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the alignment of the reduction's class": (sized_by("alignof(BlockReduce)"), scaled_by_row_sum(2, 4),
+                                               "sizeof and alignof are read for"),
+    "a block of two dimensions": (reduced().replace("block 4", "block dim3(2, 2)"), scaled_by_row_sum(2, 4), "block is one-dimensional"),
+    "a block of two dimensions, counted by both": (reduced(valid="blockDim.x * blockDim.y").replace("block 4", "block dim3(2, 2)"),
+                                                   scaled_by_row_sum(2, 4), "block is one-dimensional"),
+    "a block of two dimensions that is a row": (reduced().replace("block 4", "block dim3(4, 2)"), scaled_by_row_sum(2, 4),
+                                                "block is one-dimensional"),
     # what the library leaves undefined: the result in a thread that is not the first
     "the result read by every thread": (
         reduced(use="    o[blockIdx.x * 4 + threadIdx.x] = v;\n"), scaled_by_row_sum(2, 4), FIRST_ONLY),
@@ -243,7 +263,6 @@ FAITHFUL_ADDRESS = {
     "the address and a size": (addressed(test="((a & 15) == 0) && ((blockDim.x & 1) == 0)"), shifted_twice(2, 8, 2, 0)),
     "an address mask with a constexpr": (addressed(test="(a & (kWidth - 1)) == 0", local="    constexpr int kWidth = 16;\n"),
                                          shifted_twice(2, 8, 2, 0)),
-    "an address cast to its own type": (addressed(test="((uintptr_t)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0)),
 }
 WRONG_ADDRESS = {
     "the test flipped": (addressed(test="(a & 15) != 0"), shifted_twice(2, 8, 2, 0)),
@@ -252,6 +271,19 @@ WRONG_ADDRESS = {
     "a mask that counts bytes as elements": (addressed(off=4, test="(a & 31) == 0"), shifted_twice(2, 8, 2, 4)),
 }
 REFUSED_ADDRESS = {
+    "an address cast to its own type": (addressed(test="((uintptr_t)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0),
+                                        "unsupported type `uintptr_t`"),
+    "an address under another name": (
+        addressed(head="typedef unsigned long long u64;\n").replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);",
+                                                                      "u64 a = reinterpret_cast<u64>(in);"),
+        shifted_twice(2, 8, 2, 0), "an address is read as `reinterpret_cast<uintptr_t>"),
+    "a 64-bit number under another name": (
+        addressed(head="typedef unsigned long long u64;\n", local="    u64 n = 3;\n", test="(n & 15) == 3"),
+        shifted_twice(2, 8, 2, 0), "unsupported type `u64`"),
+    "a uintptr_t that holds a number": (
+        addressed(local="    uintptr_t n = 3;\n", test="(n & 15) == 3"), shifted_twice(2, 8, 2, 0),
+        "a 64-bit unsigned number is read only as an address"),
+    "a long literal": (addressed(test="(a & 15ul) == 0"), shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long`"),
     "a mask past what the launcher promises": (addressed(31), shifted_twice(2, 8, 2, 0), "masked with at most 15"),
     "a mask that is not a power of two less one": (addressed(12), shifted_twice(2, 8, 2, 0), "a power of two less one"),
     "an address that depends on the thread": (
@@ -262,13 +294,13 @@ REFUSED_ADDRESS = {
         addressed(step=2), shifted_twice(2, 2, 2, 0), "compares one index with a constant|a condition on the lane or the block"),
     "an address added to": (addressed(test="(a + 1) == 0"), shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
     "an address passed on": (addressed(test="id(a) == 0", head="__device__ int id(uintptr_t v) {\n    return 0;\n}\n"),
-                             shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
+                             shifted_twice(2, 8, 2, 0), "unsupported type `uintptr_t`"),
     "a 64-bit unsigned number spelled out, as a parameter": (
         addressed(test="id(7) == 0", head="__device__ int id(unsigned long long v) {\n    return 0;\n}\n"),
         shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
     "a 64-bit unsigned number spelled out, as a local": (
         addressed().replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);", "unsigned long long a = reinterpret_cast<uintptr_t>(in);"),
-        shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
+        shifted_twice(2, 8, 2, 0), "holds an address: it is declared `uintptr_t`"),
     "a 64-bit unsigned literal": (addressed(test="(a & 15ull) == 0"), shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
     "an address kept as an int": (addressed(test="((int)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0),
                                      "unsupported conversion IntegralCast from addr"),
@@ -292,6 +324,7 @@ def laned(block=2, n=8, step="blockDim.x", start="threadIdx.x", cols=None, bound
 
 
 FAITHFUL_LANE = {
+    "a block written dim3(2, 1)": (laned(2, 8).replace("block 2", "block dim3(2, 1)"), lane_sums(2, 2, 4)),
     "four elements a lane": (laned(2, 8), lane_sums(2, 2, 4)),
     "two elements a lane": (laned(4, 8), lane_sums(2, 4, 2)),
     "one element a lane": (laned(4, 4), twice(2, 4, 1.0)),
@@ -302,6 +335,7 @@ WRONG_LANE = {
     "a step that skips elements": (laned(2, 8, "4"), lane_sums(2, 2, 4)),
 }
 REFUSED_LANE = {
+    "a block of two dimensions": (laned(2, 8).replace("block 2", "block dim3(2, 2)"), lane_sums(2, 2, 4), "runs between constants"),
     "lanes that run different numbers of iterations": (laned(2, 7), lane_sums(2, 2, 4), "runs between constants"),
     "a start that is not the lane": (laned(2, 8, start="threadIdx.x + 1"), lane_sums(2, 2, 4), "runs between constants"),
     "a step of one": (laned(2, 8, "1"), lane_sums(2, 2, 4), "runs between constants"),
@@ -421,6 +455,10 @@ REFUSED_RETURN = {
 # -- small readings -------------------------------------------------------------------------------------------------
 
 FAITHFUL_SMALL = {
+    "sizeof of int and unsigned, alignof of float": (
+        text("    constexpr int w = sizeof(int) + sizeof(unsigned) + alignof(float);\n    bool big = (w == 12);\n"
+             "    if (big) {\n        o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * 2.0f;\n    }\n", 2, 2),
+        twice(2, 2)),
     "a scalar in shared memory": (
         text("    __shared__ float s;\n    if (threadIdx.x == 0) {\n        s = 2.0f;\n    }\n    __syncthreads();\n"
              "    o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * s;\n", 2, 2), twice(2, 2)),
@@ -459,7 +497,19 @@ WRONG_SMALL = {
              "__device__ void sums(float* acc, const float* in) {\n    for (int j = 0; j < 2; j++) {\n        acc[0] = in[j];\n    }\n}\n"),
         twice(2, 2)),
 }
+def sized(what):
+    return text(f"    int n = {what};\n    o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * (float)n;\n", 2, 2)
+
+
+SIZED = "sizeof and alignof are read for the type float, int or unsigned"
 REFUSED_SMALL = {
+    "the size of a double": (sized("sizeof(double)"), twice(2, 2, 1.0), SIZED),
+    "the size of a pointer": (sized("sizeof(float*)"), twice(2, 2, 1.0), SIZED),
+    "the size of a short": (sized("sizeof(short)"), twice(2, 2, 1.0), SIZED),
+    "the size of an expression": (sized("sizeof(x[0])"), twice(2, 2, 1.0), SIZED),
+    "the size of a name for a type": (sized("sizeof(f32)").replace("__global__", "typedef float f32;\n__global__"),
+                                      twice(2, 2, 1.0), SIZED),
+    "the alignment of a double": (sized("alignof(double)"), twice(2, 2, 1.0), SIZED),
     "a bool that depends on the thread": (
         text("    bool first = threadIdx.x == 0;\n    if (first) {\n        o[blockIdx.x * 2 + threadIdx.x] = 1.0f;\n    }\n", 2, 2),
         twice(2, 2), "a bool is a condition that is the same for every thread|compares one index with a constant|"

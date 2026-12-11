@@ -25,8 +25,8 @@ double literal is first rounded to a float; `core.real_literal` reads both as th
 
 Where this tree says more than the clang program's JSON, for what the reader reads of lambdas,
 function templates and the library classes (`tests/test_libclang.py` compares the two on the
-kinds both have; these exist here only): `sizeof(T)` and `alignof(T)` are clang's own constant, an
-`IntegerLiteral`; a pointer cast to an integer is `castKind` `PointerToIntegral`; a lambda is a
+kinds both have; these exist here only): `sizeof(T)` and `alignof(T)` name the operand as written
+(`argType`), as the program's dump does, and are not evaluated; a pointer cast to an integer is `castKind` `PointerToIntegral`; a lambda is a
 `LambdaExpr` with its `captureList` (the tokens of the capture list), a `LambdaCapture` child for each
 variable it takes, and its `result` type, and a call of its `operator()` is a `LambdaCallExpr` (the closure, then the
 arguments); a call of a function template names the instantiation clang made (`instance`, with its
@@ -369,15 +369,16 @@ class _Walk:
             else:
                 out["value"] = (v != 0) if name == "CXX_BOOL_LITERAL_EXPR" else str(v)
         elif name == "CXX_UNARY_EXPR":
-            # `sizeof(T)`, `alignof(T)`: clang's own constant. Nothing is kept of the operand, which
-            # is not evaluated; where clang finds no integer constant the node stays one the reader refuses.
-            v = self._evaluate(cur)
+            # `sizeof(T)`, `alignof(T)`: the name and the operand as it is written, as the clang program's dump
+            # gives them (`argType`); the reader knows the size of float, int and unsigned and of nothing else.
+            # The constant clang evaluates is not used: for a class that the prelude models it is the model's
+            # size and not the header's. Anything that is not `sizeof ( ... )` is a node the reader refuses.
             toks = self._tokens(cur) or []
-            if v is None or not toks or toks[0] not in ("sizeof", "alignof"):
-                out["kind"] = "UnsupportedUnaryExprOrTypeTrait"
+            if len(toks) >= 4 and toks[0] in ("sizeof", "alignof") and toks[1] == "(" and toks[-1] == ")":
+                out["name"] = toks[0]
+                out["argType"] = {"qualType": " ".join(toks[2:-1])}
             else:
-                out["kind"], out["value"] = "IntegerLiteral", str(v)
-                return out
+                out["kind"] = "UnsupportedUnaryExprOrTypeTrait"
         elif name == "FLOATING_LITERAL":
             v = self._evaluate(cur)
             if v is None:

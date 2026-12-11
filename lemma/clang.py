@@ -145,9 +145,9 @@ and so is one clang has no definition of. A `const float&` parameter of a `__dev
 a float that the call does not write: it is refused where the argument names an element of the
 thread's own array, a struct field or a buffer the kernel writes, because C++ would then see the
 write through the other name. `constexpr` scalar locals and `bool` locals that every thread
-decides alike are folded, a `__shared__ float s;` is `s[0]`, and `sizeof` and `alignof` are
-clang's own integers (`libclang_tree` evaluates them; the clang program's dump names the four-byte
-scalars).
+decides alike are folded, a `__shared__ float s;` is `s[0]`, and `sizeof(T)` and `alignof(T)` are 4
+for T written out as `float`, `int` or `unsigned`, and refused for any other type or expression (the
+classes that the prelude models have another size in their headers).
 
 Addresses. `reinterpret_cast<uintptr_t>(p)`, with `uintptr_t` a typedef of `unsigned long long`,
 of a pointer to a float, int or struct, is an address (type "addr"): it is only masked by a
@@ -158,9 +158,10 @@ times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigg
 and so is a remainder that is not the same for every thread and block, because a branch on it
 cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
 places every buffer on 16 bytes and checks it (`Plan.alignment`). `uintptr_t` is the one name of that
-64-bit unsigned type that is read: `unsigned long long` and `unsigned long` spelled out, as a literal
-(`1ull`), a cast, a local, a parameter or a result, are refused (`_Reader.spelled`); they are read only
-where C converts to them (`a & 15` converts the 15), as one unsigned number that stays below INT_MAX.
+64-bit unsigned type that is read, and only as the type of a local that holds an address:
+`unsigned long` and `unsigned long long`, by any name, as a literal (`1ull`), a cast, another local,
+a parameter or a result, are refused (`_Reader.spelled`). They are read only where C converts to them
+(`a & 15` converts the 15), as one unsigned number that stays below INT_MAX.
 
 Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
 read, and no other `#include` is: they are blanked and the library classes they stand for are
@@ -1004,13 +1005,17 @@ class _Reader:
             return f"struct {m[2]}{tail}"
         return _ctype(q, self.who)
 
+    def wide(self, qual: str) -> bool:
+        """Is the type, whatever it is called, `unsigned long` or `unsigned long long`?"""
+        return " ".join(self.resolve(qual).split()).removeprefix("const ") in ("unsigned long", "unsigned long long")
+
     def spelled(self, qual: str):
-        """`unsigned long` and `unsigned long long`, written out as the type of a literal, a cast, a variable, a
-        parameter or a result, are refused: they are read only where C converts to them (the 64-bit unsigned
-        number that `uintptr_t` is, a conversion of an int to it beside an address) and as the alias that names
-        an address's type, so that nothing is read as a 64-bit unsigned number that was not asked for by name."""
-        q = " ".join(qual.split()).removeprefix("const ")
-        if q in ("unsigned long", "unsigned long long"):
+        """`unsigned long` and `unsigned long long`, by whatever name, as the type of a literal, a cast, a
+        parameter or a result, are refused. They are read only where C converts to them (a conversion of an int
+        to the 64-bit unsigned number beside an address, `a & 15`), and as the type of a local that holds an
+        address, which is declared `uintptr_t` (`decl`), so that nothing is read as a 64-bit unsigned number
+        that the text did not ask for by that one name."""
+        if self.wide(qual):
             self.fail(f"unsupported type `{qual}`")
 
     def alias(self, d: dict):
@@ -1704,7 +1709,6 @@ class _Reader:
             self.fail(f"unsupported declaration of {d['name']}")
         if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
             return self.vector(d, inits)
-        self.spelled(d["type"]["qualType"])
         ctype = self.ctype(d["type"]["qualType"])
         if shared and ctype == "float" and not inits and d.get("init") is None:
             # `__shared__ float s;`: one float, which every block has its own of. It is read as `float s[1]`
@@ -1731,9 +1735,12 @@ class _Reader:
         if inits and "[" in ctype:
             self.fail("an array has no initializer")
         init = tuple(self.value(k) for k in inits)
+        if self.wide(d["type"]["qualType"]) and not (init and init[0].type == "addr"):
+            self.fail(f"unsupported type `{d['type']['qualType']}` for {d['name']}: a 64-bit unsigned number is read only "
+                      "as an address, `uintptr_t a = reinterpret_cast<uintptr_t>(p);`")
         if init and init[0].type == "addr":
             if (ctype != "uint" or shared or " ".join(self.resolve(d["type"]["qualType"]).split()).removeprefix("const ")
-                    != "unsigned long long"):
+                    != "unsigned long long" or " ".join(d["type"]["qualType"].split()).removeprefix("const ") != "uintptr_t"):
                 self.fail(f"{d['name']} holds an address: it is declared `uintptr_t`, which is `unsigned long long`")
             held = self.name(d)
             self.addresses.add(held)
@@ -1866,19 +1873,20 @@ class _Reader:
             return self.block_reduce(e) if e.get("referencedDecl", {}).get("name") == "Reduce" else self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
-            if " ".join(e["type"]["qualType"].split()) == "unsigned long long":
-                self.fail(f"unsupported type `{e['type']['qualType']}`")      # (`1ull`: `sizeof` is an `unsigned long`)
+            self.spelled(e["type"]["qualType"])                              # (`1ull`, `5ul`)
             if ctype not in _INTS:
                 self.fail("integer literals are int, unsigned or long")
             return Node("int", ctype, int(e["value"]))
         if kind == "CXXBoolLiteralExpr":
             return Node("int", "bool", int(bool(e["value"])))
         if kind == "UnaryExprOrTypeTraitExpr" and e.get("name") in ("sizeof", "alignof") and ctype in _INTS:
-            # (libclang_tree hands over clang's own constant as an IntegerLiteral; the clang program's dump names
-            # only the type, and the four-byte scalars are the ones every CUDA target agrees on)
+            # `sizeof(float)`: the operand is spelled as the type, and only the scalars that are four bytes
+            # for every CUDA target are known. Of anything else (a struct, a class that the prelude models, a
+            # pointer, a double) the size is not clang's constant here: the models of the library classes are not
+            # their headers' layouts. So it is refused.
             size = {"float": 4, "int": 4, "unsigned int": 4, "unsigned": 4}.get(e.get("argType", {}).get("qualType"))
             if size is None:
-                self.fail("sizeof and alignof are read for float, int and unsigned")
+                self.fail("sizeof and alignof are read for the type float, int or unsigned, written out")
             return Node("int", ctype, size)
         if kind == "FloatingLiteral":
             return Node("float", "float", float(e["value"]))
@@ -2132,7 +2140,8 @@ class _Reader:
             # lifter knows of it is p's place in its buffer, and the launcher's promise about the
             # buffers' own addresses.
             if (e.get("kind") not in ("CXXReinterpretCastExpr", "CStyleCastExpr") or place
-                    or " ".join(self.resolve(e["type"]["qualType"]).split()) != "unsigned long long"):
+                    or " ".join(self.resolve(e["type"]["qualType"]).split()) != "unsigned long long"
+                    or " ".join(e["type"]["qualType"].split()) != "uintptr_t"):
                 self.fail("an address is read as `reinterpret_cast<uintptr_t>(p)` or `(uintptr_t)p`, where uintptr_t "
                           "is `unsigned long long`")
             a = self.value(inner)

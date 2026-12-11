@@ -144,6 +144,14 @@ Every survivor is a change that leaves what the kernel computes alone on the lau
 - `gridDim.x` for `blockDim.x` (lines 118, 122, 134): this launch is `grid 2 block 2`, so they are equal. The
   same mutation at another launch is a different program, and the lift reads the grid from the launch line.
 
+## Refused (`refused_constructs`)
+
+Besides what the sections above refuse: `sizeof` and `alignof` of anything but `float`, `int` and `unsigned`
+written out (not of a library class, whose size in the real headers is not the model's, nor of a pointer, a
+double, an expression or a name for a type); a 64-bit unsigned (`unsigned long long`, `unsigned long`) by
+any name except as the type of a local `uintptr_t a = reinterpret_cast<uintptr_t>(p);`; a block reduction or a
+lane-strided loop in a launch whose block has more than one dimension (`block dim3(4, 1)` is one).
+
 ## Not read, as in the first pass
 
 In-place read-modify-write does not apply (`fused_add_rms_norm_kernel` is not ported here). The reader reads

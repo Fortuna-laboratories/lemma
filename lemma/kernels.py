@@ -2510,7 +2510,7 @@ class _Kernel:
         stores, barrier = self._effects(body)
         lane_start = None
         if not stores and not barrier and trip is None and a is None and b is not None and self.lane is None \
-                and start == self.env["%lane"]:
+                and start == self.env["%lane"] and math.prod(self.bdims[1:]) == 1:
             # `for (i = threadIdx.x; i < n; i += s)` that stores nothing: thread t runs the iterations
             # t, t + s, ... below n, ceil((n - t) / s) of them. Where that is one number for every lane of the
             # block, every thread runs that many, from its own start (n = q * s + r: r is 0, or at least the
@@ -4139,6 +4139,9 @@ class _Kernel:
         if self.nested or self.calls or self.lane is not None or not self.uniform or self.whole() is not None:
             self.fail("a block reduction is reached by every thread of the block, outside loops, branches and calls: "
                       "it holds a barrier")
+        if math.prod(self.bdims[1:]) != 1:
+            self.fail("a block reduction is read for a launch whose block is one-dimensional: the class takes "
+                      "BLOCK_DIM_Y = BLOCK_DIM_Z = 1")
         if n % 32 or not 32 <= n <= 1024 or self.block > n:
             self.fail(f"a block reduction of {n} threads is a multiple of 32 up to 1024, and the block no larger")
         valid = _constant(self.value(count)) if isinstance(self.value(count), dict) else None
