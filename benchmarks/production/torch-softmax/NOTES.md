@@ -184,8 +184,8 @@ compile to the PTX of kernel.cu), 158 run: **130 killed** (128 refused, 2 timeou
 starting at `1.0f`, and `elements[it][i]` read in the exponential; `tests/test_production_torch_softmax.py` does not run
 the first, which the prover takes about 5 minutes to give up on) and **28 SURVIVED**. The 28 are all explained, and
 `mutants.json` declares 25 of them (`"equivalent": true`, with the reason) and not the 3 of group 3 (they do not compute
-the same on the GPU, and neither does the curated `exp-not-shifted`); so `mutate.py --only-curated` reports 6 of 6
-other curated mutants killed, 28 declared and 4 SURVIVED (exit 1, on purpose). They fall in three groups.
+the same on the GPU, and neither does the curated `exp-not-shifted`); so `mutate.py --only-curated` prints "6/10 mutants killed (6 refused), kill rate 60.0%; 4 SURVIVED" and "declared
+equivalent in mutants.json, not counted: 28 proved, 0 not proved", and exits 1, on purpose. They fall in three groups.
 
 1. Same program at this shape (17): the butterfly offsets +1
    (17, 9, 5, 3, 2 are independent over GF(2): every lane still meets every lane once); `a <= b ? b : a` and
