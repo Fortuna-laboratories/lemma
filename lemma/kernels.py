@@ -1598,6 +1598,8 @@ class _Kernel:
             return self.write(base, index, op, self.lanes(source) if self.lane is not None else self.value(source))
         if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
             return self.put(self.shifted(base, index), target.type, op, source)
+        if base is _NULL or base is _MOVED:
+            self.fail("a null pointer is not stored through")
         if op != "=":
             self.fail("a store is `buffer[index] = value`")
         if base.const:

@@ -274,6 +274,47 @@ def cp(x):
 cp(lm.rand(16))
 """
 
+
+# --- a default argument, function objects, a pointer parameter moved on
+X4_SPEC = ROWSUM_SPEC.replace("def rowsum(x):\n    return x.sum(-1)", "def sc(x):\n    return x * 4.0").replace(
+    "rowsum(lm.rand({rows}, {cols}))", "sc(lm.rand(16))")
+DEFAULTS = """// lemma: launch sc grid 1 block 16
+__device__ float scale(float x, int n = 4) { return x * n; }
+__global__ void sc(float* ret, const float* x) {
+  int t = threadIdx.x;
+  ret[t] = scale(x[t]);
+}
+"""
+FMA_SPEC = ROWSUM_SPEC.replace("def rowsum(x):\n    return x.sum(-1)", "def fm(x):\n    return x * x + 1.0").replace(
+    "rowsum(lm.rand({rows}, {cols}))", "fm(lm.rand(16))")
+FUNCTORS = """// lemma: launch fm grid 1 block 16
+struct Mul { __device__ float operator()(float a, float b) const { return a * b; } };
+struct Add { __device__ float operator()(float a, float b) const { return a + b; } };
+__device__ float fma2(float a, float b, float c) {
+  Mul m;
+  Add s;
+  return s(m(a, b), c);
+}
+__global__ void fm(float* ret, const float* x) {
+  int t = threadIdx.x;
+  ret[t] = fma2(x[t], x[t], 1.0f);
+}
+"""
+BUMP_SPEC = ROWSUM_SPEC.replace("def rowsum(x):\n    return x.sum(-1)", "def sh(x):\n    return x[4:]").replace(
+    "rowsum(lm.rand({rows}, {cols}))", "sh(lm.rand(20))")
+BUMPED_SPEC = ROWSUM_SPEC.replace(
+    "def rowsum(x):\n    return x.sum(-1)", "def sh(x):\n    return x[:16] * 0.0 + (x[1] + x[2] + x[3] + x[4])").replace(
+    "rowsum(lm.rand({rows}, {cols}))", "sh(lm.rand(20))")
+BUMPED_WRONG_SPEC = BUMPED_SPEC.replace("(x[1] + x[2] + x[3] + x[4])", "(x[1] + x[1] + x[1] + x[1])")
+
+
+def bump(body):
+    return f"// lemma: launch sh grid 1 block 16\n__global__ void sh(float* ret, const float* x) {{\n  int t = threadIdx.x;\n{body}\n}}\n"
+
+
+BUMP = bump("  x += 4;\n  ret[t] = x[t];")
+BUMP_IN_SUM = bump("  float s = 0.0f;\n  for (int j = 0; j < 4; j++) { x += 1; s += x[0]; }\n  ret[t] = s;")
+
 # the kernel -> (its spec, its name, its text)
 KERNELS = {
     "warp 24 x 128": (SOFTMAX_SPEC.format(rows=24, cols=128), "softmax", warp_softmax(24, 128, 4, 2)),
@@ -286,6 +327,11 @@ KERNELS = {
     "tile": (ROWSUM_SPEC.format(rows=4, cols=8), "rowsum", TILE),
     "guarded": (SOFTMAX_SPEC.format(rows=6, cols=8), "softmax", GUARDED),
     "pointer": (COPY_SPEC, "cp", POINTER),
+    "defaults": (X4_SPEC.format(), "sc", DEFAULTS),
+    "functors": (FMA_SPEC.format(), "fm", FUNCTORS),
+    "bump": (BUMP_SPEC.format(), "sh", BUMP),
+    "bump in a sum": (BUMPED_SPEC.format(), "sh", BUMP_IN_SUM),
+    "bump in a sum, a wrong spec": (BUMPED_WRONG_SPEC.format(), "sh", BUMP_IN_SUM),
 }
 
 
@@ -336,11 +382,31 @@ EQUIVALENTS = {
     "integer conditional: the other way": ("pointer", "N > 2 ? 3 : 5", "N < 2 ? 5 : 3"),
     "integer conditional: nested": ("pointer", "N > 2 ? 3 : 5", "N > 2 ? (N > 3 ? 3 : 4) : 5"),
     "warp: the functor has another name": ("warp 16 x 64", "Max_float", "MaxOf"),
+    "warp: the default mask is the literal 0xffffffffU": ("warp 16 x 64", "unsigned int mask = 0xffffffff",
+                                                          "unsigned int mask = 0xffffffffU"),
+    "warp: a mask of 4294967295u is passed": ("warp 16 x 64", "WARP_SHFL_XOR(sum[i], offset, 32);",
+                                              "WARP_SHFL_XOR(sum[i], offset, 32, 4294967295u);"),
+    "defaults: the argument is given": ("defaults", "scale(x[t]);", "scale(x[t], 4);"),
+    "defaults: the default is hex": ("defaults", "int n = 4)", "int n = 0x4)"),
+    "defaults: the default is a macro": ("defaults", ["__device__ float scale", "int n = 4)"],
+                                         ["#define FOUR 4\n__device__ float scale", "int n = FOUR)"]),
+    "defaults: two defaults": ("defaults", "int n = 4) { return x * n; }", "int n = 2, int m = 2) { return x * n * m; }"),
+    "defaults: an unsigned default": ("defaults", "int n = 4) { return x * n; }", "unsigned int n = 4u) { return x * n; }"),
+    "functors: the other order": ("functors", "return s(m(a, b), c);", "return s(c, m(b, a));"),
+    "functors: one used twice": ("functors", "return s(m(a, b), c);", "return s(s(m(a, b), c), 0.0f);"),
+    "functors: an operator that is not const": ("functors", "float b) const { return a * b; }", "float b) { return a * b; }"),
+    "functors: an operator with more in it": ("functors", "return a + b; }", "return a + b + 0.0f; }"),
+    "bump: twice": ("bump", "  x += 4;\n", "  x += 1;\n  x += 3;\n"),
+    "bump: by an unsigned": ("bump", "x += 4;", "x += 4u;"),
+    "bump: under a condition that holds": ("bump", "  x += 4;\n", "  if (4 > 2) x += 4;\n"),
+    "bump: of a copy": ("bump", "  x += 4;\n  ret[t] = x[t];", "  const float* y = x;\n  y += 4;\n  ret[t] = y[t];"),
+    "bump: in a sum, once a step of two": ("bump in a sum", "x += 1;", "x += 1u;"),
     "warp: a call leaves the width to its default, warpSize": ("warp 16 x 64", "WARP_SHFL_XOR(sum[i], offset, 32);",
                                                               "WARP_SHFL_XOR(sum[i], offset);"),
     "guard: the arm that is not taken stores 7": ("guarded", NAN, "ret[r * 8 + c] = 7.0f;"),
     "pointer: not const": ("pointer", "const bool* mask = nullptr;", "bool* mask = nullptr;"),
 }
+
 
 # mutants: name -> (kernel, text, text in its place, stage, what it says); a list of texts is a list of replacements
 # made together
@@ -436,6 +502,61 @@ MUTANTS = {
                                  "takes a const away"),
     "integer conditional: on the thread": ("pointer", "N > 2 ? 3 : 5", "t > 2 ? 3 : 5", "front-end",
                                            "a conditional expression that chooses an integer is decided for every thread alike"),
+    "pointer: written through while null": ("pointer", "const bool* mask = nullptr;", "bool* mask = nullptr; mask[0] = true;",
+                                            "front-end", "a null pointer is not stored through"),
+    "pointer: dereferenced and written while null": ("pointer", "const bool* mask = nullptr;",
+                                                     "bool* mask = nullptr; *mask = true;", "front-end",
+                                                     "a null pointer is not stored through"),
+    "pointer: a parameter": ("pointer", "const float* x) {", "const float* x, const bool* m) {", "front-end",
+                             "a pointer to bool is read only as a local that starts as nullptr"),
+    "warp: the default mask is 0xfffffffe": (W, "unsigned int mask = 0xffffffff", "unsigned int mask = 0xfffffffe",
+                                             "front-end", "past INT_MAX"),
+    "warp: a mask of 0xfffffffeU is passed": (W, "WARP_SHFL_XOR(sum[i], offset, 32);",
+                                              "WARP_SHFL_XOR(sum[i], offset, 32, 0xfffffffeU);", "front-end",
+                                              "past INT_MAX"),
+    "warp: the mask is copied to a local": (W, "return __shfl_xor_sync(mask, value, laneMask, width);",
+                                            "unsigned int m2 = mask; return __shfl_xor_sync(m2, value, laneMask, width);",
+                                            "front-end", "which only a shuffle reads"),
+    "warp: the mask is added to": (W, "return __shfl_xor_sync(mask, value, laneMask, width);",
+                                   "return __shfl_xor_sync(mask + 0, value, laneMask, width);", "front-end",
+                                   "read with the mask 0xffffffff, every lane of the warp"),
+    "defaults: the default is 3": ("defaults", "int n = 4)", "int n = 3)", "prove", NOT_PROVEN),
+    "defaults: the argument is 3": ("defaults", "scale(x[t]);", "scale(x[t], 3);", "prove", NOT_PROVEN),
+    "defaults: the default is a sum": ("defaults", "int n = 4)", "int n = 2 + 2)", "front-end",
+                                      "a default argument is a number written as one"),
+    "defaults: the default is negative": ("defaults", "int n = 4)", "int n = -4)", "front-end",
+                                          "a default argument is a number written as one"),
+    "defaults: a default of a float": ("defaults", "int n = 4) { return x * n; }", "float n = 4.0f) { return x * n; }",
+                                      "front-end", "a default argument is an int or unsigned constant"),
+    "defaults: a default of a long": ("defaults", "int n = 4) { return x * n; }", "long n = 4) { return x * n; }",
+                                     "front-end", "a default argument is an int or unsigned constant"),
+    "defaults: a default of the data": ("defaults", "float x, int n = 4)", "float x = 1.0f, int n = 4)", "front-end",
+                                        "a default argument is an int or unsigned constant"),
+    "functors: the operators are swapped": ("functors", "return s(m(a, b), c);", "return m(s(a, b), c);", "prove", NOT_PROVEN),
+    "functors: a temporary": ("functors", "return s(m(a, b), c);", "return Add()(Mul()(a, b), c);", "front-end",
+                              "a call of operator() is `r(x, y)` for a local function object r"),
+    "functors: a field": ("functors", "struct Mul {", "struct Mul { float k;", "front-end",
+                          "a function object holds `operator()` and nothing else"),
+    "functors: a copy": ("functors", "  Mul m;\n", "  Mul m;\n  Mul m2 = m;\n", "front-end",
+                         "a function object is declared `Mul r;`"),
+    "functors: passed to a function": ("functors", "__device__ float fma2(float a, float b, float c) {",
+                                       "__device__ float app(Add f, float a) { return f(a, a); }\n"
+                                       "__device__ float fma2(float a, float b, float c) {", "front-end",
+                                       "unsupported type `Add`"),
+    "functors: a static operator": ("functors", "struct Mul { __device__ float operator()(float a, float b) const { return a * b; } };",
+                                    "struct Mul { __device__ static float operator()(float a, float b) { return a * b; } };",
+                                    "front-end", "neither static nor virtual"),
+    "functors: called with one argument": ("functors", "return s(m(a, b), c);", "return s(m(a, b));", "front-end",
+                                           "no matching function for call to object of type"),
+    "bump: by the thread, for a shift that is the same for all": ("bump", "x += 4;\n  ret[t] = x[t];", "x += t;\n  ret[t] = x[0];",
+                                                                  "prove", NOT_PROVEN),
+    "bump: under a condition on the thread": ("bump", "  x += 4;\n", "  if (t >= 8) x += 8;\n", "front-end",
+                                              "the pointer x is changed inside a loop or a branch"),
+    "bump: in a loop around stores": ("bump", "  x += 4;\n  ret[t] = x[t];", "  for (int j = 0; j < 1; j++) { x += 4; ret[t] = x[t]; }",
+                                      "front-end", "the pointer x is changed inside a loop or a branch"),
+    "bump: backwards": ("bump", "x += 4;", "x += 8;\n  x += -4;", "front-end", "pointer arithmetic is pointer + offset"),
+    "bump: by a float": ("bump", "x += 4;", "x += 4.0f;", "front-end", "invalid operands to binary expression"),
+    "bump: in a sum, the spec of one bump": ("bump in a sum, a wrong spec", "x += 1;", "x += 1;", "prove", NOT_PROVEN),
     "integer conditional: the arms are the other way": ("pointer", "N > 2 ? 3 : 5", "N > 2 ? 5 : 3", "prove", NOT_PROVEN),
 }
 
@@ -470,7 +591,11 @@ def run(work, kernel, text):
     return cli.main(["verify", "spec.py", "kernel.cu", "--kernel", name])
 
 
-@pytest.mark.parametrize("kernel", KERNELS)
+# a kernel that is the one above it, with a spec that says something else (a mutant of the spec)
+SPEC_THAT_DISAGREES = {"bump in a sum, a wrong spec"}
+
+
+@pytest.mark.parametrize("kernel", [k for k in KERNELS if k not in SPEC_THAT_DISAGREES])
 def test_the_kernel_is_proved(kernel, work, capsys):
     assert run(work, kernel, build(kernel)) == cli.PROVED
     assert capsys.readouterr().out.startswith("PROVED")
