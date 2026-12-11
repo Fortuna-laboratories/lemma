@@ -213,7 +213,11 @@ The language:
   shuffle instructions, which sm_6x does not pair, so lanes that split between them are refused),
   in the same iteration of every loop around it, with the same lane mask, and lane l then holds what
   lane l ^ k held. A lane that has returned, or reached another shuffle, refuses the launch, and so does
-  a shuffle in an arm of `?:` on a float comparison, which C++ runs for some lanes only. The floats
+  a shuffle in an arm of `?:` that C++ may run for some lanes only: an arm of a float comparison,
+  and an arm of an equality of indices that the reader does not decide (`idx[lane] == 3` on a loaded
+  index; `w == 1` with `w = threadIdx.x / 32`, and `g == 40` with `g = threadIdx.x`, which depend on
+  the thread: the reader holds the lanes one at a time and does not tell that a whole warp takes the
+  one arm). The arms of an equality it does decide are read as the one arm that runs. The floats
   that went through shuffles, or that are minus infinity, are folds (`warp.Fold`): the maximum or the
   sum of the values the lanes held, which `max`, `fmaxf`, `+`, assignments, arguments and returns
   carry on, and which every other use turns into an expression of the spec's calculus
