@@ -91,7 +91,7 @@ blockers below, in the order the reader met them.
 ## Blockers, and the reading that resolved each
 
 Each reading is a class, not this kernel's text; the class is written in the docstrings of `lemma/clang.py` and
-`lemma/kernels.py`, and `tests/test_warp_softmax_readings.py` proves 15 kernels (five warp shapes that are not this one: rows of 32, 64, 128 and
+`lemma/kernels.py`, and `tests/test_warp_softmax_readings.py` proves 14 kernels (five warp shapes that are not this one: rows of 32, 64, 128 and
 256 columns, 1 and 2 rows a warp, 4 and 8 warps a block; and mini-kernels for default arguments, function objects,
 moved pointers, `break`, 2-D arrays, a null `bool*`) with 51 faithful variants that PROVE and 71 one-token mutants
 that stay refused, each asserting stage and message; `tests/test_production_torch_softmax.py` adds this kernel, 10
@@ -120,8 +120,8 @@ variants that compute the same, 3 shifts over the reals (see Doubts) and 31 muta
 8. Pointer arithmetic: `src += idx_offset; ret += idx_offset;` is a NEW reading of mine (a pointer, a parameter or a local,
    moved on by `p += n` as `p + n` among the statements every thread runs alike; not in a loop or under a condition on the
    thread, not negative; `kernels._Kernel.assign`); the null `bool*` is its sibling: `const bool* mask = nullptr; mask += n`
-   (a moved null pointer: nothing may read, compare or pass it); `bool` locals only as that pointer's neighbours
-   (`is_transformer_mask` is a constant condition).
+   (a moved null pointer: nothing may read, compare or pass it); `bool` locals as before (`is_transformer_mask` is a constant
+   condition, folded).
 9. Front-end text: `#include <cuda/std/limits>` and the one line `namespace std { using namespace ::cuda::std; using ::exp; }`
    are blanked, and the prelude declares `std::numeric_limits<float>` (`infinity`, `quiet_NaN`) and `std::exp`.
 10. Prover/claim: nothing needed. The 64 elements of a row are the stores of the 32 lanes' 4 elements (2 halves x 2
@@ -149,7 +149,8 @@ variants that compute the same, 3 shifts over the reals (see Doubts) and 31 muta
     blanked as that text and no other `namespace std`; a kernel that opens `std` any other way is refused;
   - `std::numeric_limits<float>` only: `infinity()` as the start of a maximum and `quiet_NaN()` as a store in an arm
     the reals do not take; another type or member is refused;
-  - `bool` is read only as `const bool* p = nullptr` (and `bool*`) moved by `+=`; a store through it, a read, a
+  - `bool*` is read only as `const bool* p = nullptr` (and `bool*`) moved by `+=` (a `bool` scalar is read as it always was:
+    a local that every thread decides alike is folded); a store through the pointer, a read, a
     comparison or a call with it is refused ("a null pointer is not stored through" and its neighbours);
   - a functor is a struct with one `operator()` called as `Name r; r(a, b)`; `Add()(a, b)`, a field, a copy, a
     function that takes one and a call as a statement are refused;
@@ -179,13 +180,17 @@ variants that compute the same, 3 shifts over the reals (see Doubts) and 31 muta
 
 ## mutate.py
 
-`python benchmarks/production/mutate.py torch-softmax -j 3`: 199 mutants generated, 41 not run (4 rejected by NVRTC, 37
-compile to the PTX of kernel.cu), 158 run: **130 killed** (128 refused, 2 timeouts at 120 s in the prover: the sum
-starting at `1.0f`, and `elements[it][i]` read in the exponential; `tests/test_production_torch_softmax.py` does not run
-the first, which the prover takes about 5 minutes to give up on) and **28 SURVIVED**. The 28 are all explained, and
-`mutants.json` declares 25 of them (`"equivalent": true`, with the reason) and not the 3 of group 3 (they do not compute
-the same on the GPU, and neither does the curated `exp-not-shifted`); so `mutate.py --only-curated` prints "6/10 mutants killed (6 refused), kill rate 60.0%; 4 SURVIVED" and "declared
-equivalent in mutants.json, not counted: 28 proved, 0 not proved", and exits 1, on purpose. They fall in three groups.
+`python benchmarks/production/mutate.py torch-softmax -j 3` prints (on the tree that was pushed): "170 generated and 38
+curated mutants"; 4 not run because NVRTC rejects them and 37 because they compile to the PTX of kernel.cu; **135 of 139
+killed** (133 refused, 2 timeouts at 120 s in the prover: the sum starting at `1.0f`, and `elements[it][i]` read in the
+exponential; `tests/test_production_torch_softmax.py` does not run the first, which the prover takes about 5 minutes
+to give up on), **4 SURVIVED**, 28 declared equivalent in mutants.json (proved, not counted), exit 1. Before the last merge, the run listed
+28 survivors of its own generated mutants (158 run, 130 killed); each is now a curated entry that `mutants.json`
+declares by its id and reason (`"equivalent": true`), except the 3 of group 3 below, which do not compute the same
+on the GPU, and the curated `exp-not-shifted`: those 4 are the 4 that SURVIVED, on purpose. The same set of survivors
+was found before and after three merges that widened the reader (loops by `stepped`, early returns, lambdas, int
+`max`/`min`). `mutate.py --only-curated` prints "6/10 mutants killed (6 refused), kill rate 60.0%; 4 SURVIVED" and
+"declared equivalent in mutants.json, not counted: 28 proved, 0 not proved". The 28 survivors fall in three groups.
 
 1. Same program at this shape (17): the butterfly offsets +1
    (17, 9, 5, 3, 2 are independent over GF(2): every lane still meets every lane once); `a <= b ? b : a` and

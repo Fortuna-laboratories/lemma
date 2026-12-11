@@ -400,7 +400,7 @@ EQUIVALENTS = {
     "bump: by an unsigned": ("bump", "x += 4;", "x += 4u;"),
     "bump: under a condition that holds": ("bump", "  x += 4;\n", "  if (4 > 2) x += 4;\n"),
     "bump: of a copy": ("bump", "  x += 4;\n  ret[t] = x[t];", "  const float* y = x;\n  y += 4;\n  ret[t] = y[t];"),
-    "bump: in a sum, once a step of two": ("bump in a sum", "x += 1;", "x += 1u;"),
+    "bump: in a sum, by an unsigned 1": ("bump in a sum", "x += 1;", "x += 1u;"),
     "warp: a call leaves the width to its default, warpSize": ("warp 16 x 64", "WARP_SHFL_XOR(sum[i], offset, 32);",
                                                               "WARP_SHFL_XOR(sum[i], offset);"),
     "guard: the arm that is not taken stores 7": ("guarded", NAN, "ret[r * 8 + c] = 7.0f;"),
