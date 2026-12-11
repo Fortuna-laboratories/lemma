@@ -46,7 +46,8 @@ class Fold:
 
 @dataclass(frozen=True)
 class Shfl:
-    """What the lane a shuffle names held: a float, or a fold. It is used by `max` and by `+`."""
+    """What the lane a shuffle names held: a float, or a fold. `max` and `+` take it as one of their leaves (so
+    that a butterfly's sums are folds); any other use of it is the value itself (`realize`)."""
     value: object
 
 
@@ -178,7 +179,9 @@ def columns(terms: tuple, var: str):
 def realize(x, fresh, cache: dict, fail) -> Expr:
     """The expression a fold stands for."""
     if isinstance(x, Shfl):
-        fail("a value from another lane is used by max and by +, nothing else")
+        # the lane a shuffle names held this value when it arrived at the shuffle, and every lane arrived before
+        # any went on: what this lane gets is exactly that expression, whatever uses it
+        return realize(x.value, fresh, cache, fail)
     if not isinstance(x, Fold):
         return x
     if x.op == "max" and not x.leaves:
@@ -210,6 +213,25 @@ def _build(x: Fold, fresh, fail) -> Expr:
     if x.op == "sum":
         return core.Sum(var, n, body)
     return core.Max(var, n, body, core.subst(body, {var: IConst(0)}))
+
+
+@dataclass(frozen=True)
+class Meeting:
+    """Where a lane is when it shuffles: which shuffle of the text (`shuffle`), reached through which calls
+    of `__device__` functions (`calls`: the function, which call it is, and which call site of the text),
+    in which iteration of which loops (`loops`), with which warps still running (`warps`). Numbers stand
+    for the nodes of the text, so that a refusal can say which is which: the first one met is 1."""
+    shuffle: int
+    calls: tuple
+    loops: tuple
+    warps: tuple
+
+    def describe(self) -> str:
+        via = ", then ".join(f"{name} (its call {serial}, from call site {site})" for name, serial, site in self.calls)
+        where = f"shuffle {self.shuffle} of the text, reached through {via}" if via else f"shuffle {self.shuffle} of the text"
+        if self.loops:
+            where += ", in " + ", ".join(f"iteration {k} of loop {n}" for n, k in self.loops)
+        return where
 
 
 class _Abort(BaseException):
@@ -284,8 +306,14 @@ class Lockstep:
                     self.fail(f"a lane has returned while {len(waiting)} wait at a shuffle: a shuffle is "
                               "executed by every lane of the warp, or by none")
                 (key, k, _), *rest = (self.posted[lane] for lane in range(self.n))
-                if any(p[0] != key or p[1] != k for p in rest):
-                    self.fail("the lanes of a warp reach different shuffles, or shuffle by different lane masks")
+                for lane, p in enumerate(rest, 1):
+                    if p[0] != key:
+                        self.fail(f"the lanes of a warp reach different shuffles: lane 0 is at {key.describe()} and lane "
+                                  f"{lane} at {p[0].describe()}. A shuffle is carried out when the 32 lanes arrive at one "
+                                  "call of the text: lanes that run two instructions meet only from sm_70 on, and "
+                                  "the result is undefined before it")
+                    if p[1] != k:
+                        self.fail(f"the lanes of a warp shuffle by different lane masks: lane 0 by {k} and lane {lane} by {p[1]}")
                 self.rounds += 1
                 for lane in range(self.n):
                     self.result[lane] = Shfl(self.posted[lane ^ k][2])

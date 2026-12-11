@@ -26,7 +26,16 @@ cannot account for.
 
 A launch is read once, for a thread that stands for all of them. Its position
 is a variable g ranging over grid * block, so `threadIdx.x` is g % block and
-`blockIdx.x` is g / block. Where a condition or the index of a store takes the
+`blockIdx.x` is g / block. (A launch line may say `grid dim3(x, y, z) block dim3(x, y, z)`
+instead of numbers: the block is then x * y * z threads, numbered as CUDA numbers them,
+x + X * (y + Y * z), so `threadIdx.y` is (g % block) / X % Y and `threadIdx.z` is
+(g % block) / (X * Y), and a block's place in its grid likewise. A kernel, or a function it
+calls, that uses an axis its launch line does not write is refused, whatever the axis is for:
+`block 128` states x only, and a kernel that reads `threadIdx.y` of it is not the program of
+an author who launched `dim3(32, 4)` and wrote `block 128` for short. The launcher launches
+with the dimensions the line wrote (`Launch.grid_dims`, `block_dims`). CUDA's limits hold:
+at most 1024 threads in a block, 1024 x 1024 x 64 in its dimensions, 65535 blocks in y and z of
+a grid. Dynamic shared memory (`smem N`) is not read: such a line is no launch line.) Where a condition or the index of a store takes the
 lane and the block apart, the position is read as those two variables
 instead; where the kernel takes one of them apart further with / and % (the
 row and the column of a lane in a tile), as those digits. Running the
@@ -157,20 +166,35 @@ The language:
   lane mask `k` below 32, the width 32 if given) is not read for one thread that stands for all
   of them but for the 32 lanes of a warp, one after the other and side by side (`_Warps`): the
   position is 32 * w + lane, the lane a number and the warp w a variable, the block a multiple of
-  32 threads. Every loop runs iteration by iteration (`for (mask = 1; mask < 32; mask *= 2)`
-  too), and `__shared__` memory, `__syncthreads()` and stores of structs are refused. A
-  shuffle is where the lanes meet: all 32 reach the same call, from the same calls, in the same
-  iteration of every loop around it, with the same lane mask, and lane l then holds what
-  lane l ^ k held. A lane that has returned, or reached another shuffle, refuses the launch. The floats that went through shuffles, or
-  that are `-1 * CUDART_INF_F`, are folds (`warp.Fold`): the maximum or the sum of the values the
-  lanes held, which `max`, `fmaxf`, `+`, assignments, arguments and returns carry on, and which
-  every other use turns into an expression of the spec's calculus (`warp.realize`): a
-  reduction over the columns `0..n-1` of one formula, checked by substituting each column, or
-  else the explicit chain of the leaves. Minus infinity is only the start of a maximum (a
-  fold with no leaf): used as a number, in a sum or compared, it is refused. `max`, `__expf` and
-  `__fdividef` are `fmaxf`, `expf` and `/` (`clang.CUDA_MATH`). The stores of the lanes to a
-  buffer are put together into one store with one more variable, the lane's place in the
-  row (`_Warps.together`), held to what a store is held to. A branch without an else, on a
+  32 threads. A lane's loop of at most 64 iterations runs iteration by iteration, as C runs it: a
+  counter stepped by `k += c`, `k++` below a bound, and the butterfly's own forms, `m *= c`, `m /= c`,
+  `m <<= c`, `m >>= c`, `m -= c`, `m--`, `m = m op c`, tested by `<`, `<=`, `>`, `>=` or `!=` against a
+  number on either side (`_Kernel.stepped`: the values of the counter are worked out in C's integer
+  arithmetic, and a counter that leaves 0..INT_MAX, a shift by 31 or more, a division by 0 and a
+  loop that does not end in 64 iterations are refused). A lane's loop of more than 64 iterations is
+  not run iteration by iteration: when it stores nothing and carries floats it is read as it is
+  in a kernel without shuffles, as recurrences (`carried_loop`; no shuffle may be inside it), and
+  any other long loop is refused. `__shared__` memory, `__syncthreads()` and stores of structs are
+  refused. A shuffle is where the lanes meet: all 32 reach the same shuffle of the text, through the
+  same calls from the same call sites of the text (`warp.Meeting`: two calls of one function are two
+  shuffle instructions, which sm_6x does not pair, so lanes that split between them are refused),
+  in the same iteration of every loop around it, with the same lane mask, and lane l then holds what
+  lane l ^ k held. A lane that has returned, or reached another shuffle, refuses the launch, and so does
+  a shuffle in an arm of `?:` on a float comparison, which C++ runs for some lanes only. The floats
+  that went through shuffles, or that are minus infinity, are folds (`warp.Fold`): the maximum or the
+  sum of the values the lanes held, which `max`, `fmaxf`, `+`, assignments, arguments and returns
+  carry on, and which every other use turns into an expression of the spec's calculus
+  (`warp.realize`): a reduction over the columns `0..n-1` of one formula, checked by substituting
+  each column, or else the explicit chain of the leaves. A shuffled value that is not a fold is
+  exactly the expression the other lane held (it has arrived when the lanes met), and is used as one
+  anywhere. Minus infinity is `-INF` or `-1 * INF` and nothing else (`_not_minus_one`: the factor is
+  the unary minus of the literal 1 as an int, a long or a float, carried to float by C's conversions
+  or a cast to those types; `(unsigned)-1 * INF` is +infinity on the GPU, `(bool)-1` and
+  `(unsigned short)-1` are other numbers, and narrow types and the other spellings are refused). It is
+  only the start of a maximum (a fold with no leaf): used as a number, in a sum or compared, it is
+  refused. `max`, `__expf` and `__fdividef` are `fmaxf`, `expf` and `/` (`clang.CUDA_MATH`). The stores
+  of the lanes to a buffer are put together into one store with one more variable, the lane's place
+  in the row (`_Warps.together`), held to what a store is held to. A branch without an else, on a
   condition that the warps below some number meet (`if (row < rows) { ... }`), as the last
   statement of the kernel, ends the other warps: they do nothing after it.
   A buffer updated in place by such a launch is rewritten whole (`update_whole`): every lane
@@ -347,6 +371,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import math
 import re
 
 import numpy as np
@@ -391,9 +416,14 @@ class Buffer:
 @dataclass(frozen=True)
 class Launch:
     kernel: str
-    grid: int
-    block: int
+    grid: int                      # the number of blocks, whatever its dimensions (the product of grid_dims)
+    block: int                     # the threads of a block, likewise
     args: tuple                    # for each parameter the buffer bound to it, or the number an `int` size is
+    # The dimensions the launch line wrote (`clang.launch_dims`) when it wrote `dim3(x, y[, z])`; empty
+    # for a number, a one-dimensional launch. The launcher launches with them, and the reader read a
+    # kernel that uses only the ones stated (a block of `dim3(32, 4)` is not a block of 128).
+    grid_dims: tuple = ()
+    block_dims: tuple = ()
 
 
 @dataclass
@@ -515,6 +545,7 @@ class _Call:
     born: int                      # how many arrays and structs the thread had declared when it was called
     alone: bool                    # the call is a statement of its own
     maybe: bool                    # C++ may evaluate it another number of times than once
+    site: int = 0                  # the call of the text (`id` of its node): two calls of one function are two sites
     entry: int = 0                 # the value of `nested` at the function's own top level
 
 
@@ -562,11 +593,31 @@ class _Address:
     where: _Pointer
 
 
-def _minus_one(e: Node) -> bool:
-    """Is it the number -1, written -1, -1.0 or -1.0f (an int converted to float, or a float)?"""
-    while e.op == "convert":
-        e = e.kids[0]
-    return e.op == "unary" and e.value == "-" and e.kids[0].op in ("int", "float") and e.kids[0].value == 1
+_TYPE_NAMES = {"uint": "unsigned int", "narrow": "a narrow integer", "bool": "bool", "long": "long"}
+
+
+def _not_minus_one(e: Node) -> str | None:
+    """None if `e` is the number -1 in the one spelling that is read: the unary minus of the literal 1 (an
+    int or a long, a float or a double), carried to float by C's conversions alone (`convert`: the implicit
+    int-to-float one of `-1 * INF`, or a cast to int, long or float, which keep -1 as it is). Else why not,
+    naming the part. Every other type does something else to -1: `(unsigned)-1` is 4294967295 (and times
+    infinity, +infinity on the GPU: `mov.f32 0f7F800000`), `(bool)-1` is 1, `(unsigned short)-1` 65535,
+    `(char)-1` is -1 or 255 as the compiler chooses, `(unsigned)(-1.0f)` is 0 or undefined."""
+    kept = ("int", "long", "float")
+    n = e
+    while n.op == "convert":
+        for part in (n, n.kids[0]):
+            if part.type not in kept:
+                return f"the factor goes through a conversion to or from {_TYPE_NAMES.get(part.type, part.type)}"
+        n = n.kids[0]
+    if n.op != "unary" or n.value != "-":
+        return "the factor is not the unary minus of the literal 1"
+    lit = n.kids[0]
+    if lit.op not in ("int", "float") or lit.value != 1:
+        return "the factor is not the unary minus of the literal 1"
+    if n.type not in kept or lit.type not in kept:
+        return f"the literal 1 is of type {_TYPE_NAMES.get(lit.type, lit.type)}, which is not a signed type"
+    return None
 
 
 _POISON = object()
@@ -852,16 +903,22 @@ class _Lift:
             fn = self.unit.functions.get(kernel)
             if fn is None or fn.value[0] != "global":
                 raise Reject(f"launch of {kernel}: no such `__global__` function")
-            grid = clang.size_value(grid, self.sizes, f"launch of {kernel}")
-            block = clang.size_value(block, self.sizes, f"launch of {kernel}")
-            if not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX:
+            gdims = clang.launch_dims(grid, self.sizes, f"launch of {kernel}")
+            bdims = clang.launch_dims(block, self.sizes, f"launch of {kernel}")
+            grid, block = math.prod(gdims), math.prod(bdims)
+            # what CUDA launches: at most 1024 threads a block, of at most 1024 x 1024 x 64, and a grid
+            # of at most 2^31 - 1 x 65535 x 65535 blocks
+            if (not 1 <= block <= 1024 or grid < 1 or grid * block > INT_MAX or any(
+                    d > m for d, m in zip(bdims, (1024, 1024, 64))) or any(
+                    d > m for d, m in zip(gdims, (INT_MAX, 65535, 65535)))):
                 raise Reject(f"launch of {kernel}: grid {grid} block {block} is not a launch geometry")
+            _states(self.unit, fn, gdims, bdims)
             if _shuffles(self.unit, fn):
-                thread = _Warps(self, fn, grid, block, k).run()
+                thread = _Warps(self, fn, grid, block, k, (gdims, bdims)).run()
             else:
-                thread = _Kernel(self, fn, grid, block, k)
+                thread = _Kernel(self, fn, grid, block, k, dims=(gdims, bdims))
                 thread.run()
-            launches.append(Launch(kernel, grid, block, thread.args))
+            launches.append(Launch(kernel, grid, block, thread.args, gdims * (len(gdims) > 1), bdims * (len(bdims) > 1)))
         updated = {out: source for source, out in self.updates.items()}
         for name in self.spec.outputs:
             buf = self.buffers.get(updated.get(name, name))
@@ -984,6 +1041,35 @@ def _shuffles(unit: clang.Unit, fn: Node) -> bool:
     return False
 
 
+def _states(unit: clang.Unit, fn: Node, gdims: tuple, bdims: tuple):
+    """Refuse a kernel that names a dimension its launch line does not state. A launch of
+    `block 128` is a block of 128 threads in x: `threadIdx.y` would be 0 and `blockDim.y` 1, which
+    is not the program of an author who launched `dim3(32, 4)` and wrote `block 128` for short. The
+    kernel, and every function it calls, may use `.x`, `.y` and `.z` of `threadIdx` and `blockDim` as
+    far as the block line writes dimensions, and of `blockIdx` and `gridDim` as far as the grid
+    line does (`dim3(x, y)` states x and y, a number states x)."""
+    seen, stack, unstated = set(), [fn], set()
+    while stack:
+        n = stack.pop()
+        if not isinstance(n, Node):
+            continue
+        if n.op == "thread":
+            what, axis = n.value
+            if "xyz".index(axis) >= len((bdims if what in ("threadIdx", "blockDim") else gdims)):
+                unstated.add(n.value)
+        if n.op == "call" and n.kids and n.kids[0].op == "user" and n.value not in seen and n.value in unit.functions:
+            seen.add(n.value)
+            stack.append(unit.functions[n.value])
+        stack.extend(n.kids)
+    if unstated:
+        what, axis = min(unstated, key=lambda u: ("xyz".index(u[1]), u[0]))
+        block = what in ("threadIdx", "blockDim")
+        n = len(bdims if block else gdims)
+        raise Reject(f"{fn.value[1]}: {what}.{axis} is used, and the launch line states only the first "
+                     f"{n} dimension{'s' * (n > 1)} of its {'block' if block else 'grid'}: write "
+                     f"`{'block' if block else 'grid'} dim3(...)` with every dimension the kernel uses")
+
+
 class _Warps:
     """A launch whose kernel shuffles (`__shfl_xor_sync`), read one lane at a time.
 
@@ -994,7 +1080,7 @@ class _Warps:
     shuffle is where the lanes meet (`_Kernel.shuffle`). What the lanes store is put together
     here, into the stores of one thread that has a variable for the lane's place in the row."""
 
-    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int):
+    def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int, dims: tuple = ((), ())):
         self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
         who = fn.value[1]
         if block % warp.LANES:
@@ -1006,8 +1092,15 @@ class _Warps:
             name = lift.fresh()
             self.ranges[name] = n
             self.warp = {(IVar(name),): 1}
-        self.kernels = [_Kernel(lift, fn, grid, block, launch, lane, self) for lane in range(warp.LANES)]
+        self.numbers: dict = {}             # the nodes of the text that lanes shuffle through, numbered as they are met
+        self.kernels = [_Kernel(lift, fn, grid, block, launch, lane, self, dims) for lane in range(warp.LANES)]
         self.lockstep = warp.Lockstep([k.run for k in self.kernels], self.kernels[0].fail)
+
+    def number(self, kind: str, node: int) -> int:
+        """The number of a shuffle, a call site or a loop of the text among those of its kind met so far."""
+        if (kind, node) not in self.numbers:
+            self.numbers[kind, node] = 1 + sum(1 for k, _ in self.numbers if k == kind)
+        return self.numbers[kind, node]
 
     def run(self) -> _Kernel:
         self.lockstep.run()
@@ -1082,8 +1175,10 @@ class _Kernel:
     """One launch, read for the thread at position g."""
 
     def __init__(self, lift: _Lift, fn: Node, grid: int, block: int, launch: int, lane: int | None = None,
-                 warps: "_Warps | None" = None):
+                 warps: "_Warps | None" = None, dims: tuple = ((), ())):
         self.L, self.fn, self.grid, self.block, self.launch = lift, fn, grid, block, launch
+        # the dimensions the launch line states, for the grid and for the block (`thread`)
+        self.gdims, self.bdims = (dims[0] or (grid,)), (dims[1] or (block,))
         self.lane, self.warps = lane, warps     # a kernel with shuffles is read one lane at a time (`_Warps`)
         self.touched: list[tuple[str, str, frozenset]] = []     # ("load" | "store", buffer, where) in order
         self.who = fn.value[1]
@@ -1113,6 +1208,7 @@ class _Kernel:
         self.finished: set[int] = set()     # the calls (by `serial`) that have returned from a branch every thread takes
         self.fulls: list[_Full] = []        # the full expressions being evaluated, outermost first
         self.serial = 0                     # calls run so far
+        self.divergent = 0                  # arms of a `?:` that C++ runs for some lanes only (a float or loaded-index test)
         self.tail = False                   # the statement being read is the last one of the kernel
         self.iterating: list[tuple[int, int]] = []  # the loops being run iteration by iteration: (body, iteration)
 
@@ -1994,7 +2090,7 @@ class _Kernel:
         if self.upper(flat) >= buf.per_block:
             self.fail(f"{what} {where}: index may reach {self.upper(flat)}, past the end of "
                       f"a buffer of {buf.per_block}")
-        block = self.thread("blockIdx", "x")
+        block = self.env["%block"]           # the block's linear number: every block has its own copy
         if storing and self.phased is not None and buf.loop is None:
             if buf.regions:
                 self.fail(f"{where} is written before a loop with barriers and again inside it")
@@ -2383,11 +2479,13 @@ class _Kernel:
         counter = cond.kids[0] if cond.op == "binary" else cond
         while counter.op == "convert" and counter.type in ("int", "uint", "long"):
             counter = counter.kids[0]
+        if self.lane is not None and not (
+                cond.op == "binary" and cond.value in ("<", "<=") and counter.op == "var" and counter.value == name
+                and step.op == "assign" and step.value == "+=" and step.kids[0].op == "var"
+                and step.kids[0].value == name):
+            return self.stepped(name, init.type, start, cond, step, body)
         if cond.op != "binary" or cond.value not in ("<", "<=") or counter.op != "var" or counter.value != name:
             self.fail("a loop runs while its counter is below a bound: k < n")
-        if (self.lane is not None and step.op == "assign" and step.value == "*=" and step.kids[0].op == "var"
-                and step.kids[0].value == name):
-            return self.geometric(name, start, cond, step, body)
         if (step.op != "assign" or step.value != "+=" or step.kids[0].op != "var"
                 or step.kids[0].value != name):
             self.fail("a loop advances its counter by a constant: k++ or k += c")
@@ -2478,28 +2576,73 @@ class _Kernel:
             self.env.pop(name, None)
             self.frames[-1].local.discard(name)
 
-    def geometric(self, name, start, cond: Node, step: Node, body: Node):
-        """`for (int k = a; k < b; k *= m)`, in a lane's own run, where a, b and m are numbers: the
-        counter takes the values a, a * m, a * m * m, ... below b, and the body is read for each,
-        as it runs (the butterfly of a warp shuffle: `for (int mask = 1; mask < 32; mask *= 2)`)."""
-        a, m = _constant(start), _constant(self.value(step.kids[1]))
-        stop = self.value(cond.kids[1])
-        b = None if isinstance(stop, _Signed) else _constant(stop)
-        if a is None or b is None or m is None or a < 1 or m < 2 or isinstance(start, _Signed):
-            self.fail("a loop that multiplies its counter starts at a positive number, multiplies by a number "
-                      "of at least 2, and runs below a number")
-        if cond.value == "<=":
-            b += 1
-        for fixed in {name} | self._names(cond.kids[1]) | self._names(step.kids[1]):
+    def stepped(self, name, ctype, start, cond: Node, step: Node, body: Node):
+        """A loop in a lane's own run whose counter is not `k += c` below a bound: the counter starts at a
+        number a, is stepped by `*= c`, `/= c`, `<<= c`, `>>= c`, `+= c`, `-= c`, `++`, `--` or `= k op c` (c a
+        number), and the loop runs while `k < b`, `k <= b`, `k > b`, `k >= b` or `k != b` (b a number, on either
+        side). The counter takes the values a, a op c, ... that pass the test, which are worked out here in C's
+        own integer arithmetic, and the body is read for each, as it runs: the butterfly of a warp shuffle,
+        `for (int m = 1; m < 32; m *= 2)` or `for (int m = 16; m > 0; m >>= 1)`, is the case this is for. Read
+        exactly or refused: the values stay in 0..INT_MAX (a negative or unsigned-wrapping counter, one that
+        passes INT_MAX, a shift by 31 or more and a division by 0 are undefined or not natural numbers), the loop
+        ends within 64 iterations, and nothing the bound or the step mentions changes in the body (they are read
+        once). A counter that is not an int, an unsigned or a long, a step or a bound that is not an integer
+        constant, and any other form of test or of step are refused, naming the part."""
+        def bare(n: Node) -> Node:
+            while n.op == "convert" and n.type in clang._INTS and n.kids[0].type in clang._INTS:
+                n = n.kids[0]
+            return n
+
+        def counter(n: Node) -> bool:
+            n = bare(n)
+            return n.op == "var" and n.value == name
+        if cond.op != "binary" or cond.value not in ("<", "<=", ">", ">=", "!="):
+            self.fail("a loop in a lane runs while its counter is <, <=, > or >= a number, or is not one (!=)")
+        mirror = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "!=": "!="}
+        if counter(cond.kids[0]):
+            relation, bound = cond.value, bare(cond.kids[1])
+        elif counter(cond.kids[1]):
+            relation, bound = mirror[cond.value], bare(cond.kids[0])
+        else:
+            self.fail("a loop in a lane compares its own counter with a number")
+        if bound.type not in clang._INTS or name in self._names(bound):
+            self.fail("the bound of a loop in a lane is an integer number that is not its counter")
+        if step.op != "assign" or step.kids[0].op != "var" or step.kids[0].value != name:
+            self.fail("a loop in a lane steps its counter: k op= c for + - * / << >>, k++, k--, or k = k op c")
+        how, amount = step.value, bare(step.kids[1])
+        if how == "=":
+            if amount.op != "binary" or amount.value not in ("+", "-", "*", "/", "<<", ">>") or not counter(amount.kids[0]):
+                self.fail("a loop in a lane steps its counter: k op= c for + - * / << >>, k++, k--, or k = k op c")
+            how, amount = amount.value + "=", bare(amount.kids[1])
+        if amount.type not in clang._INTS or name in self._names(amount):
+            self.fail("the step of a loop in a lane is an integer number")
+        # C compares as unsigned when either side is: `int i; i >= 0u` is always true, and a counter below zero is a
+        # huge number there (`bare` has stripped the conversion that says so)
+        unsigned = ctype == "uint" or any(k.type == "uint" for k in cond.kids)
+        a, stop, c = _constant(start), _constant(self.value(bound)), _constant(self.value(amount))
+        if a is None or stop is None or c is None:
+            self.fail("a loop in a lane starts, steps and stops at numbers that are known (natural numbers)")
+        if (how == "/=" and c < 1) or (how in ("<<=", ">>=") and not 0 <= c <= 30):
+            self.fail("a loop in a lane divides its counter by a positive number, or shifts it by 0 to 30")
+        advance = {"+=": lambda v: v + c, "-=": lambda v: v - c, "*=": lambda v: v * c, "/=": lambda v: v // c,
+                   "<<=": lambda v: v << c, ">>=": lambda v: v >> c}[how]
+        holds = {"<": lambda v: v < stop, "<=": lambda v: v <= stop, ">": lambda v: v > stop,
+                 ">=": lambda v: v >= stop, "!=": lambda v: v != stop}[relation]
+        for fixed in {name} | self._names(bound) | self._names(amount):
             if self._assigns(body, fixed):
                 self.fail(f"{fixed.split('#')[0]} is changed inside the loop whose range it sets")
         values, v = [], a
-        while v < b:
+        while holds(v):
+            if v < 0 or v > INT_MAX:
+                self.fail("the counter of a loop in a lane stays a natural number below INT_MAX while the loop runs")
             values.append(v)
-            if len(values) > UNROLL or v * m > INT_MAX:
-                self.fail("a loop that multiplies its counter runs too long to read iteration by iteration, "
-                          "or its counter may overflow int")
-            v *= m
+            if len(values) > UNROLL:
+                self.fail("a loop in a lane runs more than 64 iterations, or does not end: it is read iteration by "
+                          "iteration")
+            v = advance(v)
+            if v > INT_MAX or (v < 0 and (ctype != "int" or unsigned)):
+                self.fail("the counter of a loop in a lane may overflow int, or goes below zero where the test is "
+                          "unsigned")
         for k, v in enumerate(values):
             self.env[name] = ipoly.const(v)
             self.frames[-1].local.add(name)
@@ -3656,8 +3799,9 @@ class _Kernel:
             return warp.Fold("max", ())
         if op == "binary" and e.value == "*" and any(k.op == "inf" for k in e.kids):
             other = e.kids[1] if e.kids[0].op == "inf" else e.kids[0]
-            if other.op == "inf" or not _minus_one(other):
-                self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
+            why = "both factors are infinity" if other.op == "inf" else _not_minus_one(other)
+            if why is not None:
+                self.fail(f"infinity is read as -INF (-1 * INF), the starting value of a maximum: {why}")
             return warp.Fold("max", ())
         if op == "binary" and e.value == "+":
             x, y = (self.realize(v) if isinstance(v, warp.Reduced) else v
@@ -3670,13 +3814,29 @@ class _Kernel:
         return self.value(e)
 
     def thread(self, what: str, axis: str):
-        if axis != "x":
-            return ipoly.const(1 if what in ("blockDim", "gridDim") else 0)
-        if what == "blockDim":
-            return ipoly.const(self.block)
-        if what == "gridDim":
-            return ipoly.const(self.grid)
-        return self.env["%lane" if what == "threadIdx" else "%block"]
+        """`threadIdx`, `blockIdx`, `blockDim` or `gridDim` along one axis. A thread's place in its
+        block is the linear id `x + X * (y + Y * z)` (CUDA's own: its warp is that id / 32), so
+        `threadIdx.y` is `(id / X) % Y` and `threadIdx.z` is `id / (X * Y)`, and likewise for a
+        block in its grid. An axis the launch line does not state is refused (`_states`)."""
+        k = "xyz".index(axis)
+        dims = self.bdims if what in ("threadIdx", "blockDim") else self.gdims
+        if k >= len(dims):
+            self.fail(f"{what}.{axis}: the launch line does not state that dimension")
+        if what in ("blockDim", "gridDim"):
+            return ipoly.const(dims[k])
+        ident = self.env["%lane" if what == "threadIdx" else "%block"]
+        total = math.prod(dims)
+        below = math.prod(dims[:k])
+        if dims[k] == 1:
+            return {}
+        if k == 0 and total == dims[0]:
+            return ident                                            # the whole id: a one-dimensional launch
+        digit = ident
+        if below > 1:
+            digit = ipoly.poly(IBin("//", ipoly.expr(digit), IConst(below)), self.hi)
+        if below * dims[k] < total:
+            digit = ipoly.poly(IBin("%", ipoly.expr(digit), IConst(dims[k])), self.hi)
+        return digit
 
     def whole(self) -> IVar | None:
         """The position variable g, while the lane is still g % block and no thread has been set aside."""
@@ -3905,7 +4065,7 @@ class _Kernel:
         marker, *args = e.kids
         name = e.value
         if marker.op == "user":
-            return self.inline(name, args, statement, marker.value == "maybe")
+            return self.inline(name, args, statement, marker.value == "maybe", id(e))
         if statement:
             self.fail(f"the value of {name}(...) is not used")
         if name == "__ldg":
@@ -4023,8 +4183,9 @@ class _Kernel:
     def shuffle(self, e: Node):
         """`__shfl_xor_sync(0xffffffff, v, k)`: the value v of lane l ^ k, for k a constant below
         32. The 32 lanes of a warp are run side by side, and this is where they meet
-        (`warp.Lockstep`): every lane must arrive at this shuffle of the text, in the same call,
-        with the same warps still running and the same k."""
+        (`warp.Lockstep`): every lane must arrive at this shuffle of the text, reached through the
+        same calls from the same call sites of the text, in the same iteration of every loop
+        around it, with the same warps still running and the same k (`warp.Meeting`)."""
         if self.lane is None:
             self.fail("a warp shuffle is read in a kernel whose block is whole warps, one lane at a time")
         value = self.lanes(e.kids[1])
@@ -4033,13 +4194,20 @@ class _Kernel:
             self.fail("the lane mask of a shuffle is a constant below 32")
         if self.summing or self.carrying is not None or self.phased is not None:
             self.fail("a shuffle is not read inside a loop that is read as a sum or a recurrence")
-        # the same call of the text, from the same calls, in the same iteration of every loop around it: the
-        # lanes meet at one instance of the shuffle, not at two instances that the compiler could tell apart
-        key = (id(e), tuple((c.name, c.serial) for c in self.active), tuple(self.iterating),
-               tuple((v, self.ranges[v]) for v in self.domain))
+        if self.divergent:
+            self.fail("a shuffle is executed by every lane of the warp, and an arm of ?: on a float comparison or on "
+                      "a loaded index is executed by the lanes whose values compare that way")
+        # the same shuffle of the text, reached through the same calls from the same call sites of the text, in the
+        # same iteration of every loop around it: the lanes meet at one instruction of the compiled code, not at two
+        # that the compiler could tell apart (`if (lane < 16) v = step(v, 1); else v = step(v, 1);` is two call
+        # sites of one function, two shfl.sync instructions, which sm_6x does not pair)
+        n = self.warps.number
+        key = warp.Meeting(n("shuffle", id(e)), tuple((c.name, c.serial, n("call site", c.site)) for c in self.active),
+                           tuple((n("loop", b), it) for b, it in self.iterating),
+                           tuple((v, self.ranges[v]) for v in self.domain))
         return self.warps.lockstep.exchange(self.lane, key, k, value)
 
-    def inline(self, name: str, args, statement: bool, maybe: bool = False):
+    def inline(self, name: str, args, statement: bool, maybe: bool = False, site: int = 0):
         """Run a `__device__` function in place of its call. `statement`: the call is a
         statement of its own. `maybe`: C++ may evaluate it another number of times than once
         (`effect`)."""
@@ -4067,7 +4235,7 @@ class _Kernel:
         self.calls += 1
         self.nested += 1
         self.serial += 1
-        self.active.append(_Call(name, self.serial, born, statement, maybe, self.nested))
+        self.active.append(_Call(name, self.serial, born, statement, maybe, site, self.nested))
         result = None
         try:
             statements = list(body.kids)
@@ -4205,7 +4373,11 @@ class _Kernel:
             if op in ("<", "<="):
                 p, q = q, p                        # the test now reads p > q, or p >= q
             strict = op in ("<", ">")
-            x, y = self.value(a), self.value(b)
+            self.divergent += 1         # C++ runs one arm, for the lanes whose values compare that way: not a shuffle
+            try:
+                x, y = self.value(a), self.value(b)
+            finally:
+                self.divergent -= 1
             zero = Const(0.0)
             # Where p equals q a maximum or a minimum has the same value on both
             # branches, so >= and > select the same function. A step does not.
@@ -4224,7 +4396,12 @@ class _Kernel:
                 pass
             if not isinstance(verdict, bool):
                 i, j = ipoly.expr(cond[2]), ipoly.expr(cond[3])
-                return Select(i, j, self.value(a), self.value(b))
+                self.divergent += 1     # a test that is not decided here may be on loaded indices: one arm per lane
+                try:
+                    x, y = self.value(a), self.value(b)
+                finally:
+                    self.divergent -= 1
+                return Select(i, j, x, y)
         verdict = self.decide(cond)
         if isinstance(verdict, bool):
             return self.value(a if verdict else b)
@@ -4306,4 +4483,7 @@ def lift(src: str, spec: Program, unroll: bool = False) -> tuple[Program, Plan]:
 
 
 def has_launches(src: str) -> bool:
-    return bool(clang._LAUNCH.search(src))
+    """Whether the text states a launch, so that it is read by this reader and not by the older one-thread-
+    per-element format. A line that says `launch` and is not a launch line is one too: the reader then says
+    what is wrong with it (`clang.parse`) instead of the older reader refusing the text for no reason it names."""
+    return bool(clang._LAUNCH_ANY.search(src))

@@ -124,10 +124,12 @@ for ints and half floats too, and a converted argument may call another overload
 `fmaxf`, `__expf(x)` is `expf` and `__fdividef(a, b)` is `a / b`: the real functions, as every
 float operation here is (the faster and less accurate way the GPU computes the last two is not
 part of the claim). `__int_as_float(0x7f800000U)` is infinity (`Node("inf")`) and no other bits
-are read; the lifter lets it stand only as the start of a maximum (`-1 * CUDART_INF_F`).
+are read; the lifter lets it stand only as the start of a maximum (`-CUDART_INF_F`, or `-1 * CUDART_INF_F` with
+-1 an int, a long or a float: `(unsigned)-1 * CUDART_INF_F` is +infinity on the GPU and is refused).
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
-is refused. `__inline__` is `inline`.
+is refused. `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the counter of
+a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter refuses them.
 
 Lambdas passed to function templates. `auto add = [&acc, k](const float& v) { acc += k * v; };` is a
 closure, and a function template `template <class Op> __device__ void each(..., Op&& op)` that is
@@ -155,7 +157,10 @@ start at a multiple of 16 bytes and that an element is four bytes, so `a & m` is
 times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigger mask is refused,
 and so is a remainder that is not the same for every thread and block, because a branch on it
 cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
-places every buffer on 16 bytes and checks it (`Plan.alignment`).
+places every buffer on 16 bytes and checks it (`Plan.alignment`). `uintptr_t` is the one name of that
+64-bit unsigned type that is read: `unsigned long long` and `unsigned long` spelled out, as a literal
+(`1ull`), a cast, a local, a parameter or a result, are refused (`_Reader.spelled`); they are read only
+where C converts to them (`a & 15` converts the 15), as one unsigned number that stays below INT_MAX.
 
 Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
 read, and no other `#include` is: they are blanked and the library classes they stand for are
@@ -170,6 +175,7 @@ one call read is `BlockReduce(storage).Reduce(v, CubAddOp{}, count)` (`block_red
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -393,8 +399,13 @@ _ARGS = ["-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib", "-std=c
 # A number in a launch or shape line is written without spaces: digits, the name of a size,
 # and + - * / with parentheses (`size_value`).
 _NUMBER = r"[\w+\-*/()]+"
-_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_NUMBER})[ \t]+block[ \t]+({_NUMBER})[ \t]*$",
+# A launch's grid or block: a number (a one-dimensional launch: only x is stated), or
+# `dim3(x)`, `dim3(x, y)`, `dim3(x, y, z)` (the dimensions it writes are stated; `launch_dims`).
+_DIM3 = rf"dim3\([ \t]*{_NUMBER}(?:[ \t]*,[ \t]*{_NUMBER}){{0,2}}[ \t]*\)"
+_DIM = rf"(?:{_DIM3}|{_NUMBER})"
+_LAUNCH = re.compile(rf"//[ \t]*lemma:[ \t]*launch[ \t]+(\w+)[ \t]+grid[ \t]+({_DIM})[ \t]+block[ \t]+({_DIM})[ \t]*$",
                      re.M)
+_LAUNCH_ANY = re.compile(r"//[ \t]*lemma:[ \t]*launch\b")
 _SHAPE = re.compile(rf"//[ \t]*lemma:[ \t]*shape[ \t]+([A-Za-z_]\w*)((?:[ \t]+{_NUMBER})+)[ \t]*$", re.M)
 _SIZE = re.compile(r"//[ \t]*lemma:[ \t]*size[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]+(\d+)[ \t]*$", re.M)
 _UPDATE = re.compile(r"//[ \t]*lemma:[ \t]*update[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
@@ -406,6 +417,20 @@ _PEERS = re.compile(r"//[ \t]*lemma:[ \t]*peers[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-
 _PEER = re.compile(r"//[ \t]*lemma:[ \t]*peer[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)"
                    r"((?:[ \t]+[A-Za-z_]\w*=[\w+*/%()]+)+)[ \t]*$", re.M)
 _DIRECTIVE = re.compile(r"//[ \t]*lemma:[^\n]*$", re.M)
+
+
+def launch_dims(text: str, sizes: dict[str, int], who: str) -> tuple[int, ...]:
+    """The dimensions a launch line states for its grid or its block: `(n,)` for a number,
+    `(x, y)` or `(x, y, z)` for `dim3(x, y[, z])` (each a number as `size_value` reads it, at
+    least 1). A dimension the line does not write is not stated, and the kernel may not use it
+    (`kernels._Lift.run`): `block 128` is a block of 128 threads in x, and a kernel that reads
+    `threadIdx.y` of it is not the program the author launched with `dim3(32, 4)`."""
+    m = re.fullmatch(r"dim3\((.*)\)", text)
+    parts = [p.strip() for p in m[1].split(",")] if m else [text]
+    dims = tuple(size_value(p, sizes, who) for p in parts)
+    if not 1 <= len(dims) <= 3 or any(d < 1 for d in dims):
+        raise Reject(f"{who}: `{text}` is not a launch dimension: one to three numbers, each at least 1")
+    return dims
 
 
 def size_value(text: str, sizes: dict[str, int], who: str) -> int:
@@ -794,7 +819,7 @@ def parse(src: str) -> Unit:
     for kernel, _, block in unit.launches:
         if kernel in bounds:
             try:
-                width = size_value(block, {}, f"launch of {kernel}")
+                width = math.prod(launch_dims(block, {}, f"launch of {kernel}"))
             except Reject:
                 width = None
             if width is None or width > bounds[kernel]:
@@ -978,6 +1003,15 @@ class _Reader:
                 return f"{const}struct {m[2]}&"
             return f"struct {m[2]}{tail}"
         return _ctype(q, self.who)
+
+    def spelled(self, qual: str):
+        """`unsigned long` and `unsigned long long`, written out as the type of a literal, a cast, a variable, a
+        parameter or a result, are refused: they are read only where C converts to them (the 64-bit unsigned
+        number that `uintptr_t` is, a conversion of an int to it beside an address) and as the alias that names
+        an address's type, so that nothing is read as a 64-bit unsigned number that was not asked for by name."""
+        q = " ".join(qual.split()).removeprefix("const ")
+        if q in ("unsigned long", "unsigned long long"):
+            self.fail(f"unsupported type `{qual}`")
 
     def alias(self, d: dict):
         """`typedef long long int64_t;` or `using vec = PackedVec;`: a second name for a scalar
@@ -1326,6 +1360,7 @@ class _Reader:
             self.fail("a function is `__global__` or `__device__`")
         if d.get("variadic") or d.get("storageClass") not in (None, "static"):
             self.fail("unsupported function declaration")
+        self.spelled(d["type"]["qualType"].split("(")[0].strip())
         result = self.ctype(d["type"]["qualType"].split("(")[0].strip())
         if result == "narrow":
             self.fail("a function returns int, not an integer of another width")
@@ -1373,6 +1408,7 @@ class _Reader:
                     self.fail(f"parameter {k['name']}: a kernel takes a float by value")
                 # `const float& x`: the float itself while nothing writes the object it names, which the
                 # lifter checks at each call (`Kernel.argument`); it is read as a float parameter
+                self.spelled(k["type"]["qualType"])
                 ctype = "float" if by_reference else self.ctype(k["type"]["qualType"])
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
@@ -1440,7 +1476,7 @@ class _Reader:
             op = s["opcode"]
             if op in ("==", "!=", "<=", ">="):
                 self.fail("a comparison is not a statement")
-            if op not in ("=", "+=", "-=", "*=", "/="):
+            if op not in ("=", "+=", "-=", "*=", "/=", "<<=", ">>="):      # (<<= and >>= only step a lane's loop counter)
                 self.fail(f"unsupported assignment {op}")
             return Node("assign", value=op, kids=(self.place(kids[0]), self.value(kids[1])))
         if kind == "UnaryOperator" and s.get("opcode") in ("++", "--"):
@@ -1668,6 +1704,7 @@ class _Reader:
             self.fail(f"unsupported declaration of {d['name']}")
         if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
             return self.vector(d, inits)
+        self.spelled(d["type"]["qualType"])
         ctype = self.ctype(d["type"]["qualType"])
         if shared and ctype == "float" and not inits and d.get("init") is None:
             # `__shared__ float s;`: one float, which every block has its own of. It is read as `float s[1]`
@@ -1829,6 +1866,8 @@ class _Reader:
             return self.block_reduce(e) if e.get("referencedDecl", {}).get("name") == "Reduce" else self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
+            if " ".join(e["type"]["qualType"].split()) == "unsigned long long":
+                self.fail(f"unsupported type `{e['type']['qualType']}`")      # (`1ull`: `sizeof` is an `unsigned long`)
             if ctype not in _INTS:
                 self.fail("integer literals are int, unsigned or long")
             return Node("int", ctype, int(e["value"]))
@@ -2110,6 +2149,7 @@ class _Reader:
             # it is passed, and the rules on calls below rest on it.
             if place:
                 self.fail("a cast is a value: it is not assigned to, and its address is not taken")
+            self.spelled(e["type"]["qualType"])
             if (frm.startswith("const ") and not to.startswith("const ")) or (
                     kind == "NoOp" and to not in (frm, "const " + frm)):
                 self.fail(f"a cast from `{inner.get('type', {}).get('qualType')}` to `{e['type']['qualType']}` takes "

@@ -243,7 +243,7 @@ FAITHFUL_ADDRESS = {
     "the address and a size": (addressed(test="((a & 15) == 0) && ((blockDim.x & 1) == 0)"), shifted_twice(2, 8, 2, 0)),
     "an address mask with a constexpr": (addressed(test="(a & (kWidth - 1)) == 0", local="    constexpr int kWidth = 16;\n"),
                                          shifted_twice(2, 8, 2, 0)),
-    "an address cast to its own type": (addressed(test="((unsigned long long)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0)),
+    "an address cast to its own type": (addressed(test="((uintptr_t)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0)),
 }
 WRONG_ADDRESS = {
     "the test flipped": (addressed(test="(a & 15) != 0"), shifted_twice(2, 8, 2, 0)),
@@ -261,8 +261,15 @@ REFUSED_ADDRESS = {
     "an address that depends on the block": (
         addressed(step=2), shifted_twice(2, 2, 2, 0), "compares one index with a constant|a condition on the lane or the block"),
     "an address added to": (addressed(test="(a + 1) == 0"), shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
-    "an address passed on": (addressed(test="id(a) == 0", head="__device__ int id(unsigned long long v) {\n    return 0;\n}\n"),
+    "an address passed on": (addressed(test="id(a) == 0", head="__device__ int id(uintptr_t v) {\n    return 0;\n}\n"),
                              shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
+    "a 64-bit unsigned number spelled out, as a parameter": (
+        addressed(test="id(7) == 0", head="__device__ int id(unsigned long long v) {\n    return 0;\n}\n"),
+        shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
+    "a 64-bit unsigned number spelled out, as a local": (
+        addressed().replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);", "unsigned long long a = reinterpret_cast<uintptr_t>(in);"),
+        shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
+    "a 64-bit unsigned literal": (addressed(test="(a & 15ull) == 0"), shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
     "an address kept as an int": (addressed(test="((int)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0),
                                      "unsupported conversion IntegralCast from addr"),
     "an address of the thread's own memory": (

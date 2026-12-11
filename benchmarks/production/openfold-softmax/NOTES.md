@@ -92,14 +92,34 @@ with a stated reason, 4 equivalent variants proved, everything compiled under NV
 (two small kernels, a warp row-sum butterfly and a one-thread-per-row softmax, with their own mutants).
 
 1. `CUDART_INF_F` / `-inf`: the kernel's macro `__int_as_float(0x7f800000U)` is read as infinity, only for those bits,
-   and `-1 * CUDART_INF_F` as minus infinity, which is used only as the start of a maximum: a max with no
-   element yet. Any other use (a sum, a comparison, a division, `+inf` alone, a maximum that is still empty where
+   and `-CUDART_INF_F` or `-1 * CUDART_INF_F` as minus infinity, which is used only as the start of a maximum: a max
+   with no element yet. The factor must be the unary minus of the literal 1 as an int, a long, a float or a double
+   (cast to int, long, float or double or not): `(unsigned)-1 * CUDART_INF_F` is 4294967295 times infinity, which is
+   +infinity on the GPU (`mov.u32 %r, 2139095040` in the PTX), and an earlier version read it as minus infinity and
+   proved it (the review's `cp_uns.cu`, `of_uinf.cu`). `_not_minus_one` refuses it, `4294967295u`, `(bool)-1` (1) and
+   every other conversion of the -1 through an unsigned or a bool type, each naming the part; the narrow types, `-1u`
+   and `-1ull` are refused by the front end. Any other use (a sum, a comparison, a division, `+inf` alone, a maximum that is still empty where
    its value is needed) is refused ("infinity is read as -INF", "is used in a sum", "-infinity is the identity of
    max"). Lanes 17-31, which own no column, hold an empty maximum and meet the others' values in the butterfly.
 2. `__inline__`: read as `inline`.
 3. The butterflies: the 32 lanes are run side by side and meet at each `__shfl_xor_sync`, where all of them must
-   arrive together, from the same call and loop, with the same constant lane mask below 32; lane l then holds what
-   lane l ^ mask held. The mask 0xffffffff and the width 32 are the only ones read. A lane that has returned, a
+   arrive together, at the same shuffle of the text, reached through the same calls from the same call sites, in the
+   same iteration of every loop around it, with the same constant lane mask below 32; lane l then holds what
+   lane l ^ mask held. (Two shuffles that are two instructions of the compiled code are not paired: `if (lane < 16)
+   v = step(v, 1); else v = step(v, 1);` meets at one shuffle of the text but at two call sites, which sm_70 and later
+   pair and sm_6x does not, and a text is compiled for whichever device is present. It was proved before the call site
+   was in the key (the review's `rs_site2*.cu`) and is refused now, naming "call site 1" and "call site 2". A shuffle in an
+   arm of `?:` on a float comparison, which C++ runs for the lanes whose values compare that way, is refused too.)
+   The butterfly loop may be spelled `m *= 2`, `m <<= 1`, `m /= 2`, `m >>= 1`, `m = m * 2`, `m -= c`, `m--`, tested by
+   `<`, `<=`, `>`, `>=` or `!=` against a number on either side, with an int counter (a long or an unsigned counter is
+   refused where it reaches the shuffle's int parameter: NVRTC may choose another overload for a converted argument);
+   the counter's values are worked out in C's integer arithmetic (`_Kernel.stepped`), so that a wrong start, bound or
+   step is a different set of lane masks, which the prover then refuses ("not proven"), and a loop that does not
+   end in 64 iterations, a shift by 31 or more, a division by 0 or a counter below 0 is refused. A shuffled value that is
+   not combined by `max` or `+` is read as the value the other lane held (`u = __shfl_xor_sync(m, v, 5); ret[w] = u * 0.25f`);
+   whether it can be proved depends on what is stored: a lane may store a value from another lane only where the
+   stores of the lanes are still one formula of the element's place in the row (`ret[w] = shfl(x[lane], 1)` from lane 0
+   is `x[w, 1]`; every lane storing the value of its neighbour is a permutation of the row and is refused). The mask 0xffffffff and the width 32 are the only ones read. A lane that has returned, a
    shuffle under a condition that splits a warp, another mask or width, or a block that is not whole warps is
    refused. A float that went through shuffles is a maximum or a sum of the values the lanes held; when those are
    the values of one formula at columns 0..32 it is the row reduction `max[c:33]` or `sum[c:33]` (checked by
@@ -110,7 +130,10 @@ with a stated reason, 4 equivalent variants proved, everything compiled under NV
    a huge divisor, are not part of the claim, as in every other float operation).
 6. `long long` locals and the `(long long)(...)` cast: already read (nothing to do).
 7. Lane-dependent trip counts: each lane is a separate run in which `cols_this_thread` is a number, so every loop
-   has its own constant bound (the lane's loops run iteration by iteration).
+   has its own constant bound (a lane's loop of at most 64 iterations runs iteration by iteration; one of more
+   iterations that stores nothing and carries floats is read as recurrences, as in any kernel, with no shuffle
+   inside it; any other is refused: the review's `long.cu` is lifted as the sum of the lanes' recurrences and the
+   prover does not prove it).
 8. The row guard `if (row_offset < rows)` at the end of the kernel narrows the warps of the launch (`self.tail`),
    which is read when it is the kernel's last statement and has no else.
 9. `float buf[32]`: a lane's own array, read at constant positions in a run that unrolls everything.
@@ -150,10 +173,33 @@ positive of the reading (the last one is the one that differs on the GPU, in flo
   `-1 * INF`. It is refused now, "infinity is read as -INF", pinned by the mutant "minus one over infinity" in both
   test files.)
 
+## Boundary of the claim: the softmax's max shift is not checked
+
+Lemma proves equality over the real numbers, and over the reals the shift by the row maximum changes nothing:
+`exp(x - m) / sum(exp(x - m))` is `exp(x) / sum(exp(x))` for any `m` that is the same in every lane. So the proof does
+not tell the kernel from one that shifts by something else or by nothing, and the reader never checks the shift.
+Each of these is PROVED against the softmax spec (the review's attacks, run on the 6 x 33 kernel and on small ones):
+
+- `exp(x + warp_max)` instead of `exp(x - warp_max)` (`of_plusmax.cu`);
+- no shift at all, `exp(x)` (`of_noshift.cu`);
+- a maximum over 7 of the 8 columns (`sm_c8part.cu`, `sm_c8cond.cu`), a maximum of `2 * x` (`sm_c8x2.cu`) and a
+  maximum of the constant 0 (`sm_c8zero.cu`), on the one-thread-per-row softmax of `tests/test_warp_shuffles.py`
+  with 8 columns.
+
+This is an overflow, not rounding, and it is a boundary of what a proof here covers, not a bug that was fixed. The shift
+exists so that `exp` stays below `FLT_MAX` (ln = 88.72): with the shift every `exp` is at most 1. On the GPU the
+unshifted forms overflow for large inputs, and the result is NaN where the spec is finite. In float32, one row of 33
+values 45.0: the kernel as written gives `exp(0) / 33 = 0.0303`, the `+ warp_max` mutant computes `exp(90)` = inf (the
+lane's `__expf` compiles with NVRTC to `mul.f32 x, 0f3FB8AA3B` (log2 e) and `ex2.approx.f32`, and 90 * log2 e = 129.8 is
+past 2^128), the sum is inf and inf / inf is NaN (the float32 arithmetic was run in numpy; no GPU was available); with no shift the same
+happens from x = 88.8 on. A kernel proved against `F.softmax` here is the softmax for inputs whose exponentials are in
+range, and the proof is silent about inputs where they are not.
+
 ## Doubts / what is not claimed
 
 - The survivor `aor:78:36:+` is proved and is equal only over the reals (`exp(x + max)` overflows in float where
-  `exp(x - max)` does not); it is the one survivor that `EQUIVALENTS` does not pin as intended behaviour.
+  `exp(x - max)` does not); it is the one survivor that `EQUIVALENTS` does not pin as intended behaviour (see
+  "Boundary of the claim" above: the max shift is never checked).
 - The lockstep key did not contain the loop iteration at first: a kernel whose lanes 16-31 ran the butterfly one
   loop iteration behind lanes 0-15, at the one shuffle of the text, was proved before the key had it. It is refused
   now ("the lanes meet in different iterations").
@@ -161,6 +207,9 @@ positive of the reading (the last one is the one that differs on the GPU, in flo
   reals, as everywhere in Lemma.
 - The lanes are run as 32 threads of Python in lockstep (`warp.Lockstep`, one at a time, so no data races in the
   reader itself); a lane that does not arrive at a shuffle is refused, never waited for.
+- The lanes' reading of a shuffle needs all 32 lanes to arrive at one shuffle of the text. Where a plain shuffled value is
+  read, it is the other lane's expression exactly; but a store of such values from every lane is a permutation of the
+  row, which `_Warps.together` refuses (a lane reading its neighbour's element is not one formula of its own place).
 - Only `__shfl_xor_sync`, with the full mask, width 32 and a constant lane mask, is read; `__shfl_up/down/sync`,
   `__ballot_sync`, `__syncwarp`, warp-level `__reduce_*`, cooperative groups are still refused.
 - `rows`, `cols` are constants (`rows = 6`, `cols = 33`); other shapes need the kernel's scalar parameters.
