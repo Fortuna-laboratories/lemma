@@ -261,6 +261,12 @@ FAITHFUL_ADDRESS = {
     "one element on: the other path": (addressed(off=1), shifted_twice(2, 8, 2, 1, 3.0)),
     "the address masked in the test": (addressed(test="(reinterpret_cast<uintptr_t>(in) & 15) == 0"), shifted_twice(2, 8, 2, 0)),
     "the address and a size": (addressed(test="((a & 15) == 0) && ((blockDim.x & 1) == 0)"), shifted_twice(2, 8, 2, 0)),
+    "an address cast to its own type": (addressed(test="((uintptr_t)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0)),
+    "an address masked with a 64-bit literal": (addressed(test="(a & 15ull) == 0"), shifted_twice(2, 8, 2, 0)),
+    "an address in a 64-bit type by another name": (
+        addressed(head="typedef unsigned long long u64;\n").replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);",
+                                                                      "u64 a = reinterpret_cast<u64>(in);"),
+        shifted_twice(2, 8, 2, 0)),
     "an address mask with a constexpr": (addressed(test="(a & (kWidth - 1)) == 0", local="    constexpr int kWidth = 16;\n"),
                                          shifted_twice(2, 8, 2, 0)),
 }
@@ -271,19 +277,6 @@ WRONG_ADDRESS = {
     "a mask that counts bytes as elements": (addressed(off=4, test="(a & 31) == 0"), shifted_twice(2, 8, 2, 4)),
 }
 REFUSED_ADDRESS = {
-    "an address cast to its own type": (addressed(test="((uintptr_t)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0),
-                                        "unsupported type `uintptr_t`"),
-    "an address under another name": (
-        addressed(head="typedef unsigned long long u64;\n").replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);",
-                                                                      "u64 a = reinterpret_cast<u64>(in);"),
-        shifted_twice(2, 8, 2, 0), "an address is read as `reinterpret_cast<uintptr_t>"),
-    "a 64-bit number under another name": (
-        addressed(head="typedef unsigned long long u64;\n", local="    u64 n = 3;\n", test="(n & 15) == 3"),
-        shifted_twice(2, 8, 2, 0), "unsupported type `u64`"),
-    "a uintptr_t that holds a number": (
-        addressed(local="    uintptr_t n = 3;\n", test="(n & 15) == 3"), shifted_twice(2, 8, 2, 0),
-        "a 64-bit unsigned number is read only as an address"),
-    "a long literal": (addressed(test="(a & 15ul) == 0"), shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long`"),
     "a mask past what the launcher promises": (addressed(31), shifted_twice(2, 8, 2, 0), "masked with at most 15"),
     "a mask that is not a power of two less one": (addressed(12), shifted_twice(2, 8, 2, 0), "a power of two less one"),
     "an address that depends on the thread": (
@@ -294,14 +287,7 @@ REFUSED_ADDRESS = {
         addressed(step=2), shifted_twice(2, 2, 2, 0), "compares one index with a constant|a condition on the lane or the block"),
     "an address added to": (addressed(test="(a + 1) == 0"), shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
     "an address passed on": (addressed(test="id(a) == 0", head="__device__ int id(uintptr_t v) {\n    return 0;\n}\n"),
-                             shifted_twice(2, 8, 2, 0), "unsupported type `uintptr_t`"),
-    "a 64-bit unsigned number spelled out, as a parameter": (
-        addressed(test="id(7) == 0", head="__device__ int id(unsigned long long v) {\n    return 0;\n}\n"),
-        shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
-    "a 64-bit unsigned number spelled out, as a local": (
-        addressed().replace("uintptr_t a = reinterpret_cast<uintptr_t>(in);", "unsigned long long a = reinterpret_cast<uintptr_t>(in);"),
-        shifted_twice(2, 8, 2, 0), "holds an address: it is declared `uintptr_t`"),
-    "a 64-bit unsigned literal": (addressed(test="(a & 15ull) == 0"), shifted_twice(2, 8, 2, 0), "unsupported type `unsigned long long`"),
+                             shifted_twice(2, 8, 2, 0), "an address \\(uintptr_t\\)"),
     "an address kept as an int": (addressed(test="((int)(a) & 15) == 0"), shifted_twice(2, 8, 2, 0),
                                      "unsupported conversion IntegralCast from addr"),
     "an address of the thread's own memory": (

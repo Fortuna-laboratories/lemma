@@ -28,22 +28,45 @@ peer pointers, on several GPUs). "float" is every floating type
 elements are stored as is kept apart, on the parameter (`element`). "long" is `long` and
 `long long`, read as one signed integer of 64 bits. `long long` is that everywhere. `long` is
 that with NVRTC on Linux and 32 bits on Windows, where `long < unsigned` is compared as
-unsigned; so a text that has a value of type `long` is launched only where NVRTC confirms
-`sizeof(long) == 8` (`Unit.plain_long`, `kernels.Plan.assumes`). The lifter keeps every
+unsigned; so a text that has a value of type `long`, `unsigned long` or a pointer to either
+(under any typedef) is launched only where NVRTC confirms `sizeof(long) == 8`
+(`Unit.plain_long`, `kernels.Plan.assumes`). "uint" is `unsigned int`, `unsigned long` and
+`unsigned long long`, read as the natural numbers up to INT_MAX, which the three agree with;
+whatever C++ would wrap (a subtraction that may go below zero, the unary minus of one, an integer that
+may be negative converted to one) the lifter refuses. The lifter keeps every
 integer at or below INT_MAX in size, positive or negative, where int and the wider type agree.
-A pointer to `long long` (`const int64_t*` after `typedef long long int64_t;`) is an index
-buffer like one of int: its elements are "int64" on the parameter, so the launcher knows they
-are eight bytes, and a load is read as an int, so the index it gives is checked against the
-buffer it picks from. `nullptr` is read as the null pointer: `p == nullptr` and `p != nullptr`
+A pointer to an integer is an index buffer, whatever its type is among `signed char`, `unsigned
+char`, `short`, `unsigned short`, `int`, `unsigned int`, `long`, `unsigned long`, `long long` and
+`unsigned long long` (`const int64_t*` after `typedef long long int64_t;`, or `typedef long
+int64_t;`: the name is replaced by its type, `resolve`). A plain `char`, a `bool` and any other
+integer type are refused with a message naming the type, and so is an `int64_t` that comes from
+`<cuda/std/cstdint>` or a host header, which the reader does not read: the port writes the
+typedef. The elements of such a buffer are as wide as its type (the element on the parameter:
+"int8" to "int64", "uint8" to "uint64"), so the launcher knows how many bytes they are; a load is
+read as an int, so the index it gives is checked against the buffer it picks from, and the
+spec's bound for the buffer must be one the type holds. A pointer to one integer type is never
+converted to a pointer to another (`(const long*)p` on a `const long long*` is refused: the
+casts below). `nullptr` is read as the null pointer: `p == nullptr` and `p != nullptr`
 are decided (a kernel's buffer or a thread's own memory is never null, and the literal
 `nullptr` is); a pointer is compared with nothing else, and a null pointer is not read through.
 
-`__restrict__` is read on the pointer parameters of a `__device__` function, written
-`float* __restrict__ p` or `const float* __restrict__ p` (see `without_compiler_hints`): the word
-is blanked and each call is checked by the lifter (`_Kernel._restrict_arguments`), because on a
-helper the caller picks the pointers, so the promise holds only if no buffer that the call can
-write is reached by a second pointer parameter. On a kernel's parameters the word is blanked
-as before; anywhere else (a local, a value, a member) it is refused.
+`__restrict__` is read on a pointer parameter of a `__global__` kernel or of a `__device__`
+function: `T* __restrict__ p`, `const T* __restrict__ p`, `T* const __restrict__ p`, with any
+return type, `inline`, `static`, `__forceinline__`, `__launch_bounds__(N)` and any spelling of
+`T` (`int64_t`, `long long`, `double`, `__half`, `unsigned`, `float2`, a struct, a name a typedef
+or a macro gives). The text stage (`without_compiler_hints`) does not look at `T`: it blanks the
+word where it follows the `*` of a parameter, and clang reads the rest. The parameter is accepted
+only if clang calls it a pointer to a type the reader reads (a floating type, one of the
+integers above, a struct), and not a pointer to a pointer; for any other type the text is
+refused with that type named (`unsupported type ... the parameter is __restrict__`). On a
+kernel's parameters the word is blanked and means nothing more: every launch binds distinct
+buffers. On a helper the caller picks the pointers, so the promise holds only if no buffer that
+the call can write is reached by a second pointer parameter, and the lifter checks each call
+(`_Kernel._restrict_arguments`): each pointer argument is into a buffer of the kernel, and a
+buffer reached by two pointer parameters, one `__restrict__` and one not `const`, is refused;
+this is by buffer, whatever the pointee types (two disjoint ranges of one written buffer are
+refused too). Anywhere else (a local, a value, a reference, a pointer to a pointer, a macro that
+hides the word) `__restrict__` is refused.
 
 Structs. A struct is read as its cells (`Record`): its fields in the order they are
 declared, each a float, an int, an unsigned, a struct, or an array of those, every cell
@@ -157,11 +180,9 @@ start at a multiple of 16 bytes and that an element is four bytes, so `a & m` is
 times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigger mask is refused,
 and so is a remainder that is not the same for every thread and block, because a branch on it
 cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
-places every buffer on 16 bytes and checks it (`Plan.alignment`). `uintptr_t` is the one name of that
-64-bit unsigned type that is read, and only as the type of a local that holds an address:
-`unsigned long` and `unsigned long long`, by any name, as a literal (`1ull`), a cast, another local,
-a parameter or a result, are refused (`_Reader.spelled`). They are read only where C converts to them
-(`a & 15` converts the 15), as one unsigned number that stays below INT_MAX.
+places every buffer on 16 bytes and checks it (`Plan.alignment`). The local that holds an address is
+declared `uintptr_t` (an `unsigned long long`); a 64-bit unsigned number that is not an address is
+read as "uint" is, above.
 
 Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
 read, and no other `#include` is: they are blanked and the library classes they stand for are
@@ -287,11 +308,16 @@ struct lemma_prelude_ends_here;
 FLOATS = {"float": "float", "double": "double", "__half": "half", "half": "half",
           "__nv_bfloat16": "bfloat16", "nv_bfloat16": "bfloat16"}
 # Integer element types an index buffer may hold, by clang's spelling, with the largest number
-# each holds. A load is promoted to int before any arithmetic, so the reader reads it as an
-# int; a value of such a type is never declared, cast to or stored ("narrow" refuses it).
+# each holds. A load is read as an int (the narrow types are promoted to int by C++ before any
+# arithmetic; `unsigned int`, `long` and the 64-bit types keep their own type on the nodes
+# that use them, which `_SCALARS` gives its meaning: "long" or "uint"). A value of a narrow
+# type is never declared, cast to or stored ("narrow" refuses it). `long` and `unsigned long`
+# are 64 bits wide with NVRTC on Linux, which the launcher checks (`Unit.plain_long`).
 INTEGERS = {"int": ("int", 2**31 - 1), "signed char": ("int8", 127), "unsigned char": ("uint8", 255),
             "short": ("int16", 2**15 - 1), "unsigned short": ("uint16", 2**16 - 1),
-            "long long": ("int64", 2**63 - 1)}
+            "unsigned int": ("uint32", 2**32 - 1), "long long": ("int64", 2**63 - 1),
+            "long": ("int64", 2**63 - 1), "unsigned long long": ("uint64", 2**64 - 1),
+            "unsigned long": ("uint64", 2**64 - 1)}
 # Conversions between floating types: the same real.
 CONVERSIONS = ("__half2float", "__float2half", "__float2half_rn", "__bfloat162float", "__float2bfloat16",
                "__float2bfloat16_rn")
@@ -321,7 +347,9 @@ _CUDA_WORDS = {"__global__", "__device__", "__host__", "__shared__", "__forceinl
                "__half", "__nv_bfloat16", "__ldg", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync",
                *CONVERSIONS, *(f for f in HALF_MATH if f.startswith("__"))}
 # "long" is `long` and `long long`, read as 64 bits wide (the module docstring says on what
-# ground for `long`). The lifter keeps every integer at or below INT_MAX in size whatever its type.
+# ground for `long`). "uint" is `unsigned int`, `unsigned long` and `unsigned long long`: the
+# natural numbers up to INT_MAX, on which they agree. The lifter keeps every integer at or below
+# INT_MAX in size whatever its type, and refuses what would wrap (`kernels._Kernel.difference`).
 _SCALARS = {**{i: "narrow" for i in INTEGERS}, "int": "int", "unsigned int": "uint", "bool": "bool", "void": "void",
             "long": "long", "long long": "long", "unsigned long": "uint", "unsigned long long": "uint",
             **{f: "float" for f in FLOATS}}
@@ -375,8 +403,9 @@ class Unit:
     rank_params: dict = field(default_factory=dict)
     peers: dict = field(default_factory=dict)
     records: dict = field(default_factory=dict)      # struct name -> Record, CUDA's float2 and int4 among them
-    # Whether a value of the text has the C type `long` (not `long long`). It is read as 64 bits
-    # wide, which NVRTC is made to confirm (`kernels.Plan.assumes`): on Windows it is 32.
+    # Whether a value of the text has the C type `long` or `unsigned long` (not `long long`), or
+    # points to one, under any typedef. It is read as 64 bits wide, which NVRTC is made to confirm
+    # (`kernels.Plan.assumes`): on Windows it is 32.
     plain_long: bool = False
     # The `__device__` functions that are called with an argument converted between integer types
     # (`threadIdx.x`, an unsigned, for an int parameter). NVRTC knows functions that clang was not shown, and
@@ -574,12 +603,22 @@ _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]
 _INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in (*HEADERS, *LIBRARY_HEADERS))
                       + r")>[ \t]*\Z")
 _LIBRARY = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(" + "|".join(re.escape(h) for h in LIBRARY_HEADERS) + r")>[ \t]*\Z")
-_KERNEL_HEAD = re.compile(r"__global__\s+void\s+[A-Za-z_]\w*\s*\(([^()]*)\)")
-# The head of a `__device__` function with a plain return type, as `inline __device__ void f(`
-# or `__device__ float f(`; the parameters hold no parenthesis.
-_DEVICE_HEAD = re.compile(r"__device__\s+(?:(?:inline|__forceinline__)\s+)?(?:void|float|int)\s+([A-Za-z_]\w*)\s*"
-                          r"\(([^()]*)\)")
-_RESTRICT_PARAM = re.compile(r"(?:const\s+)?(?:float|int|int64_t)\s*\*\s*__restrict__\s+([A-Za-z_]\w*)")
+# The head of a `__global__` kernel or of a `__device__` function, whatever its return type, its other
+# specifiers (`inline`, `static`, `__forceinline__`, `__host__`, `__launch_bounds__(N)`) and the
+# order they come in: the word, then anything that is no `;`, brace or parenthesis (at most 300
+# characters of it, so that a text of nothing but `__device__` words is read in linear time; a
+# longer head is left alone, and its `__restrict__` is refused), then the name and its
+# parameters, which hold no parenthesis. The text stage only finds where a parameter list is;
+# what a parameter is, is clang's to say (`_Reader.function`).
+_HEAD = r"{}(?:[^;{{}}()]|__launch_bounds__\s*\([^()]*\)){{0,300}}?\b(?!__launch_bounds__\b)([A-Za-z_]\w*)\s*\(([^()]*)\)"
+_KERNEL_HEAD = re.compile(_HEAD.format("__global__"))
+_DEVICE_HEAD = re.compile(_HEAD.format("__device__"))
+# One parameter written `T * __restrict__ name`: a single `*` right before the word (`const` may
+# stand on either side of it), whatever `T` is spelled (`float`, `const long long`, `int64_t`,
+# `cuda::std::int64_t`, `__half`, `float2`, a name a macro or a typedef gives). Which type that is
+# is not decided here: the text with the word blanked is read by clang, and the reader accepts
+# the parameter only if clang calls it a pointer to a type the reader reads.
+_RESTRICT_PARAM = re.compile(r"[A-Za-z_][\w:\s]*\*\s*(?:const\s+)?__restrict__(?:\s+const)?\s+([A-Za-z_]\w*)")
 
 
 def _blank_comments(src: str) -> str:
@@ -623,30 +662,41 @@ def _crossed_lines(src: str) -> set[int]:
 def _restrict_spots(code: str) -> list[tuple[int, str, str, str]]:
     """Every `__restrict__` on a pointer parameter of a kernel or of a `__device__` function
     head, as (offset in the text, "global" | "device", the function's name, the parameter's
-    name). `code` is the text with its comments blanked."""
+    name). `code` is the text with its comments blanked. A parameter is `<anything> * [const]
+    __restrict__ [const] name`: the type is not looked at here (spellings differ, `int64_t`
+    and `long long` are one type), and `_Reader.function` accepts the parameter only if clang
+    says it is a pointer to a type the reader reads."""
     spots = []
     for kind, head in (("global", _KERNEL_HEAD), ("device", _DEVICE_HEAD)):
         for m in head.finditer(code):
-            group = 1 if kind == "global" else 2
-            name = m[1] if kind == "device" else ""
-            start = m.start(group)
-            for param in m[group].split(","):
-                p = _RESTRICT_PARAM.fullmatch(param.strip()) if "__restrict__" in param else None
+            start = m.start(2)
+            for param in m[2].split(","):
+                p = (_RESTRICT_PARAM.fullmatch(param.strip())
+                     if "__restrict__" in param and param.count("__restrict__") == 1 else None)
                 if p:
-                    spots.append((start + param.index("__restrict__"), kind, name, p[1]))
+                    spots.append((start + param.index("__restrict__"), kind, m[1], p[1]))
                 start += len(param) + 1
     return spots
+
+
+def _restricts(src: str, kind: str) -> dict[str, tuple[str, ...]]:
+    found: dict[str, list[str]] = {}
+    for _, k, name, param in _restrict_spots(_blank_comments(src)):
+        if k == kind:
+            found.setdefault(name, []).append(param)
+    return {name: tuple(params) for name, params in found.items()}
 
 
 def device_restricts(src: str) -> dict[str, tuple[str, ...]]:
     """The pointer parameters of each `__device__` function that were written with
     `__restrict__` (and so are blanked out of the text the reader reads): function -> names.
     `kernels` holds each call to the promise (`_Kernel.inline`)."""
-    found: dict[str, list[str]] = {}
-    for _, kind, name, param in _restrict_spots(_blank_comments(src)):
-        if kind == "device":
-            found.setdefault(name, []).append(param)
-    return {name: tuple(params) for name, params in found.items()}
+    return _restricts(src, "device")
+
+
+def kernel_restricts(src: str) -> dict[str, tuple[str, ...]]:
+    """The same for the parameters of each `__global__` kernel: kernel -> names."""
+    return _restricts(src, "global")
 
 
 def without_compiler_hints(src: str) -> str:
@@ -654,15 +704,17 @@ def without_compiler_hints(src: str) -> str:
     what it computes, are blanked out with spaces. NVRTC still compiles the text as written.
 
     - A line that is only `#pragma unroll` or `#pragma unroll N`.
-    - `__restrict__` on a pointer parameter of a `__global__` kernel. It promises that no
-      two parameters reach the same memory while one of them is written. Lemma launches
-      every kernel on distinct buffers: inputs sit at disjoint places of one upload, and
-      each output and scratch tensor has its own allocation.
-    - `__restrict__` on a pointer parameter of a `__device__` function. There the caller
-      picks the pointers, and NVRTC may move a load of the callee past a store if the
-      promise is false, so the text is not read on faith: `device_restricts` records which
-      parameters carry it, and the lifter refuses a call that gives the promise the lie
-      (a buffer the call writes, reached through two of the parameters: `kernels._Kernel.inline`).
+    - `__restrict__` on a pointer parameter of a `__global__` kernel, of any pointee type. It
+      promises that no two parameters reach the same memory while one of them is written. Lemma
+      launches every kernel on distinct buffers: inputs sit at disjoint places of one upload, and
+      each output and scratch tensor has its own allocation. `kernel_restricts` records which
+      parameters carry it.
+    - `__restrict__` on a pointer parameter of a `__device__` function, of any pointee type and
+      return type. There the caller picks the pointers, and NVRTC may move a load of the callee
+      past a store if the promise is false, so the text is not read on faith: `device_restricts`
+      records which parameters carry it, and the lifter refuses a call that gives the promise the
+      lie (a buffer the call writes, reached through two of the parameters:
+      `kernels._Kernel.inline`).
 
     Any other `#pragma` or `__restrict__` is left in place, and `screen` refuses it."""
     code = _blank_comments(src)
@@ -797,20 +849,22 @@ def libraries(src: str) -> frozenset:
 
 
 def parse(src: str) -> Unit:
-    restricts = device_restricts(src)
+    restricts, kernel = device_restricts(src), kernel_restricts(src)
     included = libraries(src)
     src = without_compiler_hints(src)
     src, bounds = launch_bounds(src)
     screen(src, bool(included))
-    unit = _Reader(src, restricts, included).unit()
+    unit = _Reader(src, restricts, kernel, included).unit()
     # The bounds were read from the text as written, before clang saw it. Each must sit on a
     # kernel clang read under that very name: a name the preprocessor rewrites (`#define NAME k`)
     # would leave the bound of `k` unchecked.
     defined = macros(src)
-    for name in restricts:
-        function = unit.functions.get(name)
-        if function is None or function.value[0] != "device" or name in defined:
-            raise Reject(f"`__restrict__` on the parameters of `{name}`, which is not the name of a `__device__` function as written")
+    for kind, names in (("device", restricts), ("global", kernel)):
+        for name in names:
+            function = unit.functions.get(name)
+            if function is None or function.value[0] != kind or name in defined:
+                raise Reject(f"`__restrict__` on the parameters of `{name}`, which is not the name of a "
+                             f"`__{kind}__` function as written")
     for name in bounds:
         function = unit.functions.get(name)
         if function is None or function.value[0] != "global" or name in defined:
@@ -861,10 +915,12 @@ def top(element_type: str) -> int | None:
 
 
 class _Reader:
-    def __init__(self, src: str, restricts: dict | None = None, libraries: frozenset = frozenset()):
+    def __init__(self, src: str, restricts: dict | None = None, kernel_restricts: dict | None = None,
+                 libraries: frozenset = frozenset()):
         self.src = src
         self.libraries = libraries            # the library headers the text includes (`LIBRARY_HEADERS`)
         self.restricts = restricts or {}      # `__device__` function -> its parameters written with `__restrict__`
+        self.kernel_restricts = kernel_restricts or {}      # the same for each `__global__` kernel
         self.who = "candidate"
         self.vars: dict[str, str] = {}       # clang declaration id -> our variable name
         self.used: set[str] = set()
@@ -1004,19 +1060,6 @@ class _Reader:
                 return f"{const}struct {m[2]}&"
             return f"struct {m[2]}{tail}"
         return _ctype(q, self.who)
-
-    def wide(self, qual: str) -> bool:
-        """Is the type, whatever it is called, `unsigned long` or `unsigned long long`?"""
-        return " ".join(self.resolve(qual).split()).removeprefix("const ") in ("unsigned long", "unsigned long long")
-
-    def spelled(self, qual: str):
-        """`unsigned long` and `unsigned long long`, by whatever name, as the type of a literal, a cast, a
-        parameter or a result, are refused. They are read only where C converts to them (a conversion of an int
-        to the 64-bit unsigned number beside an address, `a & 15`), and as the type of a local that holds an
-        address, which is declared `uintptr_t` (`decl`), so that nothing is read as a 64-bit unsigned number
-        that the text did not ask for by that one name."""
-        if self.wide(qual):
-            self.fail(f"unsupported type `{qual}`")
 
     def alias(self, d: dict):
         """`typedef long long int64_t;` or `using vec = PackedVec;`: a second name for a scalar
@@ -1365,7 +1408,6 @@ class _Reader:
             self.fail("a function is `__global__` or `__device__`")
         if d.get("variadic") or d.get("storageClass") not in (None, "static"):
             self.fail("unsupported function declaration")
-        self.spelled(d["type"]["qualType"].split("(")[0].strip())
         result = self.ctype(d["type"]["qualType"].split("(")[0].strip())
         if result == "narrow":
             self.fail("a function returns int, not an integer of another width")
@@ -1413,8 +1455,13 @@ class _Reader:
                     self.fail(f"parameter {k['name']}: a kernel takes a float by value")
                 # `const float& x`: the float itself while nothing writes the object it names, which the
                 # lifter checks at each call (`Kernel.argument`); it is read as a float parameter
-                self.spelled(k["type"]["qualType"])
-                ctype = "float" if by_reference else self.ctype(k["type"]["qualType"])
+                try:
+                    ctype = "float" if by_reference else self.ctype(k["type"]["qualType"])
+                except Reject as e:
+                    if k["name"] in (self.restricts if kind == "device" else self.kernel_restricts).get(d["name"], ()):
+                        raise Reject(f"{e}; the parameter is `__restrict__`, which is read on a pointer to a type the "
+                                     "reader reads") from None
+                    raise
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
                               "from a buffer")
@@ -1433,12 +1480,14 @@ class _Reader:
                 self.fail(f"unsupported {k.get('kind')}")
         # The pointer parameters that were written `__restrict__` (`device_restricts`). The text the
         # reader reads has the word blanked out, and the lifter holds each call to the promise.
-        written = set(self.restricts.get(d["name"], ()))
+        written = set((self.restricts if kind == "device" else self.kernel_restricts).get(d["name"], ()))
         declared = [k["name"] for k in d.get("inner", []) if k.get("kind") == "ParmVarDecl"]
         by_name = {n: p for n, p in zip(declared, params)}
-        if written and (kind != "device" or not written <= set(by_name)
-                        or any(not by_name[w].type.endswith("*") for w in written)):
-            self.fail("`__restrict__` is read on a pointer parameter of a `__device__` function or a kernel")
+        # a pointer to a buffer's elements, to a struct or to a float, int ...: not a table of pointers
+        if written and (not written <= set(by_name)
+                        or any(not by_name[w].type.endswith("*") or by_name[w].type.endswith("**") for w in written)):
+            self.fail("`__restrict__` is read on a pointer parameter of a `__device__` function or a kernel, to a "
+                      "type the reader reads (not to a pointer)")
         return Node("function", result, (kind, d["name"], frozenset(by_name[w].value for w in written)), (*params, body))
 
     # -- statements ----------------------------------------------------------
@@ -1735,12 +1784,9 @@ class _Reader:
         if inits and "[" in ctype:
             self.fail("an array has no initializer")
         init = tuple(self.value(k) for k in inits)
-        if self.wide(d["type"]["qualType"]) and not (init and init[0].type == "addr"):
-            self.fail(f"unsupported type `{d['type']['qualType']}` for {d['name']}: a 64-bit unsigned number is read only "
-                      "as an address, `uintptr_t a = reinterpret_cast<uintptr_t>(p);`")
         if init and init[0].type == "addr":
             if (ctype != "uint" or shared or " ".join(self.resolve(d["type"]["qualType"]).split()).removeprefix("const ")
-                    != "unsigned long long" or " ".join(d["type"]["qualType"].split()).removeprefix("const ") != "uintptr_t"):
+                    != "unsigned long long"):
                 self.fail(f"{d['name']} holds an address: it is declared `uintptr_t`, which is `unsigned long long`")
             held = self.name(d)
             self.addresses.add(held)
@@ -1873,7 +1919,6 @@ class _Reader:
             return self.block_reduce(e) if e.get("referencedDecl", {}).get("name") == "Reduce" else self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
         if kind == "IntegerLiteral":
-            self.spelled(e["type"]["qualType"])                              # (`1ull`, `5ul`)
             if ctype not in _INTS:
                 self.fail("integer literals are int, unsigned or long")
             return Node("int", ctype, int(e["value"]))
@@ -2140,8 +2185,7 @@ class _Reader:
             # lifter knows of it is p's place in its buffer, and the launcher's promise about the
             # buffers' own addresses.
             if (e.get("kind") not in ("CXXReinterpretCastExpr", "CStyleCastExpr") or place
-                    or " ".join(self.resolve(e["type"]["qualType"]).split()) != "unsigned long long"
-                    or " ".join(e["type"]["qualType"].split()) != "uintptr_t"):
+                    or " ".join(self.resolve(e["type"]["qualType"]).split()) != "unsigned long long"):
                 self.fail("an address is read as `reinterpret_cast<uintptr_t>(p)` or `(uintptr_t)p`, where uintptr_t "
                           "is `unsigned long long`")
             a = self.value(inner)
@@ -2158,7 +2202,6 @@ class _Reader:
             # it is passed, and the rules on calls below rest on it.
             if place:
                 self.fail("a cast is a value: it is not assigned to, and its address is not taken")
-            self.spelled(e["type"]["qualType"])
             if (frm.startswith("const ") and not to.startswith("const ")) or (
                     kind == "NoOp" and to not in (frm, "const " + frm)):
                 self.fail(f"a cast from `{inner.get('type', {}).get('qualType')}` to `{e['type']['qualType']}` takes "

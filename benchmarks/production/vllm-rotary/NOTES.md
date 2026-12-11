@@ -247,3 +247,38 @@ two mutations of the query loop (two heads) are killed.
   does not yet allocate an int64 buffer).
 - The restrict check refuses by buffer name, so a helper that gets two disjoint ranges of one written buffer
   through two restrict pointers is refused, though it would be fine in C++.
+
+### Review follow-up (`[close:vllm-rotary-fix1]`)
+
+The independent review found no false positive, and three classes the reader read only in the spelling this
+kernel writes. Each is now read as the class, with variants no benchmark kernel writes
+(`tests/test_vllm_rotary_fix1.py`, texts in its tables, all compiled under NVRTC):
+
+1. Docs: the text `lemma rules` prints (`kernels.__doc__`) and the docstrings of `lemma/clang.py` and
+   `lemma/kernels.py` now say what the reader does: the in-place update has two forms (a row at a data position,
+   which reads nothing from the buffer, and a whole-buffer rewrite whose loads are of elements the same execution
+   stores), a buffer's integer type may be any of `signed char` .. `unsigned long long`, helper and kernel
+   `__restrict__` and `nullptr` are read, and the comment above `INTEGERS` is true for `long long`.
+2. `__restrict__` on a pointer parameter, whatever the pointee: the text stage no longer keys on the spelling
+   (`int64_t`, `float`, `int`) or on the return type of the helper; it blanks the word after the `*` of a
+   parameter of any `__global__` or `__device__` head and clang says what the parameter is. Accepted: a pointer to
+   a type the reader reads (any floating type, any integer type below, a struct); refused with the type named
+   (`unsupported type ...; the parameter is __restrict__`): `char*`, `bool*`; and with "'__restrict__' is
+   reserved" anywhere else (a local, a value, a reference, a pointer to a pointer, a macro that hides the word).
+   The call check is by buffer, so it holds for every pointee.
+3. Index buffers of any C integer type: `long`, `unsigned long`, `unsigned int`, `unsigned long long` join `int`, the
+   narrow types and `long long`. `long` and `unsigned long` carry the `sizeof(long) == 8` assumption on the plan.
+   An unsigned value is read as the natural numbers up to INT_MAX; a difference that may go below zero, the
+   minus of one, and a negative integer converted to one are refused, as is a value cut to a narrower type.
+   Refused, with the type named: plain `char`, `bool`, and an `int64_t` that comes from `<cuda/std/cstdint>` (the
+   reader does not read the header; the port writes `typedef long long int64_t;`).
+
+Test gaps left (not required by the review, not read):
+
+- In-place update and `regroup` apply to stores made inside a call only: the same stores written inline in the
+  kernel's own stride loop (`a[r] = ...; a[r + 2] = ...` with the head offset taken apart in the loop) are refused,
+  though they compute the same thing as the call.
+- Partial in-place updates (`rot_dim < head_size`: a tail that no thread stores) are refused: the rewrite needs one
+  store over the whole buffer.
+- The restrict check is by buffer name: two restrict pointers into disjoint ranges of one written buffer are
+  refused, though it is fine in C++.
