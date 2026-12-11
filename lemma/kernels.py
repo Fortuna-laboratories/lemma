@@ -232,6 +232,43 @@ The language:
   statement of the kernel, ends the other warps: they do nothing after it.
   A buffer updated in place by such a launch is rewritten whole (`update_whole`): every lane
   reads it only where it stores it, and before it stores there (`_Warps.in_place`).
+* A warp that keeps several elements in each lane (the softmax of PyTorch's `softmax_warp_forward`:
+  rows of 32 * k columns, `float elements[BATCH][k]`, the maximum and the sum taken by shuffles). The
+  class: lanes that run the same statements, each storing a few elements of a row at the offsets
+  `row * stride + lane + 32 * it`. What is read for it, each by itself:
+  - a shuffle's mask may be a `unsigned int` parameter of a `__device__` function whose argument is the
+    literal 0xffffffff (`_MASK`; it is read by a shuffle and by nothing else), its width a constant 32
+    or `warpSize` (32 on every GPU), also as the default argument of a parameter (`clang`: a default is
+    a constant of an int or unsigned parameter; the mask is the literal `0xffffffff` in any spelling of
+    that number as unsigned, and a mask held in a local or computed is refused); a maximum written
+    `a < b ? b : a` or `a > b ? a : b` on values that went through shuffles is a fold like `max`; and a
+    struct whose only member is a non-static, non-virtual `operator()` is a functor (a local of it is
+    called as the function it names: `Name r; r(a, b)`, not as a statement and not copied or passed);
+  - the maximum of values from several lanes, or a lane's own elements `m = m > e ? m : e`, is one
+    `warp.Fold` whose leaves are all of them (duplicates of a leaf dropped: a maximum counts a value
+    once);
+  - the stores of a lane to one buffer that are not one formula of the lane (it stores at `lane`,
+    `lane + 32`, ...) are one store per occurrence, each with the lane as a variable, put together again (`_Warps.stored`, `regrouped`, `warp.by_index`: the arms differ only
+    in constants that are a digit of the occurrence), and refused unless every lane stores the same
+    number of times;
+  - `float a[N] { 0.0f };` and `float a[M][N]` (`a[i][j]` is `a[i * N + j]`, with `i < M` and `j < N`
+    each decided, so a column that overflows into the next row is refused), `constexpr` integer and
+    float locals, an integer `?:` of which only the arm the condition picks is read, `break` in a loop
+    that runs iteration by iteration (only where the condition that precedes it is decided at every
+    iteration), and a loop whose counter is halved, multiplied or counted down, with `< <= > >= !=`
+    (`stepped`: simulated with C int arithmetic from constants only, at most the unrolling limit);
+  - a pointer moved on by `p += n` (a pointer parameter or a local, among the statements every thread runs
+    alike: not in a loop or under a condition on the thread; n an integer, not negative), and
+    `const bool* mask = nullptr;` moved by `+=` (a null pointer moved is a pointer that nothing reads; a
+    store through it is refused),
+    `std::numeric_limits<float>::infinity()` (= `CUDART_INF_F`: the start of a maximum) and `quiet_NaN()`,
+    which the reader does not evaluate (a NaN is no real number), and `std::exp` (= `expf`);
+  - a branch on a float is decided only where the reals decide it: `v == 0` (also `!=`, `<`, `<=`,
+    `>`, `>=`, with the 0 on either side) for a `v` that is positive by its shape (`_positive`: an
+    exponential, a sum or product of such, a maximum of such from a positive start). The arm the reals
+    do not take is not read at all, so what it stores (a NaN) is not either. A `v` that is not positive
+    by its shape refuses. That a float sum of positive numbers is positive holds over the reals; a
+    float that underflows to 0 is outside them, as overflow is (docs/verification-boundaries.md).
 * Several GPUs (docs/multi-gpu.md). `// lemma: ranks tp 2` (one or two mesh
   axes) says every rank runs the launches; the rank's coordinates are the
   variables u0, u1, and a launch is read once for a rank that stands for all
@@ -619,6 +656,24 @@ class _Null:
 
 
 _NULL = _Null()
+
+
+class _Mask:
+    """The unsigned constant 0xffffffff: every lane of a warp, as a shuffle's mask. It is past INT_MAX, where
+    an unsigned number is no natural number the way the lifter reads integers, so it is no number: it is
+    bound to a parameter (`argument`) and read by a shuffle alone (`_Kernel.mask`); any other use refuses."""
+
+
+_MASK = _Mask()
+
+
+class _Moved:
+    """A null pointer that `p += n` moved: C++ leaves `nullptr + n` undefined, and NVRTC adds the number. It
+    points at nothing the lifter knows, and nothing may read it, compare it or call with it: only another
+    `+=` moves it on (`assign`)."""
+
+
+_MOVED = _Moved()
 
 
 @dataclass(frozen=True)
@@ -1148,8 +1203,8 @@ class _Warps:
             if k.args != k0.args:
                 k0.fail("the lanes of the warp are not given the same arguments")
         self.in_place()
-        k0.stores = [self.together(buffer, [s for k in self.kernels for s in k.stores if s.buffer == buffer])
-                     for buffer in dict.fromkeys(s.buffer for k in self.kernels for s in k.stores)]
+        k0.stores = [s for buffer in dict.fromkeys(s.buffer for k in self.kernels for s in k.stores)
+                     for s in self.stored(buffer)]
         k0.loads = [x for k in self.kernels for x in k.loads]
         for k in self.kernels[1:]:
             k0.ldg |= k.ldg
@@ -1177,10 +1232,42 @@ class _Warps:
                                 "store, or reads one after it has stored, and another lane or warp may be "
                                 "writing it")
 
-    def together(self, buffer: str, group: list) -> _Store:
+    def stored(self, buffer: str) -> list:
+        """What the lanes store to one buffer, as stores of one thread. First as one store of a thread with a
+        variable for the place in the row (`together`). If the lanes' values are not one formula of that place
+        (each lane stores several elements, of several rows and halves of a row), then the k-th store of every
+        lane is a store of its own with the variable c for the lane, and the stores of one thread a fixed step
+        apart are one store with one more variable, the way `regroup` puts them (`regrouped`): every lane makes
+        the same number of stores to the buffer, in the same order of the text."""
+        k0 = self.kernels[0]
+        every = [s for k in self.kernels for s in k.stores if s.buffer == buffer]
+        try:
+            return [self.together(buffer, every)]
+        except Reject as first:
+            why = first
+        lanes = [[s for s in k.stores if s.buffer == buffer] for k in self.kernels]
+        if len({len(x) for x in lanes}) != 1 or len(lanes[0]) < 2:
+            raise why
+        c = self.L.fresh()
+        try:
+            parts = [self.together(buffer, [x[k] for x in lanes], c, True) for k in range(len(lanes[0]))]
+        except Reject:
+            raise why from None
+        domain = parts[0].domain
+        if any(p.domain != domain for p in parts) or all(p.value == parts[0].value for p in parts[1:]):
+            # (a lane that stores one formula to several places, whatever the place, is not put together: only
+            # stores that read other elements, a digit apart, are the row's elements)
+            raise why
+        made = k0.regrouped(buffer, domain, parts, True)
+        if made is None:
+            raise why
+        return [made[0]]
+
+    def together(self, buffer: str, group: list, c: str | None = None, pieces: bool = False) -> _Store:
         """The stores of every lane to one buffer, as one store of a thread with a variable c for
         the place in the row: lane l's store is element c = its offset. The lanes' stores must
-        differ only in that offset and in the columns their values read, one formula of c."""
+        differ only in that offset and in the columns their values read, one formula of c (a column
+        that is the lane's place plus a constant is c plus that constant)."""
         k0 = self.kernels[0]
         where = buffer.split("@")[0]
         domain = group[0].domain
@@ -1192,19 +1279,28 @@ class _Warps:
         if n == 1:
             return group[0]
         group = sorted(group, key=lambda s: s.index.get((), 0))
-        if [s.index.get((), 0) for s in group] != list(range(n)):
+        lo = group[0].index.get((), 0)
+        if [s.index.get((), 0) for s in group] != [lo + k for k in range(n)]:
             k0.fail(f"the lanes' stores to {where} are one to one with the places of a row of {n} elements: they "
                     "skip or repeat some")
         u = warp.unify([s.value for s in group])
         found = warp.holes(u) if u is not None else None
-        if u is None or isinstance(u, (warp._Hole, tuple)) or any(h.values != tuple(range(n)) for h in found):
+        if u is None or isinstance(u, (warp._Hole, tuple)) or any(
+                h.values != tuple(h.values[0] + k for k in range(n)) for h in found):
             k0.fail(f"the lanes' stored values to {where} are not one formula of the element's place in the row")
-        c = self.L.fresh()
+        if c is None:
+            c = self.L.fresh()
         k0.ranges[c] = n
-        k0.domain.append(c)
+        if c not in k0.domain:
+            k0.domain.append(c)
+        # each column the value reads is the lane's place plus a constant: c, or c + that constant
+        # (with several pieces of one store, the column is `c + k` in each, k = 0 too: the same shape in every piece)
+        at = iter(IVar(c) if h.values[0] == 0 and not pieces else IBin("+", IVar(c), IConst(h.values[0])) for h in found)
         index = dict(positional)
         index[(IVar(c),)] = 1
-        return _Store(buffer, index, warp.fill(u, IVar(c)), (*domain, (c, n)))
+        if lo:
+            index[()] = lo
+        return _Store(buffer, index, warp.fill_each(u, at), (*domain, (c, n)))
 
 
 class _Kernel:
@@ -1229,6 +1325,8 @@ class _Kernel:
         self.nested = 0             # inside a loop, a branch or a call: no barrier here
         self.uniform = True         # every thread is still running
         self.exited = False
+        self.broke = False          # a `break` has run: the statements of the loop body that follow it do not
+        self.breakable: list[int] = []      # for each loop read iteration by iteration that is running: its depth in frames
         self.steps = STEPS
         self.shared: list[str] = []
         self.args: tuple[str, ...] = ()
@@ -1404,7 +1502,7 @@ class _Kernel:
         declared = []
         kids = body.kids if body.op == "block" else (body,)
         for k, st in enumerate(kids):
-            if self.exited or (self.active and self.active[-1].serial in self.finished):
+            if self.exited or self.broke or (self.active and self.active[-1].serial in self.finished):
                 break
             self.tail = top and k == len(kids) - 1      # the last statement of the kernel's own body
             self.stmt(st, declared, top)
@@ -1452,6 +1550,14 @@ class _Kernel:
                           "returns from a branch that every thread takes")
             else:
                 self.exited = True
+        elif op == "break":
+            # Run only in a loop that is read iteration by iteration (`loop`), under conditions that are decided
+            # for every thread: no branch of the loop's body that splits the threads is open (`frames`), and no
+            # loop read as a whole sits between. Then every thread leaves the loop here, in this iteration.
+            if not self.breakable or len(self.frames) != self.breakable[-1]:
+                self.fail("a break is read in a loop that runs iteration by iteration, under conditions that are "
+                          "the same for every thread")
+            self.broke = True
         elif op == "eval":
             with self.full():
                 self.call(st.kids[0], statement=True)
@@ -1549,6 +1655,20 @@ class _Kernel:
             else:
                 self.fail(f"unsupported integer assignment {op}")
             self.env[name] = self.checked(new)
+        elif target.type.endswith("*") and op == "+=":
+            # `p += n`: the pointer moves on by n elements, as `p + n` does. A pointer of the thread's own,
+            # or a parameter, at the level of the thread's own statements (every thread moves it alike).
+            if name not in frame.local:
+                self.fail(f"the pointer {name} is changed inside a loop or a branch")
+            old = self.env.get(name, _UNSET)
+            if old is _UNSET:
+                self.fail(f"{name} is read before it has a value")
+            if old is _NULL or old is _MOVED:
+                if not isinstance(value, dict) or target.type not in ("bool*", "const bool*"):
+                    self.fail("only a pointer to bool that starts as nullptr is moved without pointing at anything")
+                self.env[name] = _MOVED
+            else:
+                self.env[name] = self.binary(Node("binary", target.type, "+", (Node("var", target.type, name), source)))
         elif target.type.endswith("*") and op == "=":
             if name not in frame.local:
                 self.fail(f"the pointer {name} is changed inside a loop or a branch")
@@ -1583,17 +1703,31 @@ class _Kernel:
             self.fail(f"{name} is read before it has a value")
         if value is _POISON:
             raise _Unroll(f"{self.who}: {name.split('#')[0]} is read inside the loop that accumulates into it")
+        if value is _MASK:
+            self.fail(f"{name.split('#')[0]} is 0xffffffff, the mask of every lane, which only a shuffle reads")
+        if value is _MOVED:
+            self.fail(f"{name.split('#')[0]} is a null pointer that was moved: it is not read, compared or passed")
         return value
+
+    def mask(self, e: Node) -> bool:
+        """Whether the mask argument of a shuffle is 0xffffffff: that literal, or a parameter that holds it."""
+        if e.op == "int" and e.value == 0xffffffff:
+            return True
+        return e.op == "var" and self.env.get(e.value) is _MASK
 
     def store(self, target: Node, op: str, source: Node):
         if target.type.startswith("struct "):
             return self.put(self.place(target), target.type, op, source)
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
         if isinstance(base, _Array):
+            # (read lane by lane, what an array of floats holds may be a fold: the lanes' values meet in it)
             # a block reduction's result is held in the array as it is: only the first thread of the block has it
-            return self.write(base, index, op, self.reduce(source) if source.op == "reduce" else self.value(source))
+            return self.write(base, index, op, self.reduce(source) if source.op == "reduce"
+                              else self.lanes(source) if self.lane is not None else self.value(source))
         if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
             return self.put(self.shifted(base, index), target.type, op, source)
+        if base is _NULL or base is _MOVED:
+            self.fail("a null pointer is not stored through")
         if op != "=":
             self.fail("a store is `buffer[index] = value`")
         if base.const:
@@ -2263,9 +2397,12 @@ class _Kernel:
             self.stores.insert(first, new)
             self.reads = [moved.get(id(r), r) for r in self.reads]
 
-    def regrouped(self, buffer: str, domain: tuple, group: list):
+    def regrouped(self, buffer: str, domain: tuple, group: list, by_digit: bool = False):
         """The one store, and the loads of the buffer by the same executions with their variables
-        changed likewise, that a group of stores (`regroup`) is made into, or None."""
+        changed likewise, that a group of stores (`regroup`) is made into, or None. The lanes of a warp
+        (`_Warps.stored`) pass `by_digit`: their stores, one formula of the element they write, are that formula
+        with the constants as digits of the lane (`warp.by_index`); a thread's own stores (`regroup`) are chosen
+        among by the lane, as they always were."""
         names = dict(domain)
         mates = [r for r in self.reads if r.buffer == buffer and r.domain == domain]
         for v, n in domain:
@@ -2333,9 +2470,14 @@ class _Kernel:
                 return None                 # a fixed step, from the first to the last
             lane, n = self.L.fresh(), len(stores)
             first = stores[order[0]]
-            value = stores[order[-1]].value
-            for k in reversed(range(n - 1)):
-                value = Select(IVar(lane), IConst(k), stores[order[k]].value, value)
+            # Stores that are one formula of the element they write, differing in the row and the half of the row
+            # that they are for (`warp.by_index`), are that formula with those as digits of the lane; any other
+            # are chosen among by the lane.
+            value = warp.by_index([stores[k].value for k in order], lane) if by_digit else None
+            if value is None:
+                value = stores[order[-1]].value
+                for k in reversed(range(n - 1)):
+                    value = Select(IVar(lane), IConst(k), stores[order[k]].value, value)
             merged = _Store(buffer, ipoly.add(first.index, {(IVar(lane),): step}), value, new_domain + ((lane, n),),
                             True, tuple(stores[k].index for k in order), lane)
         try:
@@ -2510,6 +2652,8 @@ class _Kernel:
     def loop(self, st: Node, top: bool = False):
         init, cond, step, body = st.kids
         if step.op == "block" and step.value == "comma":
+            if self._breaks(body):
+                self.fail("a loop that runs at most once has no break")
             return self.strided_once(st)
         if init.op != "decl" or init.type not in ("int", "uint", "long") or not init.kids:
             self.fail("a loop declares its counter: for (int k = start; ...")
@@ -2573,6 +2717,8 @@ class _Kernel:
             return self.phased_loop(name, a, stride, trip, body, top)
         saved = self.snapshot()
         try:
+            if self._breaks(body):
+                raise _Unroll("a loop with a break is read iteration by iteration")
             if self.lane is not None:
                 raise _Unroll("a lane's loops are read as they run")
             if self.L.unroll and not stores and trip is not None and trip <= SHORT:
@@ -2608,11 +2754,16 @@ class _Kernel:
                 self.frames[-1].local.add(name)
                 self.nested += 1
                 self.iterating.append((id(body), k))
+                self.breakable.append(len(self.frames))
                 try:
                     self.block_(body)
                 finally:
+                    self.breakable.pop()
                     self.iterating.pop()
                 self.nested -= 1
+                if self.broke:
+                    self.broke = False
+                    break
             self.env.pop(name, None)
             self.frames[-1].local.discard(name)
 
@@ -2688,11 +2839,16 @@ class _Kernel:
             self.frames[-1].local.add(name)
             self.nested += 1
             self.iterating.append((id(body), k))
+            self.breakable.append(len(self.frames))
             try:
                 self.block_(body)
             finally:
+                self.breakable.pop()
                 self.iterating.pop()
             self.nested -= 1
+            if self.broke:
+                self.broke = False
+                break
         self.env.pop(name, None)
         self.frames[-1].local.discard(name)
 
@@ -2823,6 +2979,7 @@ class _Kernel:
     def restore(self, saved):
         (env, arrays, ranges, domain, stores, loads, frames, self.nested, self.uniform, self.exited, defs,
          reads, touched) = saved
+        self.broke = False
         del self.reads[reads:]
         del self.L.defs[defs:]              # the recurrences of loops read since then: they are read again
         del self.touched[touched:]
@@ -2836,6 +2993,18 @@ class _Kernel:
                               adds={k: list(v) for k, v in adds.items()}, reads=set(reads), writes=set(writes),
                               carried=set(carried))
                        for kind, local, deltas, counter, adds, reads, writes, carried in frames]
+
+    @staticmethod
+    def _breaks(body: Node) -> bool:
+        """Whether a `break` of this loop is in its body: not one of an inner loop, which leaves that loop."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.op == "break":
+                return True
+            if n.op in ("block", "if"):
+                stack.extend(k for k in n.kids if isinstance(k, Node))
+        return False
 
     def _effects(self, body: Node) -> tuple[bool, bool]:
         """Whether a statement may store into a buffer, and whether it holds a barrier. The functions it calls are
@@ -3652,6 +3821,10 @@ class _Kernel:
         if e.op == "binary" and e.value in ("<", "<=", ">", ">=", "==", "!="):
             a, b = e.kids
             if a.type == "float" and b.type == "float":
+                if self.lane is not None:
+                    # read lane by lane, an operand may be a fold or what a shuffle handed over: `select` takes
+                    # a maximum of them, and `decide` realizes them
+                    return ("float", e.value, self.lanes(a), self.lanes(b))
                 return ("float", e.value, self.value(a), self.value(b))
             if a.type in ("int", "uint", "long", "bool") and b.type in ("int", "uint", "long", "bool"):
                 p, q = self.value(a), self.value(b)
@@ -3685,7 +3858,21 @@ class _Kernel:
                 return a
             self.fail("a condition on the thread compares one index with a constant")
         if kind == "float":
-            self.fail("a branch on a float value is written as a conditional expression")
+            # A branch on a float is decided only where the real numbers decide it: a value that is positive
+            # (`_positive`: an exponential, a sum or product of such) against 0. `v == 0` is then false and
+            # `v != 0`, `v > 0`, `v >= 0` true, `v < 0`, `v <= 0` false (and the same with the 0 on the left).
+            # What else a float condition is stays a conditional expression, which `select` reads.
+            _, op, p, q = cond
+            p, q = self.realize(p), self.realize(q)
+            zero = Const(0.0)
+            if q == zero and _positive(p):
+                positive = {"==": False, "!=": True, ">": True, ">=": True, "<": False, "<=": False}
+            elif p == zero and _positive(q):
+                positive = {"==": False, "!=": True, "<": True, "<=": True, ">": False, ">=": False}
+            else:
+                self.fail("a branch on a float is read only for a number that is positive (a sum of exponentials) "
+                          "compared with 0; any other is written as a conditional expression")
+            return positive[op]
         _, op, p, q = cond
         if op in (">", ">="):
             op, p, q = ("<" if op == ">" else "<="), q, p
@@ -3773,6 +3960,16 @@ class _Kernel:
             return self.realize(self.read(e.value))
         if op == "thread":
             return self.thread(*e.value)
+        if op == "inrange":
+            # an index of one dimension of an array, which must stay inside that dimension's bound
+            k = self.value(e.kids[0])
+            if not isinstance(k, dict):
+                self.fail("an index of a two-dimensional array is a natural number")
+            if self.upper(k) >= e.value:
+                self.fail(f"an index of a row of {e.value} elements may reach {self.upper(k)}")
+            return k
+        if op == "nan":
+            self.fail("NaN is no real number: the reader does not evaluate it")
         if op == "inf":
             self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
         if op in ("unary", "binary") and e.type == "float" and any(k.op == "inf" for k in e.kids):
@@ -3849,6 +4046,8 @@ class _Kernel:
             return warp.combine("sum", x, y, self.fail) if warp.folded(x) or warp.folded(y) else Add(x, y)
         if op == "call":
             return self.call(e)
+        if op == "index":
+            return self.load(e)
         if op in ("unary", "binary") and any(k.op == "inf" for k in e.kids):
             self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
         return self.value(e)
@@ -4231,6 +4430,10 @@ class _Kernel:
         around it, with the same warps still running and the same k (`warp.Meeting`)."""
         if self.lane is None:
             self.fail("a warp shuffle is read in a kernel whose block is whole warps, one lane at a time")
+        if not self.mask(e.kids[3]):
+            self.fail("__shfl_xor_sync is read with the mask 0xffffffff, every lane of the warp")
+        if _constant(self.value(e.kids[4])) != warp.LANES:
+            self.fail("__shfl_xor_sync is read with the width 32, the whole warp")
         value = self.lanes(e.kids[1])
         k = _constant(self.value(e.kids[2]))
         if k is None or not 0 <= k < warp.LANES:
@@ -4379,6 +4582,10 @@ class _Kernel:
             return _Cells(self.own(list(self.record(arg, ctype)), ctype), 0)
         if ctype.startswith("struct ") and not ctype.endswith("*"):
             return self.own(list(self.record(arg, ctype)), ctype)
+        if ctype == "uint" and arg.op == "int" and arg.value == 0xffffffff:
+            return _MASK                # (only a shuffle reads it: `read`)
+        if ctype == "uint" and arg.op == "var" and self.env.get(arg.value) is _MASK:
+            return _MASK
         if prm.kids == ("const&",):
             self.constant_reference(prm, arg)
         return self.lanes(arg) if ctype == "float" else self.value(arg)
@@ -4406,8 +4613,16 @@ class _Kernel:
 
     def select(self, e: Node):
         c, a, b = e.kids
+        if e.type in ("int", "uint", "long"):
+            # `(i >= n) ? 0 : m`: the integer of the arm that is taken, when every thread takes the same one (the
+            # condition is decided for the thread: a constant, or a comparison the position settles); the other
+            # arm is not read. An integer chosen differently by different threads is refused.
+            verdict = self.decide(self.condition(c))
+            if not isinstance(verdict, bool):
+                self.fail("a conditional expression that chooses an integer is decided for every thread alike")
+            return self.value(a if verdict else b)
         if e.type != "float":
-            self.fail("a conditional expression chooses between two floats")
+            self.fail("a conditional expression chooses between two floats or two integers")
         cond = self.condition(c)
         if cond[0] == "float":
             _, op, p, q = cond
@@ -4418,10 +4633,19 @@ class _Kernel:
             strict = op in ("<", ">")
             self.divergent += 1         # C++ runs one arm, for the lanes whose values compare that way: not a shuffle
             try:
-                x, y = self.value(a), self.value(b)
+                x, y = (self.lanes(a), self.lanes(b)) if self.lane is not None else (self.value(a), self.value(b))
             finally:
                 self.divergent -= 1
             zero = Const(0.0)
+            # a sum of values from other lanes is a number like any other here; a maximum of them stays a fold
+            p, q, x, y = (self.realize(v) if isinstance(v, warp.Fold) and v.op == "sum" else v for v in (p, q, x, y))
+            folded = any(warp.folded(v) for v in (p, q, x, y))
+            if (x, y) == (p, q) and (folded or (self.lane is not None and zero not in (p, q))):
+                # Read lane by lane, a maximum `a > b ? a : b` is a fold of its terms, as `fmaxf` is, so that the
+                # lanes' maxima can meet in a shuffle: the terms are then the leaves of the reduction
+                return warp.combine("max", p, q, self.fail)
+            if folded:
+                self.fail("a conditional expression on values from other lanes is a maximum, `a < b ? b : a`")
             # Where p equals q a maximum or a minimum has the same value on both
             # branches, so >= and > select the same function. A step does not.
             if (x, y) == (p, q):                   # p > q ? p : q
@@ -4449,6 +4673,24 @@ class _Kernel:
         if isinstance(verdict, bool):
             return self.value(a if verdict else b)
         self.fail("a conditional expression on indices tests equality")
+
+
+def _positive(e) -> bool:
+    """Whether the expression is a positive real number whatever its inputs hold, by its shape: a positive
+    constant, an exponential, the reciprocal of a positive number, a sum or a product of positive numbers, a
+    reduction of at least one positive term from a positive start (`Sum` from zero too), a selection between two."""
+    if isinstance(e, Const):
+        return e.value > 0
+    if isinstance(e, Fn):
+        return e.name == "exp" or (e.name == "recip" and _positive(e.a))
+    if isinstance(e, (Add, Mul)):
+        return _positive(e.a) and _positive(e.b)
+    if isinstance(e, core.Select):
+        return _positive(e.a) and _positive(e.b)
+    if isinstance(e, (core.Sum, core.Max)):
+        start = e.init == Const(0.0) if isinstance(e, core.Sum) else _positive(e.init)
+        return isinstance(e.size, int) and e.size >= 1 and _positive(e.body) and (start or _positive(e.init))
+    return False
 
 
 def _rank_expr(text: str, names: dict, who: str):

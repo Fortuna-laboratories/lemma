@@ -57,9 +57,10 @@ populated, and 2 blocks. batch_count = 16 is a multiple of WARP_BATCH, so `local
    `<c10/macros/Macros.h>` and `<ATen/cuda/DeviceUtils.cuh>` (what is used from them is inlined). Upstream gets
    `std::exp` transitively; no `<cmath>` was added. `#pragma once`, the anonymous namespace, host code
    (`log2_ceil`, dispatchers), `softmax_warp_backward` and `log_softmax_backward_element` removed.
-6. Launch: `// lemma: launch softmax_warp_forward grid 2 block 128`. Upstream launches block dim3(32, 4, 1);
-   the lemma launch grammar has a 1-D block only, so the 128 threads are written as `block 128`. This is NOT a
-   faithful launch: read 1-D, threadIdx.y = 0 and threadIdx.x runs to 127 (see blockers).
+6. Launch: `// lemma: launch softmax_warp_forward grid 2 block dim3(32, 4, 1)`, upstream's own launch
+   (`blocks = 2`, `threads = dim3(32, 4, 1)`), written in the launch grammar's `dim3(x, y, z)` form. The block is read
+   with `threadIdx.x` the lane and `threadIdx.y` the warp of the block, as CUDA numbers them; swapping X and Y
+   (`dim3(4, 32, 1)`) is refused, and so is a `.y` or `.z` that the launch line does not state (`block 128`).
 
 Nothing else changed: loops, `#pragma unroll`, `break`s, bounds checks, the `sum[i] == 0` NaN branch, the
 `-infinity` padding and the pointer bumps `src += idx_offset; ret += idx_offset;` are as upstream.
@@ -71,68 +72,144 @@ Nothing else changed: loops, `#pragma unroll`, `break`s, bounds checks, the `sum
 (The kernel's `sum == 0 -> NaN` and `-inf` padding have no real-number counterpart, but neither is reachable at these
 shapes over the reals: every row is full and sum > 0.)
 
-Numerical check: the front end refuses, so the lifted candidate could not be evaluated. Instead a numpy emulation of
-the instantiated kernel (2 blocks x dim3(32, 4), butterfly xor reduction = full-warp reduction, same index
-arithmetic) was compared against the spec on random input: max abs difference 0.0
-(scratch: emu.py). The index arithmetic of the port therefore matches the spec.
+Numerical check: the lifted candidate (`.lemma/softmax-*/candidate.lm`) is exactly
+`exp(src[v0, v1] - max[v2:64](init=src[v0, 0], src[v0, v2])) / sum[v3:64](exp(src[v0, v3] - max[v4:64](init=src[v0, 0],
+src[v0, v4])))`: the spec's own equation, so the stock Tier 1 prover closes it with no prover change. Earlier, a numpy
+emulation of the instantiated kernel (2 blocks x dim3(32, 4), butterfly xor reduction = full-warp reduction, same index
+arithmetic) was compared against the spec on random input: max abs difference 0.0.
 
-## Baseline verdict
+## Verdict
 
-`python benchmarks/production/run.py torch-softmax -v --timeout 300`: **refused**, stage front-end, 0.2 s.
+`python benchmarks/production/run.py torch-softmax`: **proved**, `nvrtc:ok`, about 1.3 s, by the stock Tier 1 prover
+(`bend: ALL PROOFS CHECK`). `tests/test_production_torch_softmax.py` holds the kernel as it stands, its mutants (each
+refused at the stage and with the message asserted) and its equivalents (proved), all compiled under NVRTC.
 
-First failure: `candidate rejected by the front-end: the only preprocessor directive is an object-like
-`#define NAME value`` (the `#include <cfloat>` / `<limits>` / `<stdint.h>` lines and `#pragma unroll`).
+History. The first verdict was **refused**, stage front-end, 0.2 s: `the only preprocessor directive is an object-like
+#define NAME value` (the `#include`s and `#pragma unroll`). Probing past each refusal in scratch copies listed the
+blockers below, in the order the reader met them.
 
-Further failures found with scratch-only probes (copies outside the repo, never this kernel.cu), in order:
-includes and `#pragma unroll` removed -> `the name '__shfl_xor_sync' is reserved`; shuffle stubbed ->
-`use of undeclared identifier 'warpSize'`; -> `use of undeclared identifier 'std'` (`std::exp`,
-`std::numeric_limits<float>::infinity()` / `quiet_NaN()`); -> `only function definitions may appear at the top
-level, found CXXRecordDecl Add_float`; -> `unsupported expression UnsupportedUNEXPOSED_EXPR` (default argument
-`mask = 0xffffffff` of WARP_SHFL_XOR, a CXXDefaultArgExpr) and then `pass each argument with its parameter's own
-type` (`0xffffffff` int literal into `unsigned int`); -> `unsupported type const bool *` (mask); ->
-`unsupported declaration of next_power_of_two` (constexpr locals); -> `unsupported type float[2][2]`; ->
-`unsupported type for is_meaningful_max` (bool local); -> `unsupported initializer for sum` (`{ 0.0f }`); ->
-`unsupported statement BreakStmt`; -> `a conditional expression chooses between two floats` (raised for the int
-ternaries `(i >= local_batches) ? 0 : element_count` and `(next_power_of_two < 32) ? ... : 32`; the message is
-misleading); -> `a subtraction may go below zero` (`batch_size - first_batch`); -> `unsupported assignment to src`
-(pointer bump); -> `a loop runs while its counter is below a bound: k < n` (`for (offset = 16; offset > 0;
-offset /= 2)`); with the reductions removed altogether -> `a condition on the thread compares one index with a
-constant` (`element_index < element_count`, lane + it*32); -> `a thread's own array is read at a constant position
-inside it ...` (elements / max_value / sum read and rewritten across loops). Probing stopped there.
+## Blockers, and the reading that resolved each
 
-## Blockers (whole kernel)
+Each reading is a class, not this kernel's text; the class is written in the docstrings of `lemma/clang.py` and
+`lemma/kernels.py`, and `tests/test_warp_softmax_readings.py` proves 15 kernels (five warp shapes that are not this one: rows of 32, 64, 128 and
+256 columns, 1 and 2 rows a warp, 4 and 8 warps a block; and mini-kernels for default arguments, function objects,
+moved pointers, `break`, 2-D arrays, a null `bool*`) with 51 faithful variants that PROVE and 71 one-token mutants
+that stay refused, each asserting stage and message; `tests/test_production_torch_softmax.py` adds this kernel, 10
+variants that compute the same, 3 shifts over the reals (see Doubts) and 31 mutants. All compile under NVRTC.
 
-1. Warp shuffles: `__shfl_xor_sync(0xffffffff, value, offset, 32)` butterfly all-reduce over 32 lanes, 5 rounds
-   (`offset = 16, 8, 4, 2, 1`, loop `offset /= 2` while `offset > 0`), for max and for sum, two rows at a time
-   (`WARP_BATCH = 2` inner loop). Needs a trusted model of the xor butterfly (every lane ends with the reduction of
-   all 32 lanes' values) and a prover rule that the butterfly max/sum equals the spec's `max[v2:64]` / `sum[v2:64]`
-   split as lane + 32 * it. `warpSize` and `__shfl_xor_sync` are not in the reader's prelude.
-2. 2-D thread block: `threadIdx.y`, `blockDim.y` (`first_batch = (blockDim.y * blockIdx.x + threadIdx.y) *
-   WARP_BATCH`) with upstream `dim3(32, 4, 1)`; the `// lemma: launch` grammar only states a 1-D block.
-3. Device functors and C++ structure: structs `Add_float` / `Max_float` with `operator()`, a functor local `r`
-   called as `r(a, b)`, `Max` written as `a < b ? b : a` through the functor; device helper with a default argument
-   (`int width = warpSize, unsigned int mask = 0xffffffff`) and an unsigned hex literal; `constexpr int` locals.
-4. Spin/structured control flow: `break` in the store loops (`if (i >= local_batches) break;` and
-   `else { break; }`), and the non-canonical loop `for (int offset = 16; offset > 0; offset /= 2)`.
-5. Data-dependent / thread-dependent bounds: `local_batches = batch_size - first_batch` clamped by
-   `if (local_batches > WARP_BATCH)`, `batch_element_count = (i >= local_batches) ? 0 : element_count`,
-   `element_index < batch_element_count` choosing between a load and `-infinity` padding, and the store guard
-   `element_index < element_count` with `element_index = local_idx + it * WARP_SIZE`. Needs interval/relational
-   reasoning that these are always true at the chosen shapes (first_batch <= 14 < 16, lane + 32*it < 64).
-6. IEEE specials and float equality: `-std::numeric_limits<float>::infinity()` padding (and `exp(-inf - max) = 0`),
-   `sum[i] == 0 ? quiet_NaN() : elements / sum` (a float equality test selecting a store). Over the reals Lemma would
-   need to show the padding branch is unreachable and that `sum > 0` (sum of exps), or model the guard.
-7. Register arrays: 2-D `float elements[2][2]`, `max_value[2]`, `sum[2] { 0.0f }` (aggregate initializer), each
-   read and rewritten in place across successive loops (elements overwritten by its exp; max_value seeded from
-   `elements[i][0]` then updated; arrays passed by pointer `float* sum` into the reduction helpers which write them).
-8. Pointer arithmetic on parameters: `src += idx_offset; ret += idx_offset;` (and `mask += idx_offset` on a null
-   pointer local of type `const bool *`), then subscripts relative to the bumped pointers. `bool` locals
-   (`is_meaningful_max`, `is_transformer_mask`).
-9. Front-end text: `#include <cfloat>`, `<limits>`, `<stdint.h>`, `#pragma unroll`, and `std::` (std::exp,
-   std::numeric_limits) are refused by the screen/clang prelude.
-10. Prover/claim (expected once the reader works): the max must be matched as a max over 2 per-lane values then a
-    32-lane butterfly, starting from `elements[i][0]` (the spec's `init=src[v0, 0]`); the sum likewise as a split sum
-    lane + 32 * it, each term exp(x - max) stored back and divided by the warp total.
+1. Warp shuffles (`__shfl_xor_sync` butterfly for max and sum, 2 rows at a time): the existing `_Warps` reader (32
+   lanes, folds), now with the mask as a parameter (`unsigned int mask = 0xffffffff`, the literal only: `_MASK`), the
+   width as a parameter (default `warpSize` = 32, or an explicit 32), a maximum written `a < b ? b : a` or
+   `a > b ? a : b` as a fold, and the loop `for (offset = 16; offset > 0; offset /= 2)` (`stepped`, the reader of loops whose
+   counter is halved, doubled or counted down: it came in with the merge of vllm-rmsnorm's work, and replaces my own `counted`).
+2. 2-D block: the launch grammar's `dim3` (already pushed as I10, `tests/test_launch_geometry.py`).
+3. Functors and C++ structure: a struct with one `operator()` (`functor`); a local of it called as `r(a, b)`; default
+   arguments (`CXXDefaultArgExpr`); `constexpr` scalar locals; `warpSize`.
+4. Control flow: `break` in loops that run iteration by iteration (only where the condition is decided at every
+   iteration; refused under a condition on the thread); `stepped` loops (`/=`, `*=`, `-=`, `<<=`, `>>=`, `<`, `<=`, `>`, `>=`, `!=`,
+   simulated with C int arithmetic, at most the unrolling limit).
+5. Thread-dependent bounds (`local_batches`, `batch_element_count`, `element_index < ...`): the integer `?:` takes the
+   arm its decided condition names (any other is refused), and conditions on the lane and the warp are decided or
+   split by the existing branch machinery.
+6. IEEE specials: `-std::numeric_limits<float>::infinity()` is the start of a maximum and nothing else (as
+   `-1 * CUDART_INF_F`); `quiet_NaN()` is refused wherever it would be evaluated; the float guard `sum[i] == 0` is
+   decided only for a number that is positive by its shape (`_positive`: an exponential, a sum or a product of such,
+   a maximum of such) against the literal 0, so the NaN arm is not taken and not read; any other float guard is refused.
+7. Register arrays: `float a[M][N]` (read as `float[M*N]`, each index checked against its own axis), `float a[N] { 0.0f }`
+   (the rest zero), arrays passed by pointer to the reduction helpers (existing).
+8. Pointer arithmetic: `src += idx_offset; ret += idx_offset;` is a NEW reading of mine (a pointer, a parameter or a local,
+   moved on by `p += n` as `p + n` among the statements every thread runs alike; not in a loop or under a condition on the
+   thread, not negative; `kernels._Kernel.assign`); the null `bool*` is its sibling: `const bool* mask = nullptr; mask += n`
+   (a moved null pointer: nothing may read, compare or pass it); `bool` locals only as that pointer's neighbours
+   (`is_transformer_mask` is a constant condition).
+9. Front-end text: `#include <cuda/std/limits>` and the one line `namespace std { using namespace ::cuda::std; using ::exp; }`
+   are blanked, and the prelude declares `std::numeric_limits<float>` (`infinity`, `quiet_NaN`) and `std::exp`.
+10. Prover/claim: nothing needed. The 64 elements of a row are the stores of the 32 lanes' 4 elements (2 halves x 2
+    rows): `_Warps.stored` puts them together as one store with the lane as a variable, and `warp.by_index` writes the
+    arms that differ by a digit of the occurrence as one formula. The candidate is the spec's equation verbatim.
+
+## Refused constructs (what the readings do not cover)
+
+- The partial warp: rows that are not a multiple of `WARP_BATCH * warps` (`softmax_warp_forward` with `batch_size` 14 of
+  16 rows): `local_batches` differs between warps and the reader refuses ("the integer local_batches is changed under a
+  condition on the thread"); this port has every row complete.
+- A lane that stores the same formula to several places a step apart (`o[j] = x[j % 32] * s` for `j = lane, lane + 32`):
+  the stores are put together only when they read other elements, a digit apart (`warp.by_index`); the broadcast is
+  refused at the front end as it was before (`tests/test_vllm_rotary_lanes.py` pins it). Sound to refuse, and a class
+  that is not read.
+- A shuffle repeated until its terms double each time (`for (m = 1; m < 32; m += 1)`) is refused once a fold would
+  hold more than 32768 terms (`warp.MAX_LEAVES`); it used to run out of memory.
+- `__shared__` 2-D arrays, a row of a 2-D array used as a pointer, `float a[M][N] { ... }`, a `continue`, a `break`
+  under a condition on the thread or in a loop that runs symbolically, a functor with a field or two operators, a
+  `std::numeric_limits` of another type or another member, `mask` read, compared or passed once moved.
+- Another default mask than the literal `0xffffffff` (written `0xffffffff`, `0xffffffffU`, `4294967295u`), a mask
+  held in a local, added to or passed with another type, a width other than 32 or `warpSize`.
+- Readings of one exact form, by design (the class cannot be read soundly in general):
+  - the line `namespace std { using namespace ::cuda::std; using ::exp; }` after `#include <cuda/std/limits>` is
+    blanked as that text and no other `namespace std`; a kernel that opens `std` any other way is refused;
+  - `std::numeric_limits<float>` only: `infinity()` as the start of a maximum and `quiet_NaN()` as a store in an arm
+    the reals do not take; another type or member is refused;
+  - `bool` is read only as `const bool* p = nullptr` (and `bool*`) moved by `+=`; a store through it, a read, a
+    comparison or a call with it is refused ("a null pointer is not stored through" and its neighbours);
+  - a functor is a struct with one `operator()` called as `Name r; r(a, b)`; `Add()(a, b)`, a field, a copy, a
+    function that takes one and a call as a statement are refused;
+  - a default argument is an int or unsigned constant of a `__device__` function, written as one number.
+
+## Doubts (what is assumed, for the reviewer)
+
+- `warpSize` is read as 32 (every NVIDIA GPU so far).
+- `sum[i] == 0` is decided false because a sum of exponentials is positive over the reals. A float sum of `expf`s can
+  underflow to 0 (and then the kernel stores NaN); that is outside the model, as overflow is
+  (`docs/verification-boundaries.md`). In this kernel the maximum element gives `expf(0) = 1`, so the guard is dead on
+  the GPU too, except for NaN or infinite input.
+- **The lead doubt: shift invariance.** Floats are reals here (`docs/verification-boundaries.md`), and over the reals
+  softmax(x + c) = softmax(x) for any c that is one number per row. So a port whose "maximum" is any row-uniform
+  number (no maximum at all, the first element of each lane, `exp(x + max)`) is PROVED, although fp32 `exp` of a large
+  element is infinity on the GPU and the row is NaN. This is the model and the stock prover, not something the new
+  readings add; the new readings only let this kernel's maximum be read as a fold of the row. It is a false positive
+  in the sense of the GPU. Tests make it visible (`SHIFTS_THE_REAL_MODEL_CANNOT_SEE` in
+  `tests/test_production_torch_softmax.py`) and `mutants.json` leaves those four mutants undeclared, so `mutate.py`
+  reports them as SURVIVED and exits 1. Closing it needs a numeric-range claim; none is built.
+- `nullptr += n` on a `const bool*` is undefined in C++ (NVRTC compiles it as an add); the reader treats the result as
+  a pointer that nothing may use, so it cannot change a value.
+- The `dim3` launcher (`gpu.py`) is untested on a GPU (no GPU here).
+- The padding arm (`-infinity`, `element_index < batch_element_count`) and the NaN arm are dead at these shapes (every
+  warp has two complete rows); the reader does not read an arm that its decided condition does not take, so a mutant
+  that changes only a dead arm is proved (listed below).
+
+## mutate.py
+
+`python benchmarks/production/mutate.py torch-softmax -j 3`: 199 mutants generated, 41 not run (4 rejected by NVRTC, 37
+compile to the PTX of kernel.cu), 158 run: **130 killed** (128 refused, 2 timeouts at 120 s in the prover: the sum
+starting at `1.0f`, and `elements[it][i]` read in the exponential; `tests/test_production_torch_softmax.py` does not run
+the first, which the prover takes about 5 minutes to give up on) and **28 SURVIVED**. The 28 are all explained, and
+`mutants.json` declares 25 of them (`"equivalent": true`, with the reason) and not the 3 of group 3 (they do not compute
+the same on the GPU, and neither does the curated `exp-not-shifted`); so `mutate.py --only-curated` prints "6/10 mutants killed (6 refused), kill rate 60.0%; 4 SURVIVED" and "declared
+equivalent in mutants.json, not counted: 28 proved, 0 not proved", and exits 1, on purpose. They fall in three groups.
+
+1. Same program at this shape (17): the butterfly offsets +1
+   (17, 9, 5, 3, 2 are independent over GF(2): every lane still meets every lane once); `a <= b ? b : a` and
+   `m >= e ? m : e` for the maximum, and `r(b, sum[i])` (max is commutative); `batch_size = 17` (the grid covers 16);
+   `local_batches = batch_size + first_batch` and the deleted clamp `local_batches = WARP_BATCH` (it is at least 2 for every
+   warp, and only compared with `i` in {0, 1}); `i > local_batches` (for `i >= local_batches`) twice; `element_index =
+   local_idx - it * WARP_SIZE` and `local_idx + it / WARP_SIZE` and `element_index <= ...` (always below 64); `it <=
+   WARP_ITERATIONS` in the store loop (the third iteration breaks at once); `max_value[i] = elements[i][1]` (the loop
+   still reads both).
+2. An arm that is never taken (8): the `-infinity` padding (`int:111:58`, the deleted store, `elements[it][i]`) and the
+   NaN store of the guard (the deleted store, `it*element_count + i*WARP_SIZE`, `i/element_count`, `- it*WARP_SIZE`,
+   `it/WARP_SIZE`). The reader does not read an arm that its decided condition does not take: every warp here has two
+   complete rows and every lane is below 64 (over the reals, `sum > 0`). Nothing is lost: an arm that IS taken is read,
+   and `tests/test_production_torch_softmax.py` shows that changing what the live arm stores, or which arm is live,
+   is refused or not proven.
+3. **Shift invariance over the reals (3, and the curated `exp-not-shifted`): not the same program on the GPU, left undeclared.**
+   `elements[i][it] = exp(elements[i][it] + max_value[i])`, `for (it = 0; it >= WARP_ITERATIONS; ...)` in the maximum
+   loop (each lane's maximum is its first element, so the row's "maximum" is the largest first element) and the deleted
+   `max_value[i] = ...` store: softmax does not change when every element of a row is shifted by the same number, so the
+   prover proves `exp(x - m) / sum exp(x - m)` equal to the spec for any `m` that is one number per row, the maximum
+   or not. What the maximum buys is that fp32 `exp` does not overflow (to `inf`, then `inf / inf = NaN`), which Lemma
+   does not model (floats are reals: `docs/verification-boundaries.md`). A port that computes a wrong maximum is therefore
+   proved here. This is the model (and the stock prover), not something the new readings add.
+   Reviewer: decide whether this needs a numerical-range check; I have not added one.
 
 ## NVRTC
 

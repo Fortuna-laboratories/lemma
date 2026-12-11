@@ -151,8 +151,24 @@ are read; the lifter lets it stand only as the start of a maximum (`-CUDART_INF_
 -1 an int, a long or a float: `(unsigned)-1 * CUDART_INF_F` is +infinity on the GPU and is refused).
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
-is refused. `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the counter of
-a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter refuses them.
+is refused there (a mask is the literal 0xffffffff or a parameter that holds it, the width 32 or
+`warpSize`). `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the
+counter of a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter
+refuses them.
+
+Warp-softmax readings (PyTorch's `softmax_warp_forward`; each a class, listed in `kernels`):
+`namespace std { using namespace ::cuda::std; using ::exp; }` after `#include <cuda/std/limits>` is the one
+spelling of that line that is blanked (the `PRELUDE` declares `std::numeric_limits<float>` with `infinity()`
+and `quiet_NaN()` and `std::exp`: `Node("inf")`, `Node("nan")` and `expf`); `warpSize` is the constant 32; a
+default argument of an int or unsigned parameter of a `__device__` function is the constant it
+folds to (`CXXDefaultArgExpr`: `libclang_tree` marks the argument libclang leaves out of the call, and the
+call takes the default); a struct with one non-static, non-virtual `operator()` and nothing else is a functor
+(`functor`) and `Name r; r(a, b)` is a call of it; `constexpr` scalar locals with an initializer; `float
+a[N] { x };` and `float a[M][N]` (read as `float[M*N]`, the index checked on each axis: `inrange`);
+`const bool* p = nullptr;` as a local and nothing else of that type (a null pointer moved by `+=` is read
+by no one, and one stored through is refused by the lifter); `nan` and `inrange`, which are no C++ but the
+reader's own words for what `quiet_NaN()` and an index checked on each axis of a 2-D array become; and
+`break`, which only the lifter gives a meaning to. Anything not named here is refused as it was.
 
 Lambdas passed to function templates. `auto add = [&acc, k](const float& v) { acc += k * v; };` is a
 closure, and a function template `template <class Op> __device__ void each(..., Op&& op)` that is
@@ -227,6 +243,7 @@ struct uint3 { unsigned int x, y, z; };
 struct dim3 { unsigned int x, y, z; };
 extern const __device__ uint3 threadIdx, blockIdx;
 extern const __device__ dim3 blockDim, gridDim;
+extern const __device__ int warpSize;
 __device__ void __syncthreads();
 __device__ float expf(float);
 __device__ float logf(float);
@@ -245,6 +262,8 @@ __device__ float __fdividef(float, float);
 __device__ float __int_as_float(int);
 __device__ float __shfl_xor_sync(unsigned int, float, int);
 __device__ float __shfl_xor_sync(unsigned int, float, int, int);
+__device__ float exp(float);
+namespace std { using ::exp; template<class T> struct numeric_limits; template<> struct numeric_limits<float> { static __device__ float infinity(); static __device__ float quiet_NaN(); }; }
 struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
 typedef __fp16 __half;
 typedef __half half;
@@ -329,7 +348,7 @@ HALF_MATH = {"__hadd": "+", "__hsub": "-", "__hmul": "*", "__hdiv": "/", "__hneg
              "__hmax": "fmaxf", "__hmin": "fminf", "hexp": "expf", "hlog": "logf", "hsqrt": "sqrtf"}
 # The headers that declare them. NVRTC includes them; the reader blanks the line out, since
 # the prelude declares what it reads of them (`without_compiler_hints`).
-HEADERS = ("cuda_fp16.h", "cuda_bf16.h")
+HEADERS = ("cuda_fp16.h", "cuda_bf16.h", "cuda/std/limits")
 # The two library headers a block reduction is written with. The prelude declares the one class and the one
 # function object that the reader models of them (`_Reader.block_reduce`), and the reader blanks the lines like the
 # others; NVRTC reads the libraries. Where either is included, no name of the text is a macro of theirs
@@ -338,9 +357,9 @@ LIBRARY_HEADERS = ("cuda/std/functional", "cub/block/block_reduce.cuh")
 SENTINEL = "lemma_prelude_ends_here"
 THREAD = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 BUILTINS = ("__syncthreads", "expf", "logf", "sqrtf", "rsqrtf", "fabsf", "fmaxf", "fminf", "fmaf", "__ldg", *CONVERSIONS,
-            *HALF_MATH, "max", "min", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
+            *HALF_MATH, "max", "min", "exp", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
 # CUDA's functions of floats that are read by `_Reader.cuda_math`.
-CUDA_MATH = ("max", "min", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
+CUDA_MATH = ("max", "min", "exp", "__expf", "__fdividef", "__int_as_float", "__shfl_xor_sync")
 # CUDA's own vector types that are read as structs, as NVRTC has them built in (vector_types.h):
 # float2 is two floats aligned to 8 bytes, int4 four ints aligned to 16. (float4 is read by the
 # older rule of `_Reader.vector`.)
@@ -612,6 +631,12 @@ _PRAGMA_UNROLL = re.compile(r"[ \t]*#[ \t]*pragma[ \t]+unroll(?:[ \t]+[1-9][0-9]
 _INCLUDE = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(?:" + "|".join(re.escape(h) for h in (*HEADERS, *LIBRARY_HEADERS))
                       + r")>[ \t]*\Z")
 _LIBRARY = re.compile(r"[ \t]*#[ \t]*include[ \t]*<(" + "|".join(re.escape(h) for h in LIBRARY_HEADERS) + r")>[ \t]*\Z")
+# `namespace std { using namespace ::cuda::std; using ::exp; }`, on a line of its own: what NVRTC needs
+# for `std::exp` and `std::numeric_limits<float>` after `#include <cuda/std/limits>`. The prelude declares
+# the same two names in `std` (`exp` and `numeric_limits<float>::infinity` and `quiet_NaN`), so the reader
+# blanks this one line out and reads `std::exp` as `::exp`, and no other name of `std` exists for it.
+_STD_USING = re.compile(r"[ \t]*namespace[ \t]+std[ \t]*\{[ \t]*using[ \t]+namespace[ \t]+::cuda::std[ \t]*;"
+                        r"[ \t]*using[ \t]+::exp[ \t]*;[ \t]*\}[ \t]*\Z")
 # The head of a `__global__` kernel or of a `__device__` function, whatever its return type, its other
 # specifiers (`inline`, `static`, `__forceinline__`, `__host__`, `__launch_bounds__(N)`) and the
 # order they come in: the word, then anything that is no `;`, brace or parenthesis (at most 300
@@ -744,7 +769,7 @@ def without_compiler_hints(src: str) -> str:
     for k, line in enumerate(code.split("\n")):
         # `#include <cuda_fp16.h>` and `<cuda_bf16.h>`, on a line of their own (comments
         # aside): NVRTC reads CUDA's header, the reader the declarations in PRELUDE.
-        if _INCLUDE.match(line) and k not in crossed:
+        if (_INCLUDE.match(line) or _STD_USING.match(line)) and k not in crossed:
             lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
     return "\n".join(lines)
 
@@ -899,11 +924,16 @@ def _ctype(qual: str, who: str) -> str:
     if m and m[1] in FLOATS:
         return "const float**"
     m = re.fullmatch(r"(const )?(\w+(?: \w+)*) \*(?:const)?", q)
+    if m and m[2] == "bool":
+        return ("const " if m[1] else "") + "bool*"           # only a local that starts as nullptr (`decl`)
     if m and (m[2] in INTEGERS or m[2] in FLOATS):
         return ("const " if m[1] else "") + ("int" if m[2] in INTEGERS else "float") + "*"
     m = re.fullmatch(r"(?:const )?(\w+)\[(\d+)\]", q)
     if m and m[1] in FLOATS:
         return f"float[{int(m[2])}]"
+    m = re.fullmatch(r"(\w+)\[(\d+)\]\[(\d+)\]", q)
+    if m and m[1] in FLOATS:
+        return f"float[{int(m[2]) * int(m[3])}]"           # a two-dimensional array is its rows one after the other
     q = q.removeprefix("const ")
     if q in _SCALARS:
         return _SCALARS[q]
@@ -936,6 +966,9 @@ class _Reader:
         self.thread: dict[str, str] = {}     # declaration id -> threadIdx, blockIdx, ...
         self.builtin: dict[str, str] = {}    # declaration id -> built-in function
         self.user: dict[str, str] = {}       # declaration id -> user function
+        self.functors: dict[str, str] = {}   # a functor struct's name -> the function that is its `operator()`
+        self.functor_vars: dict[str, str] = {}   # declaration id of a local of such a struct -> that struct's name
+        self.limits: dict[str, str] = {}     # declaration id -> "infinity" or "quiet_NaN" (std::numeric_limits<float>)
         self.vectors: dict[str, str] = {}    # declaration id of a float4 -> our name for it
         self.inputs: set[str] = set()        # the current kernel's `const float*` parameters, by our name
         self.records: dict[str, Record] = {} # struct name -> its cells
@@ -943,6 +976,7 @@ class _Reader:
         self.plain_long = False              # whether a value has the C type `long` (`Unit.plain_long`)
         self.constants: dict[str, int] = {}  # declaration id of a struct's static constexpr int -> its value
         self.functions: dict[str, Node] = {} # the functions read so far
+        self.defaults: dict[str, tuple] = {} # function -> the constant each parameter's default argument is (None: none)
         self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
         self.templated: set[str] = set()     # ... and the ones that are instances of a function template
@@ -980,10 +1014,25 @@ class _Reader:
                 self.reserved.add(d.get("name", ""))
                 if d.get("kind") == "VarDecl" and d.get("name") in THREAD:
                     self.thread[d["id"]] = d["name"]
+                elif d.get("kind") == "VarDecl" and d.get("name") == "warpSize":
+                    self.constants[d["id"]] = 32            # every NVIDIA GPU so far has warps of 32 threads
                 elif d.get("kind") == "FunctionDecl" and d.get("name") in BUILTINS:
                     self.builtin[d["id"]] = d["name"]
                 elif d.get("kind") == "CXXRecordDecl" and d.get("name") in VECTORS:
                     self.record(d)
+                elif d.get("name") == "std":
+                    # the prelude's `std::numeric_limits<float>`: its two static methods
+                    for k in d.get("inner", []):
+                        # (libclang_tree names the class; the clang program's dump has the specialization, whose
+                        # first child is its template argument)
+                        if k.get("name") == "numeric_limits" and (
+                                (k.get("kind") == "CXXRecordDecl"
+                                 and k.get("type", {}).get("qualType") == "std::numeric_limits<float>")
+                                or (k.get("kind") == "ClassTemplateSpecializationDecl" and any(
+                                    a.get("kind") == "TemplateArgument" and a.get("type", {}).get("qualType") == "float"
+                                    for a in k.get("inner", [])))):
+                            self.limits.update({m["id"]: m["name"] for m in k.get("inner", [])
+                                                if m.get("kind") == "CXXMethodDecl"})
                 if d.get("name") == SENTINEL:
                     prelude = False
                 continue
@@ -1008,6 +1057,11 @@ class _Reader:
             if d.get("kind") == "CXXRecordDecl":
                 if d.get("tagUsed") == "class" or d.get("bases"):
                     self.accessor(d)
+                elif d.get("tagUsed") == "struct" and any(
+                        k.get("kind") == "CXXMethodDecl" and k.get("name") == "operator()" and not k.get("isImplicit")
+                        for k in d.get("inner", [])):
+                    # (a struct that uses its copy leaves an implicit `operator=` in the program's dump)
+                    self.functor(d)
                 else:
                     self.record(d)
                 continue
@@ -1224,6 +1278,41 @@ class _Reader:
                       f"not in {4 * len(cells)} aligned to {align}")
         self.records[name] = Record(name, tuple(fields), tuple(cells), align)
 
+    def functor(self, d: dict):
+        """`struct Add { __device__ float operator()(float a, float b) const { return a + b; } };`: a function
+        object, a struct with no data (no field, no constant, no base class) and one `operator()`, which is a
+        `__device__` function of its own. A local `Add r;` holds nothing, and `r(x, y)` runs that function with
+        the arguments, so the object is dropped and the call is read as a call of a function named
+        `Add::operator()` (the functions are inlined, `kernels._Kernel.inline`)."""
+        name = d.get("name", "")
+        if (d.get("tagUsed") != "struct" or not d.get("completeDefinition") or not name or d.get("bases")
+                or not d.get("definitionData", {}).get("isPOD")):
+            self.fail(f"unsupported declaration of {name or 'a type'}: a function object is a struct that is defined "
+                      "whole, with a name, without base classes")
+        if (name in self.records or name in self.types or name in self.functions or name in self.functors
+                or name in self.macros or name in self.reserved or name in BUILTINS or name in THREAD):
+            self.fail(f"{name} is defined twice or takes the name of a macro or of something CUDA declares")
+        methods = []
+        for k in d.get("inner", []):
+            if k.get("isImplicit"):
+                continue
+            if k.get("kind") != "CXXMethodDecl" or k.get("name") != "operator()":
+                self.fail(f"struct {name}: a function object holds `operator()` and nothing else, found "
+                          f"{k.get('kind')} {k.get('name', '')}".rstrip())
+            # (libclang_tree says `isStatic` and `isVirtual`; the clang program's dump says `storageClass` and
+            # `virtual`, and has no access of a member: a `private:` is an AccessSpecDecl, which is refused above)
+            if (k.get("isStatic") or k.get("storageClass") == "static" or k.get("isVirtual") or k.get("virtual")):
+                self.fail(f"struct {name}: operator() is a method that is neither static nor virtual")
+            methods.append(k)
+        if len(methods) != 1:
+            self.fail(f"struct {name}: a function object has exactly one operator()")
+        method = methods[0]
+        function = f"{name}::operator()"
+        self.user[method["id"]] = function
+        self.functors[name] = function
+        self.who = function
+        self.functions[function] = self.function({**method, "name": function})
+
     def accessor(self, d: dict):
         """A tensor accessor, the class a framework passes a kernel by value to name a buffer:
 
@@ -1424,7 +1513,7 @@ class _Reader:
             self.fail("a function returns a value, not a reference")
         if kind == "global" and result != "void":
             self.fail("a kernel returns void")
-        params, body = [], None
+        params, body, defaults = [], None, {}
         self.inputs = set()
         for k in d.get("inner", []):
             if k.get("kind") == "ParmVarDecl":
@@ -1466,6 +1555,11 @@ class _Reader:
                 # lifter checks at each call (`Kernel.argument`); it is read as a float parameter
                 try:
                     ctype = "float" if by_reference else self.ctype(k["type"]["qualType"])
+                    if ctype in ("bool*", "const bool*"):
+                        # `const bool* p = nullptr;` is read as a local alone: a parameter of the type is
+                        # unsupported, as it was before that local was read
+                        qual = " ".join(self.resolve(k["type"]["qualType"]).split())
+                        raise Reject(f"{self.who}: unsupported type `{qual}`")
                 except Reject as e:
                     if k["name"] in (self.restricts if kind == "device" else self.kernel_restricts).get(d["name"], ()):
                         raise Reject(f"{e}; the parameter is `__restrict__`, which is read on a pointer to a type the "
@@ -1480,8 +1574,21 @@ class _Reader:
                 params.append(Node("param", ctype, self.name(k), held))
                 if kind == "global" and params[-1].type == "const float*" and held == ("float",):
                     self.inputs.add(params[-1].value)
+                given = [i for i in k.get("inner", []) if not i.get("kind", "").endswith("Attr")]
+                if given:
+                    # `int width = warpSize`, `unsigned mask = 0xffffffff`: a default argument is read where the
+                    # function is declared, as a constant, and a call that leaves the argument out passes it
+                    if len(given) != 1 or kind != "device" or ctype not in ("int", "uint"):
+                        self.fail(f"parameter {k['name']}: a default argument is an int or unsigned constant of "
+                                  "a `__device__` function")
+                    dv = self.value(given[0])
+                    if dv.op != "int":
+                        self.fail(f"parameter {k['name']}: a default argument is a number written as one (`32`, `warpSize`, "
+                                  "`0xffffffff`), with no conversion of its type")
+                    defaults[len(params) - 1] = dv
             elif k.get("kind") == "CompoundStmt":
                 self.signatures[d["name"]] = tuple(params)
+                self.defaults[d["name"]] = tuple(defaults.get(i) for i in range(len(params)))
                 self.find_cells(k)
                 body = self.stmt(k)
                 self.addresses_stay(body)
@@ -1511,6 +1618,8 @@ class _Reader:
             return decls[0] if len(decls) == 1 else Node("block", value="declarations", kids=decls)
         if kind == "NullStmt":
             return Node("block")
+        if kind == "BreakStmt":
+            return Node("break")
         if kind == "ReturnStmt":
             return Node("return", kids=tuple(self.value(k) for k in kids))
         if kind == "IfStmt":
@@ -1767,14 +1876,25 @@ class _Reader:
             self.fail(f"unsupported declaration of {d['name']}")
         if " ".join(d["type"]["qualType"].split()).removeprefix("const ") == "float4" and not shared:
             return self.vector(d, inits)
+        held = " ".join(self.resolve(d["type"]["qualType"]).split()).removeprefix("const ")
+        if held in self.functors:
+            # `Max r;`: a function object holds nothing, so there is nothing to declare
+            if shared or storage is not None or any(k.get("kind") != "CXXConstructExpr" or k.get("inner") for k in inits):
+                self.fail(f"unsupported declaration of {d['name']}: a function object is declared `{held} r;`")
+            self.functor_vars[d["id"]] = held
+            return Node("block")
         ctype = self.ctype(d["type"]["qualType"])
         if shared and ctype == "float" and not inits and d.get("init") is None:
             # `__shared__ float s;`: one float, which every block has its own of. It is read as `float s[1]`
             # and every use of the name as `s[0]` (`value`): there is nothing more to a scalar in shared memory.
             self.shared_scalars.add(d["id"])
             return Node("decl", "float[1]", (self.name(d), True), ())
-        if shared and not ctype.startswith("float["):
-            self.fail("__shared__ declares a float array or one float")
+        if shared and not ctype.startswith("float[") or (shared and "][" in d["type"]["qualType"]):
+            self.fail("__shared__ declares a float array of one dimension, or one float")
+        if d.get("constexpr") and (ctype not in ("int", "uint", "long", "bool", "float") or len(inits) != 1):
+            # `constexpr int n = 1 << 6;`: a local int, unsigned, bool or float whose value clang computes at compile
+            # time, so that it is the constant its initializer is; it is const, and the text never assigns it
+            self.fail(f"unsupported declaration of {d['name']}: constexpr is for a scalar with its value")
         if ctype in ("void", "narrow") or (ctype == "bool" and (shared or len(inits) != 1)) or ctype.endswith("&") or ctype.startswith("struct ") and "[" in ctype:
             self.fail(f"unsupported type for {d['name']}")
         if ctype.startswith("struct ") and not ctype.endswith("*"):
@@ -1788,6 +1908,30 @@ class _Reader:
             if init and init[0].type != ctype:
                 self.fail(f"unsupported initializer for {d['name']}")
             return Node("decl", ctype, (self.name(d), False), init)
+        if ctype in ("bool*", "const bool*"):
+            # `const bool *mask = nullptr;`: a pointer that points at nothing and is moved (`mask += n`) and never
+            # read from or compared: the lifter refuses every use of it but the move (`kernels._Moved`)
+            if shared or len(inits) != 1 or d.get("init") != "c":
+                self.fail(f"unsupported declaration of {d['name']}: a pointer to bool is declared `bool *p = nullptr;`")
+            init = (self.value(inits[0]),)
+            if init[0].op != "null":
+                self.fail(f"unsupported initializer for {d['name']}: a pointer to bool starts as nullptr")
+            return Node("decl", ctype, (self.name(d), False), init)
+        if (ctype.startswith("float[") and d.get("init") == "list" and len(inits) == 1 and not shared
+                and inits[0].get("kind") == "InitListExpr" and "][" not in d["type"]["qualType"]):
+            # `float sum[2] { 0.0f };`: the first elements are the values in braces and the rest are zero (C++'s
+            # own aggregate initialization): a declaration and an assignment to each element
+            n = int(ctype[6:-1])
+            values = [self.value(k) for k in inits[0].get("inner", [])]
+            if len(values) > n or any(v.type != "float" for v in values):
+                self.fail(f"unsupported initializer for {d['name']}: the braces hold floats, no more than the array")
+            name = self.name(d)
+            decls = [Node("decl", ctype, (name, False), ())]
+            for k in range(n):
+                v = values[k] if k < len(values) else Node("float", "float", 0.0)
+                decls.append(Node("assign", value="=", kids=(
+                    Node("index", "float", None, (Node("var", "float*", name), Node("int", "int", k))), v)))
+            return Node("block", value="declarations", kids=tuple(decls))
         if len(inits) > 1 or (inits and d.get("init") != "c"):
             self.fail(f"unsupported initializer for {d['name']}")
         if inits and "[" in ctype:
@@ -1924,6 +2068,20 @@ class _Reader:
         if kind == "ImplicitCastExpr" or kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr",
                                                   "CXXReinterpretCastExpr"):
             return self.cast(e, place)
+        limit = None
+        if kind == "CXXMemberCallExpr":              # (libclang_tree: a static member is called through its class)
+            limit = e.get("referencedDecl", {}).get("id")
+        elif kind == "CallExpr" and kids:             # (the clang program's dump: a call of the function itself)
+            callee = kids[0]
+            while callee.get("kind") == "ImplicitCastExpr" and len(callee.get("inner", [])) == 1:
+                callee = callee["inner"][0]
+            limit = callee.get("referencedDecl", {}).get("id") if callee.get("kind") == "DeclRefExpr" else None
+        if limit in self.limits:
+            # `std::numeric_limits<float>::infinity()` is +infinity, `quiet_NaN()` a NaN: the lifter reads the
+            # first only as the start of a maximum (-INF) and refuses the second wherever it is evaluated
+            if len(kids) != 1:
+                self.fail("std::numeric_limits<float>::infinity() and quiet_NaN() take no argument")
+            return Node("inf", "float", 1) if self.limits[limit] == "infinity" else Node("nan", "float")
         if kind == "CXXMemberCallExpr":
             return self.block_reduce(e) if e.get("referencedDecl", {}).get("name") == "Reduce" else self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
@@ -1980,6 +2138,20 @@ class _Reader:
                     return Node("member", found[0][1], (found[0][0], found[0][2]), (whole,))
             self.fail("the only members are threadIdx, blockIdx, blockDim and gridDim .x .y .z, a float4's "
                       ".x .y .z .w, and the fields of a struct")
+        if kind == "ArraySubscriptExpr" and ctype.startswith("float["):
+            self.fail("a row of a two-dimensional array is subscripted again: `a[i][j]`")
+        if kind == "ArraySubscriptExpr" and len(kids) == 2 and self.plane(kids[0]) is not None:
+            # `a[i][j]` of `float a[M][N]`: the array is its rows one after the other, so it is element
+            # `i * N + j` of the flat array; each index is checked against its own bound, since two indices
+            # that are out of their rows can still add up to a place inside the array
+            name, rows, columns, i = self.plane(kids[0])
+            j = self.value(kids[1])
+            if j.type not in ("int", "uint") or i.type not in ("int", "uint"):
+                self.fail("a subscript is array[int][int]")
+            flat = Node("binary", "int", "+", (Node("binary", "int", "*", (Node("inrange", "int", rows, (i,)),
+                                                                           Node("int", "int", columns))),
+                                               Node("inrange", "int", columns, (j,))))
+            return Node("index", "float", None, (Node("var", "float*", name), flat))
         if kind == "ArraySubscriptExpr":
             base, index = self.value(kids[0]), self.value(kids[1])
             if not base.type.endswith("*") or index.type not in _INTS:
@@ -2023,6 +2195,22 @@ class _Reader:
         if kind == "ConditionalOperator":
             c, a, b = self.value(kids[0]), self.maybe(kids[1]), self.maybe(kids[2])
             return Node("select", ctype, kids=(c, a, b))
+        if kind == "CXXOperatorCallExpr" and len(kids) >= 2:
+            # `r(x, y)` for a function object r: the call of its operator(), whose object holds nothing. The
+            # operator comes first, then the object, then the arguments.
+            op = kids[0]
+            while op.get("kind") == "ImplicitCastExpr" and len(op.get("inner", [])) == 1:
+                op = op["inner"][0]
+            ref = op.get("referencedDecl", {})
+            if op.get("kind") != "DeclRefExpr" or ref.get("kind") != "CXXMethodDecl" or ref.get("name") != "operator()":
+                self.fail("the only operators read are the assignment of structs and the call of a function object")
+            obj = kids[1]
+            while obj.get("kind") in ("ImplicitCastExpr", "ParenExpr") and len(obj.get("inner", [])) == 1:
+                obj = obj["inner"][0]
+            if (obj.get("kind") != "DeclRefExpr" or obj.get("referencedDecl", {}).get("id") not in self.functor_vars
+                    or self.functors.get(self.functor_vars[obj["referencedDecl"]["id"]]) != self.user.get(ref.get("id"))):
+                self.fail("a call of operator() is `r(x, y)` for a local function object r")
+            kind, kids = "CallExpr", [kids[0], *kids[2:]]
         if kind in ("CallExpr", "LambdaCallExpr"):
             leading = ()
             if kind == "LambdaCallExpr":
@@ -2042,10 +2230,17 @@ class _Reader:
                     who = "builtin" if ref["id"] in self.builtin else "user"
             result = self.ctype(e["type"]["qualType"])
             alone, self.alone = e is self.alone, None
+            def passed(i: int, a: dict) -> Node:
+                if a.get("kind") != "CXXDefaultArgExpr":
+                    return self.value(a)
+                # an argument the call leaves out, where the callee declares a default: that constant
+                if who != "user" or i >= len(self.defaults.get(name, ())) or self.defaults[name][i] is None:
+                    self.fail(f"call of {name}: one argument for each parameter")
+                return self.defaults[name][i]
             values = list(leading)
             for a in args:
                 shut = self.closure_decl(a)
-                values.extend(self.closures[shut][1] if shut is not None else (self.value(a),))
+                values.extend(self.closures[shut][1] if shut is not None else (passed(len(values), a),))
             values = tuple(values)
             if who == "user":
                 params = self.signatures[name]
@@ -2120,6 +2315,27 @@ class _Reader:
             self.fail("a struct is built as a copy of another of its type")
         self.fail(f"unsupported expression {kind}")
 
+    def plane(self, e: dict):
+        """For `a[i]` of a local `float a[M][N]` (possibly seen through the conversion to a pointer to its first
+        row): the variable's name, M, N and the index i. Otherwise None."""
+        while (e.get("kind") == "ParenExpr" or (e.get("kind") == "ImplicitCastExpr"
+                                                and e.get("castKind") == "ArrayToPointerDecay")) and len(e.get("inner", [])) == 1:
+            e = e["inner"][0]
+        if e.get("kind") != "ArraySubscriptExpr" or len(e.get("inner", [])) != 2:
+            return None
+        base, index = e["inner"]
+        while (base.get("kind") == "ParenExpr" or (base.get("kind") == "ImplicitCastExpr"
+                                                   and base.get("castKind") == "ArrayToPointerDecay")) \
+                and len(base.get("inner", [])) == 1:
+            base = base["inner"][0]
+        shape = re.fullmatch(r"float\[(\d+)\]\[(\d+)\]", " ".join(self.resolve(base.get("type", {}).get("qualType", "")).split()))
+        if base.get("kind") != "DeclRefExpr" or not shape:
+            return None
+        var = self.value(base)
+        if var.op != "var" or int(shape[1]) < 1 or int(shape[2]) < 1:
+            self.fail("unsupported two-dimensional array")
+        return var.value, int(shape[1]), int(shape[2]), self.value(index)
+
     def cuda_math(self, name: str, values: tuple, args: list, converted) -> Node:
         """`max`, `min`, `__expf`, `__fdividef`, `__int_as_float` and `__shfl_xor_sync`: CUDA's functions
         of floats (`max` and `min` also of ints), read for floats passed as floats. CUDA has `max` for every number type and
@@ -2142,7 +2358,7 @@ class _Reader:
             if values[0].type == "float":
                 return Node("call", "float", "fmaxf" if name == "max" else "fminf", (Node("builtin"), *values))
             return Node("call", "int", "imax" if name == "max" else "imin", (Node("builtin"), *values))
-        if name == "__expf":
+        if name in ("__expf", "exp"):
             return Node("call", "float", "expf", (Node("builtin"), *values))
         if name == "__fdividef":
             return Node("binary", "float", "/", values)
@@ -2154,14 +2370,12 @@ class _Reader:
         # __shfl_xor_sync(mask, value, laneMask[, width]): every lane of a warp, in one butterfly step
         if len(values) not in (3, 4):
             self.fail("__shfl_xor_sync takes a mask, a value, a lane mask and a width")
-        mask = bare(values[0])
-        if mask.op != "int" or mask.value != 0xffffffff:
-            self.fail("__shfl_xor_sync is read with the mask 0xffffffff, every lane of the warp")
-        if len(values) == 4 and (bare(values[3]).op != "int" or bare(values[3]).value != 32):
-            self.fail("__shfl_xor_sync is read with the width 32, the whole warp")
         if values[1].type != "float" or values[2].type not in ("int", "uint", "long"):
             self.fail("__shfl_xor_sync shuffles a float by an integer lane mask")
-        return Node("call", "float", name, (Node("builtin"), *values[1:3]))
+        # The mask and the width are read where the shuffle runs (`kernels._Kernel.shuffle`): they may be
+        # parameters of a function that has them by default (`unsigned mask = 0xffffffff`, `int width = warpSize`).
+        width = values[3] if len(values) == 4 else Node("int", "int", 32)
+        return Node("call", "float", name, (Node("builtin"), values[1], values[2], values[0], width))
 
     @staticmethod
     def consts(qual: str) -> str:
