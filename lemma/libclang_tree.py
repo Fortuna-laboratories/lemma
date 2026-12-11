@@ -199,7 +199,23 @@ class _Walk:
         where = f"{d.location.file}:{d.location.offset}"
         if self._by_macro(d):
             where += f"@{d.location.int_data:x}"
+        instance = self._instance(d)
+        if instance is not None:
+            where += f"<{instance[0]}|{instance[1]}>"
         return f"{where}:{d.kind.name}"
+
+    def _instance(self, d):
+        """(usr, type) of the instance of a function template that a declaration is, or is inside
+        (a parameter, a local, a lambda of its body), or None. Every instance has its
+        declarations at the places of the template's text, so they would have one id each, the
+        same for `f<float>` and `f<int>`; the reader keeps an instance apart by this pair
+        (`_Reader.instance`)."""
+        while d is not None and d.kind.name != "TRANSLATION_UNIT":
+            if (d.kind.name == "FUNCTION_DECL"
+                    and not self.ci.conf.lib.clang_Cursor_isNull(self.c.clang_getSpecializedCursorTemplate(d))):
+                return d.get_usr(), d.type.spelling
+            d = d.semantic_parent
+        return None
 
     def _macro(self, cursor) -> str:
         """The name of the macro whose expansion wrote a cursor's name."""

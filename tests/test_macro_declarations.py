@@ -246,6 +246,30 @@ def test_a_declaration_has_one_id_each():
     assert len(set(ids)) == len(ids), [(d["name"], d["id"]) for d in found]
 
 
+def test_the_declarations_of_two_instances_of_a_template_have_ids_of_their_own():
+    """`sq<float>` and `sq<int>` have their parameter and their local at the places of the template's text; the id
+    says which instance they are of, so the reader never takes one for the other."""
+    src = ("template <typename T> __device__ T sq(T v) { T r = v * v; return r; }\n"
+           "__global__ void f(float* ret, const float* x) {\n  ret[0] = sq(x[0]) + sq(2);\n}\n")
+    top = libclang_tree.tree(src, clang.PRELUDE, clang._ARGS)
+    instances, decls = [], []
+
+    def walk(node, inside):
+        if isinstance(node.get("referencedDecl"), dict) and "instance" in node["referencedDecl"]:
+            instances.append(node["referencedDecl"]["instance"])
+            walk(instances[-1], True)
+        if inside and node.get("kind") in ("VarDecl", "ParmVarDecl"):
+            decls.append((node["name"], node["id"]))
+        for k in node.get("inner", []):
+            if isinstance(k, dict):
+                walk(k, inside)
+
+    walk(top, False)
+    assert len(instances) == 2, instances
+    ids = [i for _, i in decls]
+    assert sorted(n for n, _ in decls) == ["r", "r", "v", "v"] and len(set(ids)) == 4, decls
+
+
 def test_two_declarations_that_would_have_one_id_are_refused(monkeypatch):
     """The second line of defence: with the macro's own tokens not told apart, as the reader once did, the
     declarators of `TWO` have one id, and the tree is refused for that."""
