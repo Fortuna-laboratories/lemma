@@ -21,6 +21,11 @@ give (`constexpr`, and whether a variable is initialized with `=`) are read from
 of the declaration's own text (`_spelled`); a macro there can only hide the word, and a
 declaration without it is read as less, never as more.
 
+Every declaration has one id of its own, and a declaration that a macro expansion produces is
+refused (see `_Walk._id`, `_Walk.declaration`): the reader binds every use of a name to the
+declaration by its id, and the declarators of one object-like macro (`#define TWO float p, q`)
+all stand at the one place the macro is expanded.
+
 It is part of the trusted reader, and it is written to fail closed. A cursor it does not
 know becomes a kind that `_Reader` refuses. libclang does not expose an implicit
 conversion's kind, so `castKind` is worked out from the two types. Only the conversions
@@ -45,6 +50,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 import struct
 import os
 import tempfile
@@ -82,7 +88,32 @@ def _cindex():
         if f is None:
             return None
         f.argtypes, f.restype = args, res
+    if not _macro_ids_are_marked(ci):
+        return None                      # `_Walk.declaration` could not tell a name a macro wrote
     return ci, c
+
+
+# The top bit of a source location's raw encoding (`clang::SourceLocation::MacroIDBit`, which
+# `SourceLocation.int_data` carries): set for every token that came out of a macro expansion,
+# whether the macro's own text or an argument of it. The library has no call that says so:
+# `clang_getSpellingLocation` answers with the place of the macro's expansion for a macro's own
+# tokens, as `clang_getExpansionLocation` does, so the two cannot be told apart by it.
+_MACRO_ID = 1 << 31
+
+
+def _macro_ids_are_marked(ci) -> bool:
+    """Whether the library marks the name a macro wrote in a declaration as `_MACRO_ID` does,
+    and no other name. If a library changed that, the reader would stop looking for macros
+    without knowing: it is then taken as not installed."""
+    text = "#define V int v\n#define W int a, b\nV;\nW;\nint w;\n"
+    try:
+        tu = ci.Index.create().parse("probe.c", unsaved_files=[("probe.c", text)])
+    except Exception:                                       # noqa: BLE001 (any failure: the probe did not run)
+        return False
+    found = {k.spelling: bool(k.location.int_data & _MACRO_ID) for k in tu.cursor.get_children()
+             if k.kind.name == "VAR_DECL"}
+    ids = {k.location.int_data for k in tu.cursor.get_children() if k.kind.name == "VAR_DECL"}
+    return found == {"v": True, "a": True, "b": True, "w": False} and len(ids) == 4
 
 
 def available() -> bool:
@@ -90,7 +121,8 @@ def available() -> bool:
 
 
 class Unreadable(Exception):
-    """libclang reported an error: the text is not valid CUDA for it."""
+    """The text cannot be read soundly: libclang reported an error (it is not valid CUDA for it),
+    or a declaration's name is written by a macro, or two declarations have one id."""
 
 
 def tree(src: str, prelude: str, args: list[str]) -> dict:
@@ -105,7 +137,7 @@ def tree(src: str, prelude: str, args: list[str]) -> dict:
         errors = [d for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
         if errors:
             raise Unreadable(f"{errors[0].location.line}:{errors[0].location.column}: error: {errors[0].spelling}")
-        return _Walk(ci, c).node(tu.cursor)
+        return _Walk(ci, c, src).node(tu.cursor)
 
 
 _KINDS = {
@@ -144,16 +176,88 @@ _FLOATING = {"float", "double", "__fp16", "__bf16"}
 _EVAL_INT, _EVAL_FLOAT = 1, 2                     # CXEval_Int, CXEval_Float
 
 
+# The declarations that code names and that the reader binds a use to, by their id.
+_NAMED = {"VAR_DECL": "variable", "PARM_DECL": "parameter", "FIELD_DECL": "field"}
+
+
 class _Walk:
-    def __init__(self, ci, c):
+    def __init__(self, ci, c, src: str = ""):
         self.ci, self.c = ci, c
+        self.lines = src.split("\n")
+        self.seen: dict = {}             # id -> the declaration that has it
         self.instances: dict[tuple, dict] = {}       # (usr, type) -> the JSON of an instance of a function template
 
     @staticmethod
-    def _id(cursor) -> str:
-        """One name per declaration: where its first declaration starts."""
+    def _by_macro(cursor) -> bool:
+        """Whether a macro expansion wrote the cursor's name (`_MACRO_ID`)."""
+        return bool(cursor.location.int_data & _MACRO_ID)
+
+    def _id(self, cursor) -> str:
+        """One name per declaration: its kind, and where the name of its first declaration is.
+        The place `libclang` reports for a name that a macro wrote is where the macro is
+        expanded, and every name that expansion writes is there (`#define TWO float p, q`
+        declares both at the `TWO`); the id is then taken from the token itself, the one thing
+        that tells them apart (`int_data`: one value for each token of each expansion). A macro
+        that declares a name is refused all the same (`declaration`), and so is an id that two
+        declarations still have."""
         d = cursor.canonical
-        return f"{d.location.file}:{d.location.offset}:{d.kind.name}"
+        where = f"{d.location.file}:{d.location.offset}"
+        if self._by_macro(d):
+            where += f"@{d.location.int_data:x}"
+        instance = self._instance(d)
+        if instance is not None:
+            where += f"<{instance[0]}|{instance[1]}>"
+        return f"{where}:{d.kind.name}"
+
+    def _instance(self, d):
+        """(usr, type) of the instance of a function template that a declaration is, or is inside
+        (a parameter, a local, a lambda of its body), or None. Every instance has its
+        declarations at the places of the template's text, so they would have one id each, the
+        same for `f<float>` and `f<int>`; the reader keeps an instance apart by this pair
+        (`_Reader.instance`)."""
+        while d is not None and d.kind.name != "TRANSLATION_UNIT":
+            if (d.kind.name == "FUNCTION_DECL"
+                    and not self.ci.conf.lib.clang_Cursor_isNull(self.c.clang_getSpecializedCursorTemplate(d))):
+                return d.get_usr(), d.type.spelling
+            d = d.semantic_parent
+        return None
+
+    def _macro(self, cursor) -> str:
+        """The name of the macro whose expansion wrote a cursor's name."""
+        at = cursor.location
+        line = self.lines[at.line - 1] if 0 < at.line <= len(self.lines) else ""
+        m = re.match(r"[A-Za-z_]\w*", line[max(at.column - 1, 0):])
+        return f"`{m[0]}`" if m else "a macro"
+
+    def declaration(self, cursor) -> str:
+        """The id of a declaration met in the tree, after two checks, each a refusal.
+
+        The reader binds every use of a name to a declaration by its id. A macro's expansion
+        gives every name it declares the one place `libclang` reports, and the preprocessor
+        can write the name of a variable, a parameter or a field wherever the text names
+        something (`#define TWO float p, q`; `#define b a, const float* b`, which makes `b`
+        two parameters). What a name means is then not what the text shows at it, and the
+        reader cannot tell which declaration a use is of, nor where a `__restrict__` goes. So a
+        variable, a parameter or a field whose name a macro writes (the whole name, or an
+        argument of the macro) is refused: write the declaration out, an unnamed parameter
+        that a macro writes included (`#define X float*,`). A macro that gives only a type
+        (`#define scalar_t float`, also on an unnamed parameter) or an initializer is read as
+        before: clang resolves each use of the name and the type is clang's own. And two different declarations of the
+        text that would still have one id, of whatever kind, are refused too: `_id` tells the names
+        a macro wrote apart, so this holds only if that ever fails, and then it fails closed."""
+        d = cursor.canonical
+        if cursor.kind.name in _NAMED and self._by_macro(cursor):
+            at, name = cursor.location, f"`{cursor.spelling}`" if cursor.spelling else "(it has no name)"
+            raise Unreadable(f"{at.line}:{at.column}: the {_NAMED[cursor.kind.name]} {name} is declared by the "
+                             f"expansion of the macro {self._macro(cursor)}: a macro that writes the name of a "
+                             "declaration is not read, write the declaration out")
+        id = self._id(cursor)
+        if d.location.file is not None and self.seen.setdefault(id, d) != d:
+            at = cursor.location
+            raise Unreadable(f"{at.line}:{at.column}: the {cursor.kind.name.lower().replace('_', ' ')} "
+                             f"`{cursor.spelling}` has the id of another declaration of the text, and the reader "
+                             "would take them for one")
+        return id
 
     def _string(self, s) -> str:
         return self.ci._CXString.from_result(s)
@@ -271,7 +375,7 @@ class _Walk:
                 out["type"]["canonical"] = cur.type.get_canonical().spelling      # a class: the type it is, whatever it is called
         kids = [k for k in cur.get_children() if k.kind.name not in ("TYPE_REF",)]
         if cur.kind.is_declaration():
-            out["id"] = self._id(cur)
+            out["id"] = self.declaration(cur)
             if cur.spelling:
                 out["name"] = cur.spelling
             storage = cur.storage_class.name if cur.storage_class else "NONE"

@@ -106,6 +106,9 @@ ONE_ROW = ("    if (threadIdx.x == 0) {\n        o[blockIdx.x] = v;\n    }\n")
 FAITHFUL_REDUCE = {
     "a block written as a row of a two-dimensional launch": (reduced().replace("block 4", "block dim3(4, 1)"), scaled_by_row_sum(2, 4)),
     "a block smaller than a warp": (reduced(), scaled_by_row_sum(2, 4)),
+    "a class of the reduction written with the size of a float": (reduced(n_class="8 * sizeof(float)"), scaled_by_row_sum(2, 4)),
+    "the size of an int as an array bound beside a reduction": (
+        reduced(pre="    float w[sizeof(int)];\n    w[3] = 1.0f;\n    v = v * w[3];\n"), scaled_by_row_sum(2, 4)),
     "two full warps, n = N": (reduced(64, 64), scaled_by_row_sum(2, 64)),
     "two warps of a class of 1024": (reduced(64, 1024), scaled_by_row_sum(2, 64)),
     "one full warp": (reduced(32, 32), scaled_by_row_sum(2, 32)),
@@ -164,6 +167,22 @@ REFUSED_REDUCE = {
     "the size of the operator": (sized_by("sizeof(CubAddOp)"), scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
     "the alignment of the reduction's class": (sized_by("alignof(BlockReduce)"), scaled_by_row_sum(2, 4),
                                                "sizeof and alignof are read for"),
+    "the size of the storage, as an array bound": (
+        reduced(pre="    float w[sizeof(store)];\n    w[0] = 1.0f;\n    v = v * w[0];\n"), scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the size of the storage's class, as the bound of a shared array": (
+        reduced(pre="    __shared__ float w[sizeof(typename BlockReduce::TempStorage)];\n    w[0] = 1.0f;\n    v = v * w[0];\n"),
+        scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the size of the storage's class, in the class of the reduction": (
+        reduced(n_class="32 * sizeof(typename cub::BlockReduce<float, 32>::TempStorage)"), scaled_by_row_sum(2, 4),
+        "sizeof and alignof are read for"),
+    "the size of the storage's class, as a template argument": (
+        reduced(libs=LIBS + "template <int N>\nstruct Holder {\n    static constexpr int n = N;\n};\n",
+                pre="    float w[Holder<sizeof(typename cub::BlockReduce<float, 32>::TempStorage)>::n];\n    w[0] = 1.0f;\n    v = v * w[0];\n"),
+        scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
+    "the alignment of the storage's class, in a struct": (
+        reduced(libs=LIBS + "struct K {\n    static constexpr int n = alignof(cub::BlockReduce<float, 32>::TempStorage);\n};\n",
+                pre="    v = v * (float)K::n;\n"),
+        scaled_by_row_sum(2, 4), "sizeof and alignof are read for"),
     "a block of two dimensions": (reduced().replace("block 4", "block dim3(2, 2)"), scaled_by_row_sum(2, 4), "block is one-dimensional"),
     "a block of two dimensions, counted by both": (reduced(valid="blockDim.x * blockDim.y").replace("block 4", "block dim3(2, 2)"),
                                                    scaled_by_row_sum(2, 4), "block is one-dimensional"),
@@ -440,6 +459,27 @@ REFUSED_RETURN = {
 
 # -- small readings -------------------------------------------------------------------------------------------------
 
+def chain(rows, n, k, squared=False):
+    """o[r, 0] = x[r, 0] * k + x[r, 1] * k + ... for n columns (each squared first, when `squared`)."""
+    def term(j):
+        a = Read("x", (V0, IConst(j)))
+        return Mul(Mul(a, a) if squared else a, Const(k))
+    out = term(0)
+    for j in range(1, n):
+        out = Add(out, term(j))
+    return Program([x_of(rows, n)], [Def("o", ("v0", "v1"), (rows, 1), out)], ["o"])
+
+
+def accumulated_by_a_helper(op="+=", n=2, factor="2.0f", squared=False):
+    """A helper called in a loop of the kernel, `a[0] op v` into the kernel's own array, which the loop does not unroll over."""
+    head = f"__device__ void put(float* a, float v) {{\n    a[0] {op} v;\n}}\n"
+    item = f"x[blockIdx.x * {n} + i]"
+    arg = f"{item} * {item} * {factor}" if squared else f"{item} * {factor}"
+    body = (f"    float acc[1];\n    acc[0] = 0.0f;\n    for (int i = 0; i < {n}; i++) {{\n        put(acc, {arg});\n    }}\n"
+            "    o[blockIdx.x] = acc[0];\n")
+    return text(body, 1, n, head, out_cols=1)
+
+
 FAITHFUL_SMALL = {
     "sizeof of int and unsigned, alignof of float": (
         text("    constexpr int w = sizeof(int) + sizeof(unsigned) + alignof(float);\n    bool big = (w == 12);\n"
@@ -464,6 +504,9 @@ FAITHFUL_SMALL = {
              "    o[blockIdx.x * 2 + threadIdx.x] = acc[0] * 0.5f * x[blockIdx.x * 2 + threadIdx.x] * 0.0f + x[blockIdx.x * 2 + threadIdx.x] * 2.0f;\n",
              2, 2, "__device__ void sums(float* acc, const float* in) {\n    for (int j = 0; j < 2; j++) {\n        acc[0] += in[j];\n    }\n}\n"),
         twice(2, 2)),
+    "a helper called in a loop, adding to the kernel's array": (accumulated_by_a_helper(), chain(2, 2, 2.0)),
+    "a helper called in a loop, three times, by 0.5": (accumulated_by_a_helper(n=3, factor="0.5f"), chain(2, 3, 0.5)),
+    "a helper called in a loop, squares": (accumulated_by_a_helper(squared=True, factor="1.0f"), chain(2, 2, 1.0, True)),
     "a struct with __align__": (
         text("    V v = *reinterpret_cast<const V*>(x + blockIdx.x * 2);\n    V w;\n    w.val[0] = v.val[0] * 2.0f;\n"
              "    w.val[1] = v.val[1] * 2.0f;\n    *reinterpret_cast<V*>(o + blockIdx.x * 2) = w;\n", 1, 2,
@@ -477,6 +520,10 @@ WRONG_SMALL = {
         text("    constexpr int w = 4 * sizeof(float);\n    bool big = (w == 8) && (blockDim.x == 2);\n"
              "    if (big) {\n        o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * 2.0f;\n    }\n", 2, 2),
         twice(2, 2)),
+    "a helper called in a loop, overwriting the kernel's array": (accumulated_by_a_helper("="), chain(2, 2, 2.0)),
+    "a helper called in a loop, subtracting": (accumulated_by_a_helper("-="), chain(2, 2, 2.0)),
+    "a helper called in a loop, adding another factor": (accumulated_by_a_helper(factor="3.0f"), chain(2, 2, 2.0)),
+    "a helper called in a loop, overwriting, three times": (accumulated_by_a_helper("=", n=3, factor="0.5f"), chain(2, 3, 0.5)),
     "a float passed by pointer to a function, overwritten in its loop": (
         text("    float acc[1];\n    acc[0] = 0.0f;\n    sums(acc, x + blockIdx.x * 2);\n"
              "    o[blockIdx.x * 2 + threadIdx.x] = acc[0];\n", 2, 2,

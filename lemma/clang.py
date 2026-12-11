@@ -12,7 +12,12 @@ the two from seeing different programs, the preprocessor is limited to
 object-like `#define` of a name that is no C++ keyword, the only names with
 two leading underscores are CUDA's own, and the built-in functions and
 variables are the ones declared in `PRELUDE`, recognized by declaration and
-not by spelling.
+not by spelling. A macro may give a number, a type or an initializer (`#define N 4`,
+`#define scalar_t float`); it may not write the name of a variable, a parameter or a field
+(`#define TWO float p, q`, `#define b a, const float* b`): every name one expansion writes
+is at the one place of the expansion, which is how the reader tells declarations apart, and a
+use could be bound to the wrong one. `libclang_tree` refuses such a declaration, and two
+declarations of one id, with a message that names the macro.
 
 The tree:
 
@@ -54,7 +59,9 @@ are decided (a kernel's buffer or a thread's own memory is never null, and the l
 function: `T* __restrict__ p`, `const T* __restrict__ p`, `T* const __restrict__ p`, with any
 return type, `inline`, `static`, `__forceinline__`, `__launch_bounds__(N)` and any spelling of
 `T` (`int64_t`, `long long`, `double`, `__half`, `unsigned`, `float2`, a struct, a name a typedef
-or a macro gives). The text stage (`without_compiler_hints`) does not look at `T`: it blanks the
+gives; not a macro: the text stage refuses a head with the word whose parameter list names any macro
+of the text, since a macro can add, drop or rename the parameters and then the word is on another
+one than the text shows, `_restrict_spots`). The text stage (`without_compiler_hints`) does not look at `T`: it blanks the
 word where it follows the `*` of a parameter, and clang reads the rest. The parameter is accepted
 only if clang calls it a pointer to a type the reader reads (a floating type, one of the
 integers above, a struct), and not a pointer to a pointer; for any other type the text is
@@ -197,8 +204,8 @@ times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigg
 and so is a remainder that is not the same for every thread and block, because a branch on it
 cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
 places every buffer on 16 bytes and checks it (`Plan.alignment`). The local that holds an address is
-declared `uintptr_t` (an `unsigned long long`); a 64-bit unsigned number that is not an address is
-read as "uint" is, above.
+declared `uintptr_t`, or another name for an `unsigned long long`; a 64-bit unsigned number that is not
+an address is read as "uint" is, above.
 
 Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
 read, and no other `#include` is: they are blanked and the library classes they stand for are
@@ -209,7 +216,10 @@ an underscore and a capital letter, no macro name of the headers' include closur
 (`library_macros.NAMES`, frozen for CUB_VERSION 200802) and no `#define` is read; the plan asserts
 that version (`Plan.assumes`), so NVRTC refuses to compile the text against another library. The
 one call read is `BlockReduce(storage).Reduce(v, CubAddOp{}, count)` (`block_reduce`, see
-`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused.
+`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused. In such a
+text `sizeof` and `alignof` are read for `float`, `int` and `unsigned` written out and for nothing
+else, wherever they stand (a constant, an array bound, a template argument), because clang folds the
+size of a class of the models against the model and NVRTC against the real class.
 """
 from __future__ import annotations
 
@@ -585,6 +595,12 @@ def screen(src: str, library: bool = False) -> None:
             raise Reject(f"the name {word!r} is reserved")
         if library and (re.match(r"_[A-Z]", word) or word in library_macros.NAMES):
             raise Reject(f"the name {word!r} is a macro of the library headers the text includes")
+    if library:
+        for m in re.finditer(r"\b(sizeof|alignof)\b(?!\s*\(\s*(float|int|unsigned|unsigned\s+int)\s*\))", code):
+            raise Reject("sizeof and alignof are read for the type float, int or unsigned, written out, and in a text "
+                         "that includes a library header for no other: clang folds the size of a class there against "
+                         "a model of the library, wherever it stands (an array bound, a template argument), "
+                         "and NVRTC against the real class")
 
 
 def strip_comments(src: str) -> str:
@@ -640,9 +656,10 @@ _KERNEL_HEAD = re.compile(_HEAD.format("__global__"))
 _DEVICE_HEAD = re.compile(_HEAD.format("__device__"))
 # One parameter written `T * __restrict__ name`: a single `*` right before the word (`const` may
 # stand on either side of it), whatever `T` is spelled (`float`, `const long long`, `int64_t`,
-# `cuda::std::int64_t`, `__half`, `float2`, a name a macro or a typedef gives). Which type that is
-# is not decided here: the text with the word blanked is read by clang, and the reader accepts
-# the parameter only if clang calls it a pointer to a type the reader reads.
+# `cuda::std::int64_t`, `__half`, `float2`, a name a typedef gives; not a name a macro gives,
+# `_restrict_spots` refuses that). Which type that is is not decided here: the text with the word
+# blanked is read by clang, and the reader accepts the parameter only if clang calls it a pointer
+# to a type the reader reads.
 _RESTRICT_PARAM = re.compile(r"[A-Za-z_][\w:\s]*\*\s*(?:const\s+)?__restrict__(?:\s+const)?\s+([A-Za-z_]\w*)")
 
 
@@ -690,17 +707,31 @@ def _restrict_spots(code: str) -> list[tuple[int, str, str, str]]:
     name). `code` is the text with its comments blanked. A parameter is `<anything> * [const]
     __restrict__ [const] name`: the type is not looked at here (spellings differ, `int64_t`
     and `long long` are one type), and `_Reader.function` accepts the parameter only if clang
-    says it is a pointer to a type the reader reads."""
-    spots = []
+    says it is a pointer to a type the reader reads.
+
+    A head whose parameter list names a macro of the text (`#define b a, const float* b`
+    turns `float* __restrict__ b` into `float* __restrict__ a, const float* b`, where NVRTC puts
+    the word on `a`; a macro can as well add, drop or reorder the parameters) is refused when
+    it carries the word: the text stage reads the parameters as written and could attribute
+    the word to a parameter the compiler does not."""
+    spots, defined = [], None
     for kind, head in (("global", _KERNEL_HEAD), ("device", _DEVICE_HEAD)):
         for m in head.finditer(code):
             start = m.start(2)
+            found = len(spots)
             for param in m[2].split(","):
                 p = (_RESTRICT_PARAM.fullmatch(param.strip())
                      if "__restrict__" in param and param.count("__restrict__") == 1 else None)
                 if p:
                     spots.append((start + param.index("__restrict__"), kind, m[1], p[1]))
                 start += len(param) + 1
+            if len(spots) > found:
+                defined = macros(code) if defined is None else defined
+                named = [w for w in re.findall(r"[A-Za-z_]\w*", m[2]) if w in defined]
+                if named:
+                    raise Reject(f"`__restrict__` on a parameter of `{m[1]}`, whose parameter list names the macro "
+                                 f"`{named[0]}`: a macro can change which parameter has the word, so it is refused; "
+                                 "write the parameters out (a typedef gives a type a name)")
     return spots
 
 
@@ -754,7 +785,7 @@ def without_compiler_hints(src: str) -> str:
             # and NVRTC still agree on where every comment begins and ends.
             lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
     src = "\n".join(lines)
-    for at, _, _, _ in _restrict_spots(code):
+    for at, *_ in _restrict_spots(code):
         src = src[:at] + " " * len("__restrict__") + src[at + len("__restrict__"):]
     lines = src.split("\n")
     for k, line in enumerate(code.split("\n")):
