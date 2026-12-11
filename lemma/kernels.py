@@ -206,9 +206,11 @@ The language:
   - a shuffle's mask may be a `unsigned int` parameter of a `__device__` function whose argument is the
     literal 0xffffffff (`_MASK`; it is read by a shuffle and by nothing else), its width a constant 32
     or `warpSize` (32 on every GPU), also as the default argument of a parameter (`clang`: a default is
-    a constant of an int or unsigned parameter); a maximum written `a < b ? b : a` or `a > b ? a : b`
-    on values that went through shuffles is a fold like `max`; and a struct whose only member is a
-    public `operator()` is a functor (a local of it is called as the function it names);
+    a constant of an int or unsigned parameter; the mask is the literal `0xffffffff` in any spelling of
+    that number as unsigned, and a mask held in a local or computed is refused); a maximum written
+    `a < b ? b : a` or `a > b ? a : b` on values that went through shuffles is a fold like `max`; and a
+    struct whose only member is a non-static, non-virtual `operator()` is a functor (a local of it is
+    called as the function it names: `Name r; r(a, b)`, not as a statement and not copied or passed);
   - the maximum of values from several lanes, or a lane's own elements `m = m > e ? m : e`, is one
     `warp.Fold` whose leaves are all of them (duplicates of a leaf dropped: a maximum counts a value
     once);
@@ -222,7 +224,10 @@ The language:
     that runs iteration by iteration (only where the condition that precedes it is decided at every
     iteration), and a loop whose counter is halved, multiplied or counted down, with `< <= > >= !=`
     (`stepped`: simulated with C int arithmetic from constants only, at most the unrolling limit);
-  - `const bool* mask = nullptr;` moved by `+=` (a null pointer moved is a pointer that nothing reads),
+  - a pointer moved on by `p += n` (a pointer parameter or a local, among the statements every thread runs
+    alike: not in a loop or under a condition on the thread; n an integer, not negative), and
+    `const bool* mask = nullptr;` moved by `+=` (a null pointer moved is a pointer that nothing reads; a
+    store through it is refused),
     `std::numeric_limits<float>::infinity()` (= `CUDART_INF_F`: the start of a maximum) and `quiet_NaN()`,
     which the reader does not evaluate (a NaN is no real number), and `std::exp` (= `expf`);
   - a branch on a float is decided only where the reals decide it: `v == 0` (also `!=`, `<`, `<=`,

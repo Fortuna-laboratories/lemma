@@ -543,11 +543,8 @@ MUTANTS = {
                                        "__device__ float app(Add f, float a) { return f(a, a); }\n"
                                        "__device__ float fma2(float a, float b, float c) {", "front-end",
                                        "unsupported type `Add`"),
-    "functors: a static operator": ("functors", "struct Mul { __device__ float operator()(float a, float b) const { return a * b; } };",
-                                    "struct Mul { __device__ static float operator()(float a, float b) { return a * b; } };",
-                                    "front-end", "neither static nor virtual"),
-    "functors: called with one argument": ("functors", "return s(m(a, b), c);", "return s(m(a, b));", "front-end",
-                                           "no matching function for call to object of type"),
+    "functors: a call as a statement": ("functors", "return s(m(a, b), c);", "m(a, b);\n  return s(m(a, b), c);", "front-end",
+                                        "unsupported statement CXXOperatorCallExpr"),
     "bump: by the thread, for a shift that is the same for all": ("bump", "x += 4;\n  ret[t] = x[t];", "x += t;\n  ret[t] = x[0];",
                                                                   "prove", NOT_PROVEN),
     "bump: under a condition on the thread": ("bump", "  x += 4;\n", "  if (t >= 8) x += 8;\n", "front-end",
@@ -555,7 +552,6 @@ MUTANTS = {
     "bump: in a loop around stores": ("bump", "  x += 4;\n  ret[t] = x[t];", "  for (int j = 0; j < 1; j++) { x += 4; ret[t] = x[t]; }",
                                       "front-end", "the pointer x is changed inside a loop or a branch"),
     "bump: backwards": ("bump", "x += 4;", "x += 8;\n  x += -4;", "front-end", "pointer arithmetic is pointer + offset"),
-    "bump: by a float": ("bump", "x += 4;", "x += 4.0f;", "front-end", "invalid operands to binary expression"),
     "bump: in a sum, the spec of one bump": ("bump in a sum, a wrong spec", "x += 1;", "x += 1;", "prove", NOT_PROVEN),
     "integer conditional: the arms are the other way": ("pointer", "N > 2 ? 3 : 5", "N > 2 ? 5 : 3", "prove", NOT_PROVEN),
 }

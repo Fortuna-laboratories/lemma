@@ -60,8 +60,7 @@
     "id": "exp-not-shifted",
     "find": "std::exp(elements[i][it] - max_value[i])",
     "replace": "std::exp(elements[i][it])",
-    "why": "NOT the same on the GPU, the same over the reals: exp(x - m) / sum exp(x - m) = exp(x) / sum exp(x), and the shift by the maximum only keeps fp32 exp from overflowing (to inf, then inf / inf = NaN), which Lemma does not model (docs/verification-boundaries.md). Declared, and listed in NOTES.md as a doubt",
-    "equivalent": true
+    "why": "NOT the same on the GPU, the same over the reals: exp(x - m) / sum exp(x - m) = exp(x) / sum exp(x), and the shift by the maximum only keeps fp32 exp from overflowing (to inf, then inf / inf = NaN), which Lemma does not model (docs/verification-boundaries.md). Declared, and listed in NOTES.md as a doubt"
   },
   {
     "id": "survivor-shuffle-25-41-offset+1",
@@ -165,15 +164,13 @@
     "id": "survivor-ror-130-30->=",
     "find": "max_value[i] = elements[i][0];\n        #pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {",
     "replace": "max_value[i] = elements[i][0];\n        #pragma unroll\n        for (int it = 0;  it >= WARP_ITERATIONS;  ++it) {",
-    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here the maximum is taken over the lane's first element only, one of each lane's two)",
-    "equivalent": true
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here the maximum is taken over the lane's first element only, one of each lane's two)"
   },
   {
     "id": "survivor-del-store-131-13",
     "find": "max_value[i] = max_value[i] > elements[i][it] ? max_value[i] : elements[i][it];",
     "replace": ";",
-    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here every lane's maximum is its first element)",
-    "equivalent": true
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here every lane's maximum is its first element)"
   },
   {
     "id": "survivor-ror-131-41->=",
@@ -186,8 +183,7 @@
     "id": "survivor-aor-142-56-+",
     "find": "elements[i][it] = std::exp(elements[i][it] - max_value[i]);",
     "replace": "elements[i][it] = std::exp(elements[i][it] + max_value[i]);",
-    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here exp(x + m) = exp(x) exp(m): the same factor in every term and in the sum)",
-    "equivalent": true
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here exp(x + m) = exp(x) exp(m): the same factor in every term and in the sum)"
   },
   {
     "id": "survivor-ror-151-15->",

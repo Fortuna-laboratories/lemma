@@ -128,8 +128,10 @@ are read; the lifter lets it stand only as the start of a maximum (`-CUDART_INF_
 -1 an int, a long or a float: `(unsigned)-1 * CUDART_INF_F` is +infinity on the GPU and is refused).
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
-is refused. `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the counter of
-a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter refuses them.
+is refused there (a mask is the literal 0xffffffff or a parameter that holds it, the width 32 or
+`warpSize`). `__inline__` is `inline`. `x <<= n` and `x >>= n` are read as statements (they step the
+counter of a lane's loop, `kernels._Kernel.stepped`); as an assignment to anything else the lifter
+refuses them.
 
 Warp-softmax readings (PyTorch's `softmax_warp_forward`; each a class, listed in `kernels`):
 `namespace std { using namespace ::cuda::std; using ::exp; }` after `#include <cuda/std/limits>` is the one
@@ -137,12 +139,13 @@ spelling of that line that is blanked (the `PRELUDE` declares `std::numeric_limi
 and `quiet_NaN()` and `std::exp`: `Node("inf")`, `Node("nan")` and `expf`); `warpSize` is the constant 32; a
 default argument of an int or unsigned parameter of a `__device__` function is the constant it
 folds to (`CXXDefaultArgExpr`: `libclang_tree` marks the argument libclang leaves out of the call, and the
-call takes the default); a struct with one public non-static `operator()` and nothing else is a functor
+call takes the default); a struct with one non-static, non-virtual `operator()` and nothing else is a functor
 (`functor`) and `Name r; r(a, b)` is a call of it; `constexpr` scalar locals with an initializer; `float
 a[N] { x };` and `float a[M][N]` (read as `float[M*N]`, the index checked on each axis: `inrange`);
 `const bool* p = nullptr;` as a local and nothing else of that type (a null pointer moved by `+=` is read
-by no one); and `break`, which only the lifter gives a meaning to. Anything not named here is refused as it
-was.
+by no one, and one stored through is refused by the lifter); `nan` and `inrange`, which are no C++ but the
+reader's own words for what `quiet_NaN()` and an index checked on each axis of a 2-D array become; and
+`break`, which only the lifter gives a meaning to. Anything not named here is refused as it was.
 """
 from __future__ import annotations
 

@@ -98,12 +98,13 @@ about 50 mutants.
 1. Warp shuffles (`__shfl_xor_sync` butterfly for max and sum, 2 rows at a time): the existing `_Warps` reader (32
    lanes, folds), now with the mask as a parameter (`unsigned int mask = 0xffffffff`, the literal only: `_MASK`), the
    width as a parameter (default `warpSize` = 32, or an explicit 32), a maximum written `a < b ? b : a` or
-   `a > b ? a : b` as a fold, and the loop `for (offset = 16; offset > 0; offset /= 2)` (`counted`).
+   `a > b ? a : b` as a fold, and the loop `for (offset = 16; offset > 0; offset /= 2)` (`stepped`, the reader of loops whose
+   counter is halved, doubled or counted down: it came in with the merge of vllm-rmsnorm's work, and replaces my own `counted`).
 2. 2-D block: the launch grammar's `dim3` (already pushed as I10, `tests/test_launch_geometry.py`).
 3. Functors and C++ structure: a struct with one `operator()` (`functor`); a local of it called as `r(a, b)`; default
    arguments (`CXXDefaultArgExpr`); `constexpr` scalar locals; `warpSize`.
 4. Control flow: `break` in loops that run iteration by iteration (only where the condition is decided at every
-   iteration; refused under a condition on the thread); `counted` loops (`/=`, `*=`, `-=`, `<`, `<=`, `>`, `>=`, `!=`,
+   iteration; refused under a condition on the thread); `stepped` loops (`/=`, `*=`, `-=`, `<<=`, `>>=`, `<`, `<=`, `>`, `>=`, `!=`,
    simulated with C int arithmetic, at most the unrolling limit).
 5. Thread-dependent bounds (`local_batches`, `batch_element_count`, `element_index < ...`): the integer `?:` takes the
    arm its decided condition names (any other is refused), and conditions on the lane and the warp are decided or
@@ -133,7 +134,18 @@ about 50 mutants.
 - `__shared__` 2-D arrays, a row of a 2-D array used as a pointer, `float a[M][N] { ... }`, a `continue`, a `break`
   under a condition on the thread or in a loop that runs symbolically, a functor with a field or two operators, a
   `std::numeric_limits` of another type or another member, `mask` read, compared or passed once moved.
-- Another default mask than the literal `0xffffffff`, a width other than 32.
+- Another default mask than the literal `0xffffffff` (written `0xffffffff`, `0xffffffffU`, `4294967295u`), a mask
+  held in a local, added to or passed with another type, a width other than 32 or `warpSize`.
+- Readings of one exact form, by design (the class cannot be read soundly in general):
+  - the line `namespace std { using namespace ::cuda::std; using ::exp; }` after `#include <cuda/std/limits>` is
+    blanked as that text and no other `namespace std`; a kernel that opens `std` any other way is refused;
+  - `std::numeric_limits<float>` only: `infinity()` as the start of a maximum and `quiet_NaN()` as a store in an arm
+    the reals do not take; another type or member is refused;
+  - `bool` is read only as `const bool* p = nullptr` (and `bool*`) moved by `+=`; a store through it, a read, a
+    comparison or a call with it is refused ("a null pointer is not stored through" and its neighbours);
+  - a functor is a struct with one `operator()` called as `Name r; r(a, b)`; `Add()(a, b)`, a field, a copy, a
+    function that takes one and a call as a statement are refused;
+  - a default argument is an int or unsigned constant of a `__device__` function, written as one number.
 
 ## Doubts (what is assumed, for the reviewer)
 
@@ -141,8 +153,15 @@ about 50 mutants.
 - `sum[i] == 0` is decided false because a sum of exponentials is positive over the reals. A float sum of `expf`s can
   underflow to 0 (and then the kernel stores NaN); that is outside the model, as overflow is
   (`docs/verification-boundaries.md`). In this kernel the maximum element gives `expf(0) = 1`, so the guard is dead on
-  the GPU too, except for NaN or infinite input. A softmax over the reals does not change when the maximum is not
-  subtracted, so `mutate.py` reports the unshifted forms as survivors that are equivalent over the reals.
+  the GPU too, except for NaN or infinite input.
+- **The lead doubt: shift invariance.** Floats are reals here (`docs/verification-boundaries.md`), and over the reals
+  softmax(x + c) = softmax(x) for any c that is one number per row. So a port whose "maximum" is any row-uniform
+  number (no maximum at all, the first element of each lane, `exp(x + max)`) is PROVED, although fp32 `exp` of a large
+  element is infinity on the GPU and the row is NaN. This is the model and the stock prover, not something the new
+  readings add; the new readings only let this kernel's maximum be read as a fold of the row. It is a false positive
+  in the sense of the GPU. Tests make it visible (`SHIFTS_THE_REAL_MODEL_CANNOT_SEE` in
+  `tests/test_production_torch_softmax.py`) and `mutants.json` leaves those four mutants undeclared, so `mutate.py`
+  reports them as SURVIVED and exits 1. Closing it needs a numeric-range claim; none is built.
 - `nullptr += n` on a `const bool*` is undefined in C++ (NVRTC compiles it as an add); the reader treats the result as
   a pointer that nothing may use, so it cannot change a value.
 - The `dim3` launcher (`gpu.py`) is untested on a GPU (no GPU here).
@@ -156,8 +175,9 @@ about 50 mutants.
 compile to the PTX of kernel.cu), 158 run: **130 killed** (128 refused, 2 timeouts at 120 s in the prover: the sum
 starting at `1.0f`, and `elements[it][i]` read in the exponential; `tests/test_production_torch_softmax.py` does not run
 the first, which the prover takes about 5 minutes to give up on) and **28 SURVIVED**. The 28 are all explained, and
-`mutants.json` declares each of them (`"equivalent": true`, with the reason; `mutate.py --only-curated` reports 6/6
-curated mutants killed and 32 declared, none a surprise). They fall in three groups.
+`mutants.json` declares 25 of them (`"equivalent": true`, with the reason) and not the 3 of group 3 (they do not compute
+the same on the GPU, and neither does the curated `exp-not-shifted`); so `mutate.py --only-curated` reports 6 of 6
+other curated mutants killed, 28 declared and 4 SURVIVED (exit 1, on purpose). They fall in three groups.
 
 1. Same program at this shape (17): the butterfly offsets +1
    (17, 9, 5, 3, 2 are independent over GF(2): every lane still meets every lane once); `a <= b ? b : a` and
@@ -173,7 +193,7 @@ curated mutants killed and 32 declared, none a surprise). They fall in three gro
    complete rows and every lane is below 64 (over the reals, `sum > 0`). Nothing is lost: an arm that IS taken is read,
    and `tests/test_production_torch_softmax.py` shows that changing what the live arm stores, or which arm is live,
    is refused or not proven.
-3. **Shift invariance over the reals (3, and the curated `exp-not-shifted`): not the same program on the GPU.**
+3. **Shift invariance over the reals (3, and the curated `exp-not-shifted`): not the same program on the GPU, left undeclared.**
    `elements[i][it] = exp(elements[i][it] + max_value[i])`, `for (it = 0; it >= WARP_ITERATIONS; ...)` in the maximum
    loop (each lane's maximum is its first element, so the row's "maximum" is the largest first element) and the deleted
    `max_value[i] = ...` store: softmax does not change when every element of a row is shifted by the same number, so the

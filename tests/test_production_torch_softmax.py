@@ -6,8 +6,10 @@ the maximum and the sum taken by shuffles through `WARP_SHFL_XOR` and the functo
 and launched as the host launches it, `dim3(32, 4, 1)`, so the row of a warp is `threadIdx.y`. The files are
 read from benchmarks/production/torch-softmax unchanged. Mutants of the kernel, one token or one line away,
 compute something else or are not what the reader follows, and are refused: each at the stage and with the
-reason asserted below. The others compute the same (a dead arm, a shift that cancels, a dimension that the launch
-line states as 1) and are proved. Everything compiles under NVRTC.
+reason asserted below. The others compute the same (a dead arm, a dimension that the launch line states as 1) and
+are proved. A third kind is proved although the GPU computes something else: a shift of the row's exponent
+(`exp(x)` for `exp(x - max)`) is the same softmax over the reals and overflows in fp32; see
+SHIFTS_THE_REAL_MODEL_CANNOT_SEE. Everything compiles under NVRTC.
 """
 import importlib.util
 import pathlib
@@ -116,14 +118,22 @@ EQUIVALENTS = {
     "local_batches is cut at 1": ("if (local_batches > WARP_BATCH)", "if (local_batches > 1)"),
     # both calls say the width, and the default is not used
     "the default width is 16": ("int width = warpSize,", "int width = 16,"),
-    # softmax over the reals does not change with a shift of its input (the GPU's fp32 does: overflow is not modeled)
+}
+
+# NOT changes that leave the kernel alone. Over the reals softmax(x + c) = softmax(x), and Lemma's floats are reals
+# (docs/verification-boundaries.md: no overflow, no inf/NaN, no rounding), so a kernel that shifts by any value that
+# is the same for the whole row is proved. On the GPU these differ: exp(x) of an fp32 above 88.7 is infinity and the
+# row is NaN. They are proved by the model's boundary, not because they compute the same, and they stay here so that
+# the boundary is a test and not a surprise; mutate.py reports them as SURVIVED, and NOTES.md leads its doubts with it.
+SHIFTS_THE_REAL_MODEL_CANNOT_SEE = {
     "the maximum is not subtracted": ("std::exp(elements[i][it] - max_value[i])", "std::exp(elements[i][it])"),
     "the maximum is added": ("std::exp(elements[i][it] - max_value[i])", "std::exp(elements[i][it] + max_value[i])"),
+    "the maximum is the first element of a lane's": ("max_value[i] = max_value[i] > elements[i][it] ? max_value[i] : elements[i][it];", ";"),
 }
 
 
 def mutant(name):
-    old, new = (MUTANTS.get(name) or EQUIVALENTS[name])[:2]
+    old, new = (MUTANTS.get(name) or EQUIVALENTS.get(name) or SHIFTS_THE_REAL_MODEL_CANNOT_SEE[name])[:2]
     text = (PORT / "kernel.cu").read_text()
     for o, n in zip(old if isinstance(old, list) else [old], new if isinstance(new, list) else [new]):
         assert text.count(o) == 1, o
@@ -161,6 +171,12 @@ def test_a_change_that_computes_the_same_is_proved(name, work, capsys):
     assert cli.main(["verify", "spec.py", "mutant.cu", "--kernel", "softmax"]) == cli.PROVED
 
 
+@pytest.mark.parametrize("name", SHIFTS_THE_REAL_MODEL_CANNOT_SEE)
+def test_a_shift_that_overflows_on_the_gpu_is_proved_over_the_reals(name, work, capsys):
+    (work / "mutant.cu").write_text(mutant(name))
+    assert cli.main(["verify", "spec.py", "mutant.cu", "--kernel", "softmax"]) == cli.PROVED
+
+
 @pytest.mark.parametrize("name", MUTANTS)
 def test_a_mutant_is_not_proved(name, work, capsys):
     (work / "mutant.cu").write_text(mutant(name))
@@ -176,6 +192,6 @@ def test_the_kernel_and_its_mutants_compile_under_nvrtc():
     spec.loader.exec_module(nvrtc)
     if nvrtc.library() is None:
         pytest.skip("NVRTC is not installed")
-    for name, src in [("kernel.cu", (PORT / "kernel.cu").read_text()), *((n, mutant(n)) for n in (*MUTANTS, *EQUIVALENTS))]:
+    for name, src in [("kernel.cu", (PORT / "kernel.cu").read_text()), *((n, mutant(n)) for n in (*MUTANTS, *EQUIVALENTS, *SHIFTS_THE_REAL_MODEL_CANNOT_SEE))]:
         ok, log, _ = nvrtc.compile_cuda(src)
         assert ok, (name, log)
