@@ -369,8 +369,8 @@ MUTANTS = {
     "warp: a lane reads the next element": (W, "src[i*element_count+it*WARP_SIZE];", "src[i*element_count+it*WARP_SIZE+1];",
                                             "front-end", OUT),
     # a butterfly counts to the 5 masks below 32, each lane once
-    "butterfly: m != 24 is never reached": butterfly("for (int m = 1; m != 24; m *= 2)") + ("front-end", "may pass INT_MAX"),
-    "butterfly: m starts at 0": butterfly("for (int m = 0; m < 32; m *= 2)") + ("front-end", "runs too long to read"),
+    "butterfly: m != 24 is never reached": butterfly("for (int m = 1; m != 24; m *= 2)") + ("front-end", "may overflow int"),
+    "butterfly: m starts at 0": butterfly("for (int m = 0; m < 32; m *= 2)") + ("front-end", "or does not end"),
     "butterfly: k counts to 0 and shifts by k - 1": butterfly(
         "for (int k = 5; k >= 0; k -= 1)", "v += __shfl_xor_sync(0xffffffff, v, 1 << (k - 1));") + (
         "front-end", "may go below zero"),

@@ -54,8 +54,7 @@ MUTANTS = {
     # the shuffles: a maximum, a sum, every lane once, the whole warp
     "the maximum is a minimum": ("return a < b ? b : a;", "return a < b ? a : b;", "front-end",
                                  "a conditional expression on values from other lanes is a maximum"),
-    "the sum is a difference": ("return a + b;", "return a - b;", "front-end",
-                                "a value from another lane is used by max and by +, nothing else"),
+    "the sum is a difference": ("return a + b;", "return a - b;", "front-end", "a branch on a float is read only"),
     "the sum of a lane is doubled": ("return a + b;", "return a + a;", "front-end", "a branch on a float is read only"),
     "the maximum halves by 4": (MAX_LOOP, MAX_LOOP.replace("32 / 2", "32 / 4"), "front-end",
                                 "not one formula of the element's place in the row"),
