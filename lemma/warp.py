@@ -51,6 +51,15 @@ class Shfl:
     value: object
 
 
+@dataclass(frozen=True)
+class Reduced:
+    """What `cub::BlockReduce<float, N>(storage).Reduce(v, cuda::std::plus<>{}, n)` returns: `expr`, the sum over the
+    block's lanes of what each held, which the library gives to thread 0 and to no other thread. It is held as it
+    is in a variable or an array of the thread's own and turns into `expr` where the thread is the block's first
+    (`kernels._Kernel.unreduce`); read anywhere else, it is refused."""
+    expr: Expr
+
+
 def folded(x) -> bool:
     return isinstance(x, (Fold, Shfl))
 
