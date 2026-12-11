@@ -295,3 +295,30 @@ templates, template template parameters, and recursion (an instance that reaches
 `tests/test_libclang.py` compares `libclang_tree` with the clang program's JSON dump on every
 CUDA file; each new cursor kind is added there with a case, in clang's JSON spelling
 (`MemberExpr`, `CXXConstructExpr`, `LambdaExpr`, `InitListExpr`, `CXXReinterpretCastExpr`, ...).
+
+## 4. Status of wave 4 (vllm-rmsnorm)
+
+What is built differs from the sketches above in these ways, and the code and its tests are the
+reference (`lemma/clang.py` docstring, `lemma/kernels.py` docstring, `tests/test_vllm_rmsnorm_reader.py`):
+
+- **Headers (A4).** Only `<cuda/std/functional>` and `<cub/block/block_reduce.cuh>` are read, and the
+  library classes are modelled by declarations in `PRELUDE` that the reader recognises by clang's
+  canonical spelling (`cuda::std::plus<void>`, `cub::BlockReduce<float, N>`), not by name. The model
+  holds `plus<>` and `BlockReduce<float, N>::Reduce(v, plus, n)`; no `Sum`, no other method. With a
+  library header included the reader refuses `#define`, an `_[A-Z]` identifier and the macro names of
+  the headers' include closure (`lemma/library_macros.py`, frozen for CUB_VERSION 200802, asserted by
+  `Plan.assumes`). The `sha256` of a header per CCCL version is not pinned; the version is.
+- **Lambdas (3.3).** Explicit captures only: a float by reference (a one-cell array) or by value.
+  A closure is read through the instance clang makes of the function template it is passed to; it is
+  never stored or copied. `[&]`, `[=]`, `mutable` and init-captures are refused, not tied to the closure
+  type's fields.
+- **Templates.** A function template is read only as an instance that takes a closure.
+- **Addresses (I11).** `uintptr_t` of a float, int or struct pointer is a value of type "addr" that is
+  only masked by a constant of at most 15; the launcher aligns every buffer to 16 bytes and `Plan.alignment`
+  makes it check that.
+- **Block collectives (I13).** One call, one class. The result is `warp.Reduced`, defined in the first
+  thread only.
+- **Tests.** `tests/test_libclang.py` compares the two trees on the kinds both have; lambdas, templates,
+  and library classes are read through `libclang_tree` only (the clang program's dump does not give an
+  instantiation or a canonical class name), so the file has no case for them; their faithful and wrong
+  variants are in `tests/test_vllm_rmsnorm_reader.py`.

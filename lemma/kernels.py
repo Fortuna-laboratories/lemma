@@ -410,6 +410,33 @@ What makes the reading sound:
   call never or many times (an arm of `?:`, the right side of `&&` or `||`,
   a loop's condition or increment), it is read as a value: it stores
   nothing and writes nothing of its caller's.
+* A loop that stores nothing and accumulates may stride from the thread's own lane up to a
+  constant, `for (int i = threadIdx.x; i < 8; i += blockDim.x)` (the block a constant that divides
+  its trips alike for every lane, `lane_start`): lane l adds the terms l, l + b, l + 2b, ... of the
+  same loop, a sum over the iterations that is the lane's own. In a function that is given the
+  lane and the block as arguments it is read the same way.
+* A `return` in a `__device__` function ends the call from a branch that every thread takes (a
+  condition decided alike for all, such as the alignment test below); the rest of the function is
+  then not read, as no thread runs it. A return from a branch that only some threads take is
+  refused.
+* Alignment. `reinterpret_cast<uintptr_t>(p)` of a buffer pointer (`clang`: addresses) is read only
+  through `x & m` for a constant m of at most 15: the launcher puts every buffer on 16 bytes
+  (`gpu.ALIGNMENT`, checked at every launch), so the address of element e of a buffer is 4 e bytes more than a multiple of
+  16, and `Plan.alignment` records that the plan used it, which the launcher then refuses to run
+  without. The path a kernel takes when the address is not aligned is then not taken, and not read.
+  An address on several GPUs, in shared or thread-own memory, or of anything not a float, int or
+  struct of them is refused.
+* Block reductions. `cub::BlockReduce<float, N>(storage).Reduce(v, cuda::std::plus<>{}, n)` is the
+  sum of v over the threads of the block, in the first thread of the block (`warp.Reduced`): the
+  one use of the library that is read (`reduce`, which has what is assumed of it, from CUB 200802's
+  headers and PTX). The sum is read as a `Sum` over the lanes of the block, with the reals adding
+  in any order. It is read where every thread arrives at the call, at the top level, with the
+  storage `__shared__ typename BlockReduce::TempStorage` that the one call uses, for a block that
+  is the count n it is given, and for no other class, method or operator of CUB. Its value is
+  defined in thread 0 only: it is kept in a local and read where the thread is the first of its block
+  (`if (threadIdx.x == 0) { s = f(v); }`), and refused anywhere a thread other than the first
+  could read it: in arithmetic that every thread does, in a condition, as a struct field, or
+  returned from a helper.
 """
 from __future__ import annotations
 
@@ -420,11 +447,12 @@ import re
 
 import numpy as np
 
-from . import clang, core, cuda, devices, ipoly, warp
+from . import clang, core, cuda, devices, ipoly, library_macros, warp
 from .clang import Node, Reject
 from .core import Add, Const, Def, Expr, Fn, IBin, IConst, IRead, IVar, Mul, Neg, Program, Read, Select, Sum
 
 INT_MAX = 2 ** 31 - 1
+ALIGNED = 16                # the alignment, in bytes, that the launcher gives every buffer it passes a kernel (`gpu.py`)
 UNROLL = 64                 # the longest loop executed iteration by iteration
 SHORT = 16                 # the longest loop that `lift(unroll=True)` reads iteration by iteration
 STEPS = 200_000             # statements executed per launch, unrolled loops included
@@ -492,6 +520,9 @@ class Plan:
     # and alignment of every struct whose layout it used. The launcher has NVRTC compile them
     # with the text (`gpu.agreed`), so a kernel whose types the reader misjudged is not built.
     assumes: tuple = ()
+    # The address of every buffer the launcher passes is a multiple of this many bytes, which the
+    # reading used (`addr & 15`, where addr is a pointer's address): the launcher checks it at every launch.
+    alignment: int = 1
 
 
 @dataclass(frozen=True)
@@ -545,6 +576,7 @@ class _Frame:
     carried: set = field(default_factory=set)    # 'domain': the floats this loop carries between its iterations
     reads: set = field(default_factory=set)      # arrays declared outside that the loop has read
     writes: set = field(default_factory=set)     # ... and that it has written
+    tiles: bool = False                          # 'sum': a loop with barriers in it, read once for all its tiles
 
 
 class _Array(list):
@@ -586,6 +618,7 @@ class _Call:
     alone: bool                    # the call is a statement of its own
     maybe: bool                    # C++ may evaluate it another number of times than once
     site: int = 0                  # the call of the text (`id` of its node): two calls of one function are two sites
+    entry: int = 0                 # the value of `nested` at the function's own top level
 
 
 @dataclass
@@ -611,6 +644,13 @@ class _Split(Reject):
     decided once the position is read as two variables, block and lane."""
 
 
+class _Storage:
+    """A `__shared__ BlockReduce<float, n>::TempStorage` of the thread's block: one reduction uses it."""
+
+    def __init__(self, n: int):
+        self.n, self.used = n, False
+
+
 class _Null:
     """The value of the literal `nullptr`: no place at all."""
 
@@ -634,6 +674,13 @@ class _Moved:
 
 
 _MOVED = _Moved()
+
+
+@dataclass(frozen=True)
+class _Address:
+    """`reinterpret_cast<uintptr_t>(p)` for a pointer p into one of the kernel's buffers: the place p is at.
+    Its only use is `a & (2^m - 1)` (`_Kernel.masked`)."""
+    where: _Pointer
 
 
 _TYPE_NAMES = {"uint": "unsigned int, unsigned long or unsigned long long", "narrow": "a narrow integer", "bool": "bool", "long": "long"}
@@ -831,6 +878,8 @@ class _Lift:
         self.counter = 0
         self.folds: dict = {}                   # the expressions folds have been turned into (`warp.realize`)
         self.layouts: set[str] = set()          # the structs whose size or alignment a launch used
+        self.reduced = False                    # whether a launch reduces over a block with CUB (`_Kernel.reduce`)
+        self.alignment = 1                      # the largest alignment of a buffer's address that a launch used (`masked`)
         self.accessors: dict[str, int] = {}     # the tensor accessor classes a kernel takes -> the ints after their pointer
         self.unit_splits = dict(unit.splits)
         for i in spec.inputs:
@@ -975,7 +1024,7 @@ class _Lift:
         defs, extra = self.over_ranks(self.defs) if self.mesh else (self.defs, [])
         prog = Program(list(self.spec.inputs), defs, list(self.spec.outputs) + extra)
         plan = Plan(tuple(launches), written, updated, dict(self.elements), self.mesh,
-                    dict(self.unit_splits) if self.mesh else {}, dict(self.peers), self.assumptions())
+                    dict(self.unit_splits) if self.mesh else {}, dict(self.peers), self.assumptions(), self.alignment)
         return core.normalize(prog), plan
 
     def assumptions(self) -> tuple:
@@ -991,6 +1040,17 @@ class _Lift:
                 todo += [m[1] for m in (re.match(r"struct (\w+)", t) for _, t, _ in records[name].fields) if m]
         extra = [f'static_assert(sizeof({c}) == {(8 + 4 * n + 7) // 8 * 8} && alignof({c}) == 8, '
                  f'"lemma: the layout of {c}");' for c, n in sorted(self.accessors.items())]
+        # A function called with an argument converted between integer types: its name is of that one function
+        # (taking its address is ill-formed for a name of several, and for a template: not read this way).
+        extra += [f'static_assert(sizeof(&{f}) > 0, "lemma: {f} is one function");'
+                  for f in sorted(self.unit.converted - self.unit.templated)]
+        if self.reduced:
+            # the reading of `BlockReduce` is of this version of CUB, which NVRTC is made to confirm
+            extra.append(f'static_assert(CUB_VERSION == {library_macros.VERSION}, "lemma: the CUB that the block reduction was read from");')
+        if self.alignment > 1:
+            # an address was read as the number of a 64-bit pointer: `unsigned long long` holds all of it
+            extra.append('static_assert(sizeof(void*) == 8 && sizeof(unsigned long long) == 8, '
+                         '"lemma: a pointer is 64 bits");')
         if self.unit.plain_long:
             # `long` was read as `long long`. Where it is 32 bits, a negative one compared with an
             # unsigned int wraps around, and one that holds more than an int does not exist.
@@ -1279,6 +1339,7 @@ class _Kernel:
         self.peer_reads: set[str] = set()   # buffers this launch reads on another rank
         self.ldg: set[str] = set()          # buffers this launch reads with __ldg: it may not write them
         self.active: list[_Call] = []       # the calls being run, outermost first
+        self.finished: set[int] = set()     # the calls (by `serial`) that have returned from a branch every thread takes
         self.fulls: list[_Full] = []        # the full expressions being evaluated, outermost first
         self.serial = 0                     # calls run so far
         self.divergent = 0                  # arms of a `?:` that C++ runs for some lanes only (a float or loaded-index test)
@@ -1441,7 +1502,7 @@ class _Kernel:
         declared = []
         kids = body.kids if body.op == "block" else (body,)
         for k, st in enumerate(kids):
-            if self.exited or self.broke:
+            if self.exited or self.broke or (self.active and self.active[-1].serial in self.finished):
                 break
             self.tail = top and k == len(kids) - 1      # the last statement of the kernel's own body
             self.stmt(st, declared, top)
@@ -1452,6 +1513,10 @@ class _Kernel:
     def stmt(self, st: Node, declared: list, top: bool = False):
         self.spend()
         op = st.op
+        if op in ("decl", "assign", "eval") and self._reduces(st) and self.whole() is not None and not self.calls:
+            # the reduction is over the lanes of the block, which are variables of their own: the position is
+            # read as block and lane first, before the statement takes hold of the arrays that it changes
+            self.split()
         if op == "block":
             if st.value == "declarations":
                 for k in st.kids:
@@ -1475,9 +1540,16 @@ class _Kernel:
                 self.fail("__syncthreads() must be reached by every thread, outside loops and branches")
             self.finish()
         elif op == "return":
-            if st.kids or not top:
-                self.fail("a kernel returns only from its own top level")
-            self.exited = True
+            if not st.kids and self.active and self.nested == self.active[-1].entry and self.active[-1].entry > 0:
+                # `if (c) { ...; return; }` in a function that returns nothing, where c has one value for every
+                # thread (`branch` decided it): the statements after it run for the threads that do not return
+                # and for no thread when c holds, whichever it is. Another return is not read.
+                self.finished.add(self.active[-1].serial)
+            elif st.kids or not top:
+                self.fail("a kernel returns only from its own top level, and a function that returns nothing "
+                          "returns from a branch that every thread takes")
+            else:
+                self.exited = True
         elif op == "break":
             # Run only in a loop that is read iteration by iteration (`loop`), under conditions that are decided
             # for every thread: no branch of the loop's body that splits the threads is open (`frames`), and no
@@ -1493,7 +1565,7 @@ class _Kernel:
             self.fail(f"unsupported statement {op}")
 
     def declare(self, st: Node, declared: list):
-        name, shared = st.value
+        name, shared = st.value[:2]
         if st.type.startswith("float["):
             n = int(st.type[6:-1])
             if n < 1:
@@ -1519,6 +1591,17 @@ class _Kernel:
             if st.kids:
                 held = list(self.record(st.kids[0], st.type))
             self.env[name] = self.own(held, st.type)
+        elif st.type == "tempstorage":
+            if self.nested or self.calls or self.lane is not None or not self.uniform:
+                self.fail("the storage of a block reduction is declared at the top of the kernel")
+            self.env[name] = _Storage(st.value[2])
+        elif st.type == "bool" and st.kids:
+            # `bool b = x < 4 && ...;`: a condition that has the same value for every thread, kept as 0 or 1
+            verdict = self.decide(self.condition(st.kids[0]))
+            if not isinstance(verdict, bool):
+                self.fail(f"{name.split('#')[0]} holds a condition on the thread: a bool is a condition that is the "
+                          "same for every thread")
+            self.env[name] = ipoly.const(int(verdict))
         elif st.kids:
             self.env[name] = self.lanes(st.kids[0]) if st.type == "float" else self.value(st.kids[0])
         else:
@@ -1600,6 +1683,7 @@ class _Kernel:
             self.fail(f"unsupported assignment to {name}")
 
     def combine(self, op: str, old: Expr, value: Expr) -> Expr:
+        old, value = (self.realize(v) if isinstance(v, warp.Reduced) else v for v in (old, value))
         if op == "+=" and (warp.folded(old) or warp.folded(value)):
             return warp.combine("sum", old, value, self.fail)
         old, value = self.realize(old), self.realize(value)
@@ -1637,7 +1721,9 @@ class _Kernel:
         base, index = self.value(target.kids[0]), self.value(target.kids[1])
         if isinstance(base, _Array):
             # (read lane by lane, what an array of floats holds may be a fold: the lanes' values meet in it)
-            return self.write(base, index, op, self.lanes(source) if self.lane is not None else self.value(source))
+            # a block reduction's result is held in the array as it is: only the first thread of the block has it
+            return self.write(base, index, op, self.reduce(source) if source.op == "reduce"
+                              else self.lanes(source) if self.lane is not None else self.value(source))
         if isinstance(base, _Cells):        # a float of a thread's own struct, reached through a pointer
             return self.put(self.shifted(base, index), target.type, op, source)
         if base is _NULL or base is _MOVED:
@@ -1874,8 +1960,16 @@ class _Kernel:
             self.fail("a thread's own array is written at a position inside it")
         if self.upper(index) >= n:
             self.fail(f"a thread's own array of {n} elements is written at a position that may reach {self.upper(index)}")
-        above = self.frames[array.home:]
-        if all(f.kind == "top" for f in above):         # nothing repeats it: straight-line code, or a call
+        raw = self.frames[array.home:]
+        # A call frame only scopes the names of the callee: the loops and branches around the store
+        # are the ones of the frames above that are not call frames (an array of the callee's own
+        # is declared inside the call, so its frames start there). A call made from a loop over tiles
+        # (a loop with barriers, read once for all of them) is still refused: what it adds on each
+        # tile is not what one reading of the tile adds.
+        above = [f for f in raw if f.kind != "top"]
+        if any(f.tiles and any(g.kind == "top" for g in raw[i + 1:]) for i, f in enumerate(raw)):
+            self.fail("a thread's own array is written in straight-line code or in a loop short enough to unroll")
+        if not above:                                   # nothing repeats it: straight-line code, or a call
             if k is None:
                 self.fail("a thread's own array is written at a constant position, or at the counters of loops "
                           "that write every element")
@@ -2047,7 +2141,9 @@ class _Kernel:
             if len(holders) != 1:
                 self.fail("an array accumulated in a loop is not in scope where the loop ends")
             array, = holders.values()
-            if len(self.frames) > array.home:
+            between = [f for f in self.frames[array.home:] if f.kind != "top"]       # (a call only scopes names: `write`)
+            if between:
+                outer = between[-1]
                 if outer.kind != "sum":
                     self.fail("a thread's own array accumulates across a loop that is not a sum")
                 outer.adds.setdefault(uid, []).extend((where, Sum(k, trip, term)) for where, term in terms)
@@ -2133,6 +2229,17 @@ class _Kernel:
             self.substitute({v: ipoly.expr(position)})
             changed = True
         return changed
+
+    @staticmethod
+    def _reduces(e: Node) -> bool:
+        stack = [e]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, Node):
+                if n.op == "reduce":
+                    return True
+                stack.extend(n.kids)
+        return False
 
     @staticmethod
     def _calls_in(e: Node) -> bool:
@@ -2585,6 +2692,18 @@ class _Kernel:
         if trip == 0:
             return                  # C runs no iteration: its start and its bound were read, its body is not
         stores, barrier = self._effects(body)
+        lane_start = None
+        if not stores and not barrier and trip is None and a is None and b is not None and self.lane is None \
+                and start == self.env["%lane"] and math.prod(self.bdims[1:]) == 1:
+            # `for (i = threadIdx.x; i < n; i += s)` that stores nothing: thread t runs the iterations
+            # t, t + s, ... below n, ceil((n - t) / s) of them. Where that is one number for every lane of the
+            # block, every thread runs that many, from its own start (n = q * s + r: r is 0, or at least the
+            # block); where it is not, the threads run different numbers of iterations and this is not read.
+            counts = {max(0, -(-(b - lane) // stride)) for lane in range(self.block)}
+            if len(counts) == 1:
+                trip, lane_start = counts.pop(), start
+                if trip == 0:
+                    return
         if stores and trip is None and self.whole() is not None and start == self.env["%lane"]:
             if self._calls_in(init.kids[0]):
                 # The start is read again in the split position: a call in it would run twice.
@@ -2604,7 +2723,9 @@ class _Kernel:
                 raise _Unroll("a lane's loops are read as they run")
             if self.L.unroll and not stores and trip is not None and trip <= SHORT:
                 raise _Unroll("read iteration by iteration, as it runs")
-            if stores and any(isinstance(self.env.get(t), Expr) for t in self._targets(body)):
+            if lane_start is not None:
+                self.sum_loop(name, lane_start, stride, trip, body, stop)
+            elif stores and any(isinstance(self.env.get(t), Expr) for t in self._targets(body)):
                 self.carried_loop(name, a, stride, trip, body)      # refused until this rule: see `assign`
             elif stores:
                 self.domain_loop(name, start, stop, stride, trip, body)
@@ -2620,15 +2741,16 @@ class _Kernel:
         except _Unroll as reason:
             if trip is None or trip > UNROLL:
                 self.restore(saved)
-                if not stores and trip is not None and any(isinstance(self.env.get(t), Expr)
-                                                           for t in self._targets(body)):
+                if lane_start is None and not stores and trip is not None and any(
+                        isinstance(self.env.get(t), Expr) for t in self._targets(body)):
                     # A long loop that stores nothing and carries floats, as a running maximum
                     # and sum do: read as recurrences, of which the floats hold the last rows.
                     return self.carried_loop(name, a, stride, trip, body)
                 raise Reject(f"{reason} (and the loop is too long to execute iteration by iteration)") from None
             self.restore(saved)
             for k in range(trip):
-                self.env[name] = ipoly.const(a + k * stride)
+                self.env[name] = ipoly.const(a + k * stride) if lane_start is None else self.checked(
+                    ipoly.add(lane_start, ipoly.const(k * stride)))
                 self.frames[-1].local.add(name)
                 self.nested += 1
                 self.iterating.append((id(body), k))
@@ -2809,7 +2931,7 @@ class _Kernel:
             self.env[t] = _POISON
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         self.domain.append(k)
-        inner = _Frame("sum", {name})
+        inner = _Frame("sum", {name}, tiles=True)
         self.frames.append(inner)
         self.phased = k
         self.nested += 1
@@ -2885,34 +3007,49 @@ class _Kernel:
         return False
 
     def _effects(self, body: Node) -> tuple[bool, bool]:
-        """Whether a statement may store into a buffer, and whether it holds a barrier."""
+        """Whether a statement may store into a buffer, and whether it holds a barrier. The functions it calls are
+        looked into, with the names in them that are the thread's own arrays: the ones it declares, and the
+        parameters that are given an array of the thread's own."""
         stores = barrier = False
-        stack = [body]
+        work = [(body, None)]       # a body, and the names in it of the thread's own arrays (None: this scope)
         seen = set()
-        while stack:
-            n = stack.pop()
-            if not isinstance(n, Node):
-                continue
-            if n.op == "sync":
-                barrier = True
-            elif n.op == "assign" and n.kids[0].op != "var":
-                # An element, a field, or `*p`. What it is a part of decides: a struct the
-                # thread declared (or was passed by reference: a reference names no buffer)
-                # is the thread's own, and so is an array of its own; anything reached
-                # through another pointer may be a buffer.
-                base = n.kids[0]
-                while base.op in ("member", "decay") or (base.op == "index" and base.kids[0].op == "decay"):
-                    base = base.kids[0]
-                if base.op == "index":
-                    base = base.kids[0]
-                held = self.env.get(base.value) if base.op == "var" else None
-                own = base.op == "var" and base.type.startswith("struct ") and not base.type.endswith("*")
-                if not own and not isinstance(held, _Array) and not (base.op == "var" and base.value in self._arrays(body)):
-                    stores = True
-            elif n.op == "call" and n.kids and n.kids[0].op == "user" and n.value not in seen:
-                seen.add(n.value)
-                stack.append(self.L.unit.functions[n.value].kids[-1])
-            stack.extend(n.kids)
+        while work:
+            tree, given = work.pop()
+            arrays = self._arrays(tree)
+
+            def mine(v: Node) -> bool:
+                if v.op != "var":
+                    return False
+                return (isinstance(self.env.get(v.value), _Array) if given is None else v.value in given) or v.value in arrays
+
+            stack = [tree]
+            while stack:
+                n = stack.pop()
+                if not isinstance(n, Node):
+                    continue
+                if n.op == "sync":
+                    barrier = True
+                elif n.op == "assign" and n.kids[0].op != "var":
+                    # An element, a field, or `*p`. What it is a part of decides: a struct the
+                    # thread declared (or was passed by reference: a reference names no buffer)
+                    # is the thread's own, and so is an array of its own; anything reached
+                    # through another pointer may be a buffer.
+                    base = n.kids[0]
+                    while base.op in ("member", "decay") or (base.op == "index" and base.kids[0].op == "decay"):
+                        base = base.kids[0]
+                    if base.op == "index":
+                        base = base.kids[0]
+                    own = base.op == "var" and base.type.startswith("struct ") and not base.type.endswith("*")
+                    if not own and not mine(base):
+                        stores = True
+                elif n.op == "call" and n.kids and n.kids[0].op == "user":
+                    fn = self.L.unit.functions[n.value]
+                    params = fn.kids[:-1]
+                    handed = frozenset(p.value for p, a in zip(params, n.kids[1:]) if mine(a))
+                    if (n.value, handed) not in seen:
+                        seen.add((n.value, handed))
+                        work.append((fn.kids[-1], handed))
+                stack.extend(n.kids)
         return stores, barrier
 
     @staticmethod
@@ -2962,10 +3099,14 @@ class _Kernel:
                 return _Signed(poly(v.pos), poly(v.neg))
             if isinstance(v, Expr):
                 return self.tidy(core.subst(v, m))
+            if isinstance(v, warp.Reduced):
+                return warp.Reduced(self.tidy(core.subst(v.expr, m)))
             if isinstance(v, warp.Fold):
                 return warp.Fold(v.op, tuple(one(x) for x in v.leaves))
             if isinstance(v, warp.Shfl):
                 return warp.Shfl(one(v.value))
+            if isinstance(v, _Address):
+                return _Address(one(v.where))
             if isinstance(v, _Pointer):
                 # a table entry may name its rank by the thread's variables: they change too
                 rank = None if v.rank is None else tuple(core.subst_i(c, m) for c in v.rank)
@@ -3226,7 +3367,8 @@ class _Kernel:
         for t in targets:
             self.env[start_of[t]] = self.env[t]
             self.env[t] = _POISON
-        self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
+        first = start if isinstance(start, dict) else ipoly.const(start)       # a lane loop starts at the thread's lane
+        self.env[name] = self.checked(ipoly.add(first, ipoly.mul(counter, ipoly.const(stride))))
         inner = _Frame("sum", {name})
         maximum = self._maximum(body, targets)
         self.frames.append(inner)
@@ -3614,6 +3756,17 @@ class _Kernel:
         """A branch every thread takes."""
         if body.op == "return" or (body.op == "block" and len(body.kids) == 1 and body.kids[0].op == "return"):
             return self.stmt(body.kids[0] if body.op == "block" else body, [], top and not self.nested)
+        if (self.active and self.nested == self.active[-1].entry and body.op == "block" and body.value is None
+                and body.kids and body.kids[-1].op == "return" and not body.kids[-1].kids):
+            # `{ ...; return; }` in a function: what is before the return runs as a branch every thread takes
+            # does, and the function ends after it
+            self.nested += 1
+            try:
+                self.block_(Node("block", kids=body.kids[:-1]))
+            finally:
+                self.nested -= 1
+            self.finished.add(self.active[-1].serial)
+            return
         self.nested += 1
         try:
             self.block_(body)
@@ -3797,6 +3950,8 @@ class _Kernel:
             return self.fetch(self.place(e), e.type)
         if op in ("addr", "decay"):
             return self.place(e.kids[0])        # a pointer to the struct, or to the array's first element
+        if op == "cast" and e.value == "address":
+            return self.address(e.kids[0])
         if op == "cast":
             return self.pointer(e.kids[0])      # reinterpret_cast: the same address
         if op == "null":
@@ -3844,7 +3999,9 @@ class _Kernel:
         if op == "binary":
             return self.binary(e)
         if op == "index":
-            return self.realize(self.load(e))       # (an element of the thread's own array may hold a fold)
+            return self.realize(self.load(e)) if e.type == "float" else self.load(e)
+        if op == "reduce":
+            return self.realize(self.reduce(e))
         if op == "call":
             return self.realize(self.call(e))
         if op == "select":
@@ -3860,6 +4017,8 @@ class _Kernel:
     # (`realize`, which refuses what it cannot: -infinity, and a value another lane held).
 
     def realize(self, x):
+        if isinstance(x, warp.Reduced):
+            return self.unreduce(x)
         if not warp.folded(x):
             return x
         return warp.realize(x, self.L.fresh, self.L.folds, self.fail)
@@ -3867,6 +4026,8 @@ class _Kernel:
     def lanes(self, e: Node):
         """The value of a float expression, which may be a fold, as `value` reads it otherwise."""
         op = e.op
+        if op == "reduce":
+            return self.reduce(e)
         if e.type != "float":
             return self.value(e)
         if op == "var":
@@ -3880,7 +4041,8 @@ class _Kernel:
                 self.fail(f"infinity is read as -INF (-1 * INF), the starting value of a maximum: {why}")
             return warp.Fold("max", ())
         if op == "binary" and e.value == "+":
-            x, y = self.lanes(e.kids[0]), self.lanes(e.kids[1])
+            x, y = (self.realize(v) if isinstance(v, warp.Reduced) else v
+                    for v in (self.lanes(e.kids[0]), self.lanes(e.kids[1])))
             return warp.combine("sum", x, y, self.fail) if warp.folded(x) or warp.folded(y) else Add(x, y)
         if op == "call":
             return self.call(e)
@@ -3968,6 +4130,8 @@ class _Kernel:
             pointee = e.type.removeprefix("const ")[:-1]
             scale = self.cells(pointee) if pointee.startswith("struct ") else 1
             return self.shifted(pointer, self.checked(ipoly.mul(offset, ipoly.const(scale))))
+        if op == "&":
+            return self.masked(x, y)
         if isinstance(x, _Signed) or isinstance(y, _Signed):
             return self.signed(op, x, y)
         if not isinstance(x, dict) or not isinstance(y, dict):
@@ -3988,6 +4152,39 @@ class _Kernel:
         if op == "%":
             return ipoly.divide(x, k, self.hi)[1]
         self.fail(f"unsupported integer operator {op}")
+
+    def address(self, e: Node) -> _Address:
+        """The address of `p`, a pointer into a global buffer that the launcher passes: four bytes an
+        element (the launcher stores float and int buffers only), from a base address that is a multiple
+        of `ALIGNED`. Not __shared__ memory, the thread's own, or another rank's: nothing is known of those."""
+        where = self.pointer(e)
+        if self.L.mesh:
+            self.fail("the address of a pointer is read on one GPU: the launcher for several does not check alignment")
+        buf = self.L.buffers[where.buffer] if isinstance(where, _Pointer) else None
+        if buf is None or where.rank is not None or buf.shared or self.L.elements.get(where.buffer) not in ("float", "int"):
+            self.fail("the address of a pointer is read for a pointer into a float or int buffer of the kernel, not "
+                      "__shared__ memory, the thread's own memory or another rank's")
+        return _Address(where)
+
+    def masked(self, x, y):
+        """`x & m` for a constant m = 2^k - 1: the remainder of x by 2^k, for a natural number x, which an
+        int or unsigned one is here. For an address, whose remainder by 2^k (k at most 4, `ALIGNED`) is the
+        place's own: the buffer's base is a multiple of `ALIGNED` bytes, and the place is its offset times four
+        bytes (`Plan.alignment`). A mask of anything else is not read."""
+        if isinstance(y, _Address):
+            x, y = y, x
+        k = _constant(y) if isinstance(y, dict) else None
+        if k is None or k < 0 or (k + 1) & k:
+            self.fail("`&` is read with a constant that is a power of two less one: `x & 15`")
+        if isinstance(x, _Address):
+            if k + 1 > ALIGNED:
+                self.fail(f"an address is masked with at most {ALIGNED - 1}: the launcher aligns buffers to "
+                          f"{ALIGNED} bytes and promises nothing more")
+            self.L.alignment = max(self.L.alignment, ALIGNED)
+            return ipoly.divide(self.checked(ipoly.mul(x.where.offset, ipoly.const(4))), k + 1, self.hi)[1]
+        if not isinstance(x, dict):
+            self.fail("`&` is read for numbers that cannot be negative")
+        return ipoly.divide(x, k + 1, self.hi)[1]
 
     def remainder(self, x: dict, y: dict):
         """`x - (x / w) * w` is `x % w`, for a constant w >= 1 and any natural x: the whole of
@@ -4126,7 +4323,7 @@ class _Kernel:
             return self.shuffle(e)
         if name == "fmaxf":
             # max is where -infinity ends up and where lanes' values meet: its operands may be folds
-            x, y = (self.lanes(a) for a in args)
+            x, y = (self.realize(v) if isinstance(v, warp.Reduced) else v for v in (self.lanes(a) for a in args))
             if warp.folded(x) or warp.folded(y):
                 return warp.combine("max", x, y, self.fail)
             xs = [x, y]
@@ -4134,6 +4331,10 @@ class _Kernel:
             xs = [self.value(a) for a in args]
         if name in ("expf", "logf", "sqrtf"):
             return Fn(name[:-1], xs[0])
+        if name == "rsqrtf":
+            return Fn("recip", Fn("sqrt", xs[0]))       # the real 1 / sqrt(x), as `1.0f / sqrtf(x)` reads
+        if name in ("imin", "imax"):
+            return self.integer_extremum(name == "imax", *xs)
         if name == "fmaxf":
             a, b = xs
             if b == Const(0.0):
@@ -4149,6 +4350,77 @@ class _Kernel:
         if name == "fmaf":
             return Add(Mul(xs[0], xs[1]), xs[2])
         self.fail(f"unsupported call {name}(...)")
+
+    def reduce(self, e: Node):
+        """`BlockReduce<float, N>(storage).Reduce(v, plus, n)` of CUB (CCCL 3.x), as a launch of `block` threads with
+        n = block calls it: the sum of v over the block's lanes, in thread 0 (`warp.Reduced`).
+
+        What it is, from the library's source and the PTX NVRTC makes of it (docs in NOTES.md of vllm-rmsnorm):
+        for n of N or more it is `Reduce<true>`, the same warp folds with every lane valid; for n below N it is
+        `Reduce<false>`: each warp's lanes up to its last valid one are folded by
+        `shfl.sync.down` with the clamp at the last valid lane, so that lane 0 of a warp holds the sum of its valid
+        lanes and no lane is read beyond them; the lane 0s write their warp's sum to the storage, the block waits
+        (`__syncthreads`) and thread 0 adds the sums of the warps that hold a valid thread. The result is the sum
+        of v over the n lanes, which the reals add in any order, and is defined in thread 0 only.
+
+        Assumed of the library: those algorithms and no other (the default WARP_REDUCTIONS, one dimension, no
+        legacy arch: the reader refuses other class arguments, `Plan.assumes` the CUB_VERSION that was read); N a
+        multiple of 32 in [32, 1024] and the block no larger than N; n equal to the block, so that every thread
+        that exists is valid and none that does not is read; every thread of the block reaches it, outside any loop
+        or branch (it holds a barrier); the storage is used by this one call; and the lanes of the last warp that
+        a block smaller than 32 threads does not have take no part in the `shfl.sync` of the full mask, as for
+        threads that have exited (what CUB relies on for every block that is not a multiple of 32)."""
+        storage, value, count = e.kids
+        held = self.env.get(storage.value)
+        n = e.value[0]
+        if not isinstance(held, _Storage) or held.n != n or held.used:
+            self.fail("a block reduction uses the storage declared for it, once")
+        if self.nested or self.calls or self.lane is not None or not self.uniform or self.whole() is not None:
+            self.fail("a block reduction is reached by every thread of the block, outside loops, branches and calls: "
+                      "it holds a barrier")
+        if math.prod(self.bdims[1:]) != 1:
+            self.fail("a block reduction is read for a launch whose block is one-dimensional: the class takes "
+                      "BLOCK_DIM_Y = BLOCK_DIM_Z = 1")
+        if n % 32 or not 32 <= n <= 1024 or self.block > n:
+            self.fail(f"a block reduction of {n} threads is a multiple of 32 up to 1024, and the block no larger")
+        valid = _constant(self.value(count)) if isinstance(self.value(count), dict) else None
+        if valid != self.block:
+            given = valid if valid is not None else "a variable number of"
+            self.fail(f"a block reduction of {self.block} threads is given {given} valid threads: every thread that "
+                      "exists takes part, and none that does not")
+        held.used = True
+        self.L.reduced = True
+        x = self.value(value)
+        lane = self.env["%lane"]
+        if not lane:                                       # one thread: the sum of one
+            return warp.Reduced(x)
+        (atom, c), = lane.items() if len(lane) == 1 else ((None, None),)
+        if c != 1 or atom is None or len(atom) != 1 or not isinstance(atom[0], IVar) or self.ranges.get(atom[0].name) != self.block:
+            self.fail("a block reduction is read where the thread's lane is a variable of its own")
+        t = self.L.fresh()
+        self.ranges[t] = self.block                        # (a quotient of the sum's own variable needs its bound)
+        return warp.Reduced(core.Sum(t, self.block, self.tidy(core.subst(x, {atom[0].name: IVar(t)}))))
+
+    def unreduce(self, x: warp.Reduced):
+        """A block reduction's result where the thread is the first of its block: the sum itself."""
+        if self.env["%lane"] != {} and _constant(self.env["%lane"]) != 0:
+            self.fail("the result of a block reduction is read by the first thread of the block only (the library "
+                      "leaves it undefined in the others)")
+        return x.expr
+
+    def integer_extremum(self, largest: bool, x, y):
+        """`max(x, y)` or `min(x, y)` of two ints: the one that is the extremum whatever the thread, or
+        refused. Natural numbers only; where which is the larger depends on the thread no number stands
+        for it."""
+        if not isinstance(x, dict) or not isinstance(y, dict):
+            self.fail("max and min of ints are read for integers that cannot be negative")
+        for a, b in ((x, y), (y, x)):
+            # a is at least b for every thread: a's smallest value is not below b's largest
+            if a.get((), 0) >= self.upper(b):
+                return a if largest else b
+            if self.upper(a) <= b.get((), 0):
+                return b if largest else a
+        self.fail("max or min of two ints, where which is larger depends on the thread")
 
     def shuffle(self, e: Node):
         """`__shfl_xor_sync(0xffffffff, v, k)`: the value v of lane l ^ k, for k a constant below
@@ -4209,7 +4481,7 @@ class _Kernel:
         self.calls += 1
         self.nested += 1
         self.serial += 1
-        self.active.append(_Call(name, self.serial, born, statement, maybe, site))
+        self.active.append(_Call(name, self.serial, born, statement, maybe, site, self.nested))
         result = None
         try:
             statements = list(body.kids)
@@ -4223,6 +4495,8 @@ class _Kernel:
                 if st.op == "return":
                     self.fail(f"{name} returns only in its last statement")
                 self.stmt(st, declared)
+                if self.active[-1].serial in self.finished:
+                    break                   # it returned inside a branch that every thread takes
             if fn.type != "void":
                 with self.full():
                     result = self.lanes(last.kids[0]) if fn.type == "float" else self.value(last.kids[0])
@@ -4312,7 +4586,30 @@ class _Kernel:
             return _MASK                # (only a shuffle reads it: `read`)
         if ctype == "uint" and arg.op == "var" and self.env.get(arg.value) is _MASK:
             return _MASK
+        if prm.kids == ("const&",):
+            self.constant_reference(prm, arg)
         return self.lanes(arg) if ctype == "float" else self.value(arg)
+
+    def constant_reference(self, prm: Node, arg: Node):
+        """A `const float&` parameter is read as a float, the value the argument has when the call
+        begins. That is the float it names for as long as the call runs unless something the call
+        runs writes the object it names, by another name. The names a float has are a float local
+        (no pointer reaches one: the reader refuses `&` on a float), an element of a kernel's
+        buffer (no launch writes a buffer it reads, except one overwritten in place, which is not
+        passed this way), and an element of the thread's own array, which a `float*` the call
+        was given may be. So an argument that is that last one is refused."""
+        e = arg
+        while e.op == "convert":
+            e = e.kids[0]
+        if e.op in ("member", "deref"):
+            self.fail(f"parameter {prm.value}: a const float& is not passed a field of a struct")
+        if e.op != "index":
+            return                      # a local, or a value: a temporary that nothing else names
+        base = self.pointer(e.kids[0])
+        if not isinstance(base, _Pointer) or base.rank is not None or base.buffer in self.L.updates \
+                or self.L.buffers[base.buffer].written == self.launch:
+            self.fail(f"parameter {prm.value}: a const float& is passed an element of a kernel buffer that this "
+                      "launch reads and does not write, or a value, not an element of the thread's own array")
 
     def select(self, e: Node):
         c, a, b = e.kids
