@@ -539,6 +539,7 @@ class _Frame:
     carried: set = field(default_factory=set)    # 'domain': the floats this loop carries between its iterations
     reads: set = field(default_factory=set)      # arrays declared outside that the loop has read
     writes: set = field(default_factory=set)     # ... and that it has written
+    tiles: bool = False                          # 'sum': a loop with barriers in it, read once for all its tiles
 
 
 class _Array(list):
@@ -1825,11 +1826,15 @@ class _Kernel:
             self.fail("a thread's own array is written at a position inside it")
         if self.upper(index) >= n:
             self.fail(f"a thread's own array of {n} elements is written at a position that may reach {self.upper(index)}")
-        above = self.frames[array.home:]
+        raw = self.frames[array.home:]
         # A call frame only scopes the names of the callee: the loops and branches around the store
         # are the ones of the frames above that are not call frames (an array of the callee's own
-        # is declared inside the call, so its frames start there).
-        above = [f for f in above if f.kind != "top"]
+        # is declared inside the call, so its frames start there). A call made from a loop over tiles
+        # (a loop with barriers, read once for all of them) is still refused: what it adds on each
+        # tile is not what one reading of the tile adds.
+        above = [f for f in raw if f.kind != "top"]
+        if any(f.tiles and any(g.kind == "top" for g in raw[i + 1:]) for i, f in enumerate(raw)):
+            self.fail("a thread's own array is written in straight-line code or in a loop short enough to unroll")
         if not above:                                   # nothing repeats it: straight-line code, or a call
             if k is None:
                 self.fail("a thread's own array is written at a constant position, or at the counters of loops "
@@ -2770,7 +2775,7 @@ class _Kernel:
             self.env[t] = _POISON
         self.env[name] = self.checked(ipoly.add(ipoly.const(start), ipoly.mul(counter, ipoly.const(stride))))
         self.domain.append(k)
-        inner = _Frame("sum", {name})
+        inner = _Frame("sum", {name}, tiles=True)
         self.frames.append(inner)
         self.phased = k
         self.nested += 1
