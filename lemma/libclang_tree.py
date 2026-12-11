@@ -194,7 +194,7 @@ class _Walk:
             return "NullToPointer"                # the literal nullptr, where a pointer is wanted
         if _bare(a) == _bare(b):
             return "NoOp"                         # the same type, but for const (or an lvalue read)
-        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "LONGLONG"):
+        if a.kind.name in _INTEGERS and b.kind.name in ("INT", "UINT", "LONG", "LONGLONG", "ULONG", "ULONGLONG"):
             return "IntegralCast"
         if a.kind.name in _INTEGERS and b.kind == K.BOOL:
             return "IntegralToBoolean"
