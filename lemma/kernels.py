@@ -1194,9 +1194,11 @@ class _Warps:
         except Reject:
             raise why from None
         domain = parts[0].domain
-        if any(p.domain != domain for p in parts):
+        if any(p.domain != domain for p in parts) or all(p.value == parts[0].value for p in parts[1:]):
+            # (a lane that stores one formula to several places, whatever the place, is not put together: only
+            # stores that read other elements, a digit apart, are the row's elements)
             raise why
-        made = k0.regrouped(buffer, domain, parts)
+        made = k0.regrouped(buffer, domain, parts, True)
         if made is None:
             raise why
         return [made[0]]
@@ -2288,9 +2290,12 @@ class _Kernel:
             self.stores.insert(first, new)
             self.reads = [moved.get(id(r), r) for r in self.reads]
 
-    def regrouped(self, buffer: str, domain: tuple, group: list):
+    def regrouped(self, buffer: str, domain: tuple, group: list, by_digit: bool = False):
         """The one store, and the loads of the buffer by the same executions with their variables
-        changed likewise, that a group of stores (`regroup`) is made into, or None."""
+        changed likewise, that a group of stores (`regroup`) is made into, or None. The lanes of a warp
+        (`_Warps.stored`) pass `by_digit`: their stores, one formula of the element they write, are that formula
+        with the constants as digits of the lane (`warp.by_index`); a thread's own stores (`regroup`) are chosen
+        among by the lane, as they always were."""
         names = dict(domain)
         mates = [r for r in self.reads if r.buffer == buffer and r.domain == domain]
         for v, n in domain:
@@ -2361,7 +2366,7 @@ class _Kernel:
             # Stores that are one formula of the element they write, differing in the row and the half of the row
             # that they are for (`warp.by_index`), are that formula with those as digits of the lane; any other
             # are chosen among by the lane.
-            value = warp.by_index([stores[k].value for k in order], lane)
+            value = warp.by_index([stores[k].value for k in order], lane) if by_digit else None
             if value is None:
                 value = stores[order[-1]].value
                 for k in reversed(range(n - 1)):

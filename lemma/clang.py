@@ -935,7 +935,10 @@ class _Reader:
             if d.get("kind") == "CXXRecordDecl":
                 if d.get("tagUsed") == "class" or d.get("bases"):
                     self.accessor(d)
-                elif d.get("tagUsed") == "struct" and any(k.get("kind") == "CXXMethodDecl" for k in d.get("inner", [])):
+                elif d.get("tagUsed") == "struct" and any(
+                        k.get("kind") == "CXXMethodDecl" and k.get("name") == "operator()" and not k.get("isImplicit")
+                        for k in d.get("inner", [])):
+                    # (a struct that uses its copy leaves an implicit `operator=` in the program's dump)
                     self.functor(d)
                 else:
                     self.record(d)
@@ -1337,6 +1340,11 @@ class _Reader:
                     continue
                 try:
                     ctype = self.ctype(k["type"]["qualType"])
+                    if ctype in ("bool*", "const bool*"):
+                        # `const bool* p = nullptr;` is read as a local alone: a parameter of the type is
+                        # unsupported, as it was before that local was read
+                        qual = " ".join(self.resolve(k["type"]["qualType"]).split())
+                        raise Reject(f"{self.who}: unsupported type `{qual}`")
                 except Reject as e:
                     if k["name"] in (self.restricts if kind == "device" else self.kernel_restricts).get(d["name"], ()):
                         raise Reject(f"{e}; the parameter is `__restrict__`, which is read on a pointer to a type the "
@@ -1345,8 +1353,6 @@ class _Reader:
                 if ctype == "narrow":
                     self.fail(f"parameter {k['name']}: an integer of another width than int is read only "
                               "from a buffer")
-                if ctype in ("bool*", "const bool*"):
-                    self.fail(f"parameter {k['name']}: a pointer to bool is read only as a local that starts as nullptr")
                 # a buffer's element type, as stored, for the launcher and across kernels
                 held = ((element(self.resolve(k["type"]["qualType"])),)
                         if ctype.endswith("*") and "struct " not in ctype else ())

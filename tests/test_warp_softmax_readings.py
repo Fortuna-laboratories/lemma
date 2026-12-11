@@ -508,7 +508,7 @@ MUTANTS = {
                                                      "bool* mask = nullptr; *mask = true;", "front-end",
                                                      "a null pointer is not stored through"),
     "pointer: a parameter": ("pointer", "const float* x) {", "const float* x, const bool* m) {", "front-end",
-                             "a pointer to bool is read only as a local that starts as nullptr"),
+                             "unsupported type `const bool *`"),
     "warp: the default mask is 0xfffffffe": (W, "unsigned int mask = 0xffffffff", "unsigned int mask = 0xfffffffe",
                                              "front-end", "past INT_MAX"),
     "warp: a mask of 0xfffffffeU is passed": (W, "WARP_SHFL_XOR(sum[i], offset, 32);",

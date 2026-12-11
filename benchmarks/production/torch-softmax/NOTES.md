@@ -91,9 +91,11 @@ blockers below, in the order the reader met them.
 ## Blockers, and the reading that resolved each
 
 Each reading is a class, not this kernel's text; the class is written in the docstrings of `lemma/clang.py` and
-`lemma/kernels.py`, and `tests/test_warp_softmax_readings.py` proves five warp shapes that are not this one
-(rows of 32, 64, 128 and 256 columns, 1 and 2 rows a warp, 4 and 8 warps a block) and about 30 variants, and refuses
-about 50 mutants.
+`lemma/kernels.py`, and `tests/test_warp_softmax_readings.py` proves 15 kernels (five warp shapes that are not this one: rows of 32, 64, 128 and
+256 columns, 1 and 2 rows a warp, 4 and 8 warps a block; and mini-kernels for default arguments, function objects,
+moved pointers, `break`, 2-D arrays, a null `bool*`) with 51 faithful variants that PROVE and 71 one-token mutants
+that stay refused, each asserting stage and message; `tests/test_production_torch_softmax.py` adds this kernel, 10
+variants that compute the same, 3 shifts over the reals (see Doubts) and 31 mutants. All compile under NVRTC.
 
 1. Warp shuffles (`__shfl_xor_sync` butterfly for max and sum, 2 rows at a time): the existing `_Warps` reader (32
    lanes, folds), now with the mask as a parameter (`unsigned int mask = 0xffffffff`, the literal only: `_MASK`), the
@@ -115,7 +117,9 @@ about 50 mutants.
    a maximum of such) against the literal 0, so the NaN arm is not taken and not read; any other float guard is refused.
 7. Register arrays: `float a[M][N]` (read as `float[M*N]`, each index checked against its own axis), `float a[N] { 0.0f }`
    (the rest zero), arrays passed by pointer to the reduction helpers (existing).
-8. Pointer arithmetic: `src += idx_offset; ret += idx_offset;` (existing); `const bool* mask = nullptr; mask += n`
+8. Pointer arithmetic: `src += idx_offset; ret += idx_offset;` is a NEW reading of mine (a pointer, a parameter or a local,
+   moved on by `p += n` as `p + n` among the statements every thread runs alike; not in a loop or under a condition on the
+   thread, not negative; `kernels._Kernel.assign`); the null `bool*` is its sibling: `const bool* mask = nullptr; mask += n`
    (a moved null pointer: nothing may read, compare or pass it); `bool` locals only as that pointer's neighbours
    (`is_transformer_mask` is a constant condition).
 9. Front-end text: `#include <cuda/std/limits>` and the one line `namespace std { using namespace ::cuda::std; using ::exp; }`
@@ -129,6 +133,10 @@ about 50 mutants.
 - The partial warp: rows that are not a multiple of `WARP_BATCH * warps` (`softmax_warp_forward` with `batch_size` 14 of
   16 rows): `local_batches` differs between warps and the reader refuses ("the integer local_batches is changed under a
   condition on the thread"); this port has every row complete.
+- A lane that stores the same formula to several places a step apart (`o[j] = x[j % 32] * s` for `j = lane, lane + 32`):
+  the stores are put together only when they read other elements, a digit apart (`warp.by_index`); the broadcast is
+  refused at the front end as it was before (`tests/test_vllm_rotary_lanes.py` pins it). Sound to refuse, and a class
+  that is not read.
 - A shuffle repeated until its terms double each time (`for (m = 1; m < 32; m += 1)`) is refused once a fold would
   hold more than 32768 terms (`warp.MAX_LEAVES`); it used to run out of memory.
 - `__shared__` 2-D arrays, a row of a 2-D array used as a pointer, `float a[M][N] { ... }`, a `continue`, a `break`
