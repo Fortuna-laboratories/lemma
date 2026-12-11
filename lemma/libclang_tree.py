@@ -8,7 +8,12 @@ library's tree and writes the subset of that JSON that `clang._Reader` reads: `k
 `completeDefinition`, `isBitfield`, `hasInClassInitializer`, `mutable`, `isArrow`, and of
 `definitionData` `isPOD` and `hasMutableFields`. A struct also carries `size` and `align`,
 clang's own layout of it in bytes, which the JSON does not have: the reader works the layout
-out for itself and refuses a struct where clang disagrees.
+out for itself and refuses a struct where clang disagrees. A method carries `isConst`, `isStatic`
+and `isVirtual` (the clang program says `storageClass` and `virtual`, and `clang._Reader` asks either way).
+A call of an `operator()` is a `CXXOperatorCallExpr` listing the operator, the object and the arguments, as
+the JSON does; an argument that the call leaves to the callee's default is a `CXXDefaultArgExpr`; and a
+static member called through its class is a `CXXMemberCallExpr` here and a `CallExpr` in the JSON, which
+the reader takes alike (tests/test_libclang.py compares the two on each shape).
 
 What a declaration is comes from clang's cursor wherever the library answers the question
 (`mutable`, a field's initializer, whether a struct is a POD). The few answers it does not
@@ -380,10 +385,9 @@ class _Walk:
                     kids = [kids[1], kids[0], kids[2]]
                 elif cur.spelling == "operator()" and len(kids) >= 2 and self._names_method(kids[1], "operator()"):
                     # `r(a, b)`: the library lists the object, the operator, the arguments; the JSON the
-                    # operator and the arguments, and here the object apart
+                    # operator, the object, the arguments
                     out["kind"] = "CXXOperatorCallExpr"
-                    out["object"] = self.node(kids[0])
-                    kids = kids[1:]
+                    kids = [kids[1], kids[0], *kids[2:]]
                 else:
                     out["kind"] = "CXXMemberCallExpr"       # refused by the reader
         elif name == "FOR_STMT":

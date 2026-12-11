@@ -128,6 +128,19 @@ are read; the lifter lets it stand only as the start of a maximum (`-1 * CUDART_
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
 is refused. `__inline__` is `inline`.
+
+Warp-softmax readings (PyTorch's `softmax_warp_forward`; each a class, listed in `kernels`):
+`namespace std { using namespace ::cuda::std; using ::exp; }` after `#include <cuda/std/limits>` is the one
+spelling of that line that is blanked (the `PRELUDE` declares `std::numeric_limits<float>` with `infinity()`
+and `quiet_NaN()` and `std::exp`: `Node("inf")`, `Node("nan")` and `expf`); `warpSize` is the constant 32; a
+default argument of an int or unsigned parameter of a `__device__` function is the constant it
+folds to (`CXXDefaultArgExpr`: `libclang_tree` marks the argument libclang leaves out of the call, and the
+call takes the default); a struct with one public non-static `operator()` and nothing else is a functor
+(`functor`) and `Name r; r(a, b)` is a call of it; `constexpr` scalar locals with an initializer; `float
+a[N] { x };` and `float a[M][N]` (read as `float[M*N]`, the index checked on each axis: `inrange`);
+`const bool* p = nullptr;` as a local and nothing else of that type (a null pointer moved by `+=` is read
+by no one); and `break`, which only the lifter gives a meaning to. Anything not named here is refused as it
+was.
 """
 from __future__ import annotations
 
@@ -834,8 +847,14 @@ class _Reader:
                 elif d.get("name") == "std":
                     # the prelude's `std::numeric_limits<float>`: its two static methods
                     for k in d.get("inner", []):
-                        if (k.get("kind") == "CXXRecordDecl" and k.get("name") == "numeric_limits"
-                                and k.get("type", {}).get("qualType") == "std::numeric_limits<float>"):
+                        # (libclang_tree names the class; the clang program's dump has the specialization, whose
+                        # first child is its template argument)
+                        if k.get("name") == "numeric_limits" and (
+                                (k.get("kind") == "CXXRecordDecl"
+                                 and k.get("type", {}).get("qualType") == "std::numeric_limits<float>")
+                                or (k.get("kind") == "ClassTemplateSpecializationDecl" and any(
+                                    a.get("kind") == "TemplateArgument" and a.get("type", {}).get("qualType") == "float"
+                                    for a in k.get("inner", [])))):
                             self.limits.update({m["id"]: m["name"] for m in k.get("inner", [])
                                                 if m.get("kind") == "CXXMethodDecl"})
                 if d.get("name") == SENTINEL:
@@ -1025,8 +1044,10 @@ class _Reader:
             if k.get("kind") != "CXXMethodDecl" or k.get("name") != "operator()":
                 self.fail(f"struct {name}: a function object holds `operator()` and nothing else, found "
                           f"{k.get('kind')} {k.get('name', '')}".rstrip())
-            if k.get("isStatic") or k.get("isVirtual") or k.get("access") != "public":
-                self.fail(f"struct {name}: operator() is a public method that is neither static nor virtual")
+            # (libclang_tree says `isStatic` and `isVirtual`; the clang program's dump says `storageClass` and
+            # `virtual`, and has no access of a member: a `private:` is an AccessSpecDecl, which is refused above)
+            if (k.get("isStatic") or k.get("storageClass") == "static" or k.get("isVirtual") or k.get("virtual")):
+                self.fail(f"struct {name}: operator() is a method that is neither static nor virtual")
             methods.append(k)
         if len(methods) != 1:
             self.fail(f"struct {name}: a function object has exactly one operator()")
@@ -1272,7 +1293,8 @@ class _Reader:
                                   "a `__device__` function")
                     dv = self.value(given[0])
                     if dv.op != "int":
-                        self.fail(f"parameter {k['name']}: a default argument is a constant")
+                        self.fail(f"parameter {k['name']}: a default argument is a number written as one (`32`, `warpSize`, "
+                                  "`0xffffffff`), with no conversion of its type")
                     defaults[len(params) - 1] = dv
             elif k.get("kind") == "CompoundStmt":
                 self.signatures[d["name"]] = tuple(params)
@@ -1538,12 +1560,20 @@ class _Reader:
         if kind == "ImplicitCastExpr" or kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr",
                                                   "CXXReinterpretCastExpr"):
             return self.cast(e, place)
-        if kind == "CXXMemberCallExpr" and e.get("referencedDecl", {}).get("id") in self.limits:
+        limit = None
+        if kind == "CXXMemberCallExpr":              # (libclang_tree: a static member is called through its class)
+            limit = e.get("referencedDecl", {}).get("id")
+        elif kind == "CallExpr" and kids:             # (the clang program's dump: a call of the function itself)
+            callee = kids[0]
+            while callee.get("kind") == "ImplicitCastExpr" and len(callee.get("inner", [])) == 1:
+                callee = callee["inner"][0]
+            limit = callee.get("referencedDecl", {}).get("id") if callee.get("kind") == "DeclRefExpr" else None
+        if limit in self.limits:
             # `std::numeric_limits<float>::infinity()` is +infinity, `quiet_NaN()` a NaN: the lifter reads the
             # first only as the start of a maximum (-INF) and refuses the second wherever it is evaluated
             if len(kids) != 1:
                 self.fail("std::numeric_limits<float>::infinity() and quiet_NaN() take no argument")
-            return Node("inf", "float", 1) if self.limits[e["referencedDecl"]["id"]] == "infinity" else Node("nan", "float")
+            return Node("inf", "float", 1) if self.limits[limit] == "infinity" else Node("nan", "float")
         if kind == "CXXMemberCallExpr":
             return self.getter(e)
         ctype = self.ctype(e["type"]["qualType"])
@@ -1641,16 +1671,22 @@ class _Reader:
         if kind == "ConditionalOperator":
             c, a, b = self.value(kids[0]), self.maybe(kids[1]), self.maybe(kids[2])
             return Node("select", ctype, kids=(c, a, b))
-        if kind == "CXXOperatorCallExpr" and e.get("object") is not None:
-            # `r(x, y)` for a function object r: the call of its operator(), whose object holds nothing
-            obj = e["object"]
+        if kind == "CXXOperatorCallExpr" and len(kids) >= 2:
+            # `r(x, y)` for a function object r: the call of its operator(), whose object holds nothing. The
+            # operator comes first, then the object, then the arguments.
+            op = kids[0]
+            while op.get("kind") == "ImplicitCastExpr" and len(op.get("inner", [])) == 1:
+                op = op["inner"][0]
+            ref = op.get("referencedDecl", {})
+            if op.get("kind") != "DeclRefExpr" or ref.get("kind") != "CXXMethodDecl" or ref.get("name") != "operator()":
+                self.fail("the only operators read are the assignment of structs and the call of a function object")
+            obj = kids[1]
             while obj.get("kind") in ("ImplicitCastExpr", "ParenExpr") and len(obj.get("inner", [])) == 1:
                 obj = obj["inner"][0]
-            ref = e.get("referencedDecl", {})
             if (obj.get("kind") != "DeclRefExpr" or obj.get("referencedDecl", {}).get("id") not in self.functor_vars
                     or self.functors.get(self.functor_vars[obj["referencedDecl"]["id"]]) != self.user.get(ref.get("id"))):
                 self.fail("a call of operator() is `r(x, y)` for a local function object r")
-            kind = "CallExpr"
+            kind, kids = "CallExpr", [kids[0], *kids[2:]]
         if kind == "CallExpr":
             callee, *args = kids
             while callee.get("kind") == "ImplicitCastExpr":

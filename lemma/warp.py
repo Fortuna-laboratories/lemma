@@ -70,10 +70,17 @@ def leaves(x, op: str, fail) -> tuple:
     return (x,)
 
 
+# the most terms one fold may hold: a row of 32768 columns. More is a shuffle repeated until its terms double each time.
+MAX_LEAVES = 1 << 15
+
+
 def combine(op: str, x, y, fail) -> Fold:
     """max(x, y), or x + y, where one of them is a fold or a shuffled value. A maximum counts a term once
     (max(a, a) is a: the same real number), a sum as many times as it is added."""
     both = leaves(x, op, fail) + leaves(y, op, fail)
+    if len(both) > MAX_LEAVES:
+        fail(f"a value from other lanes would add up more than {MAX_LEAVES} terms (a shuffle in a loop of many "
+             "iterations doubles them each time)")
     return Fold(op, tuple(dict.fromkeys(both)) if op == "max" else both)
 
 

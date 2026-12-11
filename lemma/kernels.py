@@ -184,6 +184,38 @@ The language:
   statement of the kernel, ends the other warps: they do nothing after it.
   A buffer updated in place by such a launch is rewritten whole (`update_whole`): every lane
   reads it only where it stores it, and before it stores there (`_Warps.in_place`).
+* A warp that keeps several elements in each lane (the softmax of PyTorch's `softmax_warp_forward`:
+  rows of 32 * k columns, `float elements[BATCH][k]`, the maximum and the sum taken by shuffles). The
+  class: lanes that run the same statements, each storing a few elements of a row at the offsets
+  `row * stride + lane + 32 * it`. What is read for it, each by itself:
+  - a shuffle's mask may be a `unsigned int` parameter of a `__device__` function whose argument is the
+    literal 0xffffffff (`_MASK`; it is read by a shuffle and by nothing else), its width a constant 32
+    or `warpSize` (32 on every GPU), also as the default argument of a parameter (`clang`: a default is
+    a constant of an int or unsigned parameter); a maximum written `a < b ? b : a` or `a > b ? a : b`
+    on values that went through shuffles is a fold like `max`; and a struct whose only member is a
+    public `operator()` is a functor (a local of it is called as the function it names);
+  - the maximum of values from several lanes, or a lane's own elements `m = m > e ? m : e`, is one
+    `warp.Fold` whose leaves are all of them (duplicates of a leaf dropped: a maximum counts a value
+    once);
+  - the stores of a lane to one buffer that are not one formula of the lane (it stores at `lane`,
+    `lane + 32`, ...) are one store per occurrence, each with the lane as a variable, put together again (`_Warps.stored`, `regrouped`, `warp.by_index`: the arms differ only
+    in constants that are a digit of the occurrence), and refused unless every lane stores the same
+    number of times;
+  - `float a[N] { 0.0f };` and `float a[M][N]` (`a[i][j]` is `a[i * N + j]`, with `i < M` and `j < N`
+    each decided, so a column that overflows into the next row is refused), `constexpr` integer and
+    float locals, an integer `?:` of which only the arm the condition picks is read, `break` in a loop
+    that runs iteration by iteration (only where the condition that precedes it is decided at every
+    iteration), and a loop whose counter is halved, multiplied or counted down, with `< <= > >= !=`
+    (`counted`: simulated with C int arithmetic from constants only, at most the unrolling limit);
+  - `const bool* mask = nullptr;` moved by `+=` (a null pointer moved is a pointer that nothing reads),
+    `std::numeric_limits<float>::infinity()` (= `CUDART_INF_F`: the start of a maximum) and `quiet_NaN()`,
+    which the reader does not evaluate (a NaN is no real number), and `std::exp` (= `expf`);
+  - a branch on a float is decided only where the reals decide it: `v == 0` (also `!=`, `<`, `<=`,
+    `>`, `>=`, with the 0 on either side) for a `v` that is positive by its shape (`_positive`: an
+    exponential, a sum or product of such, a maximum of such from a positive start). The arm the reals
+    do not take is not read at all, so what it stores (a NaN) is not either. A `v` that is not positive
+    by its shape refuses. That a float sum of positive numbers is positive holds over the reals; a
+    float that underflows to 0 is outside them, as overflow is (docs/verification-boundaries.md).
 * Several GPUs (docs/multi-gpu.md). `// lemma: ranks tp 2` (one or two mesh
   axes) says every rank runs the launches; the rank's coordinates are the
   variables u0, u1, and a launch is read once for a rank that stands for all
@@ -1068,12 +1100,16 @@ class _Warps:
         every = [s for k in self.kernels for s in k.stores if s.buffer == buffer]
         try:
             return [self.together(buffer, every)]
-        except Reject as why:
-            lanes = [[s for s in k.stores if s.buffer == buffer] for k in self.kernels]
-            if len({len(x) for x in lanes}) != 1 or len(lanes[0]) < 2:
-                raise
+        except Reject as first:
+            why = first
+        lanes = [[s for s in k.stores if s.buffer == buffer] for k in self.kernels]
+        if len({len(x) for x in lanes}) != 1 or len(lanes[0]) < 2:
+            raise why
         c = self.L.fresh()
-        parts = [self.together(buffer, [x[k] for x in lanes], c, True) for k in range(len(lanes[0]))]
+        try:
+            parts = [self.together(buffer, [x[k] for x in lanes], c, True) for k in range(len(lanes[0]))]
+        except Reject:
+            raise why from None
         domain = parts[0].domain
         if any(p.domain != domain for p in parts):
             raise why
