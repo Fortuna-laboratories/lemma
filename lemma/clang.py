@@ -181,8 +181,8 @@ times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigg
 and so is a remainder that is not the same for every thread and block, because a branch on it
 cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
 places every buffer on 16 bytes and checks it (`Plan.alignment`). The local that holds an address is
-declared `uintptr_t` (an `unsigned long long`); a 64-bit unsigned number that is not an address is
-read as "uint" is, above.
+declared `uintptr_t`, or another name for an `unsigned long long`; a 64-bit unsigned number that is not
+an address is read as "uint" is, above.
 
 Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
 read, and no other `#include` is: they are blanked and the library classes they stand for are
@@ -193,7 +193,10 @@ an underscore and a capital letter, no macro name of the headers' include closur
 (`library_macros.NAMES`, frozen for CUB_VERSION 200802) and no `#define` is read; the plan asserts
 that version (`Plan.assumes`), so NVRTC refuses to compile the text against another library. The
 one call read is `BlockReduce(storage).Reduce(v, CubAddOp{}, count)` (`block_reduce`, see
-`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused.
+`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused. In such a
+text `sizeof` and `alignof` are read for `float`, `int` and `unsigned` written out and for nothing
+else, wherever they stand (a constant, an array bound, a template argument), because clang folds the
+size of a class of the models against the model and NVRTC against the real class.
 """
 from __future__ import annotations
 
@@ -566,6 +569,12 @@ def screen(src: str, library: bool = False) -> None:
             raise Reject(f"the name {word!r} is reserved")
         if library and (re.match(r"_[A-Z]", word) or word in library_macros.NAMES):
             raise Reject(f"the name {word!r} is a macro of the library headers the text includes")
+    if library:
+        for m in re.finditer(r"\b(sizeof|alignof)\b(?!\s*\(\s*(float|int|unsigned|unsigned\s+int)\s*\))", code):
+            raise Reject("sizeof and alignof are read for the type float, int or unsigned, written out, and in a text "
+                         "that includes a library header for no other: clang folds the size of a class there against "
+                         "a model of the library, wherever it stands (an array bound, a template argument), "
+                         "and NVRTC against the real class")
 
 
 def strip_comments(src: str) -> str:

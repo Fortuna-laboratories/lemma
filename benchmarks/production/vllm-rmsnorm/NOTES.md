@@ -95,6 +95,10 @@ end to end, at least three wrong or foreign variants, and one-token mutants that
 - **Lane-strided loops, `min`/`max` of ints, `constexpr` and `bool` locals, `__shared__ float s`,
   `const float&`, `rsqrtf`, `__align__`, `sizeof`, early `return` in a branch every thread takes**: small
   readings, each with its refusals pinned in the tests.
+- **A callee that writes the caller's own array, called from a loop of the kernel** (`put(acc, v)` with
+  `a[0] += v` in a `for`): read as the writes of the callee in the iteration that calls it, as for a call in
+  straight-line code. Refused where the loop has barriers (a tile loop), as before. Pinned with a faithful
+  `+=` (three shapes) against `=`, `-=` and another factor, which are not proved.
 - **CUB `BlockReduce<float, 1024>(storage).Reduce(v, cuda::std::plus<>{}, blockDim.x)` (I13).** Below.
 
 ## The CUB model and what it assumes
@@ -148,7 +152,11 @@ Every survivor is a change that leaves what the kernel computes alone on the lau
 
 Besides what the sections above refuse: `sizeof` and `alignof` of anything but `float`, `int` and `unsigned`
 written out (not of a library class, whose size in the real headers is not the model's, nor of a pointer, a
-double, an expression or a name for a type); an address in any use but `a & m` with m a constant of at most 15
+double, an expression or a name for a type). In a text that includes a library header this is checked on the
+text, wherever the `sizeof` stands: clang folds `sizeof(store)` or `sizeof(BlockReduce)` in an array bound, a
+template argument or a class of the reduction against the model (an empty struct is 1), NVRTC against the real
+class, so `clang.screen` refuses any `sizeof`/`alignof` there that is not `float`, `int` or `unsigned` written
+out (probed before the fix: an array bound and a class of the reduction both proved); an address in any use but `a & m` with m a constant of at most 15
 (`uintptr_t a = reinterpret_cast<uintptr_t>(p);` is the one way to hold it); a block reduction or a
 lane-strided loop in a launch whose block has more than one dimension (`block dim3(4, 1)` is one). A 64-bit
 unsigned number (`unsigned long long`) is read as `unsigned int` is, the natural numbers up to INT_MAX.
