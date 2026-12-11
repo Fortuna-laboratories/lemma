@@ -60,6 +60,8 @@ def verify(d: Path, timeout: float, prover: str | None) -> dict:
     env["PATH"] = f"{Path.home() / '.bend' / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}"
     env.setdefault("LEMMA_DEVICE", "cpu")
+    for stale in d.glob(".lemma/*/agreed.cu"):
+        stale.unlink()
     t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, cwd=d, env=env, capture_output=True, text=True, timeout=timeout)
@@ -80,6 +82,12 @@ def nvrtc(d: Path, meta: dict) -> str:
     if nvrtc_check.library() is None:
         return "unavailable"
     ok, log, _ = nvrtc_check.compile_cuda((d / "kernel.cu").read_text(), "kernel.cu", meta.get("std", "c++14"))
+    if ok:
+        # and with what the reading assumed of the compiler's types after it (`lemma verify` writes agreed.cu)
+        for agreed in sorted(d.glob(".lemma/*/agreed.cu")):
+            ok, log, _ = nvrtc_check.compile_cuda(agreed.read_text(), "agreed.cu", meta.get("std", "c++14"))
+            if not ok:
+                break
     if ok:
         return "ok"
     first = next((line.strip() for line in log.splitlines() if "error" in line), "no error line")

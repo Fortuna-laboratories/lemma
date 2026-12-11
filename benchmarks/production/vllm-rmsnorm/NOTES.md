@@ -131,9 +131,13 @@ block that is not a multiple of 32, but NVIDIA documents it only as "exited thre
 alignment check and the CUB include paths of the cupy launch path were not run (no GPU here): only
 `gpu._guaranteed` is unit-tested; (3) a function template that takes a closure is exempt from the
 `sizeof(&f)` NVRTC name probe (a hidden NVRTC overload with the name of a user template is assumed absent);
-(4) the text screen on `sizeof`/`alignof` applies only where a library header is included. Elsewhere an array bound
-or a template argument written with `sizeof` of a user struct is folded by clang from the struct's real
-definition, with no model class involved, and the reader does not see it.
+(4) corrected: the text screen on `sizeof`/`alignof`/`alignas`/`__align__` is unconditional now (it was only beside a
+library header, and `long double` is 8 bytes to libclang's nvptx64 model and 16 to NVRTC, so a bound
+`32 / sizeof(long double)` proved at the wrong size). Only `sizeof`/`alignof` of `float`, `int` and `unsigned` written
+out are read, `alignas` takes a number or such sizes, and `long double`, a float literal with the suffix `L`,
+`__int128` and the wide character types are refused. `lemma verify` writes `agreed.cu` (the text plus `Plan.assumes`)
+and `run.py` compiles it under NVRTC, so a struct size the reader misjudged is not "proved". Tests:
+`tests/test_target_layout.py`.
 
 ## Mutation testing
 

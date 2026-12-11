@@ -379,6 +379,10 @@ def prove_text(spec, d, src, lines) -> Verdict:
         v.detail = f"candidate rejected by the front-end: {e}"
         return v
     v.cand, v.plan, v.stage = cand, plan, "prove"
+    if d and plan is not None:
+        # the text NVRTC is given at launch (`gpu.agreed`): the candidate and what its reading assumed of the
+        # compiler's types; `benchmarks/production/run.py` compiles it, so a wrong assumption cannot read as proved
+        _write(os.path.join(d, "agreed.cu"), gpu.agreed(src, plan))
     v.launches = launches = len(plan.launches) if plan else len(cand.defs)
     lines.append(f"candidate: {len(cand.defs)} tensors in {launches} launches, cost {core.cost(cand):,} scalar ops")
     l = None

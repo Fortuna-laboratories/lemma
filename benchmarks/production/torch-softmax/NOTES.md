@@ -178,6 +178,15 @@ variants that compute the same, 3 shifts over the reals (see Doubts) and 31 muta
   warp has two complete rows); the reader does not read an arm that its decided condition does not take, so a mutant
   that changes only a dead arm is proved (listed below).
 
+## Target layout (review finding FP-1)
+
+`float a[2][32 / sizeof(long double)]` once proved: libclang's nvptx64 model has `long double` 8 bytes, NVRTC 16, and
+the per-axis `inrange` check trusted clang's folded bound. The class (every constant clang folds from the target's
+layout) is closed at the text: `sizeof`/`alignof` only of `float`, `int`, `unsigned` written out, `alignas`/`__align__`
+a number, no `long double`, no float suffix `L`, no `__int128`, no wide character types, wherever they stand and
+whether or not a library header is included. `lemma verify` writes `agreed.cu` and `run.py` compiles it.
+`tests/test_target_layout.py` pins the reproducers (ld1, ld2, ld3, ld7, ld10) and variants.
+
 ## mutate.py
 
 `python benchmarks/production/mutate.py torch-softmax -j 3` prints (on the tree that was pushed): "170 generated and 38

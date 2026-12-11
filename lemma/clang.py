@@ -216,10 +216,14 @@ an underscore and a capital letter, no macro name of the headers' include closur
 (`library_macros.NAMES`, frozen for CUB_VERSION 200802) and no `#define` is read; the plan asserts
 that version (`Plan.assumes`), so NVRTC refuses to compile the text against another library. The
 one call read is `BlockReduce(storage).Reduce(v, CubAddOp{}, count)` (`block_reduce`, see
-`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused. In such a
-text `sizeof` and `alignof` are read for `float`, `int` and `unsigned` written out and for nothing
-else, wherever they stand (a constant, an array bound, a template argument), because clang folds the
-size of a class of the models against the model and NVRTC against the real class.
+`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused.
+
+Sizes from the target's model. libclang's nvptx64 layout and NVRTC's differ (`long double`: 8 bytes and 16), and
+clang folds a `sizeof`, an `alignof`, an `alignas` into array bounds, template arguments and layouts before the
+reader sees them. So, in every text: `sizeof` and `alignof` are read for `float`, `int` and `unsigned` written out
+and for nothing else; `alignas` and `__align__` take a number, or numbers and those sizes; `long double`, a float
+literal with the suffix `L`, `__int128`, `wchar_t` and `char8_t/16_t/32_t` are refused. `lemma verify` writes
+`agreed.cu` (the text and `Plan.assumes`), which `benchmarks/production/run.py` compiles under NVRTC.
 """
 from __future__ import annotations
 
@@ -595,12 +599,21 @@ def screen(src: str, library: bool = False) -> None:
             raise Reject(f"the name {word!r} is reserved")
         if library and (re.match(r"_[A-Z]", word) or word in library_macros.NAMES):
             raise Reject(f"the name {word!r} is a macro of the library headers the text includes")
-    if library:
-        for m in re.finditer(r"\b(sizeof|alignof)\b(?!\s*\(\s*(float|int|unsigned|unsigned\s+int)\s*\))", code):
-            raise Reject("sizeof and alignof are read for the type float, int or unsigned, written out, and in a text "
-                         "that includes a library header for no other: clang folds the size of a class there against "
-                         "a model of the library, wherever it stands (an array bound, a template argument), "
-                         "and NVRTC against the real class")
+    # What clang folds from its own model of the target before the reader sees it: sizeof, alignof, alignas,
+    # an array bound written with them. libclang's nvptx64 layout and NVRTC's differ (long double is 8 bytes
+    # to one and 16 to the other), so a size is read only for a type that is four bytes on both, written out.
+    for m in re.finditer(r"\b(sizeof|alignof)\b(?!\s*\(\s*(float|int|unsigned|unsigned\s+int)\s*\))", code):
+        raise Reject("sizeof and alignof are read for the type float, int or unsigned, written out, and for no other: "
+                     "clang folds the size of any other type (or of a class of a library header) against its model of "
+                     "the target, wherever it stands (an array bound, a template argument), and NVRTC against its own")
+    for m in re.finditer(r"\b(alignas|__align__)\b\s*(?:\(([^()]*(?:\([^()]*\))?[^()]*)\))?", code):
+        shown = re.sub(r"\b(?:sizeof|alignof)\s*\(\s*(?:float|int|unsigned|unsigned\s+int)\s*\)", "4", m[2] or "")
+        if not re.fullmatch(r"[\d\s+*()-]*\d[\d\s+*()-]*", shown):
+            raise Reject("alignas and __align__ take a number, or one made of numbers and the size of float, int or "
+                         "unsigned written out: any other alignment is clang's model of the target, and NVRTC may differ")
+    if re.search(r"\blong\s+double\b|\b(?:\d+\.\d*|\.\d+|\d+(?=[eE]))(?:[eE][+-]?\d+)?[lL]\b|\b__int128|\bwchar_t\b|\bchar(?:8|16|32)_t\b", code):
+        raise Reject("long double, a float literal with the suffix L, __int128 and the wide character types are refused: "
+                     "their sizes are not the same to clang's model of the target and to NVRTC")
 
 
 def strip_comments(src: str) -> str:
