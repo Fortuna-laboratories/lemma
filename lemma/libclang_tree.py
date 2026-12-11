@@ -202,18 +202,18 @@ class _Walk:
         two parameters). What a name means is then not what the text shows at it, and the
         reader cannot tell which declaration a use is of, nor where a `__restrict__` goes. So a
         variable, a parameter or a field whose name a macro writes (the whole name, or an
-        argument of the macro) is refused: write the declaration out. A macro that gives only a
-        type (`#define scalar_t float`) or an initializer is read as before: clang resolves
-        each use of the name and the type is clang's own. And two different declarations of the
+        argument of the macro) is refused: write the declaration out, an unnamed parameter
+        that a macro writes included (`#define X float*,`). A macro that gives only a type
+        (`#define scalar_t float`, also on an unnamed parameter) or an initializer is read as
+        before: clang resolves each use of the name and the type is clang's own. And two different declarations of the
         text that would still have one id, of whatever kind, are refused too: `_id` tells the names
         a macro wrote apart, so this holds only if that ever fails, and then it fails closed."""
         d = cursor.canonical
-        if cursor.spelling and cursor.kind.name in _NAMED:
-            if self._by_macro(cursor):
-                at = cursor.location
-                raise Unreadable(f"{at.line}:{at.column}: the {_NAMED[cursor.kind.name]} `{cursor.spelling}` is "
-                                 f"declared by the expansion of the macro {self._macro(cursor)}: a macro that writes "
-                                 "the name of a declaration is not read, write the declaration out")
+        if cursor.kind.name in _NAMED and self._by_macro(cursor):
+            at, name = cursor.location, f"`{cursor.spelling}`" if cursor.spelling else "(it has no name)"
+            raise Unreadable(f"{at.line}:{at.column}: the {_NAMED[cursor.kind.name]} {name} is declared by the "
+                             f"expansion of the macro {self._macro(cursor)}: a macro that writes the name of a "
+                             "declaration is not read, write the declaration out")
         id = self._id(cursor)
         if d.location.file is not None and self.seen.setdefault(id, d) != d:
             at = cursor.location

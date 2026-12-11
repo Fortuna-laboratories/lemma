@@ -541,9 +541,10 @@ _KERNEL_HEAD = re.compile(_HEAD.format("__global__"))
 _DEVICE_HEAD = re.compile(_HEAD.format("__device__"))
 # One parameter written `T * __restrict__ name`: a single `*` right before the word (`const` may
 # stand on either side of it), whatever `T` is spelled (`float`, `const long long`, `int64_t`,
-# `cuda::std::int64_t`, `__half`, `float2`, a name a macro or a typedef gives). Which type that is
-# is not decided here: the text with the word blanked is read by clang, and the reader accepts
-# the parameter only if clang calls it a pointer to a type the reader reads.
+# `cuda::std::int64_t`, `__half`, `float2`, a name a typedef gives; not a name a macro gives,
+# `_restrict_spots` refuses that). Which type that is is not decided here: the text with the word
+# blanked is read by clang, and the reader accepts the parameter only if clang calls it a pointer
+# to a type the reader reads.
 _RESTRICT_PARAM = re.compile(r"[A-Za-z_][\w:\s]*\*\s*(?:const\s+)?__restrict__(?:\s+const)?\s+([A-Za-z_]\w*)")
 
 

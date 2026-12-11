@@ -103,8 +103,9 @@ REFUSED = {
         kernel("  FIRST q;\n" + BODY, "#define FIRST float p,\n"), "front-end", f"{LOCAL} `FIRST`"),
     "the counter of a loop": (kernel("  LOOP ret[i] = x[1];\n", "#define LOOP for (int i = 0; i < 1; i++)\n"), "front-end",
                               "the variable `i` is declared by the expansion of the macro `LOOP`"),
-    "a macro that names a type": (kernel("  VEC;\n  p = x[1];\n  ret[0] = p;\n", "#define VEC float p\n"), "front-end",
-                                  f"{LOCAL} `VEC`"),
+    "an unnamed parameter that a macro writes": (
+        LAUNCH + "#define X const float*,\n__global__ void f(X float* ret) {\n  ret[0] = 1.0f;\n}\n", "front-end",
+        "the parameter (it has no name) is declared by the expansion of the macro `X`"),
     "a macro that shadows a local": (kernel("  float p = x[1];\n  {\n    float q = x[0];\n    ret[0] = p;\n  }\n",
                                             "#define q p\n"), "front-end",
                                      "the variable `p` is declared by the expansion of the macro `q`"),
@@ -191,7 +192,8 @@ def test_a_declaration_a_macro_writes_is_refused_where_and_why_asserted(name, wo
     assert out.startswith("REFUSED") and f"stage  {stage}" in out and why in out, out
 
 
-# the same texts with the macro expanded by hand: refused for what they compute (the GPU stores x[0] and x[0] + 1)
+# the same texts with the macro expanded by hand: refused, but not for a macro (the first stores x[0], which the spec
+# `x[1:2]` does not, and the second writes `tmp`, a scratch buffer of no size)
 CONTROLS = {
     "locals": (R5_LOCALS.replace("#define TWO float p, q\n", "").replace("  TWO;\n", "  float p, q;\n"),
                "prove", "bend rejected the proof of eq_ret"),
@@ -202,7 +204,7 @@ CONTROLS = {
 
 
 @pytest.mark.parametrize("name", CONTROLS)
-def test_the_reproducers_with_the_macro_expanded_by_hand_are_refused_for_what_they_compute(name, work, capsys):
+def test_the_reproducers_with_the_macro_expanded_by_hand_are_refused_for_another_reason(name, work, capsys):
     text, stage, why = CONTROLS[name]
     assert "#define" not in text
     assert run(work, text) == cli.REFUSED
