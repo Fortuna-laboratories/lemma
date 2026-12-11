@@ -1,0 +1,258 @@
+[
+  {
+    "id": "block-xy-swapped",
+    "find": "block dim3(32, 4, 1)",
+    "replace": "block dim3(4, 32, 1)",
+    "why": "X and Y of the block swapped: the lane would be threadIdx.x < 4 and the warp threadIdx.y < 32"
+  },
+  {
+    "id": "block-one-number",
+    "find": "block dim3(32, 4, 1)",
+    "replace": "block 128",
+    "why": "the same 128 threads in one dimension: blockDim.y and threadIdx.y are then not stated by the launch line"
+  },
+  {
+    "id": "grid-three",
+    "find": "grid 2 block",
+    "replace": "grid 3 block",
+    "why": "a third block: its rows are beyond the 16 of the tensor"
+  },
+  {
+    "id": "guard-on-one",
+    "find": "if (sum[i] == 0) {",
+    "replace": "if (sum[i] == 1) {",
+    "why": "the NaN guard compares with 1, which a sum of exponentials may equal"
+  },
+  {
+    "id": "guard-arms-swapped",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();\n                } else {\n                    ret[i*element_count+it*WARP_SIZE] = elements[i][it] / sum[i];",
+    "replace": "ret[i*element_count+it*WARP_SIZE] = elements[i][it] / sum[i];\n                } else {\n                    ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "why": "the arms of the NaN guard exchanged: every row would store NaN"
+  },
+  {
+    "id": "mask-sixteen-lanes",
+    "find": "unsigned int mask = 0xffffffff)",
+    "replace": "unsigned int mask = 0x0000ffff)",
+    "why": "the shuffle names 16 lanes: the other 16 give an undefined value"
+  },
+  {
+    "id": "pad-infinity-positive",
+    "find": "elements[i][it] = -std::numeric_limits<float>::infinity();",
+    "replace": "elements[i][it] = std::numeric_limits<float>::infinity();",
+    "why": "padding with +infinity, which would win every maximum; the arm is dead at this shape (every warp has two complete rows and every lane is below element_count = 64), so the proof stays",
+    "equivalent": true
+  },
+  {
+    "id": "pad-zero",
+    "find": "elements[i][it] = -std::numeric_limits<float>::infinity();",
+    "replace": "elements[i][it] = 0.0f;",
+    "why": "padding with 0 instead of -infinity: dead arm, see pad-infinity-positive",
+    "equivalent": true
+  },
+  {
+    "id": "nan-arm-infinity",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::infinity();",
+    "why": "the arm taken only when the sum of the row's exponentials is 0, which over the reals it never is (a row's maximum gives exp(0) = 1)",
+    "equivalent": true
+  },
+  {
+    "id": "exp-not-shifted",
+    "find": "std::exp(elements[i][it] - max_value[i])",
+    "replace": "std::exp(elements[i][it])",
+    "why": "NOT the same on the GPU, the same over the reals: exp(x - m) / sum exp(x - m) = exp(x) / sum exp(x), and the shift by the maximum only keeps fp32 exp from overflowing (to inf, then inf / inf = NaN), which Lemma does not model (docs/verification-boundaries.md). Declared, and listed in NOTES.md as a doubt"
+  },
+  {
+    "id": "survivor-shuffle-25-41-offset+1",
+    "find": "return __shfl_xor_sync(mask, value, laneMask, width);",
+    "replace": "return __shfl_xor_sync(mask, value, (laneMask) + 1, width);",
+    "why": "the offsets 16, 8, 4, 2, 1 plus 1 are 17, 9, 5, 3, 2, which are independent over GF(2): every lane still meets every lane once, in another order (as in openfold-softmax's equivalents)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-38-14-<=",
+    "find": "return a < b ? b : a;",
+    "replace": "return a <= b ? b : a;",
+    "why": "max(a, b) written a <= b ? b : a is the same real number (a == b gives b = a)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-args-50-24-0<->1",
+    "find": "Max_float r;\n    #pragma unroll\n    for (int offset = 32 / 2; offset > 0; offset /= 2) {\n        #pragma unroll\n        for (int i = 0;  i < 2;  ++i) {\n            float b = WARP_SHFL_XOR(sum[i], offset, 32);\n            sum[i] = r(sum[i], b);",
+    "replace": "Max_float r;\n    #pragma unroll\n    for (int offset = 32 / 2; offset > 0; offset /= 2) {\n        #pragma unroll\n        for (int i = 0;  i < 2;  ++i) {\n            float b = WARP_SHFL_XOR(sum[i], offset, 32);\n            sum[i] = r(b, sum[i]);",
+    "why": "max is commutative: r(b, sum[i]) is max(b, sum[i])",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-int-71-28-17",
+    "find": "const int batch_size = 16;",
+    "replace": "const int batch_size = 17;",
+    "why": "17 rows where the tensor has 16: the grid covers 16, and the last warp's local_batches is 3, cut to 2",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-87-36-+",
+    "find": "int local_batches = batch_size - first_batch;",
+    "replace": "int local_batches = batch_size + first_batch;",
+    "why": "local_batches is 16 + first_batch >= 16 for every warp, cut to WARP_BATCH = 2 by the next statement: 2 either way",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-del-assign-89-9",
+    "find": "local_batches = WARP_BATCH;",
+    "replace": ";",
+    "why": "local_batches = 16 - first_batch is at least 2 for every warp (first_batch <= 14), and it is only compared with i in {0, 1}",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-111-38->",
+    "find": "float elements[WARP_BATCH][WARP_ITERATIONS];\n    for (int i = 0;  i < WARP_BATCH;  ++i) {\n        int batch_element_count = (i >= local_batches) ? 0 : element_count;",
+    "replace": "float elements[WARP_BATCH][WARP_ITERATIONS];\n    for (int i = 0;  i < WARP_BATCH;  ++i) {\n        int batch_element_count = (i > local_batches) ? 0 : element_count;",
+    "why": "i is 0 or 1 and local_batches is 2: i > 2 and i >= 2 are both false",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-int-111-58-1",
+    "find": "float elements[WARP_BATCH][WARP_ITERATIONS];\n    for (int i = 0;  i < WARP_BATCH;  ++i) {\n        int batch_element_count = (i >= local_batches) ? 0 : element_count;",
+    "replace": "float elements[WARP_BATCH][WARP_ITERATIONS];\n    for (int i = 0;  i < WARP_BATCH;  ++i) {\n        int batch_element_count = (i >= local_batches) ? 1 : element_count;",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-113-43--",
+    "find": "int batch_element_count = (i >= local_batches) ? 0 : element_count;\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it * WARP_SIZE;",
+    "replace": "int batch_element_count = (i >= local_batches) ? 0 : element_count;\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx - it * WARP_SIZE;",
+    "why": "element_index is only compared with 64: lane - 32 * it is below 64 as lane + 32 * it is, for every lane and it in {0, 1}",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-113-48-/",
+    "find": "int batch_element_count = (i >= local_batches) ? 0 : element_count;\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it * WARP_SIZE;",
+    "replace": "int batch_element_count = (i >= local_batches) ? 0 : element_count;\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it / WARP_SIZE;",
+    "why": "element_index = lane + it / 32 = lane for it in {0, 1}, below 64 as before",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-114-31-<=",
+    "find": "if (element_index < batch_element_count) {",
+    "replace": "if (element_index <= batch_element_count) {",
+    "why": "element_index <= 64 for lane + 32 * it <= 63: true as < is",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-del-store-117-17",
+    "find": "elements[i][it] = -std::numeric_limits<float>::infinity();",
+    "replace": ";",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-index-117-26-dims",
+    "find": "elements[i][it] = -std::numeric_limits<float>::infinity();",
+    "replace": "elements[it][i] = -std::numeric_limits<float>::infinity();",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-int-128-36-1",
+    "find": "max_value[i] = elements[i][0];",
+    "replace": "max_value[i] = elements[i][1];",
+    "why": "max(e1, e0, e1) is max(e0, e1): the loop reads both elements of the lane whichever one starts the maximum",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-130-30->=",
+    "find": "max_value[i] = elements[i][0];\n        #pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {",
+    "replace": "max_value[i] = elements[i][0];\n        #pragma unroll\n        for (int it = 0;  it >= WARP_ITERATIONS;  ++it) {",
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here the maximum is taken over the lane's first element only, one of each lane's two)"
+  },
+  {
+    "id": "survivor-del-store-131-13",
+    "find": "max_value[i] = max_value[i] > elements[i][it] ? max_value[i] : elements[i][it];",
+    "replace": ";",
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here every lane's maximum is its first element)"
+  },
+  {
+    "id": "survivor-ror-131-41->=",
+    "find": "max_value[i] = max_value[i] > elements[i][it] ? max_value[i] : elements[i][it];",
+    "replace": "max_value[i] = max_value[i] >= elements[i][it] ? max_value[i] : elements[i][it];",
+    "why": "max written m >= e ? m : e is the same real number as m > e ? m : e",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-142-56-+",
+    "find": "elements[i][it] = std::exp(elements[i][it] - max_value[i]);",
+    "replace": "elements[i][it] = std::exp(elements[i][it] + max_value[i]);",
+    "why": "NOT the same on the GPU, the same over the reals: softmax is unchanged by a shift of the row (exp(x - m) / sum exp(x - m) does not depend on m), so any m that is the same for every element of the row gives the spec's equation. What the maximum buys is that fp32 exp does not overflow, which Lemma does not model (docs/verification-boundaries.md) (here exp(x + m) = exp(x) exp(m): the same factor in every term and in the sum)"
+  },
+  {
+    "id": "survivor-ror-151-15->",
+    "find": "if (i >= local_batches)",
+    "replace": "if (i > local_batches)",
+    "why": "i is 0 or 1 and local_batches is 2: i > 2 and i >= 2 are both false",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-154-30-<=",
+    "find": "break;\n        #pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {",
+    "replace": "break;\n        #pragma unroll\n        for (int it = 0;  it <= WARP_ITERATIONS;  ++it) {",
+    "why": "the third iteration (it = 2) has element_index = lane + 64 >= element_count and breaks at once",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-155-43--",
+    "find": "#pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it * WARP_SIZE;",
+    "replace": "#pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx - it * WARP_SIZE;",
+    "why": "element_index is only compared with 64: lane - 32 * it < 64 as lane + 32 * it < 64, for every lane and it in {0, 1}",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-155-48-/",
+    "find": "#pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it * WARP_SIZE;",
+    "replace": "#pragma unroll\n        for (int it = 0;  it < WARP_ITERATIONS;  ++it) {\n            int element_index = local_idx + it / WARP_SIZE;",
+    "why": "element_index = lane + it / 32 = lane for it in {0, 1}, below 64 as before",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-ror-156-31-<=",
+    "find": "if (element_index < element_count) {",
+    "replace": "if (element_index <= element_count) {",
+    "why": "element_index <= 64 for lane + 32 * it <= 63: true as < is",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-del-store-158-21",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": ";",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-index-158-25-terms0",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": "ret[it*element_count+i*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-158-26-/",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": "ret[i/element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-158-40--",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": "ret[i*element_count-it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  },
+  {
+    "id": "survivor-aor-158-43-/",
+    "find": "ret[i*element_count+it*WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "replace": "ret[i*element_count+it/WARP_SIZE] = std::numeric_limits<float>::quiet_NaN();",
+    "why": "the arm that the launch never takes (every warp has two complete rows: i < local_batches = 2, and every lane + 32 * it is below 64, so neither the padding arm nor the NaN arm runs)",
+    "equivalent": true
+  }
+]

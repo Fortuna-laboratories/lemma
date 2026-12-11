@@ -8,7 +8,12 @@ library's tree and writes the subset of that JSON that `clang._Reader` reads: `k
 `completeDefinition`, `isBitfield`, `hasInClassInitializer`, `mutable`, `isArrow`, and of
 `definitionData` `isPOD` and `hasMutableFields`. A struct also carries `size` and `align`,
 clang's own layout of it in bytes, which the JSON does not have: the reader works the layout
-out for itself and refuses a struct where clang disagrees.
+out for itself and refuses a struct where clang disagrees. A method carries `isConst`, `isStatic`
+and `isVirtual` (the clang program says `storageClass` and `virtual`, and `clang._Reader` asks either way).
+A call of an `operator()` is a `CXXOperatorCallExpr` listing the operator, the object and the arguments, as
+the JSON does; an argument that the call leaves to the callee's default is a `CXXDefaultArgExpr`; and a
+static member called through its class is a `CXXMemberCallExpr` here and a `CallExpr` in the JSON, which
+the reader takes alike (tests/test_libclang.py compares the two on each shape).
 
 What a declaration is comes from clang's cursor wherever the library answers the question
 (`mutable`, a field's initializer, whether a struct is a POD). The few answers it does not
@@ -338,14 +343,18 @@ class _Walk:
         return ""
 
     @staticmethod
-    def _names_assignment(k) -> bool:
+    def _names_method(k, spelling: str) -> bool:
         while k.kind.name == "UNEXPOSED_EXPR":
             inner = list(k.get_children())
             if len(inner) != 1:
                 return False
             k = inner[0]
         ref = k.referenced if k.kind.name == "DECL_REF_EXPR" else None
-        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == "operator="
+        return ref is not None and ref.kind.name == "CXX_METHOD" and ref.spelling == spelling
+
+    @classmethod
+    def _names_assignment(cls, k) -> bool:
+        return cls._names_method(k, "operator=")
 
     @staticmethod
     def _names_call_operator(k) -> bool:
@@ -564,6 +573,11 @@ class _Walk:
                     # the object and then the arguments
                     out["kind"] = "LambdaCallExpr"
                     kids = [kids[0], *kids[2:]]
+                elif cur.spelling == "operator()" and len(kids) >= 2 and self._names_method(kids[1], "operator()"):
+                    # `r(a, b)`: the library lists the object, the operator, the arguments; the JSON the
+                    # operator, the object, the arguments
+                    out["kind"] = "CXXOperatorCallExpr"
+                    kids = [kids[1], kids[0], *kids[2:]]
                 else:
                     out["kind"] = "CXXMemberCallExpr"       # refused by the reader
         elif name == "FOR_STMT":
@@ -580,8 +594,20 @@ class _Walk:
         elif name == "IF_STMT":
             if any(k.kind.is_declaration() or k.kind.name == "DECL_STMT" for k in kids[:1]):
                 out["hasVar"] = True
-        out["inner"] = [self.node(k) for k in kids]
+        out["inner"] = [self._default(cur, k) if name == "CALL_EXPR" else self.node(k) for k in kids]
         return out
+
+    def _default(self, call, k) -> dict:
+        """An argument of a call: its tree, or `CXXDefaultArgExpr` where the call leaves the argument out and the
+        callee's default stands in. The library gives that as an expression with no children that is written
+        outside the call, in the callee's declaration."""
+        if k.kind.name == "UNEXPOSED_EXPR" and not list(k.get_children()):
+            a, b = call.extent, k.extent
+            inside = (a.start.file is not None and b.start.file is not None and a.start.file.name == b.start.file.name
+                      and a.start.offset <= b.start.offset and b.end.offset <= a.end.offset)
+            if not inside:
+                return {"kind": "CXXDefaultArgExpr", "type": {"qualType": k.type.spelling}}
+        return self.node(k)
 
 
 def _is_float32(v: float) -> bool:

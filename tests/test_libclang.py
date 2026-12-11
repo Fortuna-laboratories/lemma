@@ -116,6 +116,24 @@ FILES = [
     "__device__ int f(int x) { return x > 0 ? f(x - 1) : 0; }\n__global__ void k(float* o) { o[f(2)] = 1.0f; }\n",
     "__global__ void k(float* const o, const float* const a) { o[0] = a[0]; }\n",
     "__global__ void k(float* o, unsigned int n, int m, float s) { o[n + m] = s; }\n",
+    # the shapes softmax_warp_forward needs: a default argument, a function object, std limits and exp, warpSize,
+    # a null bool pointer moved, break, a 2-D array and a list of one, constexpr
+    "__device__ float f(float x, int w = 32, unsigned int m = 0xffffffff) { return x + w + m; }\n"
+    "__global__ void k(float* o) { o[0] = f(1.0f); o[1] = f(1.0f, 16); }\n",
+    "struct Add { __device__ float operator()(float a, float b) const { return a + b; } };\n"
+    "__global__ void k(float* o) { Add r; o[0] = r(1.0f, 2.0f); }\n",
+    "struct Add { __device__ float operator()(float a, float b) const { return a + b; } };\n"
+    "struct Mul { __device__ float operator()(float a, float b) const { return a * b; } };\n"
+    "__device__ float twice(float v) { Add r; Mul q; return q(r(v, v), 1.0f); }\n"
+    "__global__ void k(float* o) { o[0] = twice(2.0f); }\n",
+    "#include <cuda/std/limits>\nnamespace std { using namespace ::cuda::std; using ::exp; }\n"
+    "__global__ void k(float* o) { o[0] = -std::numeric_limits<float>::infinity(); "
+    "o[1] = std::numeric_limits<float>::quiet_NaN(); o[2] = std::exp(o[3]); }\n",
+    "__global__ void k(float* o) { o[0] = warpSize; }\n",
+    "__global__ void k(float* o) { const bool* m = nullptr; m += 1; o[0] = 1.0f; }\n",
+    "__global__ void k(float* o) { for (int i = 0; i < 4; i++) { if (i > 2) break; o[i] = 1.0f; } }\n",
+    "__global__ void k(float* o) { float a[2][2]; a[0][1] = 1.0f; o[0] = a[0][1]; float s[2] { 0.0f }; o[1] = s[1]; }\n",
+    "__global__ void k(float* o) { constexpr int n = 4; constexpr float f = 0.5f; o[n - 4] = f; }\n",
 ]
 
 
@@ -174,3 +192,8 @@ def test_float_literals_print_as_clang_prints_them():
     assert float(libclang_tree._nine_digits(0.0010000000474974513)) == 0.00100000005
     assert float(libclang_tree._nine_digits(0.125)) == 0.125
     assert libclang_tree._nine_digits(0.0) == "0"
+
+
+def test_the_production_softmax_kernel_is_read_alike(monkeypatch):
+    # PyTorch's softmax_warp_forward: default arguments, function objects, std limits, break, 2-D arrays, a null bool*
+    _same((ROOT / "benchmarks" / "production" / "torch-softmax" / "kernel.cu").read_text(), monkeypatch)
