@@ -480,7 +480,20 @@ def accumulated_by_a_helper(op="+=", n=2, factor="2.0f", squared=False):
     return text(body, 1, n, head, out_cols=1)
 
 
+def accumulated_in_a_loop(op="+=", factor="", tiles=False):
+    """The same helper, called in a loop the proof keeps as a loop (a lane-strided one), or in a loop with a barrier (`tiles`)."""
+    head = f"__device__ void put(float* a, float v) {{\n    a[0] {op} v;\n}}\n"
+    if tiles:
+        loop, item, sync = "int i = 0; i < 4; i++", "x[blockIdx.x * 8 + i * 2 + threadIdx.x]", "        __syncthreads();\n"
+    else:
+        loop, item, sync = "int i = threadIdx.x; i < 8; i += blockDim.x", "x[blockIdx.x * 8 + i]", ""
+    body = (f"    float acc[1];\n    acc[0] = 0.0f;\n    for ({loop}) {{\n        put(acc, {item} * {item}{factor});\n{sync}    }}\n"
+            "    o[blockIdx.x * 2 + threadIdx.x] = acc[0];\n")
+    return text(body, 2, 8, head, out_cols=2)
+
+
 FAITHFUL_SMALL = {
+    "a helper called in a lane-strided loop, adding to the kernel's array": (accumulated_in_a_loop(), squares_per_lane(2, 2, 4)),
     "sizeof of int and unsigned, alignof of float": (
         text("    constexpr int w = sizeof(int) + sizeof(unsigned) + alignof(float);\n    bool big = (w == 12);\n"
              "    if (big) {\n        o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * 2.0f;\n    }\n", 2, 2),
@@ -520,6 +533,10 @@ WRONG_SMALL = {
         text("    constexpr int w = 4 * sizeof(float);\n    bool big = (w == 8) && (blockDim.x == 2);\n"
              "    if (big) {\n        o[blockIdx.x * 2 + threadIdx.x] = x[blockIdx.x * 2 + threadIdx.x] * 2.0f;\n    }\n", 2, 2),
         twice(2, 2)),
+    "a helper called in a lane-strided loop, overwriting the kernel's array": (accumulated_in_a_loop("="), squares_per_lane(2, 2, 4)),
+    "a helper called in a lane-strided loop, subtracting": (accumulated_in_a_loop("-="), squares_per_lane(2, 2, 4)),
+    "a helper called in a lane-strided loop, adding twice what it should": (
+        accumulated_in_a_loop(factor=" * 2.0f"), squares_per_lane(2, 2, 4)),
     "a helper called in a loop, overwriting the kernel's array": (accumulated_by_a_helper("="), chain(2, 2, 2.0)),
     "a helper called in a loop, subtracting": (accumulated_by_a_helper("-="), chain(2, 2, 2.0)),
     "a helper called in a loop, adding another factor": (accumulated_by_a_helper(factor="3.0f"), chain(2, 2, 2.0)),
@@ -536,6 +553,10 @@ def sized(what):
 
 SIZED = "sizeof and alignof are read for the type float, int or unsigned"
 REFUSED_SMALL = {
+    "a helper that writes the kernel's array, called in a loop with a barrier": (
+        accumulated_in_a_loop(tiles=True), squares_per_lane(2, 2, 4), "written in straight-line code or in a loop short enough"),
+    "a helper that overwrites the kernel's array, called in a loop with a barrier": (
+        accumulated_in_a_loop("=", tiles=True), squares_per_lane(2, 2, 4), "written in straight-line code or in a loop short enough"),
     "the size of a double": (sized("sizeof(double)"), twice(2, 2, 1.0), SIZED),
     "the size of a pointer": (sized("sizeof(float*)"), twice(2, 2, 1.0), SIZED),
     "the size of a short": (sized("sizeof(short)"), twice(2, 2, 1.0), SIZED),

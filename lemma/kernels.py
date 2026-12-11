@@ -419,6 +419,11 @@ What makes the reading sound:
   its trips alike for every lane, `lane_start`): lane l adds the terms l, l + b, l + 2b, ... of the
   same loop, a sum over the iterations that is the lane's own. In a function that is given the
   lane and the block as arguments it is read the same way.
+* A call made from a loop may write an array of its caller's (`put(acc, v)` with `a[0] += v` in the
+  callee, `acc` a `float acc[1]` of the thread): it writes where the same statement written in
+  the loop would, so `+=` adds a term for each iteration of a loop read as a sum. A call from a loop over tiles (one with `__syncthreads()` in its body) that writes the caller's
+  array is refused, as it was before calls from loops were read, with the message of an array written
+  outside straight-line code or a loop short enough to unroll.
 * A `return` in a `__device__` function ends the call from a branch that every thread takes (a
   condition decided alike for all, such as the alignment test below); the rest of the function is
   then not read, as no thread runs it. A return from a branch that only some threads take is
