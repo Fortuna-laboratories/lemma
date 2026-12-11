@@ -581,7 +581,7 @@ class _Null:
 _NULL = _Null()
 
 
-_TYPE_NAMES = {"uint": "unsigned int", "narrow": "a narrow integer", "bool": "bool", "long": "long"}
+_TYPE_NAMES = {"uint": "unsigned int, unsigned long or unsigned long long", "narrow": "a narrow integer", "bool": "bool", "long": "long"}
 
 
 def _not_minus_one(e: Node) -> str | None:
