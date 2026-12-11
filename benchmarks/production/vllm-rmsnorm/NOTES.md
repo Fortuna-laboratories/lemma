@@ -148,9 +148,10 @@ Every survivor is a change that leaves what the kernel computes alone on the lau
 
 Besides what the sections above refuse: `sizeof` and `alignof` of anything but `float`, `int` and `unsigned`
 written out (not of a library class, whose size in the real headers is not the model's, nor of a pointer, a
-double, an expression or a name for a type); a 64-bit unsigned (`unsigned long long`, `unsigned long`) by
-any name except as the type of a local `uintptr_t a = reinterpret_cast<uintptr_t>(p);`; a block reduction or a
-lane-strided loop in a launch whose block has more than one dimension (`block dim3(4, 1)` is one).
+double, an expression or a name for a type); an address in any use but `a & m` with m a constant of at most 15
+(`uintptr_t a = reinterpret_cast<uintptr_t>(p);` is the one way to hold it); a block reduction or a
+lane-strided loop in a launch whose block has more than one dimension (`block dim3(4, 1)` is one). A 64-bit
+unsigned number (`unsigned long long`) is read as `unsigned int` is, the natural numbers up to INT_MAX.
 
 ## Not read, as in the first pass
 
