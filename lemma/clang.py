@@ -12,7 +12,12 @@ the two from seeing different programs, the preprocessor is limited to
 object-like `#define` of a name that is no C++ keyword, the only names with
 two leading underscores are CUDA's own, and the built-in functions and
 variables are the ones declared in `PRELUDE`, recognized by declaration and
-not by spelling.
+not by spelling. A macro may give a number, a type or an initializer (`#define N 4`,
+`#define scalar_t float`); it may not write the name of a variable, a parameter or a field
+(`#define TWO float p, q`, `#define b a, const float* b`): every name one expansion writes
+is at the one place of the expansion, which is how the reader tells declarations apart, and a
+use could be bound to the wrong one. `libclang_tree` refuses such a declaration, and two
+declarations of one id, with a message that names the macro.
 
 The tree:
 
@@ -54,7 +59,9 @@ are decided (a kernel's buffer or a thread's own memory is never null, and the l
 function: `T* __restrict__ p`, `const T* __restrict__ p`, `T* const __restrict__ p`, with any
 return type, `inline`, `static`, `__forceinline__`, `__launch_bounds__(N)` and any spelling of
 `T` (`int64_t`, `long long`, `double`, `__half`, `unsigned`, `float2`, a struct, a name a typedef
-or a macro gives). The text stage (`without_compiler_hints`) does not look at `T`: it blanks the
+gives; not a macro: the text stage refuses a head with the word whose parameter list names any macro
+of the text, since a macro can add, drop or rename the parameters and then the word is on another
+one than the text shows, `_restrict_spots`). The text stage (`without_compiler_hints`) does not look at `T`: it blanks the
 word where it follows the `*` of a parameter, and clang reads the rest. The parameter is accepted
 only if clang calls it a pointer to a type the reader reads (a floating type, one of the
 integers above, a struct), and not a pointer to a pointer; for any other type the text is
@@ -584,17 +591,31 @@ def _restrict_spots(code: str) -> list[tuple[int, str, str, str]]:
     name). `code` is the text with its comments blanked. A parameter is `<anything> * [const]
     __restrict__ [const] name`: the type is not looked at here (spellings differ, `int64_t`
     and `long long` are one type), and `_Reader.function` accepts the parameter only if clang
-    says it is a pointer to a type the reader reads."""
-    spots = []
+    says it is a pointer to a type the reader reads.
+
+    A head whose parameter list names a macro of the text (`#define b a, const float* b`
+    turns `float* __restrict__ b` into `float* __restrict__ a, const float* b`, where NVRTC puts
+    the word on `a`; a macro can as well add, drop or reorder the parameters) is refused when
+    it carries the word: the text stage reads the parameters as written and could attribute
+    the word to a parameter the compiler does not."""
+    spots, defined = [], None
     for kind, head in (("global", _KERNEL_HEAD), ("device", _DEVICE_HEAD)):
         for m in head.finditer(code):
             start = m.start(2)
+            found = len(spots)
             for param in m[2].split(","):
                 p = (_RESTRICT_PARAM.fullmatch(param.strip())
                      if "__restrict__" in param and param.count("__restrict__") == 1 else None)
                 if p:
                     spots.append((start + param.index("__restrict__"), kind, m[1], p[1]))
                 start += len(param) + 1
+            if len(spots) > found:
+                defined = macros(code) if defined is None else defined
+                named = [w for w in re.findall(r"[A-Za-z_]\w*", m[2]) if w in defined]
+                if named:
+                    raise Reject(f"`__restrict__` on a parameter of `{m[1]}`, whose parameter list names the macro "
+                                 f"`{named[0]}`: a macro can change which parameter has the word, so it is refused; "
+                                 "write the parameters out (a typedef gives a type a name)")
     return spots
 
 
@@ -648,7 +669,7 @@ def without_compiler_hints(src: str) -> str:
             # and NVRTC still agree on where every comment begins and ends.
             lines[k] = "".join(" " if a == b else a for a, b in zip(lines[k], line))
     src = "\n".join(lines)
-    for at, _, _, _ in _restrict_spots(code):
+    for at, *_ in _restrict_spots(code):
         src = src[:at] + " " * len("__restrict__") + src[at + len("__restrict__"):]
     lines = src.split("\n")
     for k, line in enumerate(code.split("\n")):

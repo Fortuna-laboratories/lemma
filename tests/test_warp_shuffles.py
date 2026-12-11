@@ -385,6 +385,10 @@ LOOPS = {
     "rs_mirror": f"for (int m = 16; 0 < m; m /= 2) {SHFL}",
     "rs_down": "for (int i = 4; i >= 0; i--) v += __shfl_xor_sync(0xffffffff, v, 1 << i);",
     "rs_ne": "for (int i = 0; i != 5; i++) v += __shfl_xor_sync(0xffffffff, v, 1 << i);",
+    # a counter of another type: copied into an int for the mask (unsigned, long), or shifted into one (unsigned)
+    "rs_uns_local": f"for (unsigned i = 16; i > 0; i /= 2) {{ int m = i; {SHFL} }}",
+    "rs_long_local": f"for (long i = 1; i < 32; i <<= 1) {{ int m = i; {SHFL} }}",
+    "rs_uns_shift": "for (unsigned i = 0; i != 5u; i++) v += __shfl_xor_sync(0xffffffff, v, 1 << i);",
 }
 for _name, _loop in LOOPS.items():
     EXTRA[_name] = (ROWSUM_SPEC, "rowsum", ROWSUM.replace(BUTTERFLY, _loop))
@@ -413,6 +417,9 @@ LOOP_MUTANTS = {
     "counts down to 1 only": ("rs_down", "i >= 0", "i > 0", "prove", "not proven"),
     "counts down from 3": ("rs_down", "i = 4", "i = 3", "prove", "not proven"),
     "counts down by 2": ("rs_down", "i--", "i -= 2", "prove", "not proven"),
+    "an unsigned counter that stops before 1": ("rs_uns_local", "i > 0", "i > 1", "prove", "not proven"),
+    "a long counter that stops before 16": ("rs_long_local", "i < 32", "i < 16", "prove", "not proven"),
+    "an unsigned counter that stops one early": ("rs_uns_shift", "i != 5u", "i != 4u", "prove", "not proven"),
     "the != is a conjunction": ("rs_ne", "i != 5", "i != 5 && i != 7", "front-end", "a loop in a lane runs while"),
     "does not end: divides by 1": ("rs_div", "m /= 2", "m /= 1", "front-end", "runs more than 64 iterations, or does not end"),
     "does not end: shifts by 0": ("rs_shr", "m >>= 1", "m >>= 0", "front-end", "runs more than 64 iterations, or does not end"),
