@@ -128,6 +128,45 @@ are read; the lifter lets it stand only as the start of a maximum (`-1 * CUDART_
 `__shfl_xor_sync(0xffffffff, v, k)` with a float `v` and an integer `k`, and with the width 32 if
 one is given, is a call the lifter reads lane by lane (`kernels._Warps`); another mask or width
 is refused. `__inline__` is `inline`.
+
+Lambdas passed to function templates. `auto add = [&acc, k](const float& v) { acc += k * v; };` is a
+closure, and a function template `template <class Op> __device__ void each(..., Op&& op)` that is
+passed one is read as the function clang instantiates it into (`libclang_tree` hands over the
+specialization a call names). A closure captures float locals by reference (`&acc`: a one-cell
+array the lambda's body and the function that was passed it both write) and floats by value
+(`k`: a parameter of the lambda's function, passed a copy); it takes `float`, `const float&` or a
+struct and is not `mutable`, has no default capture (`[&]`, `[=]`) and no init-capture, and
+captures no int or pointer. It is called by the name of the variable or parameter that holds it
+(`op(in[i])`); it is not copied, stored or returned. A template instance is read only for the
+closures it is passed, once for each combination; a template with no closure parameter is refused,
+and so is one clang has no definition of. A `const float&` parameter of a `__device__` function is
+a float that the call does not write: it is refused where the argument names an element of the
+thread's own array, a struct field or a buffer the kernel writes, because C++ would then see the
+write through the other name. `constexpr` scalar locals and `bool` locals that every thread
+decides alike are folded, a `__shared__ float s;` is `s[0]`, and `sizeof` and `alignof` are
+clang's own integers (`libclang_tree` evaluates them; the clang program's dump names the four-byte
+scalars).
+
+Addresses. `reinterpret_cast<uintptr_t>(p)`, with `uintptr_t` a typedef of `unsigned long long`,
+of a pointer to a float, int or struct, is an address (type "addr"): it is only masked by a
+constant (`a & 15`, which is a number) or kept in a local of its own, and never converted to
+another integer, passed on, added to or compared. What is known of it is that the launcher's buffers
+start at a multiple of 16 bytes and that an element is four bytes, so `a & m` is the remainder of four
+times the element offset, for a mask m of at most 15 (`kernels.ALIGNED`); a bigger mask is refused,
+and so is a remainder that is not the same for every thread and block, because a branch on it
+cannot then be decided. A kernel that reads an address is launched only where `gpu.GpuProgram`
+places every buffer on 16 bytes and checks it (`Plan.alignment`).
+
+Library headers. `#include <cuda/std/functional>` and `#include <cub/block/block_reduce.cuh>` are
+read, and no other `#include` is: they are blanked and the library classes they stand for are
+declared in `PRELUDE` as models, so that clang reads `cub::BlockReduce<float, N>` and
+`cuda::std::plus<>` by their canonical spelling, never by a name the text can pick. The headers
+define macros that the text must not meet, so when either is included no identifier starting with
+an underscore and a capital letter, no macro name of the headers' include closure
+(`library_macros.NAMES`, frozen for CUB_VERSION 200802) and no `#define` is read; the plan asserts
+that version (`Plan.assumes`), so NVRTC refuses to compile the text against another library. The
+one call read is `BlockReduce(storage).Reduce(v, CubAddOp{}, count)` (`block_reduce`, see
+`kernels._Kernel.reduce` for what is assumed of the library): anything else of CUB is refused.
 """
 from __future__ import annotations
 
@@ -461,6 +500,9 @@ def screen(src: str, library: bool = False) -> None:
             m = _DEFINE.match(line)
             if not m:
                 raise Reject("the only preprocessor directive is an object-like `#define NAME value`")
+            if library:
+                raise Reject("a text that includes a library header (<cuda/std/functional>, <cub/block/block_reduce.cuh>) "
+                             "has no `#define`: NVRTC would apply it to the library too")
             if (m[1].startswith("__") or m[1] in THREAD or m[1] in BUILTINS or m[1] in FLOATS
                     or m[1] in _KEYWORDS):
                 raise Reject(f"`#define {m[1]}` redefines a reserved name")
@@ -813,6 +855,7 @@ class _Reader:
         self.signatures: dict[str, tuple] = {}   # function -> its parameters, known before its body is read
         self.alone: dict | None = None       # the call that is a statement of its own, while it is read
         self.templated: set[str] = set()     # ... and the ones that are instances of a function template
+        self.closure_instances: set[str] = set()   # ... of those, the ones that take a closure
         self.converted: set[str] = set()     # the functions called with an argument converted between integer types
         self.class_aliases: dict[str, str] = {}   # a `using` name -> the library class it names (`class_alias`)
         self.storages: dict[str, tuple] = {}      # declaration id of a block reduction's TempStorage -> (our name, N)
@@ -995,6 +1038,8 @@ class _Reader:
         why = ("a block reduction is `BlockReduce(storage).Reduce(v, CubAddOp{}, n)` for the `__shared__` storage of "
                "cub::BlockReduce<float, N>, with <cub/block/block_reduce.cuh> and <cuda/std/functional> included, v a "
                "float, CubAddOp cuda::std::plus<> and n an int")
+        if self.unsure:
+            self.fail("a block reduction is not an arm of ?:, a side of && or ||, or part of a loop's header")
         if (ref.get("name") != "Reduce" or "/prelude.h:" not in ref.get("id", "") or not m or len(kids) != 4
                 or self.libraries != frozenset(LIBRARY_HEADERS) or kids[0].get("kind") != "MemberExpr"
                 or kids[0].get("isArrow") or len(kids[0].get("inner", [])) != 1):
@@ -1011,8 +1056,7 @@ class _Reader:
                 op.get("inner", [])) == 1:
             op = op["inner"][0]
         shapes = (op.get("kind") == "InitListExpr" and not op.get("inner"))
-        spelled = " ".join(op.get("type", {}).get("qualType", "").split())
-        if not shapes or self.class_aliases.get(spelled, spelled) != "cuda::std::plus<void>":
+        if not shapes or op.get("type", {}).get("canonical") != "cuda::std::plus<void>":
             self.fail(why)
         value, count = self.value(kids[1]), self.value(kids[3])
         if value.type != "float" or count.type not in _INTS:
@@ -1517,7 +1561,11 @@ class _Reader:
         refs = [k for k in e["inner"] if k.get("kind") == "LambdaCapture"]
         params = [k for k in e["inner"] if k.get("kind") == "ParmVarDecl"]
         bodies = [k for k in e["inner"] if k.get("kind") == "CompoundStmt"]
-        if len(bodies) != 1 or len(params) + len(refs) + 1 != len(e["inner"]):
+        # (a capture by value also lists the expression that copies it: the variable's name)
+        copies = [k for k in e["inner"] if k.get("kind") not in ("LambdaCapture", "ParmVarDecl", "CompoundStmt")]
+        by_value = [r["referencedDecl"]["id"] for (_, by_ref), r in zip(self.capture_items(e), refs) if not by_ref]
+        if (len(bodies) != 1 or any(k.get("kind") != "DeclRefExpr" for k in copies)
+                or sorted(k.get("referencedDecl", {}).get("id") for k in copies) != sorted(by_value)):
             self.fail(f"{d['name']}: unsupported lambda")
         fname = f"lambda@{key}"
         if fname in self.functions:
@@ -1574,6 +1622,9 @@ class _Reader:
             name = f"{d['name']}<{sum(1 for n in self.instances.values() if n.startswith(d['name'] + '<')) + 1}>"
             self.instances[key] = name
             self.templated.add(name)
+            if any(self.closure_key(k.get("type", {}).get("qualType", "")) for k in d.get("inner", [])
+                   if k.get("kind") == "ParmVarDecl"):
+                self.closure_instances.add(name)
             self.functions[name] = self.aside(dict(d, name=name), instance=True)
         return self.instances[key]
 
@@ -1783,6 +1834,13 @@ class _Reader:
             return Node("int", ctype, int(e["value"]))
         if kind == "CXXBoolLiteralExpr":
             return Node("int", "bool", int(bool(e["value"])))
+        if kind == "UnaryExprOrTypeTraitExpr" and e.get("name") in ("sizeof", "alignof") and ctype in _INTS:
+            # (libclang_tree hands over clang's own constant as an IntegerLiteral; the clang program's dump names
+            # only the type, and the four-byte scalars are the ones every CUDA target agrees on)
+            size = {"float": 4, "int": 4, "unsigned int": 4, "unsigned": 4}.get(e.get("argType", {}).get("qualType"))
+            if size is None:
+                self.fail("sizeof and alignof are read for float, int and unsigned")
+            return Node("int", ctype, size)
         if kind == "FloatingLiteral":
             return Node("float", "float", float(e["value"]))
         if kind == "DeclRefExpr":
@@ -1920,6 +1978,12 @@ class _Reader:
             if who == "user" and any(v.op == "convert" for v in values):
                 # an integer of one type for a parameter of another (`threadIdx.x` for an int): a hidden overload
                 # of the same name could be the better match, so the launcher has NVRTC confirm there is none
+                # (`Plan.assumes`), which it cannot for a template: an instance is read so only where it takes a
+                # closure, which a library function does not
+                if name in self.templated and name not in self.closure_instances:
+                    self.fail(f"call of {name}: pass each argument with its parameter's own type (an integer of "
+                              "another type is converted only for a function that is not a template, or one that "
+                              "takes a lambda)")
                 self.converted.add(name)
             if who == "user" and self.unsure and any(
                     (v.type.endswith("*") and not v.type.startswith("const "))

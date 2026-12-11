@@ -67,53 +67,94 @@ times weight. Lemma has no `rsqrt`, so it is written `1.0 / sqrt(...)`. No other
 are identities). A numpy emulation of the flattened kernel (scratch only) agrees with the reference to
 1.2e-7 on random inputs; the reader did not get far enough for an interpreter check.
 
-## Baseline verdict
+## Verdict
 
-`python benchmarks/production/run.py vllm-rmsnorm -v --timeout 300`: **refused, 0.1 s, stage front-end**:
-`candidate rejected by the front-end: the only preprocessor directive is an object-like #define NAME value`
-(the `#include <cstdint>`). (Before that, an apostrophe in one of my own comments gave `no character
-literals`; the comment was reworded.)
+`python benchmarks/production/run.py vllm-rmsnorm`: **proved**, `nvrtc:ok`, a few seconds. `kernel.cu` and
+`spec.py` are as ported: the reader was taught the constructs, the kernel was not bent to it. The proof is
+the stock Tier 1 prover's (no prover change was needed): the claim is `sum` over the block's lanes of the
+per-lane sums of squares, scaled and written as vectors.
 
-Further failures found with scratch-only probes (copies outside the repo, never this kernel.cu):
-include replaced by typedefs -> `the name '__align__' is reserved`; `__align__` removed ->
-`use of undeclared identifier 'min'`; `min` replaced -> `use of undeclared identifier 'rsqrtf'`;
-`rsqrtf` replaced -> `only function definitions may appear at the top level, found TypedefDecl int64_t`.
-Probing stopped there: every remaining construct below needs reader support for non-function top-level
-declarations first.
+## What the reader does with each construct that used to refuse it (blockers 1-10 of the first pass)
 
-## Blockers (whole kernel)
+All of it is Tier 2 (reader, lifter, launcher); each accepted form has a faithful-kernel test that proves
+end to end, at least three wrong or foreign variants, and one-token mutants that assert stage and message
+(`tests/test_vllm_rmsnorm_reader.py`, `tests/test_production_vllm_rmsnorm.py`).
 
-1. `cub::BlockReduce<float, 1024>(reduceStore).Reduce(variance, CubAddOp{}, blockDim.x)` with
-   `__shared__ typename BlockReduce::TempStorage reduceStore;`: library block reduction (warp shuffles +
-   shared memory inside CUB). Needs: a trusted model of BlockReduce::Reduce as "thread 0 receives the sum
-   of the first num_valid lanes values" (other lanes undefined), with the `num_valid = blockDim.x` argument.
-2. Lambdas capturing a local by reference (`[&variance](const vec_n_t_float_4& vec) { ... variance += x * x; }`)
-   passed to a device function template (`VecOp&&`, `ScaOp&&`) and called inside its loops; the
-   accumulation into `variance` happens through the capture.
-3. Data-dependent control flow on pointer addresses: `uintptr_t addr = reinterpret_cast<uintptr_t>(in);`,
-   `(addr & (WIDTH - 1)) == 0`, `misalignment_offset = addr & (WIDTH - 1)`, prefix/tail paths and early
-   `return` from the helper. Needs: buffers known 16-byte aligned plus row offsets (`blockIdx.x * 8` floats
-   = 32 bytes) so the fast path is selected, i.e. pointer-to-integer casts and bitwise `&` on addresses.
-4. User structs: `struct __align__(16) vec_n_t_float_4 { float val[4]; }`, struct locals (`dst`, `src1`,
-   `src2`, `tmp`), member arrays `vec.val[i]`, struct copies `v_out[i] = dst`, `src1 = v_in[i]` (16-byte
-   vector load/store through `reinterpret_cast<const vec_n_t_float_4*>(input_row)`). Only float4 is known.
-5. Top-level non-function declarations: `namespace`, `using CubAddOp = ...`, struct/class templates,
-   function templates, `typedef`/includes for `int64_t`/`uintptr_t`; `using` aliases inside function
-   bodies (`using vin_t = ...`, `using BlockReduce = ...`), `auto*` locals, `static_cast<float>`.
-6. `__align__`, `min` (int), `rsqrtf` not known CUDA words; `rsqrtf(v)` must be read as `1 / sqrt(v)`
-   (claim side: spec has `recip(sqrt(...))`).
-7. `__shared__ float s_variance` written by lane 0 only (`if (threadIdx.x == 0)`) and read by every lane
-   after `__syncthreads()` (scalar shared broadcast); `variance` holds the reduced value only on lane 0.
-8. Pointer arithmetic and reassignment of a parameter-derived pointer inside the helper (`in += prefix_elems;
-   len -= prefix_elems;`), pointer locals assigned after declaration (`input_row = input + ...`), int64_t
-   index arithmetic (`blockIdx.x * input_stride_d2`, `token_idx * hidden_size`).
-9. Block-stride loops `for (int i = threadIdx.x; i < hidden_size / 4; i += blockDim.x)` and inside the
-   helper `i < num_vec` with `num_vec` a runtime local; `#pragma unroll` loops over struct members.
-10. Prover/claim: the per-thread partial sum of 4 consecutive squares, combined across 2 lanes by CUB, must
-    be matched to the spec `sum[v2:8]` (split sum `lane * 4 + k`), and `variance / hidden_size` with the
-    spec `* 0.125`.
-In-place read-modify-write (README first pass) does not apply to this kernel (it belongs to
-`fused_add_rms_norm_kernel`, not ported here; `rms_norm_kernel` writes a separate `out`).
+- **Lambdas passed to a function template (I4).** `auto vec_op = [&variance](const vec_n_t_float_4& v) {...}`
+  becomes a closure; `vectorize_read_with_alignment` is read as the instance clang makes for exactly those
+  closures. A float captured by reference is a one-cell array both the lambda and the function write; a float
+  captured by value is an extra argument. Refused: default captures, `mutable`, init-captures, an int or a
+  pointer captured, a closure copied or stored, a template with no closure parameter.
+- **Addresses (I11, `reinterpret_cast<uintptr_t>`).** An address is read only through `a & m`, m a constant of
+  at most 15, as the remainder of four times the element offset by m + 1: the launcher puts every buffer on
+  16 bytes. `can_vec` is then a constant, the aligned branch is taken, and the code after its `return` is not
+  read (no thread runs it). The plan carries `Plan.alignment = 16` and asserts `sizeof(void*) == 8` and
+  `sizeof(unsigned long long) == 8`; `gpu.GpuProgram` refuses to launch such a plan unless every pointer it is
+  passed is on 16 bytes, and refuses a plan that needs more. Refused: any other use of an address, a mask over
+  15, an address that differs by thread or block, several GPUs, shared or thread-own memory.
+- **Lane-strided loops, `min`/`max` of ints, `constexpr` and `bool` locals, `__shared__ float s`,
+  `const float&`, `rsqrtf`, `__align__`, `sizeof`, early `return` in a branch every thread takes**: small
+  readings, each with its refusals pinned in the tests.
+- **CUB `BlockReduce<float, 1024>(storage).Reduce(v, cuda::std::plus<>{}, blockDim.x)` (I13).** Below.
+
+## The CUB model and what it assumes
+
+Read against the headers on disk (`python benchmarks/production/nvrtc_check.py --where`; CCCL, `CUB_VERSION`
+200802) and the PTX NVRTC makes of the call. Modelled only as the real library does for these template
+arguments, and nothing else of CUB or libcu++ is read:
+
+- `T = float`, the operator `cuda::std::plus<void>`, the default `BLOCK_REDUCE_WARP_REDUCTIONS`, `BLOCK_DIM_Y =
+  BLOCK_DIM_Z = 1`, `LEGACY_PTX_ARCH = 0`. N a multiple of 32 in [32, 1024], the launch's block no larger than N.
+- `num_valid` a constant equal to the launch's block. (For `num_valid >= N` the library takes `Reduce<true>`
+  and for fewer `Reduce<false>`; both are the sum of the valid lanes; the PTX shows the second one folding each
+  warp with `shfl.sync.down` clamped at the last valid lane.) Real addition is associative, so the order of
+  the folds does not matter to the claim.
+- The call is reached by every thread of the block, at the top level of the kernel (it holds a
+  `__syncthreads`), with a `TempStorage` that is used once.
+- The result is **defined in thread 0 only**. The reader keeps it as `warp.Reduced` and lets it be read where
+  the thread is the first of its block (`if (threadIdx.x == 0) { ... = f(variance); }`). Anywhere another
+  thread could read it (arithmetic everyone does, `fmaxf`, a struct field, a helper's return, a branch on the
+  second thread, a condition) it is refused with "read by the first thread of the block only".
+- The headers' macros: with either header included, an identifier `_[A-Z]...`, one of the 459 macro names of
+  the headers' include closure (`lemma/library_macros.py`, frozen for CUB_VERSION 200802) and any `#define`
+  are refused, so the text cannot reach a macro the model does not know. `Plan.assumes` asserts the version
+  so NVRTC refuses the text against another CUB.
+
+Doubts (not provable from the text): (1) blocks under 32 threads (here 2) rely on the lanes that do not exist
+taking no part in `shfl.sync` with the full mask, as for exited threads. That is what CUB relies on for every
+block that is not a multiple of 32, but NVIDIA documents it only as "exited threads"; (2) the launcher's
+alignment check and the CUB include paths of the cupy launch path were not run (no GPU here): only
+`gpu._guaranteed` is unit-tested; (3) a function template that takes a closure is exempt from the
+`sizeof(&f)` NVRTC name probe (a hidden NVRTC overload with the name of a user template is assumed absent).
+
+## Mutation testing
+
+`python benchmarks/production/mutate.py benchmarks/production/vllm-rmsnorm`: 150 generated, 7 rejected by NVRTC, 21 compile to the PTX of `kernel.cu` (not run), 122 run: **81 killed, 41
+SURVIVED** (the 81 are refused at the front-end or by Bend, none proved).
+
+Every survivor is a change that leaves what the kernel computes alone on the launcher's inputs:
+
+- Lines 54-80 (the path of a misaligned row, after the `return` of the aligned branch) and line 115 (the body
+  of `scalar_op`, called only from that path): the launcher aligns every buffer and the plan asserts it, so no
+  thread runs them. The tests pin this on purpose (`UNREAD` in `tests/test_production_vllm_rmsnorm.py`): a
+  change there proves, and the same text compiles under NVRTC. They are what the real kernel does on a
+  misaligned pointer, which a plan with `alignment == 16` refuses to launch.
+- Lines 36 and 40 (`WIDTH = 4 / sizeof(float)`, `&&` for `||`): `can_vec` is still true on aligned rows (a
+  mask of 0, or an or of two true tests), so the aligned branch is taken, as in the unmutated kernel.
+- `gridDim.x` for `blockDim.x` (lines 118, 122, 134): this launch is `grid 2 block 2`, so they are equal. The
+  same mutation at another launch is a different program, and the lift reads the grid from the launch line.
+
+## Not read, as in the first pass
+
+In-place read-modify-write does not apply (`fused_add_rms_norm_kernel` is not ported here). The reader reads
+exactly this form: `cub::BlockReduce<float, N>` with the default algorithm, `Reduce` with `plus<>` and a
+constant count; another reduction (`Sum`, `Max`, a partial count, a `ThreadLoad`) is refused as
+`refused_constructs`. The lambdas are the closure forms above; a lambda stored in a struct, returned,
+or generic (`auto` parameters) is refused.
+
+## Proposed changes
+
+None to `spec.py` or to an upstream statement of `kernel.cu`.
 
 ## NVRTC
 

@@ -315,6 +315,33 @@ What makes the reading sound:
   call never or many times (an arm of `?:`, the right side of `&&` or `||`,
   a loop's condition or increment), it is read as a value: it stores
   nothing and writes nothing of its caller's.
+* A loop that stores nothing and accumulates may stride from the thread's own lane up to a
+  constant, `for (int i = threadIdx.x; i < 8; i += blockDim.x)` (the block a constant that divides
+  its trips alike for every lane, `lane_start`): lane l adds the terms l, l + b, l + 2b, ... of the
+  same loop, a sum over the iterations that is the lane's own. In a function that is given the
+  lane and the block as arguments it is read the same way.
+* A `return` in a `__device__` function ends the call from a branch that every thread takes (a
+  condition decided alike for all, such as the alignment test below); the rest of the function is
+  then not read, as no thread runs it. A return from a branch that only some threads take is
+  refused.
+* Alignment. `reinterpret_cast<uintptr_t>(p)` of a buffer pointer (`clang`: addresses) is read only
+  through `x & m` for a constant m of at most 15: the launcher puts every buffer on 16 bytes
+  (`gpu.ALIGNMENT`, checked at every launch), so the address of element e of a buffer is 4 e bytes more than a multiple of
+  16, and `Plan.alignment` records that the plan used it, which the launcher then refuses to run
+  without. The path a kernel takes when the address is not aligned is then not taken, and not read.
+  An address on several GPUs, in shared or thread-own memory, or of anything not a float, int or
+  struct of them is refused.
+* Block reductions. `cub::BlockReduce<float, N>(storage).Reduce(v, cuda::std::plus<>{}, n)` is the
+  sum of v over the threads of the block, in the first thread of the block (`warp.Reduced`): the
+  one use of the library that is read (`reduce`, which has what is assumed of it, from CUB 200802's
+  headers and PTX). The sum is read as a `Sum` over the lanes of the block, with the reals adding
+  in any order. It is read where every thread arrives at the call, at the top level, with the
+  storage `__shared__ typename BlockReduce::TempStorage` that the one call uses, for a block that
+  is the count n it is given, and for no other class, method or operator of CUB. Its value is
+  defined in thread 0 only: it is kept in a local and read where the thread is the first of its block
+  (`if (threadIdx.x == 0) { s = f(v); }`), and refused anywhere a thread other than the first
+  could read it: in arithmetic that every thread does, in a condition, as a struct field, or
+  returned from a helper.
 """
 from __future__ import annotations
 
@@ -1404,6 +1431,7 @@ class _Kernel:
             self.fail(f"unsupported assignment to {name}")
 
     def combine(self, op: str, old: Expr, value: Expr) -> Expr:
+        old, value = (self.realize(v) if isinstance(v, warp.Reduced) else v for v in (old, value))
         if op == "+=" and (warp.folded(old) or warp.folded(value)):
             return warp.combine("sum", old, value, self.fail)
         old, value = self.realize(old), self.realize(value)
@@ -1843,7 +1871,9 @@ class _Kernel:
             if len(holders) != 1:
                 self.fail("an array accumulated in a loop is not in scope where the loop ends")
             array, = holders.values()
-            if len(self.frames) > array.home:
+            between = [f for f in self.frames[array.home:] if f.kind != "top"]       # (a call only scopes names: `write`)
+            if between:
+                outer = between[-1]
                 if outer.kind != "sum":
                     self.fail("a thread's own array accumulates across a loop that is not a sum")
                 outer.adds.setdefault(uid, []).extend((where, Sum(k, trip, term)) for where, term in terms)
@@ -2427,8 +2457,8 @@ class _Kernel:
         except _Unroll as reason:
             if trip is None or trip > UNROLL:
                 self.restore(saved)
-                if not stores and trip is not None and any(isinstance(self.env.get(t), Expr)
-                                                           for t in self._targets(body)):
+                if lane_start is None and not stores and trip is not None and any(
+                        isinstance(self.env.get(t), Expr) for t in self._targets(body)):
                     # A long loop that stores nothing and carries floats, as a running maximum
                     # and sum do: read as recurrences, of which the floats hold the last rows.
                     return self.carried_loop(name, a, stride, trip, body)
@@ -3630,7 +3660,8 @@ class _Kernel:
                 self.fail("infinity is read as -INF (-1 * INF), the starting value of a maximum")
             return warp.Fold("max", ())
         if op == "binary" and e.value == "+":
-            x, y = self.lanes(e.kids[0]), self.lanes(e.kids[1])
+            x, y = (self.realize(v) if isinstance(v, warp.Reduced) else v
+                    for v in (self.lanes(e.kids[0]), self.lanes(e.kids[1])))
             return warp.combine("sum", x, y, self.fail) if warp.folded(x) or warp.folded(y) else Add(x, y)
         if op == "call":
             return self.call(e)
@@ -3728,6 +3759,8 @@ class _Kernel:
         element (the launcher stores float and int buffers only), from a base address that is a multiple
         of `ALIGNED`. Not __shared__ memory, the thread's own, or another rank's: nothing is known of those."""
         where = self.pointer(e)
+        if self.L.mesh:
+            self.fail("the address of a pointer is read on one GPU: the launcher for several does not check alignment")
         buf = self.L.buffers[where.buffer] if isinstance(where, _Pointer) else None
         if buf is None or where.rank is not None or buf.shared or self.L.elements.get(where.buffer) not in ("float", "int"):
             self.fail("the address of a pointer is read for a pointer into a float or int buffer of the kernel, not "
@@ -3891,7 +3924,7 @@ class _Kernel:
             return self.shuffle(e)
         if name == "fmaxf":
             # max is where -infinity ends up and where lanes' values meet: its operands may be folds
-            x, y = (self.lanes(a) for a in args)
+            x, y = (self.realize(v) if isinstance(v, warp.Reduced) else v for v in (self.lanes(a) for a in args))
             if warp.folded(x) or warp.folded(y):
                 return warp.combine("max", x, y, self.fail)
             xs = [x, y]
@@ -3924,7 +3957,8 @@ class _Kernel:
         n = block calls it: the sum of v over the block's lanes, in thread 0 (`warp.Reduced`).
 
         What it is, from the library's source and the PTX NVRTC makes of it (docs in NOTES.md of vllm-rmsnorm):
-        for n below N it is `Reduce<false>`: each warp's lanes up to its last valid one are folded by
+        for n of N or more it is `Reduce<true>`, the same warp folds with every lane valid; for n below N it is
+        `Reduce<false>`: each warp's lanes up to its last valid one are folded by
         `shfl.sync.down` with the clamp at the last valid lane, so that lane 0 of a warp holds the sum of its valid
         lanes and no lane is read beyond them; the lane 0s write their warp's sum to the storage, the block waits
         (`__syncthreads`) and thread 0 adds the sums of the warps that hold a valid thread. The result is the sum
@@ -3949,7 +3983,8 @@ class _Kernel:
             self.fail(f"a block reduction of {n} threads is a multiple of 32 up to 1024, and the block no larger")
         valid = _constant(self.value(count)) if isinstance(self.value(count), dict) else None
         if valid != self.block:
-            self.fail(f"a block reduction of {self.block} threads is given {self.block} valid threads: every thread that "
+            given = valid if valid is not None else "a variable number of"
+            self.fail(f"a block reduction of {self.block} threads is given {given} valid threads: every thread that "
                       "exists takes part, and none that does not")
         held.used = True
         self.L.reduced = True
@@ -3961,6 +3996,7 @@ class _Kernel:
         if c != 1 or atom is None or len(atom) != 1 or not isinstance(atom[0], IVar) or self.ranges.get(atom[0].name) != self.block:
             self.fail("a block reduction is read where the thread's lane is a variable of its own")
         t = self.L.fresh()
+        self.ranges[t] = self.block                        # (a quotient of the sum's own variable needs its bound)
         return warp.Reduced(core.Sum(t, self.block, self.tidy(core.subst(x, {atom[0].name: IVar(t)}))))
 
     def unreduce(self, x: warp.Reduced):

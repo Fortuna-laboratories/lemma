@@ -19,9 +19,10 @@ _UPDATED = object()                  # ... an input that the launches update in 
 ALIGNMENT = 16
 
 
-def _guaranteed(address: int, what: str) -> int:
-    """`address`, which every pointer that a launch is passed goes through: a multiple of `ALIGNMENT`, or an error."""
-    if address % ALIGNMENT:
+def _guaranteed(address: int, what: str, promised: int = ALIGNMENT) -> int:
+    """`address`, which every pointer that a launch is passed goes through: a multiple of `ALIGNMENT`, or an error.
+    (`promised`: 1 where the proof read nothing of addresses, which then checks nothing.)"""
+    if promised > 1 and address % ALIGNMENT:
         raise RuntimeError(f"{what} is at address {address}, which is not a multiple of {ALIGNMENT} bytes: a kernel that "
                            "was proved for aligned buffers (`Plan.alignment`) is not run on it")
     return address
@@ -253,8 +254,9 @@ class GpuProgram:
             raise NotImplementedError("a candidate for several GPUs runs on a launcher for several GPUs, which "
                                       "this is not (docs/multi-gpu.md)")
         import cupy as cp
-        if plan is not None and plan.alignment > ALIGNMENT:
-            raise NotImplementedError(f"this CUDA was proved for buffers aligned to {plan.alignment} bytes; the launcher "
+        self.alignment = getattr(plan, "alignment", 1) if plan is not None else 1    # what the proof read of addresses
+        if self.alignment > ALIGNMENT:
+            raise NotImplementedError(f"this CUDA was proved for buffers aligned to {self.alignment} bytes; the launcher "
                                       f"aligns them to {ALIGNMENT}")
         self.cp = cp
         self.prog = prog
@@ -393,7 +395,7 @@ class GpuProgram:
             # The inputs this program updates in place: a copy of each in memory of this call.
             own = self.cp.empty(max(self.fresh_total, 1), dtype=np.float32)
             for name in self.updated:
-                _guaranteed(own.data.ptr + self.fresh[name] * 4, f"the input {name}, updated in place")
+                _guaranteed(own.data.ptr + self.fresh[name] * 4, f"the input {name}, updated in place", self.alignment)
             for name, n in self.updated.items():
                 self._bring(inputs[name], own.data.ptr + self.fresh[name] * 4, n, name)
         for kernel, grid, block, views, names in self.calls:
@@ -427,7 +429,7 @@ class GpuProgram:
             if isinstance(g, Resident):
                 if n in self.expected:
                     _admit(self.expected[n], g)
-                found[n] = _guaranteed(g.ptr, f"the input {n}, left on the device by an earlier call")
+                found[n] = _guaranteed(g.ptr, f"the input {n}, left on the device by an earlier call", self.alignment)
         try:
             self._upload({n: g for n, g in inputs.items() if n not in found and n not in self.updated})
         except BaseException:
@@ -444,12 +446,12 @@ class GpuProgram:
         brought = [n for n in self.updated if n not in alone]
         extra = self.fresh_total if brought else 0
         out = cp.empty(max(self.results.total + extra, 1), dtype=np.float32)
-        base = _guaranteed(out.data.ptr, "the results of a call")
+        base = _guaranteed(out.data.ptr, "the results of a call", self.alignment)
         after = base + self.results.total * 4
         for name in self.results.offset:
-            _guaranteed(base + self.results.offset[name] * 4, f"the result {name}")
+            _guaranteed(base + self.results.offset[name] * 4, f"the result {name}", self.alignment)
         for name in self.updated:
-            _guaranteed(after + self.fresh[name] * 4, f"the input {name}, updated in place")
+            _guaranteed(after + self.fresh[name] * 4, f"the input {name}, updated in place", self.alignment)
         for name in brought:
             given = inputs[name]
             if isinstance(given, Resident):

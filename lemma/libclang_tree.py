@@ -22,6 +22,19 @@ conversion's kind, so `castKind` is worked out from the two types. Only the conv
 `_Reader` accepts are named, and anything else gets a name it refuses. A float literal's
 value is printed as the clang program prints it: nine significant digits, cut off (a
 double literal is first rounded to a float; `core.real_literal` reads both as the same real).
+
+Where this tree says more than the clang program's JSON, for what the reader reads of lambdas,
+function templates and the library classes (`tests/test_libclang.py` compares the two on the
+kinds both have; these exist here only): `sizeof(T)` and `alignof(T)` are clang's own constant, an
+`IntegerLiteral`; a pointer cast to an integer is `castKind` `PointerToIntegral`; a lambda is a
+`LambdaExpr` with its `captureList` (the tokens of the capture list), a `LambdaCapture` child for each
+variable it takes, and its `result` type, and a call of its `operator()` is a `LambdaCallExpr` (the closure, then the
+arguments); a call of a function template names the instantiation clang made (`instance`, with its
+`usr`), and a `FunctionTemplateDecl` is never read, only what clang instantiates from it; a variable
+or an alias of a class type carries `canonical`, the spelling clang gives the type regardless of the
+alias (`cub::BlockReduce<float, 1024>`), as does the type of an expression of a class type, and a
+method call's `referencedDecl` names its class as `parent`. The reader trusts these names only for
+the classes it models, and checks that they come from the prelude's declarations.
 """
 from __future__ import annotations
 
@@ -245,6 +258,8 @@ class _Walk:
         out = {"kind": _KINDS.get(name, f"Unsupported{name}")}
         if cur.type and cur.type.kind != self.ci.TypeKind.INVALID:
             out["type"] = {"qualType": cur.type.spelling}
+            if cur.type.get_canonical().kind == self.ci.TypeKind.RECORD:
+                out["type"]["canonical"] = cur.type.get_canonical().spelling      # a class: the type it is, whatever it is called
         kids = [k for k in cur.get_children() if k.kind.name not in ("TYPE_REF",)]
         if cur.kind.is_declaration():
             out["id"] = self._id(cur)
