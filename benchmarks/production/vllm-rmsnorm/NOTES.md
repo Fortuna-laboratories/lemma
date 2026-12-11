@@ -97,8 +97,9 @@ end to end, at least three wrong or foreign variants, and one-token mutants that
   readings, each with its refusals pinned in the tests.
 - **A callee that writes the caller's own array, called from a loop of the kernel** (`put(acc, v)` with
   `a[0] += v` in a `for`): read as the writes of the callee in the iteration that calls it, as for a call in
-  straight-line code. Refused where the loop has barriers (a tile loop), as before. Pinned with a faithful
-  `+=` (three shapes) against `=`, `-=` and another factor, which are not proved.
+  straight-line code. Refused where the loop has barriers (a tile loop), as before. Pinned, for a loop that
+  unrolls and for a lane-strided one, with a faithful `+=` (four shapes) against `=`, `-=` and another factor,
+  which are not proved, and the barrier forms refused. `kernels.__doc__` says so.
 - **CUB `BlockReduce<float, 1024>(storage).Reduce(v, cuda::std::plus<>{}, blockDim.x)` (I13).** Below.
 
 ## The CUB model and what it assumes
@@ -129,7 +130,10 @@ taking no part in `shfl.sync` with the full mask, as for exited threads. That is
 block that is not a multiple of 32, but NVIDIA documents it only as "exited threads"; (2) the launcher's
 alignment check and the CUB include paths of the cupy launch path were not run (no GPU here): only
 `gpu._guaranteed` is unit-tested; (3) a function template that takes a closure is exempt from the
-`sizeof(&f)` NVRTC name probe (a hidden NVRTC overload with the name of a user template is assumed absent).
+`sizeof(&f)` NVRTC name probe (a hidden NVRTC overload with the name of a user template is assumed absent);
+(4) the text screen on `sizeof`/`alignof` applies only where a library header is included. Elsewhere an array bound
+or a template argument written with `sizeof` of a user struct is folded by clang from the struct's real
+definition, with no model class involved, and the reader does not see it.
 
 ## Mutation testing
 
