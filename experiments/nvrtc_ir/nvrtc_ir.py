@@ -13,10 +13,22 @@ decided by NVIDIA's compiler, and loops, types and `noalias` (restrict) are stil
     python experiments/nvrtc_ir/nvrtc_ir.py kernel.cu --raw      # exactly what the front end made
     python experiments/nvrtc_ir/nvrtc_ir.py --survey             # all benchmark kernels + vocabulary
 
-This is an experiment, not part of the verifier, and nothing in `lemma/` uses it. Reading
-another library's memory relies on NVRTC internals that may change with any release; a real
-front end on this IR would need a supported way to get it (or a hook at the hand-over).
-The cleaning step is stock LLVM (`opt`), which a verifier built on it would have to trust.
+This is an experiment, not part of the verifier, and nothing in `lemma/` uses it. Know before
+building on it:
+
+- It reads another library's memory. That relies on NVRTC internals that may change with any
+  release, and NVIDIA's licence (License.txt in the wheel) says "You may not reverse engineer,
+  decompile or disassemble" the SDK. Whether this is acceptable is for the project to decide.
+- That the module found is the one NVRTC goes on to compile is inferred, not verified. Feeding
+  it to the standalone libnvvm gives PTX of the same shape, but not the same text, because
+  NVRTC also links its builtin modules (`__ldg`, `expf`, the shuffles), which this does not.
+- The text printed is not NVVM IR as NVIDIA wrote it: the bitcode is LLVM 7.0.1, and
+  `llvm-dis` 18 upgrades it on reading (typed pointers become `ptr`). Without `--raw` it has
+  also been through stock `opt`, which a verifier built on this would have to trust.
+- A global's initialiser may not be the source's: `static constexpr int NUM_ELTS = 2` comes
+  out as `constant i32 0` in vllm-silu-and-mul (its uses are folded to 2). Unexplained.
+- A text NVRTC rejects gives no IR. The clang sibling of this, with no licence question, is
+  `clang -x cuda --cuda-device-only -emit-llvm`, at the price of clang's layout, not NVIDIA's.
 """
 from __future__ import annotations
 
@@ -216,7 +228,12 @@ def vocabulary(ir: str) -> tuple[collections.Counter, collections.Counter]:
             ops[op] += 1
             if op in ("call", "invoke"):
                 m = re.search(r"@([^\s(]+)\(", ln)
-                name = m[1].strip('"') if m else "<indirect>"
+                asm = re.search(r'\basm (?:sideeffect |alignstack |inteldialect )*"([^"]*)"', ln)
+                if asm:                 # inline PTX: name it by its instructions
+                    words = re.findall(r"(?:^|[;{}]|@\w+)\s*([a-z][a-z0-9_.]*)\b", asm[1].replace("\\0A", ";").replace("\\09", " "))
+                    name = "inline PTX: " + " ".join(dict.fromkeys(w for w in words if w))[:60]
+                else:
+                    name = m[1].strip('"') if m else "<indirect>"
                 if name not in funcs:
                     calls[name] += 1
     return ops, calls
