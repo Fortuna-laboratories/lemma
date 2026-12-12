@@ -1,0 +1,231 @@
+  ir    causal-conv1d-fwd                          1 kernel(s), 244 instructions, 23 opcodes
+  none  cutlass-gemm                               NVRTC rejects the text: kernel.cu(30): catastrophic error: cannot open source file "cstdint"
+  ir    d01_fused_adamw                            1 kernel(s), 2139 instructions, 29 opcodes
+  none  d02_flash_attn2_bwd                        NVRTC rejects the text: kernel.cu(59): warning #47-D: incompatible redefinition of macro "__host__" (declared 
+  ir    d03_layernorm_bwd                          2 kernel(s), 885 instructions, 30 opcodes
+  ir    d04_nll_logsoftmax_bwd                     2 kernel(s), 300 instructions, 22 opcodes
+  ir    d05_topk_radix_select                      1 kernel(s), 943 instructions, 30 opcodes
+  ir    d06_cub_onesweep                           5 kernel(s), 2289 instructions, 32 opcodes
+  ir    d07_torchvision_nms                        2 kernel(s), 220 instructions, 28 opcodes
+  ir    d08_torchvision_roi_align_fwd              1 kernel(s), 162 instructions, 25 opcodes
+  ir    d09_torchvision_deform_conv2d              1 kernel(s), 180 instructions, 21 opcodes
+  ir    d10_vllm_moe_align_block_size              2 kernel(s), 1305 instructions, 27 opcodes
+  ir    d11_vllm_paged_attention_v1_v2             1 kernel(s), 499 instructions, 32 opcodes
+  none  d12_flashinfer_chain_speculative_sampling  NVRTC rejects the text: cuda_cccl/include/cub/util_cpp_dialect.
+  ir    d13_sppark_ntt                             1 kernel(s), 411 instructions, 26 opcodes
+  none  d14_sppark_msm                             NVRTC rejects the text: cuda_cccl/include/cuda/std/__internal/c
+  none  deepgemm-fp8                               NVRTC rejects the text: kernel.cu(38): catastrophic error: cannot open source file "cstdint"
+  none  fa2-fwd                                    NVRTC rejects the text: kernel.cu(34): warning #47-D: incompatible redefinition of macro "__host__" (declared 
+  ir    fbgemm-tbe-fwd                             1 kernel(s), 348 instructions, 24 opcodes
+  ir    flashinfer-decode                          1 kernel(s), 894 instructions, 33 opcodes
+  none  flashinfer-sampling                        NVRTC rejects the text: cuda_cccl/include/cub/util_cpp_dialect.
+  ir    gsplat-raster-bwd                          1 kernel(s), 927 instructions, 39 opcodes
+  ir    gsplat-raster-fwd                          1 kernel(s), 383 instructions, 35 opcodes
+  ir    mamba-selective-scan-fwd                   1 kernel(s), 662 instructions, 29 opcodes
+  ir    openfold-softmax                           1 kernel(s), 93 instructions, 20 opcodes
+  ir    openmm-nonbonded                           1 kernel(s), 662 instructions, 32 opcodes
+  ir    pyg-scatter-segment                        1 kernel(s), 53 instructions, 13 opcodes
+  ir    pyg-spmm                                   1 kernel(s), 94 instructions, 21 opcodes
+  none  q01_vllm_int8_quant                        NVRTC rejects the text: cuda_cccl/include/cuda/std/__internal/c
+  ir    q02_vllm_fp8_quant                         2 kernel(s), 661 instructions, 39 opcodes
+  ir    q03_bnb_blockwise_nf4_fp4                  1 kernel(s), 673 instructions, 29 opcodes
+  ir    q04_bnb_gemv_4bit                          1 kernel(s), 218 instructions, 24 opcodes
+  ir    q05_vllm_gptq_gemm                         1 kernel(s), 1340 instructions, 24 opcodes
+  ir    q06_vllm_awq_gemm                          1 kernel(s), 385 instructions, 26 opcodes
+  ir    q07_marlin_int4_gemm                       1 kernel(s), 1531 instructions, 31 opcodes
+  none  q08_vllm_w8a8_scaled_mm                    NVRTC rejects the text: kernel.cu(43): catastrophic error: cannot open source file "cstdint"
+  ir    q09_llamacpp_mmvq                          1 kernel(s), 333 instructions, 31 opcodes
+  ir    q10_llamacpp_dequant_quantize_q8_1         1 kernel(s), 91 instructions, 26 opcodes
+  ir    q11_sageattention_qk_int8_sv_fp8           1 kernel(s), 3247 instructions, 26 opcodes
+  none  q12_trtllm_weight_only_gemv                NVRTC rejects the text: kernel.cu(444): warning #177-D: variable "m" was declared but never referenced
+  none  tcnn-fused-mlp                             NVRTC rejects the text: cuda_runtime/include/mma.h(55): catastr
+  ir    tcnn-hashgrid-fwd                          1 kernel(s), 569 instructions, 29 opcodes
+  ir    torch-cumsum                               1 kernel(s), 152 instructions, 23 opcodes
+  ir    torch-depthwise                            1 kernel(s), 187 instructions, 20 opcodes
+  ir    torch-embeddingbag                         1 kernel(s), 107 instructions, 21 opcodes
+  ir    torch-groupnorm                            1 kernel(s), 540 instructions, 33 opcodes
+  ir    torch-index-add-scatter-add                1 kernel(s), 456 instructions, 16 opcodes
+  none  torch-layernorm                            NVRTC rejects the text: kernel.cu(82): error: A function without execution space annotations (__host__/__devic
+  ir    torch-softmax                              1 kernel(s), 187 instructions, 22 opcodes
+  ir    torchaudio-rnnt                            1 kernel(s), 444 instructions, 22 opcodes
+  ir    torchsparse-gather-scatter                 2 kernel(s), 57 instructions, 15 opcodes
+  ir    vllm-custom-allreduce                      1 kernel(s), 256 instructions, 18 opcodes
+  ir    vllm-reshape-and-cache                     1 kernel(s), 228 instructions, 26 opcodes
+  ir    vllm-rmsnorm                               1 kernel(s), 1410 instructions, 29 opcodes
+  ir    vllm-rotary                                1 kernel(s), 73 instructions, 18 opcodes
+  ir    vllm-silu-and-mul                          1 kernel(s), 88 instructions, 18 opcodes
+  ir    vllm-topk-softmax                          1 kernel(s), 246 instructions, 30 opcodes
+
+45/57 kernels give IR
+
+opcodes (kernels using it, total uses):
+  add                     45    1431
+  br                      45    2222
+  call                    45    3864
+  getelementptr           45    5003
+  load                    45    2414
+  mul                     45    1035
+  ret                     45     352
+  phi                     44     994
+  store                   44    3468
+  icmp slt                39     444
+  alloca                  38    1103
+  zext                    36    1023
+  select                  35     177
+  sub                     35     193
+  fadd                    33     204
+  extractvalue            32     702
+  icmp eq                 32     146
+  sdiv                    31     125
+  fmul                    29     281
+  trunc                   28     148
+  icmp ne                 27     145
+  icmp sge                26      67
+  insertvalue             24     283
+  fsub                    23     113
+  sext                    23     111
+  icmp ult                22     243
+  udiv                    22     102
+  and                     20     147
+  srem                    18      67
+  urem                    18      88
+  icmp sgt                16      38
+  shl                     16      52
+  fdiv                    15      28
+  ashr                    12      34
+  or                      12      55
+  xor                     12      57
+  lshr                    11      41
+  icmp uge                 8      16
+  icmp ugt                 8      17
+  fcmp ogt                 7      27
+  sitofp                   7      23
+  fcmp oeq                 6       7
+  icmp sle                 6      20
+  fcmp ole                 5       9
+  fcmp olt                 5       8
+  icmp ule                 5       8
+  fcmp une                 4       4
+  ptrtoint                 4       6
+  fpext                    3       7
+  fptrunc                  3       4
+  uitofp                   3       7
+  fcmp oge                 2       2
+  inttoptr                 2       4
+  bitcast                  1       3
+
+called without a body (kernels using it):
+  llvm.nvvm.read.ptx.sreg.ctaid.x                               45
+  llvm.nvvm.read.ptx.sreg.tid.x                                 45
+  llvm.nvvm.read.ptx.sreg.ntid.x                                27
+  llvm.cuda.syncthreads                                         21
+  llvm.lifetime.end.p0                                          17
+  llvm.lifetime.start.p0                                        17
+  <indirect>                                                    16
+  llvm.nvvm.read.ptx.sreg.ctaid.y                               16
+  llvm.nvvm.read.ptx.sreg.nctaid.x                              16
+  llvm.nvvm.read.ptx.sreg.tid.y                                 12
+  _Z15__shfl_xor_syncjfii                                        9
+  llvm.nvvm.read.ptx.sreg.ctaid.z                                8
+  _Z3maxff                                                       6
+  llvm.nvvm.read.ptx.sreg.ntid.y                                 6
+  _Z10__syncwarpj                                                5
+  _ZN7__half2aSEOKS_                                             5
+  __nv_float2int_rz                                              5
+  expf                                                           5
+  fmaxf                                                          5
+  _Z11__shfl_syncjfii                                            4
+  _Z5__ldgPKf                                                    4
+  __expf                                                         4
+  llvm.nvvm.read.ptx.sreg.nctaid.y                               4
+  _Z11make_float2ff                                              3
+  _Z12__float2halff                                              3
+  _Z13__ballot_syncji                                            3
+  _Z24__cvta_generic_to_sharedPKv                                3
+  _Z3minff                                                       3
+  _Z3minjj                                                       3
+  _Z9atomicAddPii                                                3
+  __int_as_float                                                 3
+  fabsf                                                          3
+  llvm.experimental.noalias.scope.decl                           3
+  llvm.nvvm.read.ptx.sreg.warpsize                               3
+  min                                                            3
+  rsqrtf                                                         3
+  _Z10make_uint3jjj                                              2
+  _Z11__shfl_syncjiii                                            2
+  _Z11make_float4ffff                                            2
+  _Z12__half2float6__half                                        2
+  _Z12__half2half26__half                                        2
+  _Z14__barrier_syncj                                            2
+  _Z14__half22float27__half2                                     2
+  _Z14__halves2half26__halfS_                                    2
+  _Z16__shfl_down_syncjfji                                       2
+  _Z17__float22half2_rn6float2                                   2
+  _Z3fmafff                                                      2
+  _Z3minji                                                       2
+  _Z4sqrtf                                                       2
+  _Z5floorf                                                      2
+  _Z7__hfma27__half2S_S_                                         2
+  _Z9atomicAddPff                                                2
+  _Z9atomicAddPjj                                                2
+  __clz                                                          2
+  __cxa_vec_ctor                                                 2
+  __fdividef                                                     2
+  __float_as_int                                                 2
+  __popc                                                         2
+  __umulhi                                                       2
+  exp2f                                                          2
+  fmaf                                                           2
+  llvm.nvvm.read.ptx.sreg.tid.z                                  2
+  log1pf                                                         2
+  _Z10__low2half7__half2                                         1
+  _Z10make_half26__halfS_                                        1
+  _Z10make_uint4jjjj                                             1
+  _Z11__high2half7__half2                                        1
+  _Z11__low2float7__half2                                        1
+  _Z11__shfl_syncjxii                                            1
+  _Z11make_float3fff                                             1
+  _Z13__int2half_rni                                             1
+  _Z14__shfl_up_syncjfji                                         1
+  _Z15__float2half_rnf                                           1
+  _Z15__shfl_xor_syncjiii                                        1
+  _Z15__shfl_xor_syncjjii                                        1
+  _Z16__shfl_down_syncjxji                                       1
+  _Z16atomicAdd_systemPff                                        1
+  _Z17__reduce_add_syncji                                        1
+  _Z17__reduce_max_syncji                                        1
+  _Z3expf                                                        1
+  _Z3minxx                                                       1
+  _Z3powff                                                       1
+  _Z5__ldgPK4int4                                                1
+  _Z5__ldgPKx                                                    1
+  _Z5isinff                                                      1
+  _Z5isnanf                                                      1
+  _Z6__dp4aiii                                                   1
+  _Z6__hsub6__halfS_                                             1
+  _Z7__hadd27__half2S_                                           1
+  _Z7__hmul27__half2S_                                           1
+  _Z7__hsub27__half2S_                                           1
+  _Z9atomicAddP7__half2S_                                        1
+  _Z9atomicAddPyy                                                1
+  _Z9atomicMaxPii                                                1
+  _Z9atomicMinPjj                                                1
+  _ZN7__half2aSERKS_                                             1
+  __brev                                                         1
+  __float_as_uint                                                1
+  __int2float_rz                                                 1
+  __nv_float2ll_rz                                               1
+  __nv_float2uint_rz                                             1
+  __syncthreads_count                                            1
+  __syncthreads_or                                               1
+  __threadfence                                                  1
+  __threadfence_block                                            1
+  __uint_as_float                                                1
+  ceilf                                                          1
+  floorf                                                         1
+  fminf                                                          1
+  llvm.nvvm.read.ptx.sreg.nctaid.z                               1
+  llvm.nvvm.read.ptx.sreg.ntid.z                                 1
+  max                                                            1
+  roundf                                                         1
+  sqrtf                                                          1
